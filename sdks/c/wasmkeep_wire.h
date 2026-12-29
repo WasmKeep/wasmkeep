@@ -244,6 +244,10 @@ void wk_call_failure(char *out, size_t size, const char *address);
  * `x-wasmkeep-outcome` header (in any case) whose value is `unknown`. The
  * host made such an answer itself, for a request that may have run. */
 bool wk_outcome_unknown(const wk_call_response *r);
+/* Pre-write rejections for queues and KV after wk_call_known. */
+static inline bool wk_write_rejected(uint16_t status) {
+  return status == 400 || status == 403 || status == 404 || status == 405 || status == 413 || status == 503;
+}
 /* wk_call_with_headers, for the clients: true with the callee's own answer,
  * or the host's for a request that did not run. False, with why in `failure`,
  * when the call failed, and for an answer of unknown outcome: that is a call

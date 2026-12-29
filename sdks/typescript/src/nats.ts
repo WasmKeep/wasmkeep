@@ -242,7 +242,7 @@ export function request(binding: string, subject: string, payload: Payload, opti
 
 /** A reply's body as UTF-8 text. */
 export function text(reply: Reply): string {
-  return new TextDecoder().decode(reply.payload);
+  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(reply.payload);
 }
 
 /** The first value of a reply's header `name` (compared without case). */

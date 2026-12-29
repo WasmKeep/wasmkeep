@@ -54,7 +54,7 @@ let placed = mysql::exec(
     "INSERT IGNORE INTO orders (idempotency_key, customer, item) VALUES (?, ?, ?)",
     &params![key, customer, item],
 )?;
-// placed.rows: 1 the first time, 0 for a key seen before; placed.last_insert_id: the id
+// A new row has placed.rows == 1. On zero rows, check the saved order below.
 let outcomes = mysql::batch("main", &[
     mysql::exec_stmt("UPDATE stock SET n = n - 1 WHERE item = ? AND n > 0", &params![item]),
     mysql::exec_stmt("INSERT INTO picks (order_id, item) VALUES (?, ?)", &params![id, item]),
@@ -201,10 +201,21 @@ As for [PostgreSQL](connect-postgres.md#the-failure-model): the write is
 outside WasmKeep's durability, an event can run again, and every external
 write must be safe to run twice. The error table is the same, with
 `sql` carrying the MySQL error number (`code`, `1062` for a duplicate
-key) beside the SQLSTATE (`23000`). Key a write with a unique key and
-`INSERT IGNORE` (or `INSERT ... ON DUPLICATE KEY UPDATE`), the key from
-the caller's request; [`examples/mysql`](../examples/mysql) does exactly
-that and reads the order's id by its key when the key was seen before.
+key) beside the SQLSTATE (`23000`).
+
+Give each request a unique key. In [`examples/mysql`](../examples/mysql),
+when `INSERT IGNORE` changes no rows, the actor looks up the saved order.
+
+```sql
+SELECT id, idempotency_key, customer, item FROM orders WHERE idempotency_key = ?
+```
+
+Compare the key, customer and item exactly in the application. A MySQL
+index can treat keys that differ in case as equal. Return the stored id
+only for a match. Answer `409` for different work and report an error
+if the row is missing. Validate lengths before using `INSERT IGNORE`
+because it can truncate values.
+
 As with PostgreSQL, the server's own error text never reaches the
 guest: `sql` carries the error number, the SQLSTATE (`HY000` when the
 server's is not five characters of `0-9` and `A-Z`) and the node's text

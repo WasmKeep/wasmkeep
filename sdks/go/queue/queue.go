@@ -95,6 +95,10 @@ func badReply() error {
 	return &Error{Kind: Refused, Status: 200, Detail: "malformed reply from queue"}
 }
 
+func badMutation() error {
+	return &Error{Kind: Call, Status: 200, Detail: badReply().Error()}
+}
+
 // Client reaches one queue actor.
 type Client struct {
 	address string
@@ -115,7 +119,15 @@ func (c *Client) do(method, path string, headers [][2]string, body []byte) ([]by
 		return nil, &Error{Kind: Call, Detail: err.Error()}
 	}
 	if status != 200 {
-		return nil, &Error{Kind: Refused, Status: status, Detail: wire.Lossy(reply)}
+		e := &Error{Kind: Refused, Status: status, Detail: wire.Lossy(reply)}
+		if method == "POST" {
+			switch status {
+			case 400, 403, 404, 405, 413, 503:
+			default:
+				return nil, &Error{Kind: Call, Status: status, Detail: e.Error()}
+			}
+		}
+		return nil, e
 	}
 	return reply, nil
 }
@@ -149,7 +161,12 @@ func (c *Client) sendBatch(bodies [][]byte, delayMs uint64) ([]uint64, error) {
 	}
 	ids, ok := decodeCounts(reply)
 	if !ok || len(ids) != len(bodies) {
-		return nil, badReply()
+		return nil, badMutation()
+	}
+	for _, id := range ids {
+		if id == 0 {
+			return nil, badMutation()
+		}
 	}
 	return ids, nil
 }
@@ -163,8 +180,13 @@ func (c *Client) Lease(max uint32, visibilityMs uint64) ([]Message, error) {
 		return nil, err
 	}
 	messages, ok := decodeMessages(reply)
-	if !ok {
-		return nil, badReply()
+	if !ok || uint64(len(messages)) > uint64(max) {
+		return nil, badMutation()
+	}
+	for _, m := range messages {
+		if m.ID == 0 || m.Attempt == 0 {
+			return nil, badMutation()
+		}
 	}
 	return messages, nil
 }
@@ -178,8 +200,7 @@ func (c *Client) settleOne(m Message, o Outcome) (bool, error) {
 }
 
 // Ack deletes a leased message (only its ID and Attempt are read). false
-// if this lease is no longer current (it ran out and the message was
-// leased again, or was settled).
+// if this lease is no longer current (it expired or was already settled).
 func (c *Client) Ack(m Message) (bool, error) {
 	return c.settleOne(m, Ack())
 }
@@ -204,11 +225,14 @@ func (c *Client) Settle(items []Settlement) ([]bool, error) {
 		return nil, err
 	}
 	counts, ok := decodeCounts(reply)
-	if !ok {
-		return nil, badReply()
+	if !ok || len(counts) != len(items) {
+		return nil, badMutation()
 	}
 	flags := make([]bool, len(counts))
 	for i, f := range counts {
+		if f > 1 {
+			return nil, badMutation()
+		}
 		flags[i] = f == 1
 	}
 	return flags, nil

@@ -297,7 +297,7 @@ export function decodeKeeperStatus(body: Uint8Array): KeeperStatus {
     status.unconfirmed = unconfirmed === 1n;
     const word = r.u64();
     status.note = word === 1n ? { kind: 'ended' } : word === 2n ? { kind: 'open', change: getOpen(r) } : word === 3n ? { kind: 'unknown', op: num(r) || undefined } : { kind: 'older' };
-    const said = () => { const b = r.bytes(); return b && b.length ? new TextDecoder().decode(b) : undefined; };
+    const said = () => { const b = r.bytes(); return b && b.length ? new TextDecoder('utf-8', { ignoreBOM: true }).decode(b) : undefined; };
     status.directory = said();
     status.incarnation = said();
     status.accepted = [];

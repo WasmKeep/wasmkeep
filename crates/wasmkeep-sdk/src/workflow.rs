@@ -254,7 +254,7 @@ impl Stored for bool {
 }
 
 /// One recorded position.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 #[cfg(feature = "actor")]
 struct Recorded {
     name: String,
@@ -276,7 +276,7 @@ pub struct Run {
     config: Config,
     started_ms: u64,
     pos: u64,
-    recorded: std::collections::BTreeMap<u64, Recorded>,
+    recorded: store::History,
     /// Earliest time the runner must look again, when it stops waiting.
     wake: Option<u64>,
     /// Event names the run waits for.
@@ -360,7 +360,7 @@ impl Run {
         let pos = self.next(name, "step")?;
         let now = now_ms();
         let mut attempts = 0;
-        if let Some(r) = self.recorded.get(&pos).cloned() {
+        if let Some(r) = self.recorded.steps.get(&pos).cloned() {
             match r.state.as_str() {
                 "done" => {
                     let bytes = r.result.unwrap_or_default();
@@ -461,7 +461,7 @@ impl Run {
     fn sleep_inner(&mut self, name: &str, at: impl FnOnce(u64) -> u64) -> Result<(), Stop> {
         let pos = self.next(name, "sleep")?;
         let now = now_ms();
-        let wake = match self.recorded.get(&pos) {
+        let wake = match self.recorded.steps.get(&pos) {
             Some(r) => {
                 let wake = r.wake_at.unwrap_or(0);
                 // Elapsed: done, so the status no longer reports it. Its
@@ -507,7 +507,7 @@ impl Run {
     fn wait_inner(&mut self, name: &str, timeout_ms: u64) -> Result<Option<Vec<u8>>, Stop> {
         let pos = self.next(name, "event")?;
         let now = now_ms();
-        let deadline = match self.recorded.get(&pos) {
+        let deadline = match self.recorded.steps.get(&pos) {
             // A wait that timed out says so in `error` (or, from the first
             // runner, left a NULL result; a delivered payload never is:
             // the column is NOT NULL). Otherwise the result is the payload.
@@ -569,7 +569,8 @@ impl Run {
         }
         let pos = self.pos;
         self.pos += 1;
-        if let Some(r) = self.recorded.get(&pos)
+        self.recorded.advance(pos).map_err(sql_stop)?;
+        if let Some(r) = self.recorded.steps.get(&pos)
             && (r.name != name || r.kind != kind)
         {
             return Err(Stop::Failed(format!(
@@ -977,6 +978,13 @@ impl Client {
 pub mod store {
     use super::*;
 
+    #[cfg(test)]
+    mod history_tests;
+    #[cfg(test)]
+    use history_tests::query;
+    #[cfg(not(test))]
+    use storage::query;
+
     /// Creates the tables. Call it from `on_init`. Fails when they are in
     /// a form this SDK does not read (`wasmkeep_schema`).
     pub fn init() -> Result<(), SqlError> {
@@ -998,10 +1006,14 @@ pub mod store {
     }
 
     fn load() -> Result<Option<Instance>, SqlError> {
+        load_instance(false)
+    }
+
+    fn load_instance(replay: bool) -> Result<Option<Instance>, SqlError> {
         let rows = storage::query(
-            "SELECT status, run_id, input, output, error, finished_at, unfinished_runs \
+            "SELECT status, run_id, CASE WHEN ? THEN input END, output, error, finished_at, unfinished_runs \
              FROM wasmkeep_wf WHERE id = 1",
-            &[],
+            &params![replay],
         )?;
         Ok(rows.values.first().map(|r| Instance {
             status: text(&r[0])
@@ -1016,18 +1028,96 @@ pub mod store {
         }))
     }
 
-    fn recorded() -> Result<std::collections::BTreeMap<u64, Recorded>, SqlError> {
-        let rows = storage::query(
-            "SELECT pos, name, kind, state, result, error, attempts, next_attempt_at, wake_at \
-             FROM wasmkeep_wf_step ORDER BY pos",
-            &[],
+    #[derive(Debug, Default)]
+    pub(super) struct History {
+        pub(super) steps: std::collections::BTreeMap<u64, Recorded>,
+        next: Option<u64>,
+    }
+
+    impl History {
+        pub(super) fn advance(&mut self, pos: u64) -> Result<(), SqlError> {
+            if self.next == Some(pos) {
+                self.steps.clear();
+                *self = recorded(pos)?;
+            }
+            Ok(())
+        }
+    }
+
+    const PAGE: i64 = 4 * 1024 * 1024;
+
+    // A single old row can exceed the cap with framing. Join its byte
+    // slices before decoding UTF-8. A zero length is distinct from NULL.
+    fn large_field(pos: i64, field: &str, length: &Value) -> Result<Value, SqlError> {
+        if length.is_null() {
+            return Ok(Value::Null);
+        }
+        let sql = format!(
+            "SELECT substr(CAST({field} AS BLOB), ?, ?) FROM wasmkeep_wf_step WHERE pos = ?"
+        );
+        let mut bytes = Vec::new();
+        let mut offset = 0;
+        while offset < int(length) {
+            let rows = query(&sql, &params![offset + 1, PAGE, pos])?;
+            if let Value::Blob(part) = &rows.values[0][0] {
+                bytes.extend_from_slice(part);
+            }
+            offset += PAGE;
+        }
+        Ok(if field == "result" {
+            Value::Blob(bytes)
+        } else {
+            Value::Text(String::from_utf8_lossy(&bytes).into_owned())
+        })
+    }
+
+    // Size a bounded prefix before loading it. Leave room for SQL row and
+    // cell overhead. Byte lengths include embedded NULs and non-ASCII text.
+    fn recorded(from: u64) -> Result<History, SqlError> {
+        let sizes = query(
+            "SELECT pos, length(CAST(name AS BLOB)), length(result), length(CAST(error AS BLOB)) \
+             FROM wasmkeep_wf_step \
+             WHERE pos >= ? ORDER BY pos LIMIT 1025",
+            &params![pos_param(from)],
         )?;
-        Ok(rows
-            .values
-            .iter()
-            .map(|r| {
-                let pos = opt_int(&r[0]).unwrap_or(0);
-                let recorded = Recorded {
+        let mut history = History::default();
+        let mut bytes = 0;
+        let mut last = None;
+        for (i, r) in sizes.values.iter().enumerate() {
+            let pos = int(&r[0]);
+            let size = int(&r[1]) + int(&r[2]) + int(&r[3]);
+            if i == 1024 || (i > 0 && bytes + size > PAGE) {
+                history.next = opt_int(&r[0]);
+                break;
+            }
+            bytes += size;
+            last = Some(pos);
+        }
+        let Some(last) = last else { return Ok(history) };
+        let rows = if bytes > PAGE {
+            let mut rows = query(
+                "SELECT pos, NULL, kind, state, NULL, NULL, attempts, next_attempt_at, wake_at \
+                 FROM wasmkeep_wf_step WHERE pos = ?",
+                &params![last],
+            )?;
+            let sizes = &sizes.values[0];
+            let row = &mut rows.values[0];
+            row[1] = large_field(last, "name", &sizes[1])?;
+            row[4] = large_field(last, "result", &sizes[2])?;
+            row[5] = large_field(last, "error", &sizes[3])?;
+            rows
+        } else {
+            query(
+                "SELECT pos, name, kind, state, result, error, attempts, next_attempt_at, wake_at \
+                 FROM wasmkeep_wf_step WHERE pos BETWEEN ? AND ? ORDER BY pos",
+                &params![pos_param(from), last],
+            )?
+        };
+        for r in rows.values {
+            let pos = opt_int(&r[0]).unwrap_or(0);
+            history.steps.insert(
+                pos,
+                Recorded {
                     name: text(&r[1]).unwrap_or_default(),
                     kind: text(&r[2]).unwrap_or_default(),
                     state: text(&r[3]).unwrap_or_default(),
@@ -1036,16 +1126,39 @@ pub mod store {
                     attempts: u32::try_from(int(&r[6])).unwrap_or(0),
                     next_attempt_at: opt_int(&r[7]),
                     wake_at: opt_int(&r[8]),
-                };
-                (pos, recorded)
-            })
-            .collect())
+                },
+            );
+        }
+        Ok(history)
     }
 
     /// Status as reported: waits are derived from the pending positions.
     fn status(instance: &Instance) -> Result<Status, SqlError> {
-        let steps = recorded()?;
+        let counts = query("SELECT count(*), max(pos) FROM wasmkeep_wf_step", &[])?;
+        let positions = opt_int(&counts.values[0][0]).unwrap_or(0);
         let (wake_at, waiting_for) = if instance.status == State::Waiting {
+            let rows = query(
+                "SELECT pos, CASE WHEN kind = 'event' THEN name END, kind, next_attempt_at, wake_at \
+                 FROM wasmkeep_wf_step WHERE state = 'pending' AND (kind != 'sleep' OR pos = ?) ORDER BY pos",
+                &params![int(&counts.values[0][1])],
+            )?;
+            let steps = rows
+                .values
+                .iter()
+                .map(|r| {
+                    (
+                        opt_int(&r[0]).unwrap_or(0),
+                        Recorded {
+                            name: text(&r[1]).unwrap_or_default(),
+                            kind: text(&r[2]).unwrap_or_default(),
+                            state: "pending".into(),
+                            next_attempt_at: opt_int(&r[3]),
+                            wake_at: opt_int(&r[4]),
+                            ..Recorded::default()
+                        },
+                    )
+                })
+                .collect();
             waits(&steps)
         } else {
             (None, Vec::new())
@@ -1056,7 +1169,7 @@ pub mod store {
             waiting_for,
             output: instance.output.clone(),
             error: instance.error.clone(),
-            positions: steps.len() as u64,
+            positions,
         })
     }
 
@@ -1108,7 +1221,7 @@ pub mod store {
         workflow: impl Fn(&mut Run, &[u8]) -> Result<Vec<u8>, Stop>,
     ) -> Result<Result<(), String>, SqlError> {
         let now = now_ms();
-        let Some(instance) = load()? else {
+        let Some(instance) = load_instance(true)? else {
             // An empty actor (a call for an id never started): nothing to
             // keep.
             alarms::clear_alarm();
@@ -1155,7 +1268,7 @@ pub mod store {
             config: config.clone(),
             started_ms: now,
             pos: 0,
-            recorded: recorded()?,
+            recorded: recorded(0)?,
             wake: None,
             waiting_for: Vec::new(),
             stopped: false,

@@ -9,6 +9,7 @@ import * as sqlite from "./directory-storage-stub";
 import { setSelf } from "./host-stub";
 import { define, type Run } from "../src/workflow";
 import { decodeStatus, type Status } from "../src/workflow-wire";
+import { storage } from "../src/storage";
 import { hex } from "../src/wire";
 import type { ActorDefinition, ActorRequest } from "../src/index";
 
@@ -117,4 +118,95 @@ test("event names the status cannot list are refused", () => {
   bad.run(1_000);
   assert.equal(bad.status().state, "failed");
   assert.equal(bad.status().error, `event name "approval\\npaid": an event name must not be empty or contain a newline`);
+});
+
+test("a leading U+FEFF distinguishes event names in both directions", () => {
+  const marked = "\uFEFFapproved";
+  const i = instance((wf) => show(wf.waitForEvent("approved", 100)) + show(wf.waitForEvent(marked, 100)), 0);
+  i.run(0);
+  assert.equal(i.send(marked, "B", 1), 200);
+  i.run(2);
+  assert.deepEqual(i.status().waitingFor, ["approved"]);
+  assert.equal(i.send("approved", "A", 3), 200);
+  i.run(4);
+  assert.equal(decoder.decode(i.status().output), "AB");
+});
+
+for (const large of [true, false]) {
+  test(large ? "status and replay across 17 MiB of results" : "small histories stay batched", () => {
+    const n = large ? 17 : 100;
+    const size = large ? 1024 * 1024 : 16;
+    const i = instance((wf) => {
+      let total = 0;
+      for (let pos = 0; pos < n; pos++) {
+        const value = wf.step("x", () => assert.fail("a recorded step ran again")) as string;
+        total += value.length;
+      }
+      return String(total);
+    }, 0);
+    const result = new TextEncoder().encode(JSON.stringify("a".repeat(size)));
+    for (let pos = 0; pos < n; pos++) {
+      storage.exec("INSERT INTO wasmkeep_wf_step(pos,name,kind,state,result) VALUES (?, 'x','step','done',?)", pos, result);
+    }
+    const query = storage.query;
+    let reads = 0;
+    storage.query = (sql, ...args) => {
+      const rows = query(sql, ...args);
+      if (sql.includes("wasmkeep_wf_step")) reads++;
+      let bytes = 1024;
+      for (const row of rows) {
+        bytes += 64;
+        for (const v of Object.values(row))
+          bytes += 48 + (v instanceof Uint8Array ? v.length : typeof v === "string" ? new TextEncoder().encode(v).length : 0);
+      }
+      if (bytes > 16 * 1024 * 1024) throw new Error("history exceeded the SQL result cap");
+      return rows;
+    };
+    try {
+      assert.equal(i.status().positions, n);
+      reads = 0;
+      i.run(1);
+      if (!large) assert(reads <= 2);
+      assert.equal(decoder.decode(i.status().output), String(n * size));
+    } finally {
+      storage.query = query;
+    }
+  });
+}
+
+test("large fields keep empty events and old timeouts distinct", () => {
+  const name = "x".repeat(4 * 1024 * 1024 - 1) + "é";
+  const i = instance((wf) => {
+    const empty = wf.waitForEvent(name, 1);
+    const oldTimeout = wf.waitForEvent(name, 1);
+    return empty?.length === 0 && oldTimeout === undefined ? "ok" : "wrong payload";
+  }, 0);
+  storage.exec("INSERT INTO wasmkeep_wf_step(pos,name,kind,state,result) VALUES (0,?,'event','done',x''),(1,?,'event','done',NULL)", name, name);
+  i.run(1);
+  assert.equal(decoder.decode(i.status().output), "ok");
+});
+
+test("a failed page read retries without running the recorded step", () => {
+  let calls = 0;
+  const i = instance((wf) => {
+    for (let pos = 0; pos <= 1024; pos++) wf.step("x", () => ++calls);
+    return "done";
+  }, 0);
+  for (let pos = 0; pos <= 1024; pos++) {
+    storage.exec("INSERT INTO wasmkeep_wf_step(pos,name,kind,state,result) VALUES (?, 'x','step','done',x'31')", pos);
+  }
+  const query = storage.query;
+  storage.query = (sql, ...args) => {
+    if (sql.includes("wasmkeep_wf_step") && args[0] === 1024) throw new Error("page unavailable");
+    return query(sql, ...args);
+  };
+  try {
+    i.run(1);
+  } finally {
+    storage.query = query;
+  }
+  assert.equal(i.status().state, "running");
+  i.run(2);
+  assert.equal(decoder.decode(i.status().output), "done");
+  assert.equal(calls, 0);
 });

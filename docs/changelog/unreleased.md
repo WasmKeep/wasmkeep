@@ -71,6 +71,63 @@
 
 ### Fixed
 
+- **`backup prune` with the wrong prefix could delete another app's backups.** Of a `--from` that holds
+  no archive, it took the folder `data/` for one and removed everything in it that was older than a day.
+  It now removes nothing unless it finds an archive there, and refuses one with
+  something else in `data/` or `runs/` ([details](../deploy/backup-and-restore.md#prune-an-online-archive)).
+  0.25 and older do this: check the prefix before you prune with one.
+
+- A backup of an **encrypted app whose data keys could not be read** was made without them if the app
+  had encrypted files and no actors, so its files could not be opened. No backup is made now.
+  Give the credentials that read `formats/<tenant>/<app>/state-keys/`.
+
+- **Queues could lose or repeat work after a crash.** A push queue answered a send before its alarm was kept, so if the
+  node died just then the message waited until the next send. A lease could be forgotten after it was handed out, and an old or
+  settled one could still remove a message. Each of these is one durable write now, so a lease costs one too
+  ([details](../kv-and-queues.md)). Queues that are there already need nothing. **Build your app again with the new SDK.**
+
+- **A write to KV or a queue that may have been made was called refused** when the storage failed after it, or the answer
+  could not be read. All SDKs now say that the call failed, which means "it may have happened".
+
+- Messages and values near 16 MiB were stored and could then not be read. The limit is 16 MiB less 64 KiB now, and what
+  is stored already can be read. A lease returns fewer messages when they would not fit in one answer.
+
+- A KV cache kept a value for longer than its lifetime if the write had waited. It takes the time from the shard now.
+
+- **The MySQL example gave a customer the order number of somebody else** if both sent the same `Idempotency-Key`.
+  It compares the key, the customer and the item now, and answers 409 if one differs; so does the SQLite example. The
+  NATS example answers 409 for a key that the stream knows, as the stream cannot say what was sent under it. **If you
+  copied one of them, copy the change** ([MySQL](../connect-mysql.md)).
+
+- **An HTTPS certificate that is renewed for fewer names** was taken, and the names that it lacks stopped working. It is refused
+  now, the one before stays, and the log and `wasmkeep_https_certificate_refused` name what would be lost.
+
+- `install.sh --require-signature` accepted a program that was there already, if it only said that it was of the right version. It
+  compares it with the signed release now.
+
+- The [copy script for one server](../deploy/single-node.md) could miss a file that changed while it ran, without a word. It
+  now stops with an error. **If you use it, save the new one.**
+
+- Workflows in Rust and TypeScript with more than 16 MiB of saved results could not go on. They are read in parts now;
+  nothing changes in what is stored.
+
+- The TypeScript SDK dropped a U+FEFF at the beginning of a text, so two names of events could become one.
+
+- `wasmkeep map repair` stopped with Ctrl-C said "run this again", and the next run could be refused until it was given
+  `--take-over`.
+
+- The time that actors are in memory, in `app usage`, stopped at a limit after some months on a busy node.
+
+- `backup restore --resume` with the ID of a restore into an empty prefix that was **aborted** said that
+  it was done. It fails now, and says that it was aborted.
+
+- `backup verify` without the secrets key ended well for an encrypted app that has files and no actors,
+  though nothing was opened. It gives no verdict now and exits 2.
+
+- A backup kept the **old content type** of a file that was stored again with the same bytes and
+  another one. The next backup now has the new one. For that it asks the bucket once for each file that it does
+  not read again (a `HEAD`), and later only for those written since.
+
 - A node whose **disk is full** can now free what it holds for other nodes, and hand over the
   writes of a node that died. Both had to write a few bytes first, so actors with `writes = "peer-held"`
   could stay down until somebody made room (#1154). The node keeps 4 MiB for this, and

@@ -493,10 +493,11 @@ ON CONFLICT (key) DO NOTHING
   ON CONFLICT (customer) DO UPDATE SET orders = customers.orders + 1
   ```
 
-  `exec` answers 1 when the order is new and 0 when the key was seen; a
-  retry, a resend or an event run twice answers 0 and changes nothing.
-  `examples/pg` does exactly this, retries once inside the event after an
-  unknown outcome, and answers a `503` with `Retry-After` when the outcome
+  `exec` answers 1 when the order is new and 0 when the key was seen.
+  On zero, read the saved customer and item by key. Confirm a retry only
+  if both match. Return `409` for a different order. `examples/pg` checks
+  both in the same batch, retries once inside the event after an unknown
+  outcome, and answers a `503` with `Retry-After` when the outcome
   stays unknown, so the client resends with the same key.
 - **Keep keys** at least as long as the oldest backup you may restore.
 - **Where the database must decide** (a write that must not happen after

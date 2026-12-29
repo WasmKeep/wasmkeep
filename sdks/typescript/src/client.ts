@@ -182,7 +182,7 @@ function interpretAnswer<O, E extends ErrorMap>(operation: Operation<any, O, E>,
     if (answer.body.length > 0) {
       let text: string;
       try {
-        text = new TextDecoder("utf-8", { fatal: true }).decode(answer.body);
+        text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(answer.body);
       } catch {
         return fail({ kind: "invalid-response", status, reason: "the body is not UTF-8" });
       }

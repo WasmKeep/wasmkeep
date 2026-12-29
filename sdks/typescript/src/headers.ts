@@ -99,7 +99,7 @@ export function responsePairs(headers?: HeadersInit, more?: HeadersInit): [strin
 
 /** Pairs of bytes from the host (`fields.entries()`) as pairs of text. */
 export function fieldsToPairs(entries: ReadonlyArray<readonly [string, Uint8Array]>): [string, string][] {
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   return entries.map(([n, v]) => [n, decoder.decode(v)]);
 }
 

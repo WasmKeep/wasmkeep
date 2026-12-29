@@ -2,7 +2,7 @@
 // too (./front.ts).
 
 import { callKnown } from "./call";
-import { MapClient } from "./kv-map-client";
+import { MapClient, written } from "./kv-map-client";
 export { MapClient, type Answered, type MapEntry, type MapExpect, type MapPutOptions } from "./kv-map-client";
 export { READ_CACHE_BYTES, READ_CACHE_ENTRIES } from "./wire";
 import {
@@ -118,9 +118,8 @@ export class Client {
   }
 
   /** Serve `get` from an in-memory cache in this actor's instance when the
-   * entry was read less than `maxAgeMs` ago. This actor's own writes
-   * through the client update the cache, so it reads its own writes; other
-   * actors' writes show up within `maxAgeMs`. The cache is shared by the
+   * entry was read less than `maxAgeMs` ago. After a TTL write, the next get
+   * asks the shard for the expiry. Other actors' writes show up within `maxAgeMs`. The cache is shared by the
    * instance's clients of a class: a write through any of them, cached or
    * not, drops the key's cached entry first. It holds at most
    * `READ_CACHE_ENTRIES` entries and `READ_CACHE_BYTES` bytes; a larger
@@ -202,20 +201,11 @@ export class Client {
     ];
     if (options.ttlMs !== undefined) headers.push([TTL, toU64(options.ttlMs).toString()]);
     this.invalidate(k);
-    const sent = Date.now();
     const r = callKnown(this.address(k), "PUT", `${PREFIX}/k/${hex(k)}`, headers, v);
     if ("error" in r) throw new KvError("call", r.error);
-    if (r.reply.status === 200) {
-      const raw = new Reader(r.reply.body).u64();
-      if (raw === undefined || raw > BigInt(Number.MAX_SAFE_INTEGER)) throw badReply();
-      const version = Number(raw);
-      const entry: Entry = { value: v.slice(), version };
-      if (options.ttlMs !== undefined) entry.expiresAt = sent + options.ttlMs;
-      this.remember(k, entry);
-      return version;
-    }
-    if (r.reply.status === 409) throw new KvError("conflict");
-    throw refused(r.reply.status, r.reply.body);
+    const version = Number(written(r.reply.status, r.reply.body, false, false));
+    if (options.ttlMs === undefined) this.remember(k, { value: v.slice(), version });
+    return version;
   }
 
   /** Removes `key`; `true` if it was there. */
@@ -236,14 +226,9 @@ export class Client {
     this.invalidate(k);
     const r = callKnown(this.address(k), "DELETE", `${PREFIX}/k/${hex(k)}`, headers, new Uint8Array());
     if ("error" in r) throw new KvError("call", r.error);
-    if (r.reply.status === 200) {
-      const removed = new Reader(r.reply.body).u64();
-      if (removed === undefined) throw badReply();
-      this.remember(k, undefined);
-      return removed === 1n;
-    }
-    if (r.reply.status === 409) throw new KvError("conflict");
-    throw refused(r.reply.status, r.reply.body);
+    const removed = written(r.reply.status, r.reply.body, true, false);
+    this.remember(k, undefined);
+    return removed === 1n;
   }
 
   /** Up to `limit` keys starting with `prefix`, in byte order, after

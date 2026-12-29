@@ -28,7 +28,7 @@ import { own } from "./bytes";
 import { describeStreamError, dispose, streamErrorTag } from "./stream-error";
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 /** A file's information. */
 export interface BlobInfo {

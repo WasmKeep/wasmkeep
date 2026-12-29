@@ -28,7 +28,7 @@ Conventions, as in the rest of the SDK:
   write found another version), "key-too-long" (over `maxKeyLen` bytes),
   "unknown" (no such workflow instance), "finished" (the instance takes no
   more events), "call" (the call itself failed, or the host answered that
-  the request may have run: the outcome of a write is then not known) or "refused" (an unexpected status or a malformed reply).
+  the request may have run: the outcome of a write is then not known) or "refused" (a rejected write or an unexpected read reply).
 - Keys are bytes (`const(char)[]`, any bytes); values and bodies take
   `const(char)[]` or `const(ubyte)[]`.
 - What an operation returns lives until the current event ends, like the
@@ -114,9 +114,10 @@ private bool callActor(const(char)[] address, const(char)[] method, const(char)[
 }
 
 /// `who answered <status>: <body, trimmed>`.
-private void refused(const(char)* who, ushort status, const(ubyte)[] body) {
+private void refused(const(char)* who, ushort status, const(ubyte)[] body, bool mutation = false) {
+    const rejected = status == 400 || status == 403 || status == 404 || status == 405 || status == 413 || status == 503;
     auto text = trimmed(body);
-    failWith("refused", "%s answered %u: %.*s", who, cast(uint) status, cast(int) text.length, text.ptr);
+    failWith(mutation && !rejected ? "call" : "refused", "%s answered %u: %.*s", who, cast(uint) status, cast(int) text.length, text.ptr);
 }
 
 private const(char)[] number(ulong v) {
@@ -169,8 +170,8 @@ struct KvClient {
 
     /// The client, serving `get` from an in-memory cache in this actor's
     /// instance when the entry was read less than maxAgeMs ago. This
-    /// actor's own writes through a client of the class update the cache,
-    /// so it reads its own writes; other actors' writes show up within
+    /// client asks the shard for the expiry after a TTL write.
+    /// Other actors' writes show up within
     /// maxAgeMs. It holds at most `readCacheEntries` entries and
     /// `readCacheBytes` bytes, and is lost with the instance.
     KvClient withReadCache(ulong maxAgeMs) const {
@@ -202,8 +203,8 @@ struct KvClient {
         return true;
     }
 
-    private static void badReply() {
-        failWith("refused", "shard answered 200: malformed reply from shard");
+    private static void badReply(bool mutation = false) {
+        failWith(mutation ? "call" : "refused", "shard answered 200: malformed reply from shard");
     }
 
     /// The entry at key, from the read cache if one is set and fresh: 1
@@ -250,7 +251,6 @@ struct KvClient {
             Header("x-wasmkeep-kv-ttl-ms", options.ttlMs != never ? number(options.ttlMs) : null),
         ];
         invalidate(key);
-        const sent = cast(ulong) nowMs();
         CallResponse r;
         if (!callActor(address(key), "PUT", join(kvPrefix, "/k/", hex(key, &arena)), headers[0 .. options.ttlMs != never ? 3 : 2],
                 value, r))
@@ -260,18 +260,19 @@ struct KvClient {
             return false;
         }
         if (r.status != 200) {
-            refused("shard", r.status, r.body);
+            refused("shard", r.status, r.body, true);
             return false;
         }
         auto reader = Reader(r.body);
         ulong v;
-        if (!reader.u64(v)) {
-            badReply();
+        if (r.body.length != 8 || !reader.u64(v) || !v) {
+            badReply(true);
             return false;
         }
-        auto entry = KvEntry(cast(const(ubyte)[]) value, v, 0);
-        if (options.ttlMs != never) entry.expiresAt = sent + options.ttlMs < sent ? ulong.max : sent + options.ttlMs;
-        remember(key, &entry);
+        if (options.ttlMs == never) {
+            auto entry = KvEntry(cast(const(ubyte)[]) value, v, 0);
+            remember(key, &entry);
+        }
         version_ = v;
         return true;
     }
@@ -304,13 +305,13 @@ struct KvClient {
             return -1;
         }
         if (r.status != 200) {
-            refused("shard", r.status, r.body);
+            refused("shard", r.status, r.body, true);
             return -1;
         }
         auto reader = Reader(r.body);
         ulong removed;
-        if (!reader.u64(removed)) {
-            badReply();
+        if (r.body.length != 8 || !reader.u64(removed) || removed > 1) {
+            badReply(true);
             return -1;
         }
         remember(key, null);
@@ -398,15 +399,15 @@ struct QueueClient {
         CallResponse r;
         if (!callActor(address, method, path, headers, body, r)) return false;
         if (r.status != 200) {
-            refused("queue", r.status, r.body);
+            refused("queue", r.status, r.body, method == "POST");
             return false;
         }
         reply = r.body;
         return true;
     }
 
-    private static bool badReply() {
-        failWith("refused", "queue answered 200: malformed reply from queue");
+    private static bool badReply(bool mutation = false) {
+        failWith(mutation ? "call" : "refused", "queue answered 200: malformed reply from queue");
         return false;
     }
 
@@ -435,7 +436,8 @@ struct QueueClient {
         w.release();
         if (!ok) return false;
         ulong[] got;
-        if (!decodeCounts(reply, &arena, got) || got.length != bodies.length) return badReply();
+        if (!decodeCounts(reply, &arena, got) || got.length != bodies.length) return badReply(true);
+        foreach (id; got) if (!id) return badReply(true);
         ids = got;
         return true;
     }
@@ -446,7 +448,8 @@ struct QueueClient {
         auto path = join(queuePrefix, "/lease?max=", number(max), "&visibility_ms=", number(visibilityMs));
         if (!exchange("POST", path, null, null, reply)) return false;
         QueueMessage[] got;
-        if (!decodeMessages(reply, &arena, got)) return badReply();
+        if (!decodeMessages(reply, &arena, got) || got.length > max) return badReply(true);
+        foreach (m; got) if (!m.id || !m.attempt) return badReply(true);
         messages = got;
         return true;
     }
@@ -461,7 +464,8 @@ struct QueueClient {
         w.release();
         if (!ok) return false;
         ulong[] counts;
-        if (!decodeCounts(reply, &arena, counts)) return badReply();
+        if (!decodeCounts(reply, &arena, counts) || counts.length != items.length) return badReply(true);
+        foreach (c; counts) if (c > 1) return badReply(true);
         auto flags = (cast(bool*) arena(counts.length))[0 .. counts.length];
         foreach (i, c; counts) flags[i] = c == 1;
         current = flags;
@@ -476,7 +480,7 @@ struct QueueClient {
     }
 
     /// Deletes a leased message: 1, 0 if this lease is no longer current
-    /// (it ran out and the message was leased again, or was settled), -1 on
+    /// (it expired or was already settled), -1 on
     /// failure.
     int ack(ulong id, uint attempt) const => settleOne(id, attempt, Outcome.ack);
 

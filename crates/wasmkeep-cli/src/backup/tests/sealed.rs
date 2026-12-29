@@ -677,10 +677,14 @@ async fn an_object_that_nothing_accounts_for_ends_the_backup() {
         why(app.create(given).await, &["completed no run", "is sealed"]);
         assert!(app.runs().await.is_empty());
     }
-    // Credentials that may not read there: refused for both reasons.
+    // Credentials that may not read there: its floor says that it is encrypted.
     let source = Failing::of(&app.f.source, "state-keys", denied);
     let read = app.create_from(&source, History::Head, &[]).await;
-    why(read, &["completed no run", "is sealed", "may not read"]);
+    why(read, &["upgrade floor", "state-keys", "No backup was made"]);
+    // Without one, an object says it.
+    app.f.source.delete(&Key::from(FLOOR_KEY)).await.unwrap();
+    let read = app.create_from(&source, History::Head, &[]).await;
+    why(read, &["is encrypted", "No backup was made"]);
 }
 
 /// The key of an older number is lost, and only a newer object is read: the

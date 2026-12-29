@@ -119,7 +119,7 @@ bucket: in [our kill test of 0.25.0](../../bench/results/2026-12-28-v0.25.0-kill
 the median, in place of 7. A node of 0.25 went on until the disk was full.
 
 **So look at the disk of each node before you upgrade.** With less than 1 GiB free, or a twentieth of the disk if that is less, a
-node keeps nothing. It then logs so once, and `wasmkeep_witness_reserve_missing` is 1
+node cannot set the 4 MiB aside, and holds nothing for others until it can. It then logs so once, and `wasmkeep_witness_reserve_missing` is 1
 ([details](../protocols/witnesses.md#a-full-disk)).
 
 ### Creating an encrypted app again

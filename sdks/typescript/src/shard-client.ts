@@ -5,7 +5,7 @@ import { Client as Directory } from './directory-client';
 import { lookup, type Map, type Entry, type Keep } from './directory-state';
 import { call, callKnown } from './call';
 import { dispose } from './stream-error';
-import { Reader, Writer, toBytes } from './wire';
+import { Reader, Writer, lossy, toBytes } from './wire';
 import { decodeShardView, shardViewSize, type ShardView } from './shard-view';
 import { gone } from './gone';
 import { autoOff, checkPolicy, decodeAutoStatus, encodeAuto, type AutoStatus, type Policy } from './shard-auto';
@@ -187,7 +187,7 @@ function quiet<T>(f: () => T): T | undefined {
     }
 }
 export function answerError(status: number, body: Uint8Array): ShardError {
-    const text = new TextDecoder().decode(body).trim();
+    const text = lossy(body);
     return new ShardError(status === 400 ? 'invalid' : status === 403 ? 'forbidden' : status === 409 ? text.startsWith('busy') ? 'busy' : text.startsWith('conflict') ? 'conflict' : 'refused' : 'call',
         status === 400 || status === 403 || status === 409 ? text || undefined : `answered ${status}: ${text}`);
 }
@@ -387,7 +387,7 @@ export class Admin {
     private setUp(count: bigint): Uint8Array {
         const body = () => new Writer().u64(count).bytes(toBytes(this.names.directoryClass)), keeper = this.names.keeper();
         let r = this.ask(keeper, 'setup', body().finish());
-        if (r.status === 409 && new TextDecoder().decode(r.body).startsWith(ASK_FIRST_SHARD)) {
+        if (r.status === 409 && new TextDecoder('utf-8', { ignoreBOM: true }).decode(r.body).startsWith(ASK_FIRST_SHARD)) {
             const said = this.ask(this.names.shard(0n), 'lived');
             // One of code from before the question: not known.
             if (said.status !== 200 && said.status !== 404)

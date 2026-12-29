@@ -25,13 +25,16 @@ kv|503? the actor's node did not answer in time|call|call to kv/shard-0 answered
 kv|500? cut|call|call to kv/shard-0 answered 500 of unknown outcome: cut
 kv|call:timeout|call|call to kv/shard-0 timed out
 kv|call:failed:callee overloaded|call|call to kv/shard-0 failed: callee overloaded
-kv|200 x|refused|shard answered 200: malformed reply from shard
+kv|500 sync failed|call|shard answered 500: sync failed
+kv|413 large|refused|shard answered 413: large
+kv|200 x|call|shard answered 200: malformed reply from shard
 kv|kind|closed|closed: the key's range is moving; try again
 kv|kind|key-too-long|key longer than 1024 bytes
-queue|500 no such table|refused|queue answered 500: no such table
+queue|413 large|refused|queue answered 413: large
+queue|500 no such table|call|queue answered 500: no such table
 queue|504? late|call|call to queue/jobs answered 504 of unknown outcome: late
 queue|call:reentrant|call|call to queue/jobs would re-enter an actor already in this call chain
-queue|200 x|refused|queue answered 200: malformed reply from queue
+queue|200 x|call|queue answered 200: malformed reply from queue
 workflow|404 |unknown|no such workflow instance
 workflow|409 |finished|the workflow instance has finished
 workflow|503 busy|refused|refused (503): busy

@@ -11,7 +11,7 @@ use object_store::{
 use std::sync::atomic::{AtomicU64, Ordering};
 use wasmkeep_server::StateRoot;
 use wasmkeep_server::sealed::file::{self, FileForm, Opening, SealedFile};
-use wasmkeep_server::state_keys::FilesUse;
+use wasmkeep_server::state_keys::{FilesUse, OfFiles};
 
 /// A file larger than this is spooled to disk while its digest is
 /// computed, then uploaded in parts (decision 4).
@@ -24,6 +24,9 @@ const FRONT: &str = "_front/main/0";
 /// this have none.
 const PLAIN: &str = "plain";
 const MARK: usize = 8;
+/// Of a file's entry in a run: when the file was written (Unix ms), by its bucket. Entries from
+/// before 0.26 have none, and older versions pass over it.
+const WRITTEN: &str = "written_ms";
 
 /// The namespace of an actor's files that its database names
 /// (`<class>/<name id>/<incarnation>`), or `null` when the database will
@@ -190,10 +193,13 @@ fn included(wanted: &BTreeSet<String>, rel: &str) -> bool {
 /// Copy every file of the app's current epoch into the archive. A file
 /// whose size, `ETag` and version match `previous` (the last compatible
 /// run's entries, by source key) is carried over without a read; one gone
-/// between listing and read is left out. Returns the record's fields.
+/// between listing and read is left out. Returns the record's fields, and one
+/// that begins as an encrypted one does.
 ///
 /// `sealed_only`: the app takes no file in the clear. One that is there all the same is not the
 /// app's own: it is copied, and said, each time.
+///
+/// `began`: when the run did, by the clock of the archive's bucket.
 ///
 /// With `known`, for a restore's undo run, no object of the archive is taken
 /// at its name unless this command has read or written it. What is copied is
@@ -215,8 +221,9 @@ pub(super) async fn copy_app(
     epoch: Option<&str>,
     known: Option<&Known>,
     sealed_only: bool,
+    began: i64,
     lanes: &Lanes,
-) -> anyhow::Result<Value> {
+) -> anyhow::Result<(Value, Option<String>)> {
     // A restore's undo run copies the epoch from before that restore wrote
     // `restored` (its journal recorded it); every other run the current one.
     let epoch = match epoch {
@@ -236,7 +243,14 @@ pub(super) async fn copy_app(
                 return Ok::<_, anyhow::Error>(None);
             }
             fits(meta.location.as_ref(), meta.size)?;
-            if let Some(old) = old.filter(|old| same(&meta, old))
+            let old = match old.filter(|old| same(&meta, old)) {
+                Some(old) => lanes
+                    .carry(0, async || of_now(source, &meta, &old, began).await)
+                    .await
+                    .with_context(|| format!("backing up the file {rel}"))?,
+                None => None,
+            };
+            if let Some(old) = old
                 && carried_over(dest, dp, &old, known, lanes).await?
             {
                 lanes.did(0, 1);
@@ -244,7 +258,7 @@ pub(super) async fn copy_app(
             }
             let copied = lanes
                 .carry(held(meta.size), async || {
-                    copy_in(source, &meta, dest, dp, cache, known).await
+                    copy_in(source, &meta, dest, dp, cache, known, began).await
                 })
                 .await
                 .with_context(|| format!("backing up the file {rel}"))?;
@@ -261,6 +275,7 @@ pub(super) async fn copy_app(
     let mut chunk = Vec::new();
     let mut chunks = Vec::new();
     let mut count = 0u64;
+    let mut marked = None;
     while let Some(entry) = copying.try_next().await? {
         let Some(entry) = entry else { continue };
         if sealed_only && entry[PLAIN] == true {
@@ -271,6 +286,9 @@ pub(super) async fn copy_app(
                 text(&entry, "rel")?
             );
         }
+        if marked.is_none() && entry[PLAIN] == false {
+            marked = Some(text(&entry, "rel")?.to_owned());
+        }
         chunk.push(entry);
         count += 1;
         if chunk.len() == PER_CHUNK {
@@ -280,7 +298,51 @@ pub(super) async fn copy_app(
     if !chunk.is_empty() {
         chunks.push(flush(dest, run_base, tenant, app, chunks.len(), &mut chunk).await?);
     }
-    Ok(json!({"blob_epoch":epoch,"files":chunks,"file_count":count}))
+    let fields = json!({"blob_epoch":epoch,"files":chunks,"file_count":count});
+    Ok((fields, marked))
+}
+
+/// When a file was written, for its entry: the next run need not ask for its content type, if that
+/// is still the time. `None` for one so new that it may be written again with the same time, by a
+/// clock of whole seconds and another one than `began` is of.
+fn written_ms(meta: &ObjectMeta, began: i64) -> Option<i64> {
+    let written = meta.last_modified.timestamp_millis();
+    (written < began.saturating_sub(60_000)).then_some(written)
+}
+
+/// The entry `old` of a file whose bytes are the same since, with the content type that it has now:
+/// a file may have been stored again with another one, and an `ETag` is of its bytes alone in many
+/// buckets. `None`: it is not the file that was listed any more.
+async fn of_now(
+    source: &Store,
+    meta: &ObjectMeta,
+    old: &Value,
+    began: i64,
+) -> anyhow::Result<Option<Value>> {
+    let mut old = old.clone();
+    if old[WRITTEN].as_i64() == Some(meta.last_modified.timestamp_millis()) {
+        return Ok(Some(old));
+    }
+    let options = GetOptions {
+        head: true,
+        ..Default::default()
+    };
+    let got = match source.get_opts(&meta.location, options).await {
+        Ok(got) => got,
+        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if got.meta.size != meta.size || got.meta.e_tag != meta.e_tag {
+        return Ok(None);
+    }
+    old["content_type"] = json!(content_type(&got));
+    old[WRITTEN] = json!(written_ms(&got.meta, began));
+    Ok(Some(old))
+}
+
+fn content_type(got: &object_store::GetResult) -> Option<String> {
+    let kind = got.attributes.get(&Attribute::ContentType);
+    kind.map(|kind| kind.as_ref().to_owned())
 }
 
 /// Whether the archive's object of a file unchanged since `old` stands: with
@@ -342,6 +404,7 @@ async fn copy_in(
     dp: &str,
     cache: Option<&std::path::Path>,
     known: Option<&Known>,
+    began: i64,
 ) -> anyhow::Result<Option<Value>> {
     let got = match source.get_opts(&meta.location, GetOptions::default()).await {
         Ok(got) => got,
@@ -349,10 +412,7 @@ async fn copy_in(
         Err(e) => return Err(e.into()),
     };
     fits(meta.location.as_ref(), got.meta.size)?;
-    let content_type = got
-        .attributes
-        .get(&Attribute::ContentType)
-        .map(|v| v.as_ref().to_owned());
+    let content_type = content_type(&got);
     let read_meta = got.meta.clone();
     let mut stream = got.into_stream();
     let mut hasher = Sha256::new();
@@ -404,6 +464,7 @@ async fn copy_in(
         "etag": read_meta.e_tag,
         "version": read_meta.version,
         "content_type": content_type,
+        WRITTEN: written_ms(&read_meta, began),
         PLAIN: !file::is_sealed(&first),
     })))
 }
@@ -481,6 +542,31 @@ pub(super) struct Needs {
     /// One that is in the clear, of an app that takes such files. Not one that lies in an app which
     /// takes none: its nodes refuse it here as they did there.
     pub(super) plain: Option<String>,
+}
+
+impl Needs {
+    /// Why an app would not take these again, once its line says `after` of its files, and not
+    /// `before`. What it did not take before either is not told.
+    pub(super) fn not_after(
+        &self,
+        before: Option<OfFiles>,
+        after: Option<OfFiles>,
+    ) -> Option<String> {
+        let after = after?;
+        if let Some(rel) = &self.plain
+            && after.used == FilesUse::SealedOnly
+        {
+            return Some(format!(
+                "it would take encrypted files only from then on, and its file {rel} is in the clear"
+            ));
+        }
+        let taken = before.map_or(0, |before| before.oldest);
+        let (number, rel) = self.sealed.range(taken..after.oldest.max(taken)).next()?;
+        Some(format!(
+            "it would take no file under data key {number} from then on, and its file {rel} is \
+             encrypted under it"
+        ))
+    }
 }
 
 /// The files a verification found, and how many it read.
@@ -586,7 +672,6 @@ async fn verify_entries(
                     opened.fetch_add(u64::from(sealed), Ordering::Relaxed);
                     known.add(hash);
                 } else if let Some(deep) = deep
-                    && *size > 0
                     && names.iter().any(|rel| deep.wants(rel))
                 {
                     lanes
@@ -720,6 +805,14 @@ impl<'a> Deep<'a> {
             ensure!(bytes.len() as u64 == end, "short answer for {path}");
             anyhow::Ok(bytes)
         };
+        if size == 0 {
+            // It has no range to ask for. It is in the clear as any other: an encrypted file has
+            // a header at least.
+            let meta = store.head(path).await?;
+            ensure!(meta.size == 0, "wrong size for {path}");
+            self.form(&[], names)?;
+            return Ok(());
+        }
         let mut first = read(size.min(file::FIRST as u64)).await?;
         if let FileForm::Sealed { number, header } = self.form(&first, names)? {
             if header > first.len() {

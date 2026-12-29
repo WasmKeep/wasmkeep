@@ -1217,10 +1217,10 @@ static attempt_result kv_attempt(void *ctx, const char *target, refusal_t *refus
     if (get) {
       if (wk_kv_map_decode_entry(r.body.ptr, r.body.len, &q->entry)) q->result = 1;
       else kv_bad_reply(q->err);
-    } else if (wk_read_u64(&rr, &q->version)) {
+    } else if (wk_read_u64(&rr, &q->version) && (del ? q->version <= 1 : q->version != 0)) {
       q->result = del ? (q->version == 1 ? 1 : 0) : 1;
     } else {
-      kv_bad_reply(q->err);
+      kv_fail(q->err, WK_KV_CALL, 200, "shard answered 200: malformed reply from shard");
     }
   } else if (r.status == 404 && get) {
     q->result = 0;
@@ -1228,6 +1228,7 @@ static attempt_result kv_attempt(void *ctx, const char *target, refusal_t *refus
     kv_fail(q->err, WK_KV_CONFLICT, 0, "conflict: the key changed");
   } else {
     kv_refused(q->err, r.status, r.body);
+    if (!get && q->err && !wk_write_rejected(r.status)) q->err->kind = WK_KV_CALL;
   }
   wk_call_response_free(&r);
   return q->result >= 0 ? ATTEMPT_SERVED : ATTEMPT_FAILED;

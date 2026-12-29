@@ -264,3 +264,34 @@ test "a cloned map client owns its own snapshot" {
     try std.testing.expectEqual(@as(usize, 1), copy.raw.snapshot.count);
     try std.testing.expectEqualStrings("kv/m.0", std.mem.sliceTo(copy.raw.snapshot.entries[0].target, 0));
 }
+
+test "queue and KV writes with uncertain outcomes" {
+    defer fake_status = 404;
+    const q = wk.queue.Client.init("queue/jobs");
+    const store = wk.kv.Client.init("kv", 1);
+    for ([_]u16{ 500, 200 }) |status| {
+        fake_status = status;
+        try std.testing.expectError(error.Call, q.send("m"));
+        try std.testing.expectError(error.Call, q.ack(1, 1));
+        try std.testing.expectError(error.Call, store.put("k", "v"));
+        try std.testing.expectError(error.Call, store.delete("k"));
+    }
+    fake_status = 413;
+    try std.testing.expectError(error.Refused, q.send("m"));
+    try std.testing.expectError(error.Refused, store.put("k", "v"));
+}
+
+extern var fake_answer: [*:0]const u8;
+
+test "queue and KV clients ask the shard after a TTL write" {
+    defer fake_status = 404;
+    defer fake_answer = "";
+    const store = wk.kv.Client.init("ttl", 1).withReadCache(60000);
+    fake_status = 200;
+    fake_answer = "12345678"; // one u64 version
+    _ = try store.putWith("k", "v", .{ .ttl_ms = 100 });
+    fake_status = 404;
+    fake_calls = 0;
+    try std.testing.expect(try store.get("k") == null);
+    try std.testing.expectEqual(@as(c_int, 1), fake_calls);
+}

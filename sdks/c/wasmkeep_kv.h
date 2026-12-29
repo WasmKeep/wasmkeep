@@ -75,7 +75,7 @@ typedef enum wk_kv_error_kind {
    * (it may have applied). Re-read before retrying a conditional write. */
   WK_KV_CALL,
   /* The shard answered with an unexpected status (`status`); a malformed
-   * reply counts as status 200. */
+   * read reply counts as status 200. Uncertain writes use CALL. */
   WK_KV_REFUSED,
   /* A sharded map's key stayed in a moving range for the whole retry time
    * (wasmkeep_patterns.h: wk_kv_map); the request was not run. */
@@ -157,8 +157,8 @@ wk_kv wk_kv_client(const char *class_name, uint32_t shards);
 
 /* Serve wk_kv_get from an in-memory cache in this actor's instance when the
  * entry was read less than `max_age_ms` ago. This actor's own writes
- * through a client with a cache update it, so it reads its own writes;
- * other actors' writes show up within `max_age_ms`. The cache is shared by
+ * update it. After a TTL write the next get asks the shard for the expiry.
+ * Other actors' writes show up within `max_age_ms`. The cache is shared by
  * the instance's clients of a class: a write through any of them, cached
  * or not, drops the key's cached entry first. It holds at most
  * WK_KV_READ_CACHE_ENTRIES entries and WK_KV_READ_CACHE_BYTES bytes; a
@@ -217,7 +217,7 @@ typedef enum wk_queue_error_kind {
    * be queued. */
   WK_QUEUE_CALL,
   /* The queue answered with an unexpected status (`status`); a malformed
-   * reply counts as status 200. */
+   * read reply counts as status 200. Uncertain writes use CALL. */
   WK_QUEUE_REFUSED,
 } wk_queue_error_kind;
 
@@ -319,8 +319,7 @@ bool wk_queue_send_batch(const wk_queue *q, const wk_bytes *bodies, size_t count
 bool wk_queue_lease(const wk_queue *q, uint32_t max, uint64_t visibility_ms, wk_queue_messages *out,
                     wk_queue_error *err);
 /* Deletes a leased message. *current (may be NULL) is false if this lease
- * is no longer current (it ran out and the message was leased again, or
- * was settled). */
+ * is no longer current (it expired or was already settled). */
 bool wk_queue_ack(const wk_queue *q, uint64_t id, uint32_t attempt, bool *current, wk_queue_error *err);
 /* Makes a leased message visible again after *delay_ms (NULL: the queue's
  * backoff). */
@@ -328,7 +327,7 @@ bool wk_queue_retry(const wk_queue *q, uint64_t id, uint32_t attempt, const uint
                     wk_queue_error *err);
 /* Settles `count` leased messages in one call; current (may be NULL, else
  * room for `count`) gets one flag per item, true where the lease was
- * current (false for items the queue's reply does not mention). */
+ * current. A missing flag fails the call. */
 bool wk_queue_settle(const wk_queue *q, const wk_queue_settlement *items, size_t count, bool *current,
                      wk_queue_error *err);
 /* How many messages are ready, delayed, in flight and dead. */

@@ -127,6 +127,7 @@ for v in 1.2 1.2.3.4 latest 1..2 ../../x 1.2.x ''; do
 done
 refuses "an unknown word" "unknown: --sever" --sever
 
+refuses "same version still needs cosign" "needs cosign 3" --require-signature --version 0.11.0 --dir "$d"
 refuses "no cosign, and a signature is required" "needs cosign 3, and none is here" --require-signature --dir "$d"
 stub cosign 'echo "GitVersion:    v2.4.1"'
 refuses "nor does cosign 2 do" "needs cosign 3, and v2.4.1 is here" --require-signature --dir "$d"
@@ -141,7 +142,13 @@ check "and that is said" said "its signature says"
 rm -rf "$d"
 installs "and that satisfies --require-signature" "0.11.0" --require-signature --version 0.11.0 --dir "$d"
 check "for this tag" grep -q -- "refs/tags/v0.11.0 .*token.actions.githubusercontent.com .*SHA256SUMS\$" "$t/cosign"
+rm "$t/cosign"
+installs "same version is checked" "0.11.0" --require-signature --version 0.11.0 --dir "$d"
+check "cosign checked this release again" grep -q -- "refs/tags/v0.11.0 " "$t/cosign"
+echo '# changed' >>"$d/wasmkeep"
+refuses "another binary reporting the same version" "differs from the signed release" --require-signature --version 0.11.0 --dir "$d"
 stub cosign '[ "$1" = version ] && { echo "GitVersion:    v3.0.2"; exit; }; echo "no matching signatures" >&2; exit 1'
+refuses "bad signature with the same version" "the signature of the release is not right" --require-signature --version 0.11.0 --dir "$d"
 refuses "a signature that is not right" "the signature of the release is not right" --dir "$d"
 rm "$t/bin/cosign"
 
@@ -240,6 +247,9 @@ rm "$t/bin/install"
 check "a step that fails ends it" [ "$status" != 0 ]
 check "without half a unit" [ ! -e "$unit" ]
 middle=$(all)
+run --server --yes --require-signature --version 0.10.0
+check "the same server binary still needs cosign" said "needs cosign 3"
+check "nothing provisioned without a signature" [ "$status" != 0 ] && check "still no unit" [ ! -e "$unit" ]
 run --server --yes --version 0.10.0
 check "the next run goes on" [ "$status" = 0 ]
 check "and changes nothing of the first" [ "$middle" = "$(all | grep -v "^$unit ")" ]

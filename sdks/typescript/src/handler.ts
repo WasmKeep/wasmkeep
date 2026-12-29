@@ -19,7 +19,7 @@ import { writeBody } from "./response-body";
 import { dispose } from "./stream-error";
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 /** `request`'s body, as {@link Body} reads it: only the stream's `closed`
  * error ends it, and then only if the trailers say it ended well; any

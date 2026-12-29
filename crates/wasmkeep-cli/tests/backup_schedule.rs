@@ -255,6 +255,55 @@ async fn missing_key_after_publication() {
     t.refused().await;
 }
 
+/// The body of an encrypted file is damaged where the app keeps it. The archive has the very bytes,
+/// and no restore would take them: that is no verified backup, and nothing is removed for it.
+#[tokio::test]
+async fn an_encrypted_file_that_does_not_open_is_not_verified() {
+    use wasmkeep_server::sealed::{ObjectName, file::seal_file};
+    use wasmkeep_server::state_keys::Use;
+    let t = Timer::new().await;
+    let (key, _) = sealed_app::secrets_key(t.dir.path(), "shop.key");
+    let root = wasmkeep_cluster::state_root::StateRoot::new("prod", "acme", "shop");
+    let app = sealed_app::seal_app(&t.live.store, &root, &key, Use::SealedOnly).await;
+    sealed_app::seal_files(&app, &key).await;
+    let data_key = app.read(std::slice::from_ref(&key), 0).await.unwrap();
+    let epoch = wasmkeep_server::blobs::epoch(None, None);
+    let files = format!("prod/state/acme/shop/blobs/{epoch}/_front/main/0");
+    t.live
+        .store
+        .delete(&Key::from(format!("{files}/file")))
+        .await
+        .unwrap();
+    // The name is the app's. What the journal says is not made of it.
+    let name = ObjectName::file(&root, "_front/main/0", "secrets key");
+    let good = seal_file(&data_key, &name, "text/plain", b"hello").unwrap();
+    let mut bad = good.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    let at = Key::from(format!("{files}/secrets key"));
+    let given = ["--secrets-key", "shop.key"];
+    for (body, result) in [(good, "verified"), (bad, "failed")] {
+        t.live.store.put(&at, body.into()).await.unwrap();
+        let before = t.state();
+        let mut timer = t.start(&given);
+        let state = t.wait(&mut timer, result).await;
+        timer.kill().await.unwrap();
+        let id = state["id"].as_str().unwrap();
+        let report = Key::from(format!("shop/runs/{id}/verified"));
+        let report = t.archive.store.get(&report).await.unwrap();
+        let report: Value = serde_json::from_slice(&report.bytes().await.unwrap()).unwrap();
+        if result == "verified" {
+            assert_eq!(report["sealed_files_opened"], 1);
+            // The next slot is due.
+            let mut next = state.clone();
+            next["next"] = json!(next["next"].as_u64().unwrap() - 5 * 3600);
+            t.write(&next);
+        } else {
+            assert_eq!(state["last_verified"], before["last_verified"]);
+            assert_eq!(report["refused"], "archive verification failed");
+        }
+    }
+}
+
 #[tokio::test]
 async fn partial_latest_is_never_success() {
     let t = Timer::new().await;

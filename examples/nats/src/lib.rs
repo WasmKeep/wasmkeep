@@ -6,8 +6,8 @@
 //! - `POST /orders` with an `Idempotency-Key` header and the item as the
 //!   body: publishes `orders.<customer>` into the JetStream stream that
 //!   holds `orders.>`, keyed by `Nats-Msg-Id`. `201 stream <name> seq <n>`
-//!   the first time, `200 already published seq <n>` when the stream had
-//!   the key.
+//!   the first time, `409` when the stream had the key but the order
+//!   cannot be verified.
 //! - `GET /quote?item=<item>`: asks the service listening on
 //!   `pricing.quote` (a request with one reply) and answers its reply.
 //!
@@ -96,12 +96,16 @@ fn place(customer: &str, key: &str, item: &str) -> Answer {
         nats::header("Nats-Msg-Id", key),
         nats::header("Content-Type", "text/plain"),
     ];
-    match with_retry(true, || {
+    published(with_retry(true, || {
         nats::publish_to_stream(BINDING, &subject, &headers, item.as_bytes())
-    }) {
-        Ok(ack) if ack.duplicate => {
-            answer(200, format!("already published seq {}\n", ack.sequence))
-        }
+    }))
+}
+
+fn published(result: Result<nats::Ack, Error>) -> Answer {
+    match result {
+        // The stream compares only the ID, across all subjects. A lost
+        // answer and a different order with the same key look identical.
+        Ok(ack) if ack.duplicate => answer(409, "key already used, check the original order\n"),
         Ok(ack) => answer(201, format!("stream {} seq {}\n", ack.stream, ack.sequence)),
         Err(e) => failed(&e),
     }
@@ -183,3 +187,18 @@ impl http::Guest for Orders {
 }
 
 wasmkeep_sdk::export!(Orders);
+
+#[test]
+fn a_duplicate_ack_cannot_confirm_the_subject_or_item() {
+    let ack = |duplicate| {
+        Ok(nats::Ack {
+            stream: "ORDERS".into(),
+            sequence: 42,
+            duplicate,
+        })
+    };
+    assert_eq!(published(ack(false)).status, 201);
+    let conflict = published(ack(true));
+    assert_eq!(conflict.status, 409);
+    assert!(!conflict.text.contains("42"));
+}

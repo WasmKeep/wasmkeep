@@ -362,30 +362,59 @@ Install the `sqlite3` command, and save this as `/usr/local/bin/wasmkeep-snapsho
 <!-- test: snapshot -->
 ```bash
 #!/usr/bin/env bash
-# wasmkeep-snapshot DATA_DIR TO: copies every actor's database and file
+# wasmkeep-snapshot DATA_DIR TO
 set -euo pipefail
+umask 077
+fail() { echo "wasmkeep-snapshot: $*" >&2; exit 1; }
 to=$(realpath -m "$2")
 cd "$1"
-list=$(mktemp)
-trap 'rm -f "$list"' EXIT
-find state -type f -name '*.db' > "$list"
-[ -s "$list" ] || { echo "wasmkeep-snapshot: no database under $PWD/state" >&2; exit 1; }
-[ ! -e "$to" ] || { echo "wasmkeep-snapshot: $to exists already" >&2; exit 1; }
-while IFS= read -r db; do
-  [ -e "$db" ] || continue   # deleted since the list was made
-  mkdir -p "$to.partial/${db%/*}"
-  sqlite3 -bail "$db" ".backup '$to.partial/$db'"
-  [ "$(sqlite3 "$to.partial/$db" 'PRAGMA integrity_check')" = ok ]
-done < "$list"
-# Files the actors store (docs/files.md), after the databases that name them.
-find state -type f ! -name '*.db' ! -name '*.db-*' -exec cp --parents {} "$to.partial/" \;
-mv "$to.partial" "$to"
-echo "$(find "$to" -name '*.db' | wc -l) databases copied to $to"
+list=$(mktemp -d)
+trap 'rm -rf "$list"' EXIT
+databases() { find state -type f -name '*.db' -print0 | sort -z; }
+databases > "$list/before"
+[ -s "$list/before" ] || fail "no database under $PWD/state"
+[ ! -e "$to" ] || fail "$to exists already"
+mkdir "$to.partial" || fail "need a fresh $to.partial"
+count=0
+while IFS= read -r -d '' db; do
+  dest=$to.partial/$db
+  mkdir -p "${dest%/*}"
+  sqlite3 -readonly -bail "$db" ".backup '$dest'" || fail "cannot copy $db"
+  [ "$(sqlite3 -readonly -bail "$dest" 'PRAGMA integrity_check')" = ok ] || fail "bad copy of $db"
+  count=$((count + 1))
+  [[ $db == state/*/*/blobs/*/index.db ]] || continue
+
+  # A replacement gets a new id. Copy only bodies named by the saved index.
+  sqlite3 -readonly -bail -list -separator '|' "$dest" 'SELECT file, size FROM files' > "$list/files"
+  dir=${db%index.db}f
+  mkdir -p "$to.partial/$dir"
+  while IFS='|' read -r id size; do
+    [[ $id =~ ^[0-9a-f]{16}$ && $size =~ ^[0-9]+$ ]] || fail "bad file row in $db"
+    cp "$dir/$id" "$to.partial/$dir/$id" || fail "cannot copy $dir/$id referenced by $db"
+    [ "$(stat -c %s "$to.partial/$dir/$id")" = "$size" ] || fail "wrong size for $dir/$id"
+  done < "$list/files"
+done < "$list/before"
+# No loose bodies, unfinished uploads or live SQLite journals.
+find state -type f ! -path 'state/*/*/blobs/*' ! -name '*.db' ! -name '*.db-*' \
+  -exec cp --parents -t "$to.partial" {} +
+databases > "$list/after"
+cmp -s "$list/before" "$list/after" || fail "database list changed during the copy"
+mv -T "$to.partial" "$to"
+echo "$count databases copied to $to"
 ```
 
-It stops with an error, and leaves no `TO` (only `TO.partial`), if it finds no database or cannot
-copy one. Run it as the service's user, from a timer or cron, then send the copy
-to another machine:
+Each actor database and each [file index](../files.md) has its own snapshot
+time. The script copies exactly the bodies named by each saved index and checks
+their sizes. Files added to that index later belong to the next snapshot.
+If a replacement removes a body before it can be copied, or a second scan
+finds a different set of databases, the script fails and publishes no `TO`.
+Use a fresh destination outside the data directory for each try. A failed
+copy can leave `TO.partial`.
+
+**Stop the service for a single point in time** across actors and files,
+or if repeated changes prevent a copy. A live copy can capture a database
+and its file index at different times. Run the script as the service's user,
+from a timer or cron, then send the copy to another machine.
 
 ```bash
 sudo chmod 755 /usr/local/bin/wasmkeep-snapshot
@@ -393,7 +422,7 @@ sudo install -d -m 700 -o wasmkeep -g wasmkeep /var/backups/wasmkeep
 sudo -u wasmkeep wasmkeep-snapshot /var/lib/wasmkeep/data "/var/backups/wasmkeep/$(date +%F-%H%M)"
 ```
 
-Each actor is copied at its own moment. To restore a snapshot, stop the service,
+To restore a snapshot, stop the service,
 put the old state aside, copy the snapshot's in its place, and start:
 
 ```bash

@@ -134,7 +134,7 @@ export function hex(bytes: Uint8Array): string {
 }
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 /** A key, value or body as bytes: strings are UTF-8 (as Rust's `&str`). */
 export function toBytes(v: string | Uint8Array): Uint8Array {
@@ -143,7 +143,13 @@ export function toBytes(v: string | Uint8Array): Uint8Array {
 
 /** A refusal's text: the body as lossy UTF-8, trimmed. */
 export function lossy(body: Uint8Array): string {
-  return decoder.decode(body).trim();
+  const text = decoder.decode(body);
+  // JS trim also removes U+FEFF. Keep it as Rust's str::trim does.
+  if (!text.includes("\uFEFF")) return text.trim();
+  let start = 0, end = text.length;
+  while (start < end && /[^\S\uFEFF]/.test(text[start])) start++;
+  while (end > start && /[^\S\uFEFF]/.test(text[end - 1])) end--;
+  return text.slice(start, end);
 }
 
 /** Whether an answer's headers mark its outcome unknown: any

@@ -246,7 +246,6 @@ bool wk_kv_put_with(const wk_kv *kv, wk_bytes key, wk_bytes value, const wk_kv_p
   key_path(path, key);
   char *address = shard_address(kv, wk_kv_shard_for(key, kv->shards));
   invalidate(kv, key);
-  uint64_t sent = (uint64_t)wk_now_ms();
   wk_call_response r;
   char failure[512];
   bool ok = false;
@@ -258,19 +257,22 @@ bool wk_kv_put_with(const wk_kv *kv, wk_bytes key, wk_bytes value, const wk_kv_p
   if (r.status == 200) {
     wk_reader reader = wk_reader_of(r.body.ptr, r.body.len);
     uint64_t v;
-    if (wk_read_u64(&reader, &v)) {
-      uint64_t expires = 0;
-      if (options->has_ttl) expires = sent > UINT64_MAX - options->ttl_ms ? UINT64_MAX : sent + options->ttl_ms;
-      wk_kv_entry e = {value, v, expires};
-      remember(kv, key, &e);
+    if (r.body.len == 8 && wk_read_u64(&reader, &v) && v != 0) {
+      if (!options->has_ttl) {
+        wk_kv_entry e = {value, v, 0};
+        remember(kv, key, &e);
+      }
       if (version) *version = v;
       ok = true;
     } else {
-      kv_bad_reply(err);
+      kv_fail(err, WK_KV_CALL, 200, "shard answered 200: malformed reply from shard");
     }
   } else {
     if (r.status == 409) kv_conflict(err);
-    else kv_refused(err, &r);
+    else {
+      kv_refused(err, &r);
+      if (err && !wk_write_rejected(r.status)) err->kind = WK_KV_CALL;
+    }
   }
   wk_call_response_free(&r);
   free(address);
@@ -296,16 +298,19 @@ static bool delete_with(const wk_kv *kv, wk_bytes key, wk_kv_expect expect, bool
   if (r.status == 200) {
     wk_reader reader = wk_reader_of(r.body.ptr, r.body.len);
     uint64_t n;
-    if (wk_read_u64(&reader, &n)) {
+    if (r.body.len == 8 && wk_read_u64(&reader, &n) && n <= 1) {
       remember(kv, key, NULL);
       if (removed) *removed = n == 1;
       ok = true;
     } else {
-      kv_bad_reply(err);
+      kv_fail(err, WK_KV_CALL, 200, "shard answered 200: malformed reply from shard");
     }
   } else {
     if (r.status == 409) kv_conflict(err);
-    else kv_refused(err, &r);
+    else {
+      kv_refused(err, &r);
+      if (err && !wk_write_rejected(r.status)) err->kind = WK_KV_CALL;
+    }
   }
   wk_call_response_free(&r);
   free(address);
@@ -395,13 +400,19 @@ static bool queue_call(const wk_queue *q, const char *method, const char *path, 
   }
   if (r->status != 200) {
     if (err) {
-      queue_fail(err, WK_QUEUE_REFUSED, r->status);
+      bool rejected = strcmp(method, "GET") == 0 || wk_write_rejected(r->status);
+      queue_fail(err, rejected ? WK_QUEUE_REFUSED : WK_QUEUE_CALL, r->status);
       refusal(err->message, sizeof err->message, "queue", r->status, r->body);
     }
     wk_call_response_free(r);
     return false;
   }
   return true;
+}
+
+static void queue_bad_mutation(wk_queue_error *err) {
+  queue_bad_reply(err);
+  if (err) err->kind = WK_QUEUE_CALL;
 }
 
 static bool send_batch_delayed(const wk_queue *q, const wk_bytes *bodies, size_t count, uint64_t delay_ms,
@@ -419,9 +430,10 @@ static bool send_batch_delayed(const wk_queue *q, const wk_bytes *bodies, size_t
   size_t n = 0;
   ok = wk_queue_decode_counts(r.body.ptr, r.body.len, &got, &n) && n == count;
   wk_call_response_free(&r);
+  for (size_t i = 0; ok && i < n; i++) ok = got[i] != 0;
   if (ok && ids && n) memcpy(ids, got, n * sizeof *ids);
   free(got);
-  if (!ok) queue_bad_reply(err);
+  if (!ok) queue_bad_mutation(err);
   return ok;
 }
 
@@ -451,9 +463,11 @@ bool wk_queue_lease(const wk_queue *q, uint32_t max, uint64_t visibility_ms, wk_
   bool ok = queue_call(q, "POST", path, NULL, 0, NULL, 0, &r, err);
   free(path);
   if (!ok) return false;
-  ok = wk_queue_decode_messages(r.body.ptr, r.body.len, out);
+  ok = wk_queue_decode_messages(r.body.ptr, r.body.len, out) && out->count <= max;
+  for (size_t i = 0; ok && i < out->count; i++) ok = out->items[i].id && out->items[i].attempt;
+  if (!ok) wk_queue_messages_free(out);
   wk_call_response_free(&r);
-  if (!ok) queue_bad_reply(err);
+  if (!ok) queue_bad_mutation(err);
   return ok;
 }
 
@@ -467,12 +481,13 @@ bool wk_queue_settle(const wk_queue *q, const wk_queue_settlement *items, size_t
   if (!ok) return false;
   uint64_t *flags = NULL;
   size_t n = 0;
-  ok = wk_queue_decode_counts(r.body.ptr, r.body.len, &flags, &n);
+  ok = wk_queue_decode_counts(r.body.ptr, r.body.len, &flags, &n) && n == count;
+  for (size_t i = 0; ok && i < n; i++) ok = flags[i] <= 1;
   wk_call_response_free(&r);
   if (ok && current)
-    for (size_t i = 0; i < count; i++) current[i] = i < n && flags[i] == 1;
+    for (size_t i = 0; i < count; i++) current[i] = flags[i] == 1;
   free(flags);
-  if (!ok) queue_bad_reply(err);
+  if (!ok) queue_bad_mutation(err);
   return ok;
 }
 

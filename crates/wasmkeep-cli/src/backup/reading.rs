@@ -12,7 +12,7 @@ use super::*;
 use wasmkeep_server::StateRoot;
 use wasmkeep_server::sealed::{DataKeyId, Form, PEEK_LEN, peek};
 use wasmkeep_server::secrets::SecretsKey;
-use wasmkeep_server::state_keys::{Carried, Current, StateKeys};
+use wasmkeep_server::state_keys::{Carried, Current, StateKeys, Unread};
 
 /// The field of an app record that holds the app's data keys, as they are
 /// under its `state-keys/`: a run with one is of format 3.
@@ -236,6 +236,12 @@ impl Reading {
             let root = StateRoot::new(sp, tenant, app);
             let opener = crate::history_opener(source, &root, secrets.to_vec()).await?;
             if opener.denied().await.is_some() {
+                // Its history would say that it is encrypted, as it is read. Its files are copied
+                // as they are.
+                let keys = StateKeys::new(Arc::clone(source), sp, tenant, app);
+                if let Unread::Sealed(why) = keys.unread().await? {
+                    bail!("{why}. No backup was made");
+                }
                 crate::print_warning(&opener).await;
             } else if let Some(why) = opener.warning().await {
                 unsealed.push(why);

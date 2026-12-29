@@ -46,14 +46,30 @@ const refused = (status: number, body: Uint8Array): never => { throw new KvError
 /** A mapped shard's answer to a get that is not a refusal: the entry, none
  * (`404`), or the request's error. */
 export function mappedGet(s: number, b: Uint8Array): MapEntry | undefined { return s === 200 ? decodeReply(() => decodeMapEntry(b)) : s === 404 ? undefined : refused(s, b); }
+/** Fixed replies have one word. Mapped v1 allows extension fields. */
+export function written(status: number, body: Uint8Array, deletion: boolean, mapped: boolean): bigint {
+  if (status === 409) throw new KvError("conflict");
+  if (status !== 200) {
+    const error = new KvError("refused", lossy(body), status);
+    if ([400, 403, 404, 405, 413, 503].includes(status)) throw error;
+    throw new KvError("call", error.message, status);
+  }
+  const n = new Reader(body).u64();
+  if (n === undefined || (!mapped && (body.length !== 8 || n > BigInt(Number.MAX_SAFE_INTEGER))) ||
+      (deletion ? n > 1n : n === 0n)) {
+    throw new KvError("call", "shard answered 200: malformed reply from shard", 200);
+  }
+  return n;
+}
+
 /** A mapped shard's answer to a put that is not a refusal: the new version. */
-export function mappedPut(s: number, b: Uint8Array): bigint { if (s === 409)
-    throw new KvError('conflict'); if (s !== 200)
-    refused(s, b); return decodeReply(() => num(new Reader(b))); }
+export function mappedPut(s: number, b: Uint8Array): bigint {
+    return written(s, b, false, true);
+}
 /** A mapped shard's answer to a delete that is not a refusal: whether the key was there. */
-export function mappedDelete(s: number, b: Uint8Array): boolean { if (s === 409)
-    throw new KvError('conflict'); if (s !== 200)
-    refused(s, b); return decodeReply(() => num(new Reader(b))) === 1n; }
+export function mappedDelete(s: number, b: Uint8Array): boolean {
+    return written(s, b, true, true) === 1n;
+}
 function convert(e: unknown): never { if (e instanceof ShardError)
     throw new KvError(e.kind === 'closed' ? 'closed' : e.kind === 'storage' ? 'storage' : 'call', e.message); throw e; }
 function decodeReply<T>(f: () => T): T {

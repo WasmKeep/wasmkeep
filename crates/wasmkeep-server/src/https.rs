@@ -59,7 +59,14 @@ struct Pair {
     served: RwLock<Arc<Loaded>>,
     /// The SHA-256 of the two files that were looked at last, and why they are not served,
     /// if they are not.
-    looked: std::sync::Mutex<([u8; 32], Option<String>)>,
+    looked: std::sync::Mutex<Inspection>,
+}
+
+#[derive(Debug, Default)]
+struct Inspection {
+    print: [u8; 32],
+    why: Option<String>,
+    missing: Vec<String>,
 }
 
 /// Those of this process, once they are served, for its metrics page and its heartbeat.
@@ -79,7 +86,7 @@ pub(crate) fn first_end() -> Option<u64> {
 
 /// One certificate, for the metrics page.
 pub(crate) struct State {
-    /// The first name it is for.
+    /// Its first name, or a name that a refused renewal would lose.
     pub(crate) name: String,
     pub(crate) not_after: i64,
     /// Its files hold another now, which is not taken.
@@ -130,7 +137,10 @@ impl Certificates {
             pairs.push(Pair {
                 files,
                 served: RwLock::new(Arc::new(loaded)),
-                looked: std::sync::Mutex::new((print, None)),
+                looked: std::sync::Mutex::new(Inspection {
+                    print,
+                    ..Default::default()
+                }),
             });
         }
         let all = Self {
@@ -194,22 +204,24 @@ impl Certificates {
     }
 
     pub(crate) fn states(&self) -> Vec<State> {
-        let state = |p: &Pair| {
+        let states = |p: &Pair| {
+            let looked = p.looked.lock().unwrap_or_else(|p| p.into_inner());
             let of = p.now();
-            State {
-                name: of.names.first().cloned().unwrap_or_default(),
-                not_after: of.not_after,
-                refused: p
-                    .looked
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .1
-                    .is_some(),
-            }
+            let refused = looked.why.is_some();
+            // Keep the existing series for the certificate. Also name each
+            // host that would have lost coverage while the refusal lasts.
+            let first = of.names.first().cloned().unwrap_or_default();
+            std::iter::once(first)
+                .chain(looked.missing.clone())
+                .map(move |name| State {
+                    name,
+                    not_after: of.not_after,
+                    refused,
+                })
         };
         // One line for a name: of two certificates for it, the one that ends first.
         let mut all: std::collections::BTreeMap<String, State> = Default::default();
-        for new in self.pairs.iter().map(state) {
+        for new in self.pairs.iter().flat_map(states) {
             match all.get_mut(&new.name) {
                 Some(known) => {
                     known.not_after = known.not_after.min(new.not_after);
@@ -261,11 +273,28 @@ impl Certificates {
             let (print, read) = look(&pair.files);
             let mut looked = pair.looked.lock().unwrap_or_else(|p| p.into_inner());
             // One that was refused is judged again: its dates can be right by now.
-            if looked.0 == print && looked.1.is_none() {
+            if looked.print == print && looked.why.is_none() {
                 continue;
             }
             let old = pair.now();
-            let taken = read.and_then(|new| self.may_follow(&old, &new).map(|()| new));
+            let mut missing = Vec::new();
+            let taken = read.and_then(|new| {
+                let now = now();
+                if new.not_after <= now {
+                    return Err("it has expired".into());
+                }
+                if new.not_before > now {
+                    return Err("it is not valid yet".into());
+                }
+                missing = self.lost_names(pair, &old, &new, now);
+                if !missing.is_empty() {
+                    return Err(format!(
+                        "it is not for {}, which the one before is for",
+                        missing.join(", ")
+                    ));
+                }
+                Ok(new)
+            });
             let why = match taken {
                 Ok(new) => {
                     // The same, written again.
@@ -275,7 +304,7 @@ impl Certificates {
                     *pair.served.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(new);
                     None
                 }
-                Err(why) if looked.0 == print && looked.1.as_ref() == Some(&why) => Some(why),
+                Err(why) if looked.print == print && looked.why.as_ref() == Some(&why) => Some(why),
                 Err(why) => {
                     tracing::warn!(
                         cert = %pair.files.cert.display(),
@@ -284,39 +313,37 @@ impl Certificates {
                     Some(why)
                 }
             };
-            *looked = (print, why);
+            *looked = Inspection {
+                print,
+                why,
+                missing,
+            };
         }
     }
 
-    /// Whether `new` may take the place of `old`.
-    fn may_follow(&self, old: &Loaded, new: &Loaded) -> Result<(), String> {
-        let now = now();
-        if new.not_after <= now {
-            return Err("it has expired".into());
-        }
-        if new.not_before > now {
-            return Err("it is not valid yet".into());
-        }
+    /// Check the set as it would be after this one swap. Without an app
+    /// table, every DNS name of the served certificate counts, wildcards too.
+    fn lost_names(&self, pair: &Pair, old: &Loaded, new: &Loaded, now: i64) -> Vec<String> {
         let covers = |c: &Loaded, host: &str| c.names.iter().any(|n| is_for(n, host));
-        // Without a table of hostnames, only another server's certificate can be told.
-        if self.hostnames.is_empty() {
-            if !old.names.is_empty() && !old.names.iter().any(|n| covers(new, n)) {
-                return Err(format!(
-                    "it is for {}, not for {}",
-                    new.names.join(", "),
-                    old.names.join(", ")
-                ));
-            }
-            return Ok(());
-        }
-        match self
-            .hostnames
+        let names = if self.hostnames.is_empty() {
+            &old.names
+        } else {
+            &self.hostnames
+        };
+        names
             .iter()
-            .find(|h| covers(old, h) && !covers(new, h))
-        {
-            Some(host) => Err(format!("it is not for {host}, which the one before is for")),
-            None => Ok(()),
-        }
+            .filter(|host| {
+                covers(old, host)
+                    && !covers(new, host)
+                    && !self
+                        .pairs
+                        .iter()
+                        .filter(|other| !std::ptr::eq(pair, *other))
+                        .map(Pair::now)
+                        .any(|c| c.not_before <= now && now < c.not_after && covers(&c, host))
+            })
+            .cloned()
+            .collect()
     }
 }
 

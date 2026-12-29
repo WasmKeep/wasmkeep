@@ -225,7 +225,7 @@ impl ClientIo for FakeIo {
         self.0.pop_front().expect("an unexpected call")
     }
     fn now_ms(&mut self) -> u64 {
-        1000
+        test_store::NOW.get()
     }
 }
 
@@ -318,4 +318,115 @@ fn a_present_ttl_must_be_a_u64() {
     assert_eq!(stored_expiry(None), None);
     assert_eq!(stored_expiry(Some(5)), Some(5));
     assert_eq!(stored_expiry(Some(u64::MAX)), Some(i64::MAX));
+}
+
+fn fixed_shard() {
+    for table in shard::PATTERN.tables {
+        test_store::exec(table.ddl, &[]).unwrap();
+    }
+    test_store::exec("INSERT INTO wasmkeep_kv_meta VALUES (1, 7)", &[]).unwrap();
+}
+
+fn legacy_value() {
+    fixed_shard();
+    let mut value = vec![42u8; MAX_BODY - 128];
+    *value.last_mut().unwrap() = 13;
+    test_store::exec(
+        "INSERT INTO wasmkeep_kv VALUES (?1, ?2, 7, 2000)",
+        &params![b"k".as_slice(), value],
+    )
+    .unwrap();
+}
+
+#[test]
+fn fixed_shard_reserves_result_and_reply_space() {
+    fixed_shard();
+    let mut value = vec![0; MAX_BODY - 64 * 1024 + 1];
+    assert!(matches!(
+        shard::put(b"k", &value, PutOptions::default()),
+        Err(Error::Refused(413, _))
+    ));
+    value.pop();
+    let key = vec![1; MAX_KEY_LEN];
+    assert_eq!(shard::put(&key, &value, PutOptions::default()), Ok(8));
+    assert_eq!(shard::get(&key).unwrap().unwrap().value, value);
+}
+
+#[test]
+fn legacy_value_reads_in_full_with_its_version_and_expiry() {
+    legacy_value();
+    let e = shard::get(b"k").unwrap().unwrap();
+    assert_eq!(
+        (e.version, e.expires_at, e.value.len()),
+        (7, Some(2000), MAX_BODY - 128)
+    );
+    assert_eq!(e.value.last(), Some(&13));
+    assert!(e.value[..e.value.len() - 1].iter().all(|b| *b == 42));
+    assert!(encode_entry(&e).len() <= MAX_BODY);
+    test_store::NOW.set(2000);
+    assert_eq!(shard::get(b"k"), Ok(None));
+}
+
+#[test]
+fn legacy_value_can_be_replaced_and_deleted_without_loading_it() {
+    legacy_value();
+    assert_eq!(
+        shard::delete(b"k", Expect::Version(6), true),
+        Err(Error::Conflict)
+    );
+    assert_eq!(
+        shard::put(
+            b"k",
+            b"v",
+            PutOptions {
+                expect: Expect::Version(7),
+                ..Default::default()
+            }
+        ),
+        Ok(8)
+    );
+    test_store::exec(
+        "UPDATE wasmkeep_kv SET value=zeroblob(?1)",
+        &params![(MAX_BODY - 128) as i64],
+    )
+    .unwrap();
+    assert_eq!(shard::delete(b"k", Expect::Version(8), true), Ok(true));
+}
+
+#[test]
+fn empty_values_are_still_present() {
+    fixed_shard();
+    shard::put(b"k", b"", PutOptions::default()).unwrap();
+    assert_eq!(shard::get(b"k").unwrap().unwrap().value, b"");
+}
+
+#[test]
+fn ttl_write_waits_for_the_shards_expiry() {
+    let mut io = FakeIo(Default::default());
+    let client = Client::new("ttl", 1).with_read_cache(60_000);
+    io.entry(b"old", 1);
+    client.get_on(&mut io, b"k").unwrap();
+    io.version(2);
+    client
+        .put_on(
+            &mut io,
+            b"k",
+            b"new",
+            PutOptions {
+                ttl_ms: Some(100),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    test_store::NOW.set(1150);
+    let live = Entry {
+        value: b"new".to_vec(),
+        version: 2,
+        expires_at: Some(1250),
+    };
+    io.reply(200, encode_entry(&live));
+    assert_eq!(client.get_on(&mut io, b"k"), Ok(Some(live)));
+    assert!(io.0.is_empty());
+    test_store::NOW.set(1250);
+    assert_eq!(client.get_on(&mut io, b"k"), Ok(None));
 }

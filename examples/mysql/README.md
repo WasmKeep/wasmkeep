@@ -13,7 +13,9 @@ client's `Idempotency-Key` header, and `INSERT IGNORE` on the key's unique
 index places the order once. A client that resends after a lost answer,
 an event run again on another node, or the actor's own retry after
 `timeout` or `unknown-outcome` all place it once; the order's id comes
-back from `exec` the first time and from a read by key after that.
+back from `exec` the first time. On a duplicate the actor checks the exact
+key, customer and item before returning the saved id. A mismatch gets
+`409`, including when the index matched two keys that differ in case.
 
 ## Run it
 
@@ -52,8 +54,10 @@ In another terminal:
 ```bash
 curl -X POST -H 'Idempotency-Key: 7f3a' -d 'tea' localhost:8080/actor/orders/ada/orders   # 201 placed 1
 curl -X POST -H 'Idempotency-Key: 7f3a' -d 'tea' localhost:8080/actor/orders/ada/orders   # 200 already placed 1
-curl -X POST -H 'Idempotency-Key: 9b21' -d 'cake' localhost:8080/actor/orders/ada/orders  # 201 placed 2
-curl localhost:8080/actor/orders/ada/orders                                               # 2 ... cake, then 1 ... tea
+curl -X POST -H 'Idempotency-Key: 7f3a' -d 'cake' localhost:8080/actor/orders/ada/orders  # 409
+curl -X POST -H 'Idempotency-Key: 7f3a' -d 'tea' localhost:8080/actor/orders/bob/orders   # 409
+curl -X POST -H 'Idempotency-Key: 9b21' -d 'cake' localhost:8080/actor/orders/ada/orders  # 201 placed <id>
+curl localhost:8080/actor/orders/ada/orders                                               # cake, then tea
 ```
 
 A `503` with `Retry-After` means the call was not made (`unavailable`) or

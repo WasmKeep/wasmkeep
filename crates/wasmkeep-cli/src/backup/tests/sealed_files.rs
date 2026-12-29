@@ -260,13 +260,18 @@ async fn refused(app: &App, id: &str, target: &Store) -> String {
 /// for its state, and not for its files where that is all that is.
 #[tokio::test]
 async fn a_run_in_the_clear_does_not_go_into_an_app_that_began_encrypted() {
-    for state_too in [true, false] {
+    // An empty one is in the clear as any other: nodes refuse it.
+    for (state_too, body) in [
+        (true, &b"in the clear"[..]),
+        (false, b"in the clear"),
+        (false, b""),
+    ] {
         let app = App::plain().await;
         set_floor(&app.f.source, release()).await;
         if !state_too {
             app.seal(Use::SealedOnly).await;
         }
-        let id = file_run(&app, "document", b"in the clear").await;
+        let id = file_run(&app, "document", body).await;
         let target: Store = Arc::new(object_store::memory::InMemory::new());
         let root = sealed::root();
         let line = crate::sealed_app::seal_line(&target, &root, &app.key, Use::SealedOnly).await;
@@ -361,4 +366,129 @@ async fn a_copy_does_not_publish_a_file_with_a_bad_chunk() {
                 .is_empty()
         );
     }
+}
+
+/// An app whose files are encrypted, restored in place over one that has some in the clear: from
+/// then on it would take none, and the backup of what was there could not be brought back. That is
+/// refused while the restore can still be given up. Without such a file it goes on.
+#[tokio::test]
+async fn an_in_place_restore_that_could_not_be_undone_is_refused_while_it_can_be_given_up() {
+    let app = begun().await;
+    set_floor(&app.f.source, release()).await;
+    let key = first_key(&app).await;
+    let bytes = seal_file(&key, &name("document"), "text/plain", b"production").unwrap();
+    let id = file_run(&app, "document", &bytes).await;
+    for body in [Some(&b"staging"[..]), Some(b""), None] {
+        let staging = App::plain().await;
+        set_floor(&staging.f.source, release()).await;
+        let target = staging.f.source.clone();
+        if let Some(body) = body {
+            put_file(&target, &fresh_epoch(), FRONT, "marker", body, "text/plain").await;
+        }
+        let state = async || {
+            let mut all = list_bounded(&target, "state/").await.unwrap();
+            all.retain(|_, meta| !meta.location.as_ref().contains("/state-keys/"));
+            all
+        };
+        let before = state().await;
+        let mut args = restore_args(&id, true);
+        args.deploy = Some(DeployChoice::Backup);
+        args.writer = Some(release());
+        args.secrets.files.push(app.file.clone());
+        let done = parallel::restore_now(&args, &app.f.dest, &target).await;
+        if body.is_none() {
+            done.unwrap();
+            assert_ne!(state().await, before);
+            continue;
+        }
+        let why = format!("{:#}", done.unwrap_err());
+        assert!(
+            why.contains("_front/main/0/marker")
+                && why.contains("--abort")
+                && why.contains("another prefix"),
+            "{why}"
+        );
+        assert_eq!(state().await, before);
+        let line = StateKeys::new(target.clone(), "", "acme", "shop");
+        assert!(line.current().await.unwrap().is_none());
+        // Run again it is the same, from the backup that was made.
+        let again = parallel::restore_now(&args, &app.f.dest, &target).await;
+        assert!(format!("{:#}", again.unwrap_err()).contains("--abort"));
+        args.abort = true;
+        parallel::restore_now(&args, &app.f.dest, &target)
+            .await
+            .unwrap();
+        assert_eq!(state().await, before);
+        assert_eq!(restored_epoch(&target).await, fresh_epoch());
+    }
+}
+
+/// An encrypted app of which only files were written.
+async fn files_alone() -> App {
+    let app = begun().await;
+    let gone = list_bounded(&app.f.source, "state/acme/shop/actors/").await;
+    for meta in gone.unwrap().into_values() {
+        app.f.source.delete(&meta.location).await.unwrap();
+    }
+    let key = first_key(&app).await;
+    let bytes = seal_file(&key, &name("document"), "text/plain", b"mine").unwrap();
+    put_file(
+        &app.f.source,
+        &fresh_epoch(),
+        FRONT,
+        "document",
+        &bytes,
+        "text/plain",
+    )
+    .await;
+    app
+}
+
+/// Its floor says that it is encrypted, and how is not to be read: a run would lack its data keys.
+#[tokio::test]
+async fn an_encrypted_app_whose_line_is_not_read_gets_no_run() {
+    let app = files_alone().await;
+    let lost: Store = Arc::new(object_store::memory::InMemory::new());
+    for (path, meta) in list_bounded(&app.f.source, "").await.unwrap() {
+        if !path.starts_with(sealed::KEYS) {
+            let body = sealed::body(&app.f.source, &meta.location).await;
+            put(&lost, &path, body, false).await.unwrap();
+        }
+    }
+    let denied = sealed::Failing::of(&app.f.source, "state-keys", sealed::denied);
+    for (source, says) in [
+        (denied, "credentials lack"),
+        (lost, "_front/main/0/document"),
+    ] {
+        let e = app
+            .create_from(&source, History::Head, &[])
+            .await
+            .unwrap_err();
+        let why = format!("{e:#}");
+        assert!(why.contains("upgrade floor") && why.contains(says), "{why}");
+        assert!(app.runs().await.is_empty());
+    }
+}
+
+/// Its files were not opened, and it has no actor that would say so.
+#[tokio::test]
+async fn without_the_key_a_run_of_files_alone_has_no_verdict() {
+    let app = files_alone().await;
+    let id = app.create(&[&app.file]).await.unwrap();
+    let e = app.verify(&id, &[]).await.unwrap_err();
+    assert_eq!(exit_code(&e), 2, "{e:#}");
+    assert!(
+        optional(&app.f.dest, &format!("runs/{id}/verified"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let keys = reading::Keys {
+        digests_only: true,
+        ..Default::default()
+    };
+    let report = app.verify_with(&id, keys).await.unwrap();
+    assert_eq!(report["verdict"], "digests only");
+    let report = app.verify(&id, &[&app.file]).await.unwrap();
+    assert!(report.get("verdict").is_none(), "{report}");
 }

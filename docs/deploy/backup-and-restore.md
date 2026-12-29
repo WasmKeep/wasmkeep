@@ -37,7 +37,8 @@ a slot. Stagger apps to spread the load.
 The default is `--history head`. Use `--history all` for retained history.
 Each actor has its own point in time. A write still held only by a peer can
 be absent. The timer saves the slot and ID before copying. It reads that
-ID back from the archive and checks every actor and file body. Only a full
+ID back from the archive and checks every actor and file body. It opens each
+encrypted file to its end, as `verify --deep` does. Only a full
 verification updates the last verified time. A partial run can change
 `latest`. Never use that pointer as proof.
 
@@ -455,7 +456,7 @@ to check all the chunks before a restore.
   run: give every app's key (`--secrets-key` is repeatable), or back the apps
   up one by one.
 - **`verify` without the key, or with another, gives no verdict** and exits 2,
-  as `cluster verify --deep` does. Without one it still checks that every object
+  as `cluster verify --deep` does, also for an app that has files and no actors. Without one it still checks that every object
   is the one that was archived, by its digest, and that the run has the data key
   of each; a run that fails that is an error (1).
   With `--digests-only` that is all that was asked for: it exits 0, and its
@@ -471,8 +472,9 @@ to check all the chunks before a restore.
   app.
 - **The credentials for the live bucket** need GET and LIST on
   `formats/<tenant>/<app>/state-keys/` too. Without them an app that is not
-  encrypted is backed up as before, with a warning, and an encrypted object
-  ends the run. Any other failure to read there is an error.
+  encrypted is backed up as before, with a warning. Of one that is, by its
+  upgrade floor or an object of its history, no backup is made: it would lack the
+  data keys. Any other failure to read there is an error.
 
 **Restoring one:**
 
@@ -523,6 +525,10 @@ to check all the chunks before a restore.
 - **A `sealed-only` app restored in place into one that was not** is `sealed`
   afterwards: plain history is read again, since the undo run may hold some.
   The output says so, and gives the command that ends it.
+- **An app whose files are all encrypted, restored in place over one that has a file in
+  the clear**, is refused: the app would take no such file from then on, so the undo backup
+  could not be restored. The state is still there. End it with `--abort`, and restore
+  into another prefix.
 - **A backup from before a data key was changed**: what is encrypted under a
   number that the app no longer takes is encrypted again as it is written.
   If that key had leaked, whoever held it could have put objects in the archive
@@ -567,6 +573,11 @@ wasmkeep backup prune --from s3://archive/prod --keep-runs 7
 Run with the archive account's `AWS_*` settings. Prune opens only the
 archive. It needs LIST, GET, PUT and DELETE there. It writes no operator
 history and needs no app credentials.
+
+`--from` is the prefix that `backup create --to` was given. Without `latest` or
+a run there, or with an object under `runs/` or `data/` that no backup writes,
+prune names what it found, and removes and writes nothing. So do not put one
+archive into a folder `data` or `runs` of another.
 
 The retention rule keeps the newest N complete runs by run ID (UTC start time,
 with the random suffix breaking ties). It also always keeps `latest`, complete
@@ -1007,7 +1018,7 @@ above before any recovery command.
 | `prepare` | Original state has not been cleared. Retry the original options after fixing archive permissions/corrupt actors, optionally `--force` for explicitly accepted missing undo coverage. Or run `backup restore --abort --from ARCHIVE --bucket TARGET --app TENANT/APP`; it needs no archive reads or writes and keeps original bucket state, **except that, before 0.18.0, an app loses its files if the restore is in place** (above). For an empty-root restore it instead cleans partial state and restored deploy/secrets, as in later phases. |
 | `clear` | For an empty-root restore, run `backup restore --abort --from ARCHIVE --bucket TARGET --app TENANT/APP` to return to an empty state root. For an in-place restore, state may be partly deleted. Retry the original options, or restore the pinned `before_restore` run with `--in-place --deploy backup`. The fence stays closed. |
 | `copy` | State or deploy may be partial, including conflicting stray keys. An empty-root restore can always use `--abort`, even if its archive run is lost; it has no undo run. For an in-place restore, abort is refused. Retry after repairing a transient error, or select the pinned undo run as below. Undo returns the journal to `clear`, removes failed-copy state and deploy payloads, preserves generation floors, and copies the undo under the same fence. |
-| `abort` | Empty-root cleanup was interrupted. Rerun `--abort`; normal resume is refused. Cleanup is idempotent and the fence remains until it completes. |
+| `abort` | Empty-root cleanup was interrupted. Rerun `--abort`; normal resume is refused. Cleanup is idempotent and the fence remains until it completes. Afterwards `--resume` with that operation ID fails and says that it was aborted. |
 | Undo `clear` / `copy` | Rerun the exact undo options. The journal now pins the undo run and resumes that operation. Partial undo again requires `--force`; actors not covered remain absent. |
 
 ```bash

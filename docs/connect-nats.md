@@ -186,7 +186,13 @@ holds: **a message the app must not send twice needs a key.**
 caller's request (never from a counter in the actor's database), with
 the stream's duplicate window (`duplicate_window`, two minutes by
 default) longer than any retry: a resend within it is kept once, and the
-acknowledgement says `duplicate`. Core NATS keeps nothing and has no
+acknowledgement says `duplicate`. The stream compares only the ID across
+all its subjects. To confirm a retry, keep the subject and payload with
+the key and check both. Without that record, [`examples/nats`](../examples/nats)
+answers `409` on any duplicate, even a retry after a lost answer. Check
+the original order before taking further action.
+
+Core NATS keeps nothing and has no
 duplicate check: a subscriber that must not act twice keys what it does
 itself. `examples/nats` keys each order by the client's `Idempotency-Key`,
 retries once inside the event after an unknown outcome, and answers a

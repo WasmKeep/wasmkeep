@@ -63,8 +63,13 @@ echo "docker $*" >> "$REGISTRY/calls"
 case "$3" in
   inspect)
     case "${5:-}" in
-      --raw) [ -f "$REGISTRY/index.json" ] && cat "$REGISTRY/index.json" || exit 1 ;;
-      --format) echo '{"digest":"sha256:index"}' ;;
+      --raw)
+        if [ -f "$REGISTRY/error" ]; then cat "$REGISTRY/error" >&2; exit 1; fi
+        if [ ! -f "$REGISTRY/index.json" ]; then echo "ERROR: $4: not found" >&2; exit 1; fi
+        cat "$REGISTRY/index.json" ;;
+      --format)
+        if [ -f "$REGISTRY/swap" ]; then mv "$REGISTRY/swap" "$REGISTRY/index.json"; fi
+        printf '{"digest":"sha256:%064d"}\n' 0 ;;
       *) ;;
     esac ;;
   create)
@@ -106,7 +111,7 @@ class Index(unittest.TestCase):
         for d in (A, B):
             (self.digests / d).touch()
         self.env = {'PATH': f"{bin_}:{os.environ['PATH']}", 'REGISTRY': str(self.registry),
-                    'SIGN_RETRY_SECONDS': '0'}
+                    'SIGN_RETRY_SECONDS': '0', 'TMPDIR': str(root)}
 
     def run_script(self, tag='1.2.3'):
         out = subprocess.run(['bash', str(SCRIPT), 'ghcr.io/x/y', tag, str(self.digests), 'id'],
@@ -121,6 +126,29 @@ class Index(unittest.TestCase):
             {'manifests': [{'digest': f'sha256:{d}'} for d in digests]}))
         if signed:
             (self.registry / 'signed').touch()
+
+    def test_an_uncertain_inspection_never_creates_a_version(self):
+        for message in ['timeout', 'unauthorized', 'ERROR: token: not found',
+                        'ERROR: ghcr.io/x/y:1.2.3: not found\nconnection reset', '']:
+            with self.subTest(message=message):
+                self.existing(A, C)
+                (self.registry / 'error').write_text(message)
+                code, calls = self.run_script()
+                self.assertNotEqual(code, 0)
+                self.assertNotIn('create', calls)
+                self.assertNotIn('cosign', calls)
+
+    def test_resolved_index_must_still_match_before_signing(self):
+        for resume in [False, True]:
+            with self.subTest(resume=resume):
+                self.existing(A, C)
+                (self.registry / 'index.json').rename(self.registry / 'swap')
+                if resume:
+                    self.existing(A, B)
+                code, calls = self.run_script()
+                self.assertNotEqual(code, 0)
+                self.assertNotIn('cosign', calls)
+                self.assertIn('inspect ghcr.io/x/y@sha256:' + '0' * 64 + ' --raw', calls)
 
     def test_a_new_tag_is_created_and_signed(self):
         code, calls = self.run_script()

@@ -85,6 +85,10 @@ export class QueueError extends Error {
   }
 }
 
+function badMutation(): QueueError {
+  return new QueueError("call", "queue answered 200: malformed reply from queue", 200);
+}
+
 function badReply(): QueueError {
   return new QueueError("refused", "malformed reply from queue", 200);
 }
@@ -97,7 +101,12 @@ export class Client {
   private call(method: string, path: string, headers: [string, string][], body: Uint8Array): Uint8Array {
     const r = callKnown(this.address, method, path, headers, body);
     if ("error" in r) throw new QueueError("call", r.error);
-    if (r.reply.status !== 200) throw new QueueError("refused", lossy(r.reply.body), r.reply.status);
+    if (r.reply.status !== 200) {
+      const { status, body } = r.reply;
+      const error = new QueueError("refused", lossy(body), status);
+      if (method === "GET" || [400, 403, 404, 405, 413, 503].includes(status)) throw error;
+      throw new QueueError("call", error.message, status);
+    }
     return r.reply.body;
   }
 
@@ -109,7 +118,7 @@ export class Client {
   /** Queues `body`, visible after `delayMs`. */
   sendDelayed(body: string | Uint8Array, delayMs: number): number {
     const [id] = this.sendBatchDelayed([body], delayMs);
-    if (id === undefined) throw badReply();
+    if (id === undefined) throw badMutation();
     return id;
   }
 
@@ -124,7 +133,7 @@ export class Client {
     const reply = this.call("POST", `${PREFIX}/send`, headers, encodeBodies(bodies.map(toBytes)));
     const counts = decodeCounts(reply);
     const ids = counts && exactAll(counts);
-    if (ids === undefined || ids.length !== bodies.length) throw badReply();
+    if (ids === undefined || ids.length !== bodies.length || ids.includes(0)) throw badMutation();
     return ids;
   }
 
@@ -132,12 +141,12 @@ export class Client {
   lease(max: number, visibilityMs: number): Message[] {
     const path = `${PREFIX}/lease?max=${toU32(max, "max")}&visibility_ms=${toU64(visibilityMs)}`;
     const messages = decodeMessages(this.call("POST", path, [], new Uint8Array()));
-    if (messages === undefined) throw badReply();
+    if (messages === undefined || messages.length > max || messages.some((m) => !m.id || !m.attempt)) throw badMutation();
     return messages;
   }
 
   /** Deletes a leased message. `false` if this lease is no longer current
-   * (it ran out and the message was leased again, or was settled). */
+   * (it expired or was already settled). */
   ack(message: Pick<Message, "id" | "attempt">): boolean {
     return this.settle([{ id: message.id, attempt: message.attempt, outcome: "ack" }])[0] === true;
   }
@@ -153,7 +162,7 @@ export class Client {
    * where the lease was current. */
   settle(items: Settlement[]): boolean[] {
     const flags = decodeCounts(this.call("POST", `${PREFIX}/settle`, [], encodeSettlements(items)));
-    if (flags === undefined) throw badReply();
+    if (flags === undefined || flags.length !== items.length || flags.some((f) => f > 1n)) throw badMutation();
     return flags.map((f) => f === 1n);
   }
 

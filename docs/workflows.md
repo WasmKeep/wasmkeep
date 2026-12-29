@@ -48,7 +48,8 @@ fn order(wf: &mut Run, input: &[u8]) -> Result<Vec<u8>, Stop> {
   and received before its deadline, even when the run comes later (a
   late alarm); one received after the deadline is left for a later wait.
   An event name must not be empty or contain a newline: a wait for such
-  a name fails the workflow.
+  a name fails the workflow. Names match exactly. A leading U+FEFF is
+  part of the name, so `"\uFEFFapproved"` and `"approved"` are distinct.
 - The function returns the workflow's output, or `Err(Stop::fail(..))` to
   fail it. `?` passes the runner's own `Stop` (waiting) through.
 
@@ -67,7 +68,8 @@ fn order(wf: &mut Run, input: &[u8]) -> Result<Vec<u8>, Stop> {
    returns, so a node failure or a cut in between runs it again. Make
    steps idempotent, or use `step_keyed`, which gives the step an
    idempotency key for the service it calls: unique to the step and to
-   this run of the instance.
+   this run of the instance. The service should compare the request
+   with the one saved under that key before returning a previous result.
 
 ## The workflow class
 
@@ -138,10 +140,13 @@ orders.cancel("order-42")?;
 
 - `start` only records: the instance runs in its own event right after,
   never inside the caller's call. A step may therefore call back the actor
-  that started it.
+  that started it. A second start with the same id returns the existing
+  status without comparing inputs. If callers supply ids, check that each
+  id belongs to the same request before treating a start as confirmation.
 - `status` reports `Running`, `Waiting` (until when, for which events),
   `Completed` (with the output), `Failed` (with the error) or `Cancelled`,
-  and how many positions are recorded.
+  and how many positions are recorded. It reads the count and any pending
+  waits without loading step results.
 - `send_event` and `cancel` to an id that was never started answer
   `Error::Unknown` and leave nothing behind; an event to a finished
   instance answers `Error::Finished`, and an empty event name or one
@@ -409,11 +414,13 @@ export default workflow.define(
 - **A step's work fits in one event**: under 30 s of wall clock and the
   event's 50 ms of CPU, less what replay used. Longer work goes to
   something that reports back with `send_event`.
-- **Replay costs about 1.5 µs a recorded step in every event** (a Rust
-  workflow: 7.7 ms for a run over 5,000 steps,
-  [measured](benchmarks.md#workflow-replay-against-recorded-steps)).
-  Thousands of steps are fine; tens of thousands approach the event's CPU
-  budget.
+- **Replay reads history in pages.** Rust and TypeScript batch small
+  results and read large fields in pieces. The history can exceed the
+  16 MiB SQL result limit. Replay still decodes each recorded position
+  in one event, so CPU time and memory can limit a run. Keep large data
+  elsewhere and record a reference. The [Rust measurement](benchmarks.md#workflow-replay-against-recorded-steps)
+  of 7.7 ms for 5,000 steps predates paging. The tables are unchanged.
+  An older runner still needs the whole history to fit in one SQL result.
 - **Large inputs cost CPU in TypeScript on QuickJS**, the default engine,
   which interprets: the input is read in every event, and a step that
   sends it as a request body copies it again. In the example, a 64 KiB

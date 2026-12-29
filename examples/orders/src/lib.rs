@@ -1,6 +1,7 @@
 //! Orders, each kept once however often it is sent:
 //!
-//! - `POST` with an `idempotency-key` adds the order in the body
+//! - `POST` with an `idempotency-key` adds the order in the body.
+//!   Reusing the key for another item answers 409.
 //! - `GET` lists the orders, a line for each
 //!
 //! A client that gets no answer cannot know whether its order was kept, so it sends the
@@ -22,29 +23,39 @@ impl Actor for Orders {
 impl Guest for Orders {
     fn handle(request: IncomingRequest, out: ResponseOutparam) {
         let answer = match request.method() {
-            Method::Get => list(),
+            Method::Get => list().map(|text| (200, text)),
             Method::Post => {
                 let headers = http::request_headers(&request);
-                let item = http::read_body(&request, 1_000).unwrap_or_default();
-                add(
-                    headers.get("idempotency-key"),
-                    &String::from_utf8_lossy(&item),
-                )
+                let Some(item) =
+                    http::read_body(&request, 1_000).and_then(|b| String::from_utf8(b).ok())
+                else {
+                    return http::respond(
+                        out,
+                        400,
+                        "text/plain",
+                        b"expected up to 1000 bytes of UTF-8\n",
+                    );
+                };
+                add(headers.get("idempotency-key"), &item)
             }
             _ => return http::respond(out, 405, "text/plain", b"use GET or POST\n"),
         };
         match answer {
-            Ok(text) => http::respond(out, 200, "text/plain", text.as_bytes()),
+            Ok((status, text)) => http::respond(out, status, "text/plain", text.as_bytes()),
             Err(e) => http::respond(out, 500, "text/plain", format!("{e}\n").as_bytes()),
         }
     }
 }
 
 /// Without a key, an order that is sent twice is there twice: `NULL` is never the same.
-fn add(key: Option<&str>, item: &str) -> Result<String, SqlError> {
-    let sql = "INSERT INTO orders (key, item) VALUES (?1, ?2) ON CONFLICT (key) DO NOTHING";
-    storage::exec_durable(sql, &params![key.map(str::to_owned), item])?;
-    Ok("kept\n".into())
+fn add(key: Option<&str>, item: &str) -> Result<(u16, String), SqlError> {
+    // SQLite counts a matching update even when the item stays the same.
+    let sql = "INSERT INTO orders (key, item) VALUES (?1, ?2) \
+               ON CONFLICT (key) DO UPDATE SET item = excluded.item WHERE orders.item = excluded.item";
+    if storage::exec_durable(sql, &params![key.map(str::to_owned), item])? == 0 {
+        return Ok((409, "key already used for another order\n".into()));
+    }
+    Ok((200, "kept\n".into()))
 }
 
 fn list() -> Result<String, SqlError> {

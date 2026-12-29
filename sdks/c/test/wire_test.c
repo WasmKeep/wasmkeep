@@ -525,16 +525,16 @@ static void test_kv_client(void) {
   CHECK(wk_kv_compare_and_set(&kv, B("k"), NULL, B("x"), NULL, &err));
   CHECK(strstr(fake.headers, "x-wasmkeep-kv-expect: absent\n") != NULL);
 
-  /* Statuses: 409 is a conflict, others are refused with the body. */
+  /* Statuses: 409 is a conflict, 500 can follow a commit. */
   fake_reset(409);
   CHECK(!wk_kv_put(&kv, B("k"), B("x"), &v, &err) && err.kind == WK_KV_CONFLICT);
   CHECK_STR(err.message, "conflict: the key changed");
   fake_reset(500);
   fake_reply_text("  storage: disk full\n");
-  CHECK(!wk_kv_put(&kv, B("k"), B("x"), &v, &err) && err.kind == WK_KV_REFUSED && err.status == 500);
+  CHECK(!wk_kv_put(&kv, B("k"), B("x"), &v, &err) && err.kind == WK_KV_CALL && err.status == 500);
   CHECK_STR(err.message, "shard answered 500: storage: disk full");
   fake_reset(200); /* an empty 200 is malformed */
-  CHECK(!wk_kv_put(&kv, B("k"), B("x"), &v, &err) && err.kind == WK_KV_REFUSED && err.status == 200);
+  CHECK(!wk_kv_put(&kv, B("k"), B("x"), &v, &err) && err.kind == WK_KV_CALL && err.status == 200);
   CHECK_STR(err.message, "shard answered 200: malformed reply from shard");
 
   /* A failed call, worded as Rust's wire::call. */
@@ -624,11 +624,16 @@ static void test_read_cache(void) {
   clock_ms += 1000;
   CHECK(wk_kv_get(&kv, B("flag"), &got, &err) == 1 && fake.calls == 3);
   wk_kv_entry_free(&got);
-  /* Its own writes update it, with the expiry the write asked for. */
+  /* The TTL starts at the shard, after the call waited. */
   fake_reset(200);
   wk_write_u64(&fake.reply, 2);
   wk_kv_put_options o = {wk_kv_expect_any(), true, 50, false};
   CHECK(wk_kv_put_with(&kv, B("flag"), B("on"), &o, NULL, &err));
+  CHECK(fake.calls == 1);
+  clock_ms += 100;
+  fake_reset(200);
+  wk_kv_entry live = {B("on"), 2, (uint64_t)clock_ms + 50};
+  wk_kv_encode_entry(&fake.reply, &live);
   CHECK(wk_kv_get(&kv, B("flag"), &got, &err) == 1 && fake.calls == 1 && got.version == 2 &&
         got.expires_at == (uint64_t)clock_ms + 50 && same(got.value, B("on")));
   wk_kv_entry_free(&got);
@@ -680,10 +685,10 @@ static void test_writes_invalidate(void) {
   ASKS_AGAIN();
   /* A malformed acknowledgement, a refusal and a failed call. */
   fake_reset(200);
-  CHECK(!wk_kv_put(&cached, B("k"), B("x"), NULL, &err) && err.kind == WK_KV_REFUSED);
+  CHECK(!wk_kv_put(&cached, B("k"), B("x"), NULL, &err) && err.kind == WK_KV_CALL);
   ASKS_AGAIN();
   fake_reset(200);
-  CHECK(!wk_kv_delete(&plain, B("k"), NULL, &err) && err.kind == WK_KV_REFUSED);
+  CHECK(!wk_kv_delete(&plain, B("k"), NULL, &err) && err.kind == WK_KV_CALL);
   ASKS_AGAIN();
   fake_reset(500);
   CHECK(!wk_kv_put(&plain, B("k"), B("x"), NULL, &err));
@@ -720,7 +725,7 @@ static void test_queue_client(void) {
   /* A reply with another number of ids than bodies is malformed. */
   wk_bytes two[] = {B("a"), B("b")};
   uint64_t ids[2];
-  CHECK(!wk_queue_send_batch(&q, two, 2, ids, &err) && err.kind == WK_QUEUE_REFUSED && err.status == 200);
+  CHECK(!wk_queue_send_batch(&q, two, 2, ids, &err) && err.kind == WK_QUEUE_CALL && err.status == 200);
   CHECK_STR(err.message, "queue answered 200: malformed reply from queue");
 
   fake_reset(400);
@@ -753,9 +758,12 @@ static void test_queue_client(void) {
   CHECK(wk_queue_retry(&q, 7, 1, &delay, &current, &err));
   CHECK_STR(hex_of(&(wk_writer){(uint8_t *)fake.body.ptr, fake.body.len, 0}),
             "0000000000000001" "0000000000000007" "0000000000000001" "0000000000000001" "00000000000001f4");
-  /* Items the reply does not mention were not current. */
+  /* A missing flag leaves the outcome unknown. */
   wk_queue_settlement both[] = {{7, 1, wk_queue_ack_outcome()}, {8, 1, wk_queue_retry_outcome()}};
   bool flags[2] = {false, true};
+  CHECK(!wk_queue_settle(&q, both, 2, flags, &err) && err.kind == WK_QUEUE_CALL && err.status == 200);
+  fake_reset(200);
+  wk_queue_encode_counts(&fake.reply, (uint64_t[]){1, 0}, 2);
   CHECK(wk_queue_settle(&q, both, 2, flags, &err) && flags[0] && !flags[1]);
 
   fake_reset(200);

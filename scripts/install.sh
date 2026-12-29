@@ -400,6 +400,12 @@ main() {
   trap 'exit 130' INT
   trap 'exit 143' TERM HUP
 
+  if $require && ! $replace; then
+    download
+    installed=$(sha256sum <"$to") || refuse "cannot read $to"
+    released=$(sha256sum <"$new") || refuse "cannot read $new"
+    [ "$installed" = "$released" ] || refuse "$to differs from the signed release of $version: nothing was changed"
+  fi
   if [ "$mode" = server ]; then
     server
     return

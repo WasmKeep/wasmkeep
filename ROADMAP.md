@@ -14,20 +14,32 @@ a guarantee that every item will ship in the next version.
 
 ## Now
 
-**0.24 is the current line.** [Its notes](docs/changelog/0.24.0.md) have every change, and
-[upgrading to 0.24](docs/deploy/upgrading-to-0.24.md) the order.
+**[0.25.0](docs/changelog/0.25.0.md)** records
+operator changes and app usage, adds 21 alerts and checks for an older copy
+of a witness disk. Node download links support ranges and `HEAD`.
+See [upgrading to 0.25](docs/deploy/upgrading-to-0.25.md).
+
+**We are preparing 0.26.0.** See the [release notes in progress](docs/changelog/unreleased.md)
+and [upgrading to 0.26](docs/deploy/upgrading-to-0.26.md).
+
+- Nodes prefer faster bucket connections ([#1153](https://github.com/WasmKeep/wasmkeep/issues/1153))
+  and start taking over actors sooner after a node dies.
+- Operators can set [limits per app](docs/deploy/several-apps.md),
+  [schedule backups](docs/deploy/backup-and-restore.md#schedule-a-backup)
+  and read one app's journal entries with [`wasmkeep logs`](docs/monitoring.md#read-one-apps-logs).
+  A witness reserves [room on a full disk](docs/protocols/witnesses.md#a-full-disk)
+  for landings and takeovers ([#1154](https://github.com/WasmKeep/wasmkeep/issues/1154)).
+- Nodes can serve [HTTPS](docs/deploy/https.md). Versioned apps can run
+  [scheduled jobs](docs/scheduled-jobs.md). A new app can start with
+  [its state and files encrypted](docs/deploy/encrypting-an-app.md#a-new-app-with-its-files).
 
 ## Next
 
-In this order. Each release has one theme, and nothing new enters it once it is begun. No dates:
-
-| Release | Theme | In it |
+| Release | Theme | Planned work |
 | --- | --- | --- |
-| **0.25** | Running it | who changed what; what each app uses; 21 alerts; a node put back from an older disk finds that out |
-| **0.26** | Faster | quick connections to the bucket ([#1153](https://github.com/WasmKeep/wasmkeep/issues/1153)); a shorter pause when a server dies; durable writes of one busy actor that share an upload ([#816](https://github.com/WasmKeep/wasmkeep/issues/816)); scheduled jobs; HTTPS built in; a new app can begin with its state and files encrypted ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)) |
-| **0.27** | Encrypted files | the files of an app that is there already encrypted too, those that it has included ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)) |
-| **0.28** | Safe to share | limits per app; long SQL of one app that weighs less on the others; old local copies cleaned up ([#484](https://github.com/WasmKeep/wasmkeep/issues/484)); room to finish on a full disk ([#1154](https://github.com/WasmKeep/wasmkeep/issues/1154)); a built-in backup schedule |
-| **0.29** | Comfortable to run | a trial copy of an app with its own data; an app's logs with one command; deploys from GitHub; a web page to manage nodes and apps; deleting everything about one person |
+| **0.27** | Files and writes | Encrypt files that an existing app already holds ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)). Share an upload across durable writes of one busy actor ([#816](https://github.com/WasmKeep/wasmkeep/issues/816)). |
+| **0.28** | Safe to share | Reduce the effect of one app's long SQL calls on other apps. Clean up old local copies ([#484](https://github.com/WasmKeep/wasmkeep/issues/484)). |
+| **0.29** | Comfortable to run | Try a copy of an app with its own data, deploy from GitHub, manage nodes and apps on a web page and delete everything about one person. |
 
 Then Beta and 1.0, below. The [release gates](docs/releasing.md) apply to each release commit, with the checks of a
 cluster that runs two versions. A new API, protocol or stored form belongs in a minor release. The changelog and the

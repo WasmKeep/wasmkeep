@@ -185,8 +185,7 @@ pub const Client = struct {
     }
 
     /// Deletes a leased message; false if this lease is no longer
-    /// current (it ran out and the message was leased again, or was
-    /// settled).
+    /// current (it expired or was already settled).
     pub fn ack(self: *const Client, id: u64, attempt: u32) Error!bool {
         var current = false;
         if (!c.wk_queue_ack(&self.raw, id, attempt, &current, &last)) return failed();

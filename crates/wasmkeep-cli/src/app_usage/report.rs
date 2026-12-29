@@ -248,7 +248,9 @@ async fn collect(
         };
         let app = apps.entry(e.app).or_default();
         for (total, n) in app.totals.iter_mut().zip(record.totals) {
-            *total = total.checked_add(n).context("usage total overflow")?;
+            *total = total
+                .checked_add(u128::from(n))
+                .context("usage total overflow")?;
         }
         app.nodes.entry(e.node).or_default().push(record);
     }
@@ -297,20 +299,21 @@ pub(crate) async fn today(
 
 fn render(args: &Args, period: &str, apps: &BTreeMap<String, App>, warnings: &[String]) -> String {
     if args.json {
-        let rows: Vec<_> = apps
-            .iter()
-            .map(|(name, app)| {
-                let mut row = json!({"app": name});
-                for (field, value) in FIELDS.iter().zip(app.totals) {
-                    row[*field] = json!(value);
-                }
-                row
-            })
-            .collect();
-        return format!(
-            "{}\n",
-            json!({"period_utc":period,"apps":rows,"warnings":warnings})
-        );
+        // serde_json::Value cannot hold a u128 above u64::MAX. Write
+        // counters as decimal JSON numbers and let serde escape all text.
+        let mut out = format!(r#"{{"period_utc":{},"apps":["#, json!(period));
+        for (i, (name, app)) in apps.iter().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            let _ = write!(out, r#"{{"app":{}"#, json!(name));
+            for (field, value) in FIELDS.iter().zip(app.totals) {
+                let _ = write!(out, r#","{field}":{value}"#);
+            }
+            out.push('}');
+        }
+        let _ = writeln!(out, r#"],"warnings":{}}}"#, json!(warnings));
+        return out;
     }
     let mut out = String::new();
     if args.csv {
@@ -343,13 +346,13 @@ fn render(args: &Args, period: &str, apps: &BTreeMap<String, App>, warnings: &[S
         );
         for (name, app) in apps {
             let counts: BTreeMap<_, _> = FIELDS.into_iter().zip(app.totals).collect();
-            let seconds = |field| Duration::from_nanos(counts[field]).as_secs_f64();
+            let seconds = |field| counts[field] as f64 / 1e9;
             let calls: u128 = counts
                 .iter()
                 .filter(|(k, _)| {
                     k.starts_with("bucket_") && !matches!(**k, "bucket_sent" | "bucket_received")
                 })
-                .map(|(_, v)| u128::from(*v))
+                .map(|(_, v)| *v)
                 .sum();
             let _ = writeln!(
                 out,

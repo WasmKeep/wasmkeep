@@ -157,6 +157,13 @@ pub(crate) fn outcome_unknown(headers: &[(String, String)]) -> bool {
         .any(|(k, v)| k.eq_ignore_ascii_case("x-wasmkeep-outcome") && v == "unknown")
 }
 
+/// Queue and KV mutation rejections before execution, after `known`
+/// filtered host failures of unknown outcome. Unmarked 503 means busy
+/// or held. In particular, a storage error (500) can follow a commit.
+pub(crate) fn rejected(status: u16) -> bool {
+    matches!(status, 400 | 403 | 404 | 405 | 413 | 503)
+}
+
 /// An answer of unknown outcome as what it is to a client: a call that
 /// failed, not the callee's refusal.
 pub(crate) fn known(address: &str, r: actors::Response) -> Result<actors::Response, String> {

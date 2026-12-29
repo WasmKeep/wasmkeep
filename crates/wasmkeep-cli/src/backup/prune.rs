@@ -63,7 +63,70 @@ pub(super) async fn scheduled(
     prune(store, prefix, Keep::Days { days, verified }, now_ms()?).await
 }
 
+/// Whether an object under a run is one that a backup, or its verification, writes there.
+fn of_a_run(tail: &str) -> bool {
+    ["started", "complete", "root", "verified"].contains(&tail)
+        || ["actors/", "app/", "files/"]
+            .iter()
+            .any(|family| tail.starts_with(family))
+}
+
+/// The objects under `runs/` and `data/`. Refused if one is there that no archive holds: a prefix
+/// may be the parent of others, and what lies there is somebody's own.
+async fn listed(store: &Store, prefix: &str) -> anyhow::Result<[BTreeMap<String, ObjectMeta>; 2]> {
+    let runs = list_bounded(store, &format!("{}/", key(prefix, "runs"))).await?;
+    let data = list_bounded(store, &format!("{}/", key(prefix, "data"))).await?;
+    let of_run = |path: &String| {
+        path.split_once('/')
+            .is_some_and(|(id, tail)| safe_id(id).is_ok() && of_a_run(tail))
+    };
+    let other = runs.iter().find(|(path, _)| !of_run(path));
+    let other = other.or_else(|| data.iter().find(|(path, _)| !is_digest(path)));
+    if let Some((_, meta)) = other {
+        bail!(
+            "{} is not of a backup archive: is --from the prefix that `backup create --to` was \
+             given? Nothing was removed",
+            meta.location
+        );
+    }
+    Ok([runs, data])
+}
+
+/// Refuses a prefix that is no archive, before the first write: `latest`, or the start of a run,
+/// tells one. Anybody may have a folder that is called `data`.
+async fn is_archive(store: &Store, prefix: &str) -> anyhow::Result<()> {
+    ensure!(
+        holds_a_run(store, prefix).await?,
+        "no backup archive here ({}): it has no `latest` and no run. Is --from the prefix that \
+         `backup create --to` was given? Nothing was removed",
+        if prefix.is_empty() {
+            "the bucket's root"
+        } else {
+            prefix
+        }
+    );
+    listed(store, prefix).await.map(drop)
+}
+
+async fn holds_a_run(store: &Store, prefix: &str) -> anyhow::Result<bool> {
+    if latest(store, prefix).await?.is_some() {
+        return Ok(true);
+    }
+    let runs = list_bounded(store, &format!("{}/", key(prefix, "runs"))).await?;
+    for (path, meta) in &runs {
+        let Some(id) = path.strip_suffix("/started") else {
+            continue;
+        };
+        let started = read(store, meta.location.as_ref(), META_MAX).await?;
+        if serde_json::from_slice::<Value>(&started).is_ok_and(|started| started["run"] == id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 async fn prune(store: &Store, prefix: &str, keep: Keep<'_>, now: u128) -> anyhow::Result<()> {
+    is_archive(store, prefix).await?;
     let lock = key(prefix, "prune-lock");
     let (version, nonce) = restore::acquire_lock(store, &lock, &json!({"operation":"prune"}))
         .await
@@ -220,8 +283,9 @@ async fn collect(store: &Store, prefix: &str, keep: Keep<'_>, now: u128) -> anyh
         }
     }
     // Finish every read/validation before deleting anything. Data listing is
-    // bounded too; never partially collect after a truncated listing.
-    let data = list_bounded(store, &format!("{}/", key(prefix, "data"))).await?;
+    // bounded too; never partially collect after a truncated listing. Whatever
+    // is not of an archive may have come since the first look.
+    let [_, data] = self::listed(store, prefix).await?;
     for id in runs.difference(&protected) {
         for tail in ["complete", "verified"] {
             remove(store, &key(&root, &format!("{id}/{tail}"))).await?;
@@ -247,12 +311,14 @@ async fn collect(store: &Store, prefix: &str, keep: Keep<'_>, now: u128) -> anyh
     Ok(())
 }
 
+/// As [`digest`] writes one.
+fn is_digest(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn retain(hashes: &mut BTreeSet<String>, used: &mut u64, object: &Value) -> anyhow::Result<()> {
     let hash = text(object, "sha256")?;
-    ensure!(
-        hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()),
-        "invalid content hash"
-    );
+    ensure!(is_digest(hash), "invalid content hash");
     if hashes.insert(hash.to_owned()) {
         charge(used, 128, INDEX_MAX, "prune references")?;
     }

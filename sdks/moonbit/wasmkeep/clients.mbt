@@ -48,8 +48,8 @@ pub(all) suberror ClientError {
   /// The call itself failed, or the host answered that the request may have
   /// run: the outcome of a write is then not known (it may have applied).
   CallFailed(String)
-  /// An unexpected status (the status, then the message); a malformed reply
-  /// counts as status 200.
+  /// An unexpected status (the status, then the message); a malformed read
+  /// counts as status 200. Uncertain writes raise CallFailed.
   Refused(Int, String)
 }
 
@@ -134,9 +134,9 @@ pub fn KvClient::new(class : String, shards : Int) -> KvClient {
 
 ///|
 /// The client, serving `get` from an in-memory cache in this actor's
-/// instance when the entry was read less than `max_age_ms` ago. This actor's
-/// own writes through a client of the class update the cache, so it reads
-/// its own writes; other actors' writes show up within `max_age_ms`. It
+/// instance when the entry was read less than `max_age_ms` ago. The
+/// next get asks the shard for the expiry after a TTL write.
+/// Other actors' writes show up within `max_age_ms`. It
 /// holds at most 4096 entries and 4 MiB, and is lost with the instance.
 pub fn KvClient::with_read_cache(self : KvClient, max_age_ms : Int64) -> KvClient {
   { ..self, cache_ms: if max_age_ms < 0 { 0 } else { max_age_ms.reinterpret_as_uint64() } }
@@ -173,12 +173,18 @@ fn key_bytes(key : String) -> Bytes raise ClientError {
 }
 
 ///|
-fn refused(who : String, status : Int, body : Bytes) -> ClientError {
+fn refused(who : String, status : Int, body : Bytes, mutation~ : Bool = false) -> ClientError {
+  if mutation && ![400, 403, 404, 405, 413, 503].contains(status) {
+    return CallFailed("\{who} answered \{status}: \{@wire.lossy(body)}")
+  }
   Refused(status, "\{who} answered \{status}: \{@wire.lossy(body)}")
 }
 
 ///|
-fn bad_reply(who : String) -> ClientError {
+fn bad_reply(who : String, mutation~ : Bool = false) -> ClientError {
+  if mutation {
+    return CallFailed("\{who} answered 200: malformed reply from \{who}")
+  }
   Refused(200, "\{who} answered 200: malformed reply from \{who}")
 }
 
@@ -237,21 +243,18 @@ pub fn KvClient::put(
   // Every write drops the key's cached entry before it is sent, so no
   // outcome leaves an older value cached.
   read_cache.remove(self.cache_key(k))
-  let sent = now()
   let address = self.shard(@wire.shard_for(k, self.shards))
   let (status, body) = call_actor(address, "PUT", "\{kv_prefix}/k/\{@wire.hex(k)}", headers, value)
   match status {
     200 => {
-      guard @wire.Reader::new(body).u64() is Some(version) else { raise bad_reply("shard") }
-      let expires_at : UInt64 = match ttl {
-        Some(ms) => if sent + ms < sent { 0xffff_ffff_ffff_ffffUL } else { sent + ms }
-        None => 0
+      guard body.length() == 8 && @wire.Reader::new(body).u64() is Some(version) && version != 0 else { raise bad_reply("shard", mutation=true) }
+      if ttl is None {
+        self.remember(k, Some({ value, version, expires_at: 0 }))
       }
-      self.remember(k, Some({ value, version, expires_at }))
       version
     }
     409 => raise Conflict
-    _ => raise refused("shard", status, body)
+    _ => raise refused("shard", status, body, mutation=true)
   }
 }
 
@@ -288,12 +291,12 @@ fn KvClient::delete_with(self : KvClient, key : String, expect : Expect) -> Bool
   let (status, body) = call_actor(address, "DELETE", "\{kv_prefix}/k/\{@wire.hex(k)}", headers, b"")
   match status {
     200 => {
-      guard @wire.Reader::new(body).u64() is Some(removed) else { raise bad_reply("shard") }
+      guard body.length() == 8 && @wire.Reader::new(body).u64() is Some(removed) && removed <= 1 else { raise bad_reply("shard", mutation=true) }
       self.remember(k, None)
       removed == 1
     }
     409 => raise Conflict
-    _ => raise refused("shard", status, body)
+    _ => raise refused("shard", status, body, mutation=true)
   }
 }
 
@@ -376,7 +379,7 @@ fn QueueClient::exchange(
 ) -> Bytes raise ClientError {
   let (status, reply) = call_actor(self.address, verb, path, headers, body)
   if status != 200 {
-    raise refused("queue", status, reply)
+    raise refused("queue", status, reply, mutation=verb == "POST")
   }
   reply
 }
@@ -403,8 +406,8 @@ fn QueueClient::send_with(self : QueueClient, bodies : Array[Bytes], delay_ms : 
     [("x-wasmkeep-queue-delay-ms", delay.to_string())],
     @wire.encode_bodies(bodies),
   )
-  guard @wire.decode_counts(reply) is Some(ids) && ids.length() == bodies.length() else {
-    raise bad_reply("queue")
+  guard @wire.decode_counts(reply) is Some(ids) && ids.length() == bodies.length() && !ids.contains(0UL) else {
+    raise bad_reply("queue", mutation=true)
   }
   ids
 }
@@ -419,7 +422,7 @@ pub fn QueueClient::lease(
   let max = if max < 0 { 0 } else { max }
   let visibility = if visibility_ms < 0 { 0L } else { visibility_ms }
   let reply = self.exchange("POST", "\{queue_prefix}/lease?max=\{max}&visibility_ms=\{visibility}", [], b"")
-  guard @wire.decode_messages(reply) is Some(messages) else { raise bad_reply("queue") }
+  guard @wire.decode_messages(reply) is Some(messages) && messages.length() <= max && messages.all(fn(m) { m.id != 0 && m.attempt != 0 }) else { raise bad_reply("queue", mutation=true) }
   messages
 }
 
@@ -428,7 +431,7 @@ pub fn QueueClient::lease(
 /// where the lease was current.
 pub fn QueueClient::settle(self : QueueClient, items : Array[Settlement]) -> Array[Bool] raise ClientError {
   let reply = self.exchange("POST", "\{queue_prefix}/settle", [], @wire.encode_settlements(items))
-  guard @wire.decode_counts(reply) is Some(counts) else { raise bad_reply("queue") }
+  guard @wire.decode_counts(reply) is Some(counts) && counts.length() == items.length() && counts.all(fn(n) { n <= 1 }) else { raise bad_reply("queue", mutation=true) }
   counts.map(fn(c) { c == 1 })
 }
 
@@ -440,7 +443,7 @@ fn QueueClient::settle_one(self : QueueClient, id : UInt64, attempt : UInt, outc
 
 ///|
 /// Deletes a leased message; false if this lease is no longer current (it
-/// ran out and the message was leased again, or was settled).
+/// expired or was already settled).
 pub fn QueueClient::ack(self : QueueClient, id : UInt64, attempt : UInt) -> Bool raise ClientError {
   self.settle_one(id, attempt, Ack)
 }

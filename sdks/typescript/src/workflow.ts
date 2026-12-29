@@ -16,7 +16,7 @@
  * import { http, workflow } from "@wasmkeep/sdk";
  *
  * export default workflow.define((wf, input) => {
- *   const order = JSON.parse(new TextDecoder().decode(input));
+ *   const order = JSON.parse(new TextDecoder("utf-8", { ignoreBOM: true }).decode(input));
  *   const reservation = wf.step("reserve", (key) =>
  *     http.fetch("https://stock.example/reserve", { method: "POST", headers: { "idempotency-key": key } }).text());
  *   wf.sleep("cool-off", 60_000);
@@ -77,7 +77,7 @@ const alarms = {
 
 const PREFIX = "/wasmkeep-workflow/v1";
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 /** Why a run stops before the workflow returns: thrown by the runner's
  * calls. `kind` is `wait` (a sleep, an event, a retry, or continuing in a
@@ -159,7 +159,7 @@ export class Run {
     private readonly runId: string,
     private readonly config: Settings,
     private readonly startedAt: number,
-    private readonly recorded: Map<number, Recorded>,
+    private recorded: History,
   ) {}
 
   /** A key unique to this run and to the next position: an idempotency
@@ -233,6 +233,10 @@ export class Run {
   private next(name: string, kind: string): number {
     if (this.stopped) throw new Stop("wait", "waiting");
     const pos = this.pos++;
+    if (pos === this.recorded.next) {
+      this.recorded.clear();
+      this.recorded = db(() => recorded(pos));
+    }
     const r = this.recorded.get(pos);
     if (r && (r.name !== name || r.kind !== kind)) {
       throw fail(
@@ -404,9 +408,10 @@ interface Instance {
   unfinishedRuns: number;
 }
 
-function load(): Instance | undefined {
+function load(replay = false): Instance | undefined {
   const rows = storage.query(
-    "SELECT status, run_id, input, output, error, finished_at, unfinished_runs FROM wasmkeep_wf WHERE id = 1",
+    "SELECT status, run_id, CASE WHEN ? THEN input END AS input, output, error, finished_at, unfinished_runs FROM wasmkeep_wf WHERE id = 1",
+    replay,
   );
   if (rows.length === 0) return undefined;
   const r = rows[0];
@@ -421,11 +426,56 @@ function load(): Instance | undefined {
   };
 }
 
-function recorded(): Map<number, Recorded> {
-  const map = new Map<number, Recorded>();
-  for (const r of storage.query(
-    "SELECT pos, name, kind, state, result, error, attempts, next_attempt_at, wake_at FROM wasmkeep_wf_step ORDER BY pos",
-  )) {
+type History = Map<number, Recorded> & { next?: number };
+const PAGE = 4 * 1024 * 1024;
+
+// A single old row may itself exceed the SQL result cap after framing.
+// Slice bytes, then decode once, even when a character crosses a boundary.
+function largeField(pos: number, field: "name" | "result" | "error", length: number | null): Uint8Array | null {
+  if (length === null) return null;
+  const bytes = new Uint8Array(length);
+  for (let offset = 0; offset < length; offset += PAGE) {
+    const [row] = storage.query(
+      `SELECT substr(CAST(${field} AS BLOB), ?, ?) AS part FROM wasmkeep_wf_step WHERE pos = ?`,
+      offset + 1, PAGE, pos,
+    );
+    bytes.set(asBytes(row.part)!, offset);
+  }
+  return bytes;
+}
+
+// Measure a bounded prefix in bytes, leaving room for SQL framing.
+function recorded(from = 0): History {
+  const map: History = new Map();
+  const sizes = storage.query(
+    "SELECT pos, length(CAST(name AS BLOB)) AS n, length(result) AS r, length(CAST(error AS BLOB)) AS e " +
+      "FROM wasmkeep_wf_step WHERE pos >= ? ORDER BY pos LIMIT 1025", from,
+  );
+  if (!sizes.length) return map;
+  let bytes = 0, last = from;
+  for (let i = 0; i < sizes.length; i++) {
+    const s = sizes[i];
+    const size = Number(s.n) + Number(s.r) + Number(s.e);
+    if (i === 1024 || (i > 0 && bytes + size > PAGE)) {
+      map.next = Number(s.pos);
+      break;
+    }
+    bytes += size;
+    last = Number(s.pos);
+  }
+  const fields = bytes > PAGE ? "" : "name, result, error, ";
+  const rows = storage.query(
+    "SELECT pos, kind, state, " + fields + "attempts, next_attempt_at, wake_at " +
+      "FROM wasmkeep_wf_step WHERE pos BETWEEN ? AND ? ORDER BY pos", from, last,
+  );
+  if (bytes > PAGE) {
+    const s = sizes[0];
+    rows[0].name = decoder.decode(largeField(last, "name", Number(s.n))!);
+    rows[0].result = largeField(last, "result", asNumber(s.r));
+    const error = largeField(last, "error", asNumber(s.e));
+    rows[0].error = error && decoder.decode(error);
+  }
+  for (const r of rows) {
     map.set(asNumber(r.pos) ?? 0, {
       name: String(r.name ?? ""),
       kind: String(r.kind ?? ""),
@@ -441,15 +491,15 @@ function recorded(): Map<number, Recorded> {
 }
 
 function statusOf(instance: Instance): Status {
-  const steps = recorded();
-  const { wakeAt, waitingFor } = instance.status === "waiting" ? waits(steps) : { wakeAt: undefined, waitingFor: [] };
+  const [counts] = storage.query("SELECT count(*) AS positions, max(pos) AS last FROM wasmkeep_wf_step");
+  const { wakeAt, waitingFor } = instance.status === "waiting" ? waits(Number(counts.last)) : { wakeAt: undefined, waitingFor: [] };
   return {
     state: instance.status,
     wakeAt,
     waitingFor,
     output: instance.output ?? undefined,
     error: instance.error ?? undefined,
-    positions: steps.size,
+    positions: Number(counts.positions),
   };
 }
 
@@ -457,16 +507,16 @@ function statusOf(instance: Instance): Status {
  * its recorded positions: those still pending, except a sleep with a later
  * position recorded, which has elapsed (runners before 0.13.1 left elapsed
  * sleeps pending). */
-function waits(steps: Map<number, Recorded>): { wakeAt: number | undefined; waitingFor: string[] } {
-  let last = -1;
-  for (const pos of steps.keys()) last = Math.max(last, pos);
+function waits(last: number): { wakeAt: number | undefined; waitingFor: string[] } {
   let wakeAt: number | undefined;
   const waitingFor: string[] = [];
-  for (const [pos, r] of steps) {
-    if (r.state !== "pending" || (r.kind === "sleep" && pos !== last)) continue;
-    const at = r.nextAttemptAt ?? r.wakeAt;
+  for (const r of storage.query(
+    "SELECT CASE WHEN kind = 'event' THEN name END AS event, coalesce(next_attempt_at, wake_at) AS at_ms " +
+      "FROM wasmkeep_wf_step WHERE state = 'pending' AND (kind != 'sleep' OR pos = ?) ORDER BY pos", last,
+  )) {
+    const at = asNumber(r.at_ms);
     if (at !== null) wakeAt = wakeAt === undefined ? at : Math.min(wakeAt, at);
-    if (r.kind === "event") waitingFor.push(r.name);
+    if (typeof r.event === "string") waitingFor.push(r.event);
   }
   return { wakeAt, waitingFor };
 }
@@ -488,7 +538,7 @@ type Workflow = (wf: Run, input: Uint8Array) => string | Uint8Array | void;
 
 function runOnce(config: Settings, workflow: Workflow): void {
   const t = now();
-  const instance = load();
+  const instance = load(true);
   if (!instance) {
     alarms.clear();
     storage.deleteSelf();
@@ -697,7 +747,7 @@ function unhexText(s: string): string | undefined {
   const bytes = new Uint8Array(s.length / 2);
   for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(s.slice(i * 2, i * 2 + 2), 16);
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
     return undefined;
   }

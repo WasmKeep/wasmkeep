@@ -5,6 +5,7 @@
 
 import type { Value } from "wasmkeep:actor/types@0.2.0";
 
+import { lossy } from "./wire";
 import { point } from "./directory-state";
 export const READ = "/wasmkeep-db/v1/read";
 export const WRITE = "/wasmkeep-db/v1/write";
@@ -314,8 +315,6 @@ function decodeError(status: number, j: unknown): DbError | undefined {
   }
 }
 
-const lossy = new TextDecoder();
-
 function badReply(): DbError {
   return new DbError("refused", "malformed reply from database", { status: 200 });
 }
@@ -329,7 +328,7 @@ export function decodeReply(status: number, body: Uint8Array, statements: readon
     j = undefined;
   }
   if (status !== 200) {
-    throw (j !== undefined && decodeError(status, j)) || new DbError("refused", lossy.decode(body).trim(), { status });
+    throw (j !== undefined && decodeError(status, j)) || new DbError("refused", lossy(body), { status });
   }
   if (!only(j, ["results"]) || !Array.isArray(j.results) || j.results.length !== statements.length) throw badReply();
   return j.results.map((r: unknown, i: number) => {

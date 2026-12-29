@@ -119,11 +119,11 @@ func TestKvAnswersConflictRefusalMalformedFailedCallLongKey(t *testing.T) {
 	expectErr(t, err, ErrRefused, "shard answered 200: malformed reply from shard", 200)
 	answerWith = ok([]byte{})
 	_, err = store.Put("k", []byte("v"))
-	expectErr(t, err, ErrRefused, "", 200)
+	expectErr(t, err, ErrCall, "", 200)
 	answerWith = ok([]byte{})
 	_, err = store.Delete("k")
-	expectErr(t, err, ErrRefused, "", 200)
-	if errors.Is(err, ErrConflict) || errors.Is(err, ErrCall) {
+	expectErr(t, err, ErrCall, "", 200)
+	if errors.Is(err, ErrConflict) || errors.Is(err, ErrRefused) {
 		t.Fatal("errors.Is matches only its own kind")
 	}
 
@@ -254,13 +254,14 @@ func TestReadCacheServesGetAndFollowsThisClientsWrites(t *testing.T) {
 	defer func() { nowMs = saved }()
 
 	value, version := "one", uint64(1)
+	var expiry uint64
 	refuse := false
 	c, calls := fake(func(r request) answer {
 		switch {
 		case refuse:
 			return status(409, "")
 		case r.method == "GET":
-			return ok(encodeEntry(&Entry{Value: []byte(value), Version: version}))
+			return ok(encodeEntry(&Entry{Value: []byte(value), Version: version, ExpiresAt: expiry}))
 		case r.method == "PUT":
 			version++
 			return ok(u64(version))
@@ -339,13 +340,18 @@ func TestReadCacheServesGetAndFollowsThisClientsWrites(t *testing.T) {
 	if len(*calls) != before+1 {
 		t.Fatal("a failed write forgets the key")
 	}
-	// A ttl write caches its expiry, from when it was sent.
-	cached.PutWith("session", []byte("s"), PutOptions{TTLMs: TTL(5_000)})
-	if e, _ := cached.Get("session"); e == nil || e.ExpiresAt != clock+5_000 {
-		t.Fatal(e)
+	// The write sat in the queue longer than the TTL.
+	if _, err := cached.PutWith("flag", []byte("s"), PutOptions{TTLMs: TTL(100)}); err != nil {
+		t.Fatal(err)
 	}
-	clock += 5_000
-	if get(cached, "session") != "<absent>" {
+	clock += 150
+	value, expiry = "s", clock+100
+	before = len(*calls)
+	if e, err := cached.Get("flag"); err != nil || e == nil || e.ExpiresAt != expiry || len(*calls) != before+1 {
+		t.Fatal(e, err)
+	}
+	clock += 100
+	if get(cached, "flag") != "<absent>" || len(*calls) != before+1 {
 		t.Fatal("expired in the cache")
 	}
 }
