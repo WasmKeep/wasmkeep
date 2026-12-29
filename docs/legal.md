@@ -16,7 +16,7 @@ inherit when they build actors. The dependency list is kept current by
   licenses ([ADR 0004](adr/0004-cla-for-dual-licensing.md)); contributions
   stay available under Apache-2.0.
 - **Authorship**: written by Julien Turbide with AI models (mostly Claude in
-  Claude Code, with Codex and Kimi for parts and reviews) under his
+  Claude Code, with many features by Codex, and Kimi for parts and reviews) under his
   direction and review. The implementation is original; what comes from
   other projects is used as published, under its own licence: the WASI
   interfaces vendored in `crates/wasmkeep-wit/wit/deps/` (and copied to

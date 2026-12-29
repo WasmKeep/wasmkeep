@@ -419,8 +419,13 @@ WasmKeep is not affiliated with or endorsed by any of them.
 - **Claude** (Anthropic), through Claude Code: most of the implementation,
   tests, simulations, benchmarks and documentation, and adversarial
   reviews of designs and code.
-- **Codex** (OpenAI) and **Kimi** (Moonshot AI): implementation and
-  reviews, as second opinions on designs and code.
+- **Codex** (OpenAI): whole features, each with its tests and
+  documentation, among them online and scheduled backups, scheduled jobs,
+  limits for each app, the bucket connector, the record of changes, usage
+  for each app, alerts, and `wasmkeep logs`; and planning, repairs, audits
+  and adversarial reviews.
+- **Kimi** (Moonshot AI): implementation and reviews, as second opinions
+  on designs and code.
 
 ## History and use of AI
 
@@ -432,8 +437,9 @@ AI writes most of the code under a human's design and review.
 
 It started from a design document I wrote: the architecture, the
 guarantees, the milestones and the rules of the codebase. Its decisions are
-recorded in the [ADRs](docs/adr). It is written with AI models, mostly Claude in Claude
-Code, with Codex and Kimi for parts and reviews. I set the direction
+recorded in the [ADRs](docs/adr). It is written with AI models: Claude in
+Claude Code wrote most of it, Codex built many of its features and
+reviewed much of the rest, and Kimi helped with parts and reviews. I set the direction
 and the priorities, take the decisions the ADRs record, and review and
 merge every change; the models write most of the code, the tests and the
 docs.
