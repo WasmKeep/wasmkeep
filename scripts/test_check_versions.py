@@ -161,6 +161,31 @@ class Versions(unittest.TestCase):
         guide.write_text(f'\n{identity}1.2.2\n')
         self.fails('guide.md:2: release-pinned text names 1.2.2, the workspace version is 1.2.3')
 
+    def rust(self, file, text):
+        path = self.root / 'crates' / file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def test_a_node_of_a_test_with_the_packages_version_fails(self):
+        self.rust('wasmkeep-server/tests/cluster/moves.rs', 'let a = 1;\nlet v = env!("CARGO_PKG_VERSION");\n')
+        self.rust('wasmkeep-cli/tests/lease.rs', 'format!(\n    "live",\n    env!("CARGO_PKG_VERSION")\n)\n')
+        self.fails("crates/wasmkeep-server/tests/cluster/moves.rs:2: the package's version",
+                   "crates/wasmkeep-cli/tests/lease.rs:3: the package's version",
+                   'wasmkeep_cluster::VERSION')
+        self.assertNotIn('Every SDK manifest', self.check().stderr)
+
+    def test_the_packages_version_passes_where_it_is_meant(self):
+        self.rust('wasmkeep-cli/src/new_cmd.rs', 'const SDK: &str = env!("CARGO_PKG_VERSION");\n')
+        self.rust('wasmkeep-server/tests/a.rs', '// Not CARGO_PKG_VERSION.\nlet v = wasmkeep_cluster::VERSION;\n')
+        self.rust('wasmkeep-server/tests/guests/g/target/x.rs', 'env!("CARGO_PKG_VERSION")\n')
+        self.rust('wasmkeep-sdk/src/lib.rs', 'env!("CARGO_PKG_VERSION_MAJOR")\n')
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_an_exception_that_is_none_any_more_fails(self):
+        self.rust('wasmkeep-cli/src/new_cmd.rs', 'const SDK: &str = "";\n')
+        self.fails('crates/wasmkeep-cli/src/new_cmd.rs: does not use CARGO_PKG_VERSION')
+
     def test_an_example_lockfile_with_another_sdk_version_fails(self):
         self.example('ts-jobs', '0.0.0')
         self.fails('examples/ts-jobs/package-lock.json: packages.../../sdks/typescript.version is 0.0.0')
