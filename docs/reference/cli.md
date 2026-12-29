@@ -142,8 +142,8 @@ Usage: `wasmkeep backup schedule [OPTIONS] --state <STATE>`
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `--state <STATE>` |  | Local directory for this app's lock and state |
-| `--status` |  | Print the last verified time and exit. |
-| `--alert-after-hours <ALERT_AFTER_HOURS>` | `26` | Fail status if the last verification is older than this |
+| `--status` |  | Print how old the last verified backup is, and exit. |
+| `--alert-after-hours <ALERT_AFTER_HOURS>` | `26` | Fail status if the last verified backup is older than this, in hours |
 | `--app <APP>` |  | One app, TENANT/APP |
 | `--bucket <BUCKET>` |  | Source s3://BUCKET[/PREFIX]. Uses the process environment |
 | `--to <TO>` |  | Archive s3://BUCKET[/PREFIX]. Use a prefix just for this app |

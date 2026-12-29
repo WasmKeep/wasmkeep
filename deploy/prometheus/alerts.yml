@@ -350,19 +350,19 @@ groups:
       # previously scraped file or exporter that has disappeared.
       - alert: WasmKeepBackupStale
         expr: >-
-          time() - wasmkeep_backup_last_verified_timestamp_seconds
+          time() - wasmkeep_backup_verified_copy_timestamp_seconds
             > wasmkeep_backup_alert_after_seconds
-          or wasmkeep_backup_last_verified_timestamp_seconds == 0
-          or wasmkeep_backup_last_verified_timestamp_seconds > time()
-          or (present_over_time(wasmkeep_backup_last_verified_timestamp_seconds[7d])
-              unless wasmkeep_backup_last_verified_timestamp_seconds)
+          or wasmkeep_backup_verified_copy_timestamp_seconds == 0
+          or wasmkeep_backup_verified_copy_timestamp_seconds > time()
+          or (present_over_time(wasmkeep_backup_verified_copy_timestamp_seconds[7d])
+              unless wasmkeep_backup_verified_copy_timestamp_seconds)
         for: 5m
         labels:
           severity: warning
         annotations:
           summary: "Check backups for {{ $labels.tenant }}/{{ $labels.app }} on {{ $labels.instance }}"
           description: >-
-            The last verified backup is overdue or its time is missing or invalid.
+            The last verified backup began too long ago, or its time is missing or invalid.
             Check the timer journal, clock and node_exporter textfile.
 
       - alert: WasmKeepNodeDown

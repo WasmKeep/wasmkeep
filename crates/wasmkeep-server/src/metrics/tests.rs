@@ -455,7 +455,7 @@ fn the_alert_rules_use_only_metrics_that_exist() {
     // `backup schedule` writes these two to a file of its own, for node_exporter.
     for name in [
         "wasmkeep_backup_alert_after_seconds",
-        "wasmkeep_backup_last_verified_timestamp_seconds",
+        "wasmkeep_backup_verified_copy_timestamp_seconds",
     ] {
         assert!(names.remove(name), "{names:?}");
     }

@@ -39,7 +39,7 @@ Each actor has its own point in time. A write still held only by a peer can
 be absent. The timer saves the slot and ID before copying. It reads that
 ID back from the archive and checks every actor and file body. It opens each
 encrypted file to its end, as `verify --deep` does. Only a full
-verification updates the last verified time. A partial run can change
+verification updates `last_verified` and `copy_began`. A partial run can change
 `latest`. Never use that pointer as proof.
 
 After a crash the timer checks the pending ID again. It retries storage
@@ -100,9 +100,13 @@ sudo -u wasmkeep-backup wasmkeep backup schedule --status \
 
 Status reads local state even when the service is stopped. It exits nonzero
 before the first verification, for a future time or after the age limit.
-The default is 26 hours. Set the limit on the service too to change the
+**The age counts from `copy_began`**, when the copy of the last verified run
+began, and not from `last_verified`, when its check ended. A run that is
+checked late or again is no newer. The default limit is 26 hours: the time
+between two runs, and what one takes. Set the limit on the service too to change the
 threshold in the metrics file. The `WasmKeepBackupStale` rule in
-`deploy/prometheus/alerts.yml` uses the last verified time. Monitor the
+`deploy/prometheus/alerts.yml` uses the same time, in
+`wasmkeep_backup_verified_copy_timestamp_seconds`. Monitor the
 exporter from another machine. Alert on a missing series for each expected
 app, including a new runner that has never been scraped.
 
