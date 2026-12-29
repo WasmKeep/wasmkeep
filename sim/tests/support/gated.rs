@@ -1836,7 +1836,13 @@ pub(crate) fn run(seed: u64, rule: Switch) -> Outcome {
                 .build();
             w.lock().ids.push(node.id());
         }
-        while w.lock().up.iter().any(Option::is_none) {
+        // Each node came up once. One that ended since is started again below.
+        let starting = |s: &Shared| (0..NODES).any(|n| s.up[n].is_none() && !s.gone[n]);
+        while starting(&w.lock()) {
+            assert!(
+                w.now() < EPOCH_MS + 60_000,
+                "seed {seed}: a node does not start"
+            );
             step().await;
         }
         let until = w.now() + RUN_MS;
@@ -1850,6 +1856,13 @@ pub(crate) fn run(seed: u64, rule: Switch) -> Outcome {
             c.await.unwrap();
         }
         sleep(Duration::from_millis(3_000)).await;
+        // An alarm or a call may have put its answer in a gate just now. It has the time that
+        // every answer has, and no more.
+        let last = w.now() + SETTLE_MS + SLACK_MS;
+        let held = |s: &Shared| s.held_now.iter().any(|n| *n > 0);
+        while w.now() < last && held(&w.lock()) {
+            step().await;
+        }
         judge(&w);
         let mut s = w.lock();
         Outcome {

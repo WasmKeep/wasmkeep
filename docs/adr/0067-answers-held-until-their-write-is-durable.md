@@ -344,6 +344,9 @@ the acknowledgement under a hold's cell, the choice of what a restore reads, the
 captures and the order of a hold's end are written in the model, because the server has none yet. When they are built, the model has to call them.
 It has no snapshots, no frames of the log, no checkpoint and no transaction inside an event. The sharded map's fourth kind (below) is not written.
 
+At 20,000 seeds (release build, 2026-12-29) the five checks held and every order below occurred. Each broken rule was found within the first 18 seeds.
+The one for G8 was not found in 150 seeds by chance, so its three late uploads are aimed.
+
 ### What the model changed
 
 - **A restored history can still be taken back** (G8). Three holds in a row upload late. The third one restores what the first one left, and answers a
