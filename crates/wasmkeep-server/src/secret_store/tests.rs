@@ -704,3 +704,214 @@ fn apps_with_secrets_are_found_under_the_prefix() {
         );
     });
 }
+
+/// What became of a switch of `secrets/current` that got no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    /// It landed.
+    Landed,
+    /// It landed, and another command's change landed on it.
+    Replaced,
+    /// It never reached the bucket.
+    Dropped,
+}
+
+/// A bucket client that loses the answer to the first `left` switches of
+/// `secrets/current`, as a timeout does.
+#[derive(Debug)]
+struct SwitchLost {
+    inner: Arc<dyn ObjectStore>,
+    key: SecretsKey,
+    fate: Fate,
+    left: std::sync::atomic::AtomicU32,
+}
+
+impl SwitchLost {
+    fn over(inner: &Arc<dyn ObjectStore>, key: &SecretsKey, fate: Fate) -> Arc<dyn ObjectStore> {
+        Arc::new(Self {
+            inner: Arc::clone(inner),
+            key: key.clone(),
+            fate,
+            left: 1.into(),
+        })
+    }
+}
+
+impl std::fmt::Display for SwitchLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SwitchLost")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for SwitchLost {
+    async fn put_opts(
+        &self,
+        location: &StorePath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let switch = location.as_ref().ends_with("secrets/current")
+            && matches!(opts.mode, PutMode::Update(_));
+        if !switch || self.left.load(SeqCst) == 0 {
+            return self.inner.put_opts(location, payload, opts).await;
+        }
+        self.left.fetch_sub(1, SeqCst);
+        if self.fate != Fate::Dropped {
+            self.inner.put_opts(location, payload, opts).await?;
+        }
+        if self.fate == Fate::Replaced {
+            app(&self.inner)
+                .change(std::slice::from_ref(&self.key), &self.key, |s| {
+                    set_one(s, "RIVAL", "r")
+                })
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        Err(object_store::Error::Generic {
+            store: "test",
+            source: "no answer".into(),
+        })
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &StorePath,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &StorePath,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures_util::stream::BoxStream<'static, object_store::Result<StorePath>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<StorePath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&StorePath>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&StorePath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &StorePath,
+        to: &StorePath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// One change made, then one more whose switch gets no answer.
+async fn change_unanswered(
+    fate: Fate,
+) -> (
+    Arc<dyn ObjectStore>,
+    SecretsKey,
+    Result<u64, SecretStoreError>,
+) {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let key = SecretsKey::generate().unwrap();
+    let keys = std::slice::from_ref(&key);
+    app(&store)
+        .change(keys, &key, |s| set_one(s, "A", "1"))
+        .await
+        .unwrap()
+        .unwrap();
+    let once = SwitchLost::over(&store, &key, fate);
+    let result = app(&store)
+        .sending_once(once)
+        .change(keys, &key, |s| set_one(s, "B", "2"))
+        .await
+        .map(Result::unwrap);
+    (store, key, result)
+}
+
+/// The switch landed, its answer was lost and another command's change
+/// replaced it. Whether that change was built on this one cannot be read
+/// from the bucket: it is said, and the change is not made a second time.
+#[tokio::test]
+async fn an_unanswered_switch_that_was_replaced_is_not_made_again() {
+    let (store, _, result) = change_unanswered(Fate::Replaced).await;
+    assert!(
+        matches!(
+            result,
+            Err(SecretStoreError::Unknown {
+                sent: 2,
+                current: 3
+            })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(app(&store).list().await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn an_unanswered_switch_that_landed_is_done() {
+    let (store, key, result) = change_unanswered(Fate::Landed).await;
+    assert_eq!(result.unwrap(), 2);
+    let (seq, set) = app(&store)
+        .read_current(std::slice::from_ref(&key))
+        .await
+        .unwrap();
+    assert_eq!((seq, set.class("api").unwrap().len()), (Some(2), 2));
+}
+
+/// Nothing moved `current`: the same switch is sent again, on the same
+/// condition.
+#[tokio::test]
+async fn an_unanswered_switch_that_never_landed_is_sent_again() {
+    let (store, _, result) = change_unanswered(Fate::Dropped).await;
+    assert_eq!(result.unwrap(), 2);
+    assert_eq!(app(&store).list().await.unwrap().len(), 2);
+}
+
+/// A switch that the bucket refused was not made: the change starts over,
+/// as it does through the client that sends again.
+#[tokio::test]
+async fn refused_switches_still_start_over_through_the_client_that_sends_once() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let key = SecretsKey::generate().unwrap();
+    let changes = (0..8).map(|i| {
+        let (app, key) = (app(&store).sending_once(Arc::clone(&store)), key.clone());
+        tokio::spawn(async move {
+            app.change(std::slice::from_ref(&key), &key, |s| {
+                set_one(s, &format!("N{i}"), "v")
+            })
+            .await
+            .unwrap()
+            .unwrap()
+        })
+    });
+    for c in changes.collect::<Vec<_>>() {
+        c.await.unwrap();
+    }
+    let set = app(&store)
+        .read_current(std::slice::from_ref(&key))
+        .await
+        .unwrap()
+        .1;
+    assert_eq!(set.class("api").unwrap().len(), 8);
+}

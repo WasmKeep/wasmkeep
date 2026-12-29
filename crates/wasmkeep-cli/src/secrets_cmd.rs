@@ -275,8 +275,11 @@ fn mutate<T>(
 ) -> anyhow::Result<T> {
     let (bucket, prefix) = crate::open_bucket(url)?;
     let change = recording.change(&bucket, &prefix, Some((tenant, app)), operation);
-    let store =
-        SecretStore::new(Arc::clone(&bucket), &prefix, tenant, app).for_operator(change.clone());
+    // A move of `secrets/current` without an answer is read back, never
+    // sent again by the client.
+    let store = SecretStore::new(Arc::clone(&bucket), &prefix, tenant, app)
+        .sending_once(wasmkeep_cli::open_bucket_once(url)?)
+        .for_operator(change.clone());
     runtime()?.block_on(async {
         crate::refuse_deleted_async(&bucket, &prefix, tenant, app).await?;
         let result = async {
@@ -998,6 +1001,7 @@ fn execute(command: SecretsCommand, recording: Recording<'_>) -> anyhow::Result<
             let old = SecretsKey::load(key)?;
             let new = SecretsKey::load(&args.new_key)?;
             let (store, prefix) = crate::open_bucket(&args.bucket)?;
+            let once = wasmkeep_cli::open_bucket_once(&args.bucket)?;
             let rt = runtime()?;
             let apps = rt.block_on(visited(&store, &prefix, args.app.as_ref()))?;
             let scope = args.app.as_ref().map(|(t, a)| (t.as_str(), a.as_str()));
@@ -1026,7 +1030,8 @@ fn execute(command: SecretsCommand, recording: Recording<'_>) -> anyhow::Result<
                         return wrapped;
                     }
                     crate::refuse_deleted_async(&store, &prefix, tenant, app).await?;
-                    let mut secrets = SecretStore::new(Arc::clone(&store), &prefix, tenant, app);
+                    let mut secrets = SecretStore::new(Arc::clone(&store), &prefix, tenant, app)
+                        .sending_once(Arc::clone(&once));
                     if scope.is_some() {
                         secrets = secrets.for_operator(change.clone());
                     }
