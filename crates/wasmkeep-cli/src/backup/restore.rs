@@ -71,6 +71,11 @@ async fn announce_done(store: &Store, tp: &str, app: &(String, String)) {
     }
 }
 
+/// The app's `restored` marker once the restore `id` into an empty root was aborted.
+fn aborted(id: &str) -> String {
+    format!("aborted-{id}")
+}
+
 // Conditional replacements prevent a timed-out request from landing late
 // and regressing the journal phase (or a newer restore's disk marker).
 async fn replace_conditional(store: &Store, path: &str, bytes: Vec<u8>) -> anyhow::Result<()> {
@@ -1054,6 +1059,12 @@ async fn execute_in(
             return Ok(());
         }
         ensure!(
+            existing.is_some()
+                || optional(target, &key(&base, "restored")).await?.as_deref()
+                    != Some(aborted(id).as_bytes()),
+            "operation {id} was aborted: {name} was not restored; nothing changed"
+        );
+        ensure!(
             journal["nonce"].as_str() == Some(id),
             "operation {id} is unknown or no longer active; nothing changed"
         );
@@ -1108,6 +1119,13 @@ async fn execute_in(
                     clear_deploy(target, &base, lanes).await?;
                 }
                 nodes(args, target, tp).await?;
+                // The marker stays another one than the app had before, so no node goes on with
+                // what it keeps of the app. It is not this restore's either: that one is done
+                // for whoever finds its own.
+                if let Some(id) = journal["nonce"].as_str() {
+                    let path = key(&base, "restored");
+                    replace_conditional(target, &path, aborted(id).into_bytes()).await?;
+                }
             }
             if !empty_root {
                 let path = key(&base, "restored");
@@ -1619,6 +1637,7 @@ async fn execute_in(
             } else {
                 into.stands().await?
             };
+            let mut undone_with = files::Needs::default();
             if args.in_place {
                 // It must open with what the app's nodes hold, and nothing else.
                 let undo_keys = reading::Keys { secrets: &secrets, ..run_keys };
@@ -1632,7 +1651,7 @@ async fn execute_in(
                     let fence_bytes = read(target, &fence, META_MAX).await?;
                     lanes.step("backing up the state it replaces", 0, 0);
                     let undo = create_run(&create_args, target, tp, archive, ap, Creation::Undo(&fence_bytes), known.as_ref(), lanes).await?;
-                    verify_undo(archive, ap, &undo, args.force, &undo_keys, lanes).await?;
+                    undone_with = verify_undo(archive, ap, &undo, args.force, &undo_keys, lanes).await?.0.files;
                     journal["before_restore"] = json!(undo);
                     if known.is_some() { journal["undo_files"] = json!("read"); }
                     // Persist before publishing the undo label: a retry must
@@ -1647,6 +1666,7 @@ async fn execute_in(
                         journal["undo_files"] = json!("read");
                         save_journal(target, &fence, &journal).await?;
                     }
+                    undone_with = undo.files;
                 }
                 let undo = text(&journal, "before_restore")?;
                 same_or_create(archive, &key(ap, &format!("before-restore/{}", text(&journal, "nonce")?)),
@@ -1732,7 +1752,12 @@ async fn execute_in(
                 journal["generation_floor"] = json!(generation);
             }
             // Once more, while nothing is replaced: the undo backup takes its time.
-            plan.check().await?;
+            if let Some(adoption) = plan.check().await?
+                && let Some(why) = undone_with.not_after(adoption.before.and_then(|line| line.files), adoption.after.files)
+            {
+                let undo = text(&journal, "before_restore")?;
+                bail!("this restore could not be undone: {name} is as the backup says once it is restored over it, so {why}. Its undo backup {undo} would be refused. Nothing of the app was removed: end this restore with --abort, and restore the backup into another prefix");
+            }
         }
         // A deploy could have landed before the fence. Check again while
         // an in-place restore can still be aborted. Check on resume too.

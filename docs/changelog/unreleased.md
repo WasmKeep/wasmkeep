@@ -71,6 +71,26 @@
 
 ### Fixed
 
+- **`backup prune` with the wrong prefix could delete another app's backups.** Of a `--from` that holds
+  no archive, it took the folder `data/` for one and removed everything in it that was older than a day.
+  It now removes nothing unless it finds an archive there, and refuses one with
+  something else in `data/` or `runs/` ([details](../deploy/backup-and-restore.md#prune-an-online-archive)).
+  0.25 and older do this: check the prefix before you prune with one.
+
+- A backup of an **encrypted app whose data keys could not be read** was made without them if the app
+  had encrypted files and no actors, so its files could not be opened. No backup is made now.
+  Give the credentials that read `formats/<tenant>/<app>/state-keys/`.
+
+- `backup restore --resume` with the ID of a restore into an empty prefix that was **aborted** said that
+  it was done. It fails now, and says that it was aborted.
+
+- `backup verify` without the secrets key ended well for an encrypted app that has files and no actors,
+  though nothing was opened. It gives no verdict now and exits 2.
+
+- A backup kept the **old content type** of a file that was stored again with the same bytes and
+  another one. The next backup now has the new one. For that it asks the bucket once for each file that it does
+  not read again (a `HEAD`), and later only for those written since.
+
 - A node whose **disk is full** can now free what it holds for other nodes, and hand over the
   writes of a node that died. Both had to write a few bytes first, so actors with `writes = "peer-held"`
   could stay down until somebody made room (#1154). The node keeps 4 MiB for this, and

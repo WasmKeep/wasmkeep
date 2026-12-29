@@ -2034,7 +2034,9 @@ async fn verify_read(
         ))
         .into());
     }
-    let no_verdict = unopened > 0 && !reading.digests_asked();
+    // An app may have files alone: no actor of it says then that nothing was opened.
+    let closed = unopened > 0 || record && reading.why_closed().is_some();
+    let no_verdict = closed && !reading.digests_asked();
     if scheduled {
         ensure!(
             sample.is_none()
@@ -2050,7 +2052,7 @@ async fn verify_read(
         if bodies == files::Bodies::Deep {
             report["sealed_files_opened"] = json!(files.opened);
         }
-        if unopened > 0 {
+        if closed {
             report["verdict"] = json!("digests only");
         }
         let path = key(prefix, &format!("runs/{id}/verified"));
@@ -3186,7 +3188,7 @@ async fn create_run(
             let files = line.files.map(|files| files.used);
             files == Some(FilesUse::SealedOnly)
         });
-        let copied_files = files::copy_app(
+        let (copied_files, sealed_file) = files::copy_app(
             source,
             sp,
             dest,
@@ -3199,6 +3201,7 @@ async fn create_run(
             files_epoch.as_deref(),
             known,
             sealed_only,
+            began,
             lanes,
         )
         .await?;
@@ -3211,7 +3214,7 @@ async fn create_run(
             sp,
             &wasmkeep_cluster::app_format::floor::relative_key(&t, &a),
         );
-        let floor = wasmkeep_cluster::app_format::floor::decode(
+        let floor = wasmkeep_cluster::app_format::floor::decode_record(
             optional(source, &floor_key).await?.as_deref(),
         )
         .map_err(|e| {
@@ -3221,10 +3224,22 @@ async fn create_run(
             )
         })?;
         if let Some(floor) = floor {
-            app["floor"] = json!(floor.to_string());
+            app["floor"] = json!(floor.floor.to_string());
         }
+        let marked = floor.is_some_and(|floor| floor.sealed);
+        let sealed_file = marked.then_some(sealed_file.as_deref());
         // Its data keys, after its whole history: see `carry`.
-        carry_keys(&reading, source, sp, (&t, &a), &secrets, &under, &mut app).await?;
+        carry_keys(
+            &reading,
+            source,
+            sp,
+            (&t, &a),
+            &secrets,
+            &under,
+            sealed_file,
+            &mut app,
+        )
+        .await?;
         format = format.max(run_format([&app])?);
         for (field, value) in copied_files.as_object().context("file fields")? {
             app[field] = value.clone();
@@ -3362,6 +3377,10 @@ async fn create_run(
 /// Adds to the record of an app that is encrypted its data keys, read now that
 /// its history was copied, and checks that they open what was: `under` is what
 /// its objects are sealed under. The run is refused otherwise.
+///
+/// `marked`: of an app whose upgrade floor says that it is encrypted, or about to be, a file that is.
+/// Its history says it by itself, and its files are copied as they are: a run of an app that is not
+/// known to be encrypted would lack the data keys of its files, and nobody would know.
 #[allow(clippy::too_many_arguments)]
 async fn carry_keys(
     reading: &Reading,
@@ -3370,15 +3389,35 @@ async fn carry_keys(
     (tenant, name): (&str, &str),
     secrets: &[wasmkeep_server::secrets::SecretsKey],
     under: &BTreeSet<(u64, String)>,
+    marked: Option<Option<&str>>,
     app: &mut Value,
 ) -> anyhow::Result<()> {
+    use wasmkeep_server::state_keys::Use;
     let of = format!("{tenant}/{name}");
     let failed = || format!("the backup stopped at the data keys of {of}, and completed no run");
+    let live = wasmkeep_server::state_keys::StateKeys::new(Arc::clone(source), sp, tenant, name);
     let Some(seen) = reading.stands(&of).await else {
         // Any sealed object would have said otherwise as it was read.
-        return reading.has_keys(app, under).await.with_context(failed);
+        reading.has_keys(app, under).await.with_context(failed)?;
+        if let Some(file) = marked {
+            let line = live.current().await.with_context(failed)?;
+            ensure!(
+                line.is_none_or(|line| line.used == Use::Unused),
+                "{}: it was encrypted while the backup ran. Run it again",
+                failed()
+            );
+            // Without one, a command that is to encrypt it goes on, or did not end.
+            if let Some(file) = file {
+                bail!(
+                    "{}: its upgrade floor says that it is encrypted, as its file {file} is, and \
+                     its state-keys/current does not say so. Bring that folder back first, from a \
+                     backup or from versions the bucket kept",
+                    failed()
+                );
+            }
+        }
+        return Ok(());
     };
-    let live = wasmkeep_server::state_keys::StateKeys::new(Arc::clone(source), sp, tenant, name);
     let (now, carried) = live.carry(secrets).await.with_context(failed)?;
     ensure!(
         !now.is_behind(&seen),

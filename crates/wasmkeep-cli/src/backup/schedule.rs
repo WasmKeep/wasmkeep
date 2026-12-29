@@ -274,7 +274,8 @@ impl Job {
             id,
             run,
             None,
-            files::Bodies::All,
+            // As a restore needs it: an encrypted file that does not open has the right digest too.
+            files::Bodies::Deep,
             Check::Schedule,
             &lanes,
         )
@@ -285,17 +286,20 @@ impl Job {
 
 // Never put a storage error, a file's contents or key IDs in the journal.
 fn reason(e: &anyhow::Error, creating: bool) -> &'static str {
+    // Whatever is wrong with a file is said after its name, which the app chose.
+    let said = e.to_string();
+    let of_a_file = said.starts_with("file ");
     if matches!(
         e.downcast_ref::<history::Error>(),
         Some(history::Error::NeedsKey { .. })
-    ) || e.to_string().contains("secrets key")
+    ) || !of_a_file && said.contains("secrets key")
     {
         "missing or unreadable secrets key"
-    } else if e.to_string().starts_with("partial") {
+    } else if said.starts_with("partial") {
         "partial run"
     } else if bucket_failed(e) {
         "storage error"
-    } else if e.to_string().contains("verification report") {
+    } else if !of_a_file && said.contains("verification report") {
         "verification report did not match"
     } else if creating {
         "create failed"
