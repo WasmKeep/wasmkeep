@@ -473,6 +473,26 @@ wasmkeep app delete --app acme/legacy --bucket s3://b/p
   waits for it), or its check came after the tombstone (it stops). The
   check after a lapse also compares the `recreated` marker below: a node
   that was away through a delete and a `--recreate` stops.
+- **How a node opens** (amendment of 2026-12-29). The same few steps at a
+  start and after every lapse, and nothing else opens a node:
+  1. *Closed.* Wait until the lease is valid, and note its epoch.
+  2. *Read*, under that lease: the check above, and `current` beside it.
+     `current` has 2 s after the check's answer and no more: a bucket
+     that says nothing of it does not hold a start back, and the regular
+     check finds the deploy a period later.
+  3. The app is not this node's: it stops. The check failed: again from 1
+     after a second.
+  4. `current` names a deploy later than the node runs, which it did not
+     try since step 1 was first reached: it takes it, after the same wait
+     for the secrets as any deploy (2 s at most), then again from 1. The
+     build takes a while, so a still later deploy is seen and taken in
+     turn. Each deploy is tried once: one that cannot be built is left to
+     the regular check with its backoff, and the node serves the one it
+     has.
+  5. Else it *opens, for the epoch noted in 1*. If that lease is over by
+     now, nothing opens and it goes to 1: no check that began under one
+     lease opens a node under the next. A lapse closes the node by itself,
+     since the gate names its epoch.
 - **Fencing.** Before it removes anything (and after every round), the
   command fences each node lease of the app still written live, as
   `cluster fence` does: a node past its horizon but not stopped (paused,

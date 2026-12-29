@@ -892,8 +892,9 @@ pub(crate) struct Cluster {
     pub(crate) blob_sweep_per_pass: usize,
     pub(crate) blob_epochs_every: Duration,
     /// The app's tombstone (ADR 0028, section 5): [`APP_OPEN`],
-    /// [`APP_UNCHECKED`] or [`APP_DELETED`].
-    app_gate: std::sync::atomic::AtomicU8,
+    /// [`APP_UNCHECKED`], [`APP_DELETED`], or open for one epoch of the
+    /// lease ([`APP_OPENED`]). Read through [`Cluster::app_gate`].
+    app_gate: std::sync::atomic::AtomicU64,
     /// [`ClusterConfig::follows_app`].
     follows_app: bool,
     /// The nodes the last refresh of the view found (live or not): read
@@ -973,13 +974,18 @@ pub(crate) struct AlarmPage {
     pub(crate) next_at: Option<u64>,
 }
 
-/// No tombstone: actors are acquired.
-const APP_OPEN: u8 = 0;
-/// A node following its app's deploys, before its first check for a
-/// tombstone made while its lease was valid: no actor is acquired yet.
-const APP_UNCHECKED: u8 = 1;
+/// No tombstone: actors are acquired. A node that follows its app is open
+/// for one epoch of its lease only: [`APP_OPENED`] and above.
+const APP_OPEN: u64 = 0;
+/// A node following its app's deploys, before a check for a tombstone that
+/// was made and ended under the lease it has now: no actor is acquired yet.
+const APP_UNCHECKED: u64 = 1;
 /// The tombstone was seen: no actor is acquired again.
-const APP_DELETED: u8 = 2;
+const APP_DELETED: u64 = 2;
+/// This and above: open for the lease epoch that is this much below the
+/// value. A lapse begins another epoch, and the gate is closed by that
+/// alone: nothing has to arm it again in time.
+const APP_OPENED: u64 = 3;
 
 /// Where a live node is reached, as its heartbeat says.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1498,7 +1504,7 @@ impl Cluster {
             blob_sweep_ages: config.blob_sweep_ages,
             blob_sweep_per_pass: config.blob_sweep_per_pass,
             blob_epochs_every: config.blob_epochs_every,
-            app_gate: std::sync::atomic::AtomicU8::new(if config.follows_app {
+            app_gate: std::sync::atomic::AtomicU64::new(if config.follows_app {
                 APP_UNCHECKED
             } else {
                 APP_OPEN
@@ -2326,12 +2332,8 @@ impl Cluster {
         // its first lease write (and again after a lapse). Until then
         // every first request for an actor is refused with a 503. The
         // words of `app_refusal`.
-        match self.app_gate.load(std::sync::atomic::Ordering::SeqCst) {
-            APP_OPEN => {}
-            APP_UNCHECKED => {
-                return Some("this node has not yet checked whether its app was deleted");
-            }
-            _ => return Some("the app was deleted"),
+        if let Some(why) = self.app_refusal() {
+            return Some(why);
         }
         // Peers refuse this node's handshakes until they have read its pin:
         // until each took a hello, or for a heartbeat period (ADR 0011), and
@@ -2945,21 +2947,35 @@ impl Cluster {
     /// app's tombstone was seen, or the node follows its app and has not
     /// yet looked for one since its lease was valid.
     pub(crate) fn app_refusal(&self) -> Option<&'static str> {
-        match self.app_gate.load(std::sync::atomic::Ordering::SeqCst) {
+        match self.app_gate() {
             APP_OPEN => None,
             APP_UNCHECKED => Some("this node has not yet checked whether its app was deleted"),
             _ => Some("the app was deleted"),
         }
     }
 
+    /// The gate as of now: [`APP_OPEN`], [`APP_UNCHECKED`] or
+    /// [`APP_DELETED`]. Opened in an epoch of the lease that is over, it is
+    /// not checked.
+    fn app_gate(&self) -> u64 {
+        match self.app_gate.load(std::sync::atomic::Ordering::SeqCst) {
+            opened if opened >= APP_OPENED => {
+                if opened - APP_OPENED == self.validity.epoch() {
+                    APP_OPEN
+                } else {
+                    APP_UNCHECKED
+                }
+            }
+            gate => gate,
+        }
+    }
+
     /// Acquisitions wait for a tombstone check (a node following its app).
     pub(crate) fn expect_app_check(&self) {
-        let _ = self.app_gate.compare_exchange(
-            APP_OPEN,
-            APP_UNCHECKED,
-            std::sync::atomic::Ordering::SeqCst,
-            std::sync::atomic::Ordering::SeqCst,
-        );
+        use std::sync::atomic::Ordering::SeqCst;
+        let _ = self.app_gate.try_update(SeqCst, SeqCst, |gate| {
+            (gate != APP_DELETED).then_some(APP_UNCHECKED)
+        });
     }
 
     /// The lease was not valid (a lapse): a node following its app checks
@@ -2972,18 +2988,42 @@ impl Cluster {
 
     /// Whether acquisitions wait for a tombstone check.
     pub(crate) fn app_unchecked(&self) -> bool {
-        self.app_gate.load(std::sync::atomic::Ordering::SeqCst) == APP_UNCHECKED
+        self.app_gate() == APP_UNCHECKED
     }
 
-    /// A check for the tombstone found none: acquisitions may proceed
-    /// (unless one was seen before).
+    /// The epoch of this node's lease, if the lease is valid now: what a
+    /// check of the app is made under ([`Self::app_checked_in`]). Never the
+    /// epoch of one lease with the validity of the next.
+    pub(crate) fn lease_epoch_if_valid(&self) -> Option<u64> {
+        let epoch = self.validity.epoch();
+        self.validity.valid_in(epoch).then_some(epoch)
+    }
+
+    /// A check for the tombstone that began under the lease of `epoch`
+    /// found none: acquisitions may proceed for as long as that epoch lasts
+    /// (unless a tombstone was seen before). `false`, and nothing opened, if
+    /// the lease is not valid in that epoch any more: nothing was read under
+    /// the lease that the node has now.
+    ///
+    /// The gate names the epoch, so the order of this and of a lapse does
+    /// not matter: a lapse that comes right after leaves a gate that is
+    /// open for an epoch that is over.
+    pub(crate) fn app_checked_in(&self, epoch: u64) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        if !self.validity.valid_in(epoch) {
+            return false;
+        }
+        let opened = APP_OPENED.saturating_add(epoch);
+        let _ = self.app_gate.try_update(SeqCst, SeqCst, |gate| {
+            (gate != APP_DELETED && gate != APP_OPEN).then_some(opened)
+        });
+        self.app_gate() == APP_OPEN
+    }
+
+    /// [`Self::app_checked_in`] the epoch as of now (tests).
+    #[cfg(test)]
     pub(crate) fn app_checked(&self) {
-        let _ = self.app_gate.compare_exchange(
-            APP_UNCHECKED,
-            APP_OPEN,
-            std::sync::atomic::Ordering::SeqCst,
-            std::sync::atomic::Ordering::SeqCst,
-        );
+        self.app_checked_in(self.validity.epoch());
     }
 
     /// The tombstone was seen: no actor is acquired again.

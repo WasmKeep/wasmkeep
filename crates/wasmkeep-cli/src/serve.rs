@@ -1220,9 +1220,7 @@ fn serve_on(
             "{}.",
             wasmkeep_server::older_nodes_advice(&older)
         );
-        if let Some((app_ref, _)) = follow.take() {
-            rt.spawn(app_ref.follow(service.clone(), DEPLOY_CHECK_EVERY));
-        }
+        // The secrets first: a deploy taken before the node opens waits for them.
         if let Some((secrets, keys, opened)) = follow_secrets.take() {
             rt.spawn(secrets.follow(
                 service.clone(),
@@ -1231,6 +1229,9 @@ fn serve_on(
                 std::time::Duration::from_secs(3),
                 wasmkeep_server::secret_store::STALE_AFTER,
             ));
+        }
+        if let Some((app_ref, _)) = follow.take() {
+            rt.spawn(app_ref.follow(service.clone(), DEPLOY_CHECK_EVERY));
         }
         // With --app the front is the deployed version's, swapped with its
         // classes: none until a version brings one (ADR 0023).
