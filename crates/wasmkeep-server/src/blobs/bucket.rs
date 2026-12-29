@@ -53,9 +53,9 @@ pub(super) struct Bucket {
     /// bucket refuses if the file changed since.
     etags: std::sync::Mutex<std::collections::HashMap<Path, String>>,
     /// How the two requests of a file are sent that name no version by themselves.
-    requests: FileRequests,
+    pub(super) requests: FileRequests,
     /// The files that one of them is on its way for.
-    claims: Arc<Claims>,
+    pub(super) claims: Arc<Claims>,
     /// The app's metric labels.
     labels: std::sync::OnceLock<Arc<str>>,
     /// How files are read and written that may be encrypted; `None` inside: this app's cannot
@@ -230,14 +230,20 @@ impl Bucket {
             return self.stream_whole(ns, key).await;
         };
         // A range is checked against the file's size first, then read from
-        // that very version of the file.
-        let Some(found) = self.look(ns, key).await? else {
-            return Ok(None);
-        };
-        let info = found.info.clone();
-        let (start, length) = clamp(Some(range), info.size)?;
-        let source = self.stream_part(ns, found, start, length).await?;
-        Ok(source.map(|source| (info, source)))
+        // that very version of the file. Once more if it is another by then: a node may just
+        // have encrypted it, and for the app it is the same file still.
+        let mut again = true;
+        loop {
+            let Some(found) = self.look(ns, key).await? else {
+                return Ok(None);
+            };
+            let info = found.info.clone();
+            let (start, length) = clamp(Some(range), info.size)?;
+            match self.stream_part(ns, found, start, length).await {
+                Err(BlobError::Unavailable(why)) if again && why == CHANGED => again = false,
+                source => return Ok(source?.map(|source| (info, source))),
+            }
+        }
     }
 
     /// The object as a stream.
@@ -303,16 +309,17 @@ impl Bucket {
     ) -> Result<BlobInfo, BlobError> {
         let path = self.path(ns, key)?;
         let size = body.len() as u64;
-        // What is sent, again too if no answer comes, is sealed once.
-        let (body, stored) = match self.seal(ns, key).await? {
-            Some(seal) => (seal.whole(body, write).await?, writing::stored(write)),
-            None => (body, write.clone()),
+        // What is sent, again too if no answer comes, is sealed once. In the clear, it is asked for
+        // again each time.
+        let (body, stored, clear) = match self.seal(ns, key, &body).await? {
+            Some(seal) => (seal.whole(body, write).await?, writing::stored(write), None),
+            None => (body.clone(), write.clone(), Some(body)),
         };
         self.claims.free(&path).await?;
         let mode = match &write.condition {
             Condition::Any => {
                 let r = self
-                    .replace(&path, PutPayload::from(body), &stored, gate)
+                    .replace(&path, PutPayload::from(body), &stored, clear, gate)
                     .await?;
                 return Ok(written(key, size, write, r));
             }
@@ -334,6 +341,7 @@ impl Bucket {
                 BlobError::Conflict
             }
         };
+        self.stays_clear(clear.as_deref()).await?;
         let sent = self.store.put_opts(&path, PutPayload::from(body), options);
         match gate.send(sent).await? {
             Ok(r) => {
@@ -367,11 +375,14 @@ impl Bucket {
     /// ([`Gate::send`]): with the actor still held then, nobody else has written the
     /// version that was found. Without that, a server that was paused between the two
     /// would find the next owner's file, and write over it by its own name.
+    ///
+    /// `clear`: the file, if it is sent in the clear ([`Self::stays_clear`]).
     async fn replace(
         &self,
         path: &Path,
         body: PutPayload,
         write: &Write,
+        clear: Option<Bytes>,
         gate: &Gate,
     ) -> Result<object_store::PutResult, BlobError> {
         use object_store::Error as E;
@@ -384,6 +395,7 @@ impl Bucket {
         };
         let (mut tries, mut unanswered) = (0, 0);
         loop {
+            self.stays_clear(clear.as_deref()).await?;
             let sent = self
                 .store
                 .put_opts(path, body.clone(), options(write, mode));
@@ -438,7 +450,7 @@ impl Bucket {
         etags.get(path).cloned()
     }
 
-    fn remember(&self, path: &Path, etag: Option<&str>) {
+    pub(super) fn remember(&self, path: &Path, etag: Option<&str>) {
         let mut etags = self.etags.lock().unwrap_or_else(|p| p.into_inner());
         match etag.filter(|e| !e.is_empty()) {
             Some(etag) => {
@@ -487,7 +499,13 @@ impl Bucket {
         let path = self.path(ns, key)?;
         // Its salt first: it takes a while, and nothing has to be given up if that fails.
         let file = std::fs::File::open(&spooled.path).map_err(unavailable)?;
-        let (parts, stored) = match self.seal(ns, key).await? {
+        let (file, first) = tokio::task::spawn_blocking(move || beginning(file))
+            .await
+            .map_err(unavailable)?
+            .map_err(unavailable)?;
+        let seal = self.seal(ns, key, &first).await?;
+        let clear = seal.is_none();
+        let (parts, stored) = match seal {
             Some(seal) => {
                 let begun = seal.begin(file, spooled.size, write, self.largest_object());
                 (begun.await?, writing::stored(write))
@@ -504,6 +522,8 @@ impl Bucket {
             } else {
                 None
             };
+            // Last. Sending the parts takes as long as it takes.
+            self.stays_clear(clear.then_some(&first[..])).await?;
             Ok((claim, only))
         };
         let (claim, only) = match ready.await {
@@ -523,7 +543,7 @@ impl Bucket {
     }
 
     /// Sends the parts of a multipart upload to `path`.
-    async fn upload(
+    pub(super) async fn upload(
         &self,
         path: &Path,
         parts: writing::Parts,
@@ -561,7 +581,7 @@ impl Bucket {
     /// Completes `upload`, in a task of its own that holds the file's claim: if the event
     /// is cut, the request it sent ends there, and is not sent again. An upload that was
     /// not completed is aborted, which also stops a completion still on its way.
-    async fn complete(
+    pub(super) async fn complete(
         self: &Arc<Self>,
         claim: Claim,
         only: Option<Only>,
@@ -764,6 +784,15 @@ impl Bucket {
     }
 }
 
+/// The first bytes of a spooled `file`, which has more, and the file as it was.
+fn beginning(mut file: std::fs::File) -> std::io::Result<(std::fs::File, [u8; 7])> {
+    use std::io::{Read as _, Seek as _};
+    let mut first = [0; crate::sealed::MAGIC.len()];
+    file.read_exact(&mut first)?;
+    file.rewind()?;
+    Ok((file, first))
+}
+
 /// Whether `e` is of a request that no answer came to. Not one that the bucket refused, as
 /// with a 400: that is final, and a body of 16 MiB is not sent again for it.
 pub(super) fn no_answer(e: &object_store::Error) -> bool {
@@ -784,14 +813,14 @@ pub(super) fn refused(e: &object_store::Error) -> bool {
     )
 }
 
-fn if_match(etag: String) -> PutMode {
+pub(super) fn if_match(etag: String) -> PutMode {
     PutMode::Update(UpdateVersion {
         e_tag: Some(etag),
         version: None,
     })
 }
 
-fn options(write: &Write, mode: PutMode) -> PutOptions {
+pub(super) fn options(write: &Write, mode: PutMode) -> PutOptions {
     PutOptions {
         mode,
         attributes: attributes(write),

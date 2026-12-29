@@ -315,7 +315,7 @@ class Promises(unittest.TestCase):
     def test_this_repository(self):
         # Written another way, the constants would pass unread.
         found = rb.promises((HERE.parent / rb.UPGRADE).read_text())
-        self.assertEqual(sorted(found), ['FILES_SEALING', 'STATE_SEALING'])
+        self.assertEqual(sorted(found), ['FILES_SEALING', 'OLD_FILES_SEALING', 'STATE_SEALING'])
 
 
 class ReleaseNotes(unittest.TestCase):

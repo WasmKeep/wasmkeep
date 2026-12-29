@@ -921,6 +921,7 @@ async fn a_staged_object_that_is_not_the_requests_is_refused() {
         oldest: 0,
         used,
         files: None,
+        turn: wasmkeep_server::state_keys::Turn::default(),
     };
     keys.advance(secrets, line(Use::Sealed), line(Use::SealedOnly))
         .await
@@ -958,6 +959,7 @@ async fn a_restore_staged_before_a_rotation_is_done_until_it_finishes() {
                 oldest,
                 used: Use::Sealed,
                 files: None,
+                turn: wasmkeep_server::state_keys::Turn::default(),
             };
             // As the end of a rotation finds it: nothing is under the old key.
             let new = keys.read(secrets, 1).await.unwrap();
@@ -1128,7 +1130,7 @@ async fn nodes_that_begin_half_way_do_not_bear_each_other_out() {
             nodes
         };
         // Each runs the app in the clear, and keeps the line that it checked.
-        let ran = start().await;
+        let ran = Box::pin(start()).await;
         for id in ids {
             opened(&store, id).await;
         }
@@ -1137,7 +1139,7 @@ async fn nodes_that_begin_half_way_do_not_bear_each_other_out() {
         drop(ran);
         mark(&store).await;
 
-        let nodes = start().await;
+        let nodes = Box::pin(start()).await;
         for id in ids {
             says(&store, id, Some("half-way")).await;
         }
@@ -1323,6 +1325,7 @@ async fn a_running_node_says_each_step_that_a_command_waits_for() {
         oldest: 0,
         used,
         files: None,
+        turn: wasmkeep_server::state_keys::Turn::default(),
     };
     let steps: [(&[u64], Option<u64>); 3] = [(&[0], None), (&[0], Some(0)), (&[0, 1], Some(1))];
     for (step, (opened, sealing)) in steps.into_iter().enumerate() {
@@ -2254,4 +2257,167 @@ async fn files_end_to_end(store: Arc<dyn ObjectStore>) {
     let path = link.body.trim().strip_prefix(&format!("http://{}", b.addr));
     let r = call(b.addr, "GET", path.expect("a link to the node"), "", b"").await;
     assert_eq!((r.status, &r.body), (200, &small));
+}
+
+/// Files that an app had before are encrypted by its nodes while it is served: each step waits for
+/// the one before, the first can be taken back, and at the end a file in the clear is none.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_files_of_an_app_that_is_there_are_encrypted_step_by_step() {
+    Box::pin(old_files_end_to_end(Arc::new(InMemory::new()))).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn s3_the_files_of_an_app_that_is_there_are_encrypted_step_by_step() {
+    Box::pin(super::s3::run("old-files", old_files_end_to_end)).await;
+}
+
+async fn old_files_end_to_end(store: Arc<dyn ObjectStore>) {
+    use wasmkeep_server::state_keys::OperateError;
+    let _often =
+        wasmkeep_server::apps::change_marker_fallback("default/shop", Duration::from_millis(300));
+    let key = SecretsKey::generate().unwrap();
+    let keys = std::slice::from_ref(&key);
+    deploys(&store, |app| app).await.unwrap();
+    let recorded = wasmkeep_cluster::app_format::key("", "default", "shop");
+    wasmkeep_server::apps::enable_recorded_head(&store, &recorded)
+        .await
+        .unwrap();
+    let hour = Duration::from_secs(2);
+    let node = |keys: &[SecretsKey]| {
+        let adjust = of_the_release(keys);
+        move |cluster: &mut ClusterConfig| {
+            adjust(cluster);
+            cluster.sealing.files_quiet = hour;
+            cluster.sealing.late = Duration::from_millis(300);
+            cluster.sealing.reseal_every = Duration::from_millis(500);
+        }
+    };
+    let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let (a, _follows_a) = app_node_adjusted("a", dirs[0].path(), &store, node(keys))
+        .await
+        .unwrap();
+    let (b, _follows_b) = app_node_adjusted("b", dirs[1].path(), &store, node(keys))
+        .await
+        .unwrap();
+    settle().await;
+    let call = super::blobs::call;
+    let write = async |at: std::net::SocketAddr, name: &str, body: &[u8]| {
+        let path = format!("/actor/blob/{name}/b/file?type=text/plain");
+        let r = call(at, "PUT", &path, "", body).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+    };
+    write(a.addr, "x", b"from before").await;
+    write(b.addr, "y", b"of another").await;
+    let files = async || {
+        let all = all_state(&store).await;
+        let files = all
+            .into_iter()
+            .filter(|(at, _)| at.as_ref().contains("/blobs/"));
+        files.collect::<Vec<_>>()
+    };
+    let sealed = async || {
+        let files = files().await;
+        files
+            .iter()
+            .filter(|(_, body)| body.starts_with(b"WKSEAL\0\x02"))
+            .count()
+    };
+
+    let app = StateKeys::new(whole(&store), PREFIX, "default", "shop");
+    let operator = Operator::new(whole(&store), PREFIX, "default", "shop")
+        .with_built(wasmkeep_cluster::upgrade::FILES_SEALING_RELEASE)
+        .beside_this_version()
+        .with_pace(
+            super::node_lease(),
+            Duration::from_millis(300),
+            Duration::from_millis(50),
+        )
+        .with_files_quiet(hour);
+    let wait = |secs| Wait {
+        most: Duration::from_secs(secs),
+        say: &|_| {},
+    };
+    // An app whose state is in the clear has no key for a file.
+    let none = operator.links(keys, wait(30)).await;
+    assert!(matches!(none, Err(OperateError::NotSealed)), "{none:?}");
+    operator.seal(keys, &key, wait(30)).await.unwrap();
+    let first = operator.seal_files(keys, &key, wait(30)).await;
+    assert!(
+        matches!(first, Err(OperateError::FilesLinksFirst)),
+        "{first:?}"
+    );
+
+    let links = operator.links(keys, wait(30)).await.unwrap();
+    assert!(!links.already && links.waiting.is_empty() && links.current.turn.since.is_some());
+    let shown = links.current.shown();
+    assert!(shown.contains(" files=links:") && stands(&app).await == shown);
+    assert!(operator.give_links_up(keys).await.unwrap());
+    assert!(!operator.give_links_up(keys).await.unwrap());
+    assert!(!stands(&app).await.contains("files="));
+
+    operator.links(keys, wait(30)).await.unwrap();
+    let early = operator.seal_files(keys, &key, wait(0)).await;
+    assert!(
+        matches!(early, Err(OperateError::FilesTooEarly(_))),
+        "{early:?}"
+    );
+    write(a.addr, "z", b"in between").await;
+    assert_eq!((files().await.len(), sealed().await), (3, 0));
+
+    let began = operator.seal_files(keys, &key, wait(30)).await.unwrap();
+    assert!(!began.already && began.waiting.is_empty(), "{began:?}");
+    assert!(operator.give_links_up(keys).await.is_err());
+    write(b.addr, "new", b"encrypted at once").await;
+    assert!(sealed().await >= 1);
+    eventually("every file is encrypted", async || sealed().await == 4).await;
+
+    // A deploy that asks for it ends only what a first deploy began.
+    let encrypts = |app: wasmkeep_server::apps::AppRef| {
+        app.with_secrets_keys(keys.to_vec())
+            .that_is_encrypted(Some(key.clone()))
+    };
+    deploys(&store, encrypts).await.unwrap();
+    assert!(stands(&app).await.contains(" files=sealed:"));
+
+    let ended = operator.finish_files(keys, wait(30)).await.unwrap();
+    assert!(!ended.already);
+    assert!(stands(&app).await.contains(" files=sealed-only:"));
+    eventually("both nodes know", async || {
+        let mut all = true;
+        for id in ["a", "b"] {
+            let said = said(&store, id).await.and_then(|said| said.seen?.files);
+            all &= said.is_some_and(|said| said.starts_with("sealed-only"));
+        }
+        all
+    })
+    .await;
+    for (name, body) in [
+        ("x", "from before"),
+        ("y", "of another"),
+        ("z", "in between"),
+        ("new", "encrypted at once"),
+    ] {
+        for at in [a.addr, b.addr] {
+            let r = call(at, "GET", &format!("/actor/blob/{name}/b/file"), "", b"").await;
+            assert_eq!((r.status, r.body.as_str()), (200, body), "{name}");
+        }
+    }
+    // Somebody puts one of before back.
+    let (at, _) = &files().await[0];
+    store.put(at, "from before".into()).await.unwrap();
+    let again = operator.finish_files(keys, wait(0)).await.unwrap();
+    assert!(again.already);
+    let mut refused = 0;
+    for name in ["x", "y", "z", "new"] {
+        let r = call(
+            a.addr,
+            "GET",
+            &format!("/actor/blob/{name}/b/file"),
+            "",
+            b"",
+        )
+        .await;
+        refused += usize::from(r.status != 200);
+    }
+    assert_eq!(refused, 1);
 }

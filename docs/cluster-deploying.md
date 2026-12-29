@@ -353,7 +353,10 @@ wasmkeep secrets list --bucket s3://acme-wasmkeep/prod --app acme/shop --key sec
   `--secrets-key`, one node restarted at a time), run `wasmkeep secrets
   rotate-key --key old.key --new-key new.key --app acme/shop
   --nodes-have-new-key` (or `--all`), then remove the old key from the
-  nodes. The flag is required: a node without the new key cannot open the
+  nodes. If the app encrypts its files, or is on the way to that, leave an hour
+  between the last node that got the new key and the first that loses the old
+  one: a link to a file lives that long, and one that was signed under the old
+  key alone is refused (`403`) by a node without it. The flag is required: a node without the new key cannot open the
   re-sealed set and answers 503 for the app until it gets the key, and no
   heartbeat says which keys a node holds. `set` and `unset` given two
   keys seal with the first, and take the same flag when that one is not

@@ -124,6 +124,9 @@ pub struct SealingConfig {
     /// [`wasmkeep_cluster::sealed_state::LATE_MS`]. Tests shorten it.
     #[doc(hidden)]
     pub late: Duration,
+    /// [`wasmkeep_cluster::sealed_state::FILES_QUIET_MS`]. Tests shorten it.
+    #[doc(hidden)]
+    pub files_quiet: Duration,
 }
 
 impl Default for SealingConfig {
@@ -137,6 +140,7 @@ impl Default for SealingConfig {
             reseals: true,
             reseal_every: Duration::from_secs(10 * 60),
             late: Duration::from_millis(wasmkeep_cluster::sealed_state::LATE_MS),
+            files_quiet: Duration::from_millis(wasmkeep_cluster::sealed_state::FILES_QUIET_MS),
         }
     }
 }
@@ -1534,7 +1538,8 @@ impl Sealing {
         &self.labels
     }
 
-    fn current(&self) -> Option<Current> {
+    /// The line that the node goes by, of an app that is encrypted.
+    pub(crate) fn current(&self) -> Option<Current> {
         self.known().standing.line()
     }
 

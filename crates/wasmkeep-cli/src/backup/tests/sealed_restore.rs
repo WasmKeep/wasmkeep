@@ -59,6 +59,7 @@ fn line(number: u64, oldest: u64, used: Use) -> Current {
         oldest,
         used,
         files: None,
+        turn: wasmkeep_server::state_keys::Turn::default(),
     }
 }
 
@@ -589,10 +590,14 @@ async fn plain_history_is_not_restored_into_an_app_that_takes_none() {
 /// The bucket of `live`, in which a `state seal --finish` that had read all of
 /// it before writes its line once a restore has written what it restored.
 async fn ends_beside(app: &App, live: &Store) -> Store {
+    moves_beside(app, live, line(0, 0, Use::SealedOnly)).await
+}
+
+/// The same for a command that writes the line `to`.
+async fn moves_beside(app: &App, live: &Store, to: Current) -> Store {
     let ended: Store = Arc::new(fork(live).await);
-    let from = line(0, 0, Use::Sealed);
-    let to = line(0, 0, Use::SealedOnly);
     let keys = keys_in(&ended, "");
+    let from = keys.current().await.unwrap().unwrap();
     keys.advance(app.own(), from, to).await.unwrap();
     let at = format!("{FORMATS}state-keys/current");
     let body = body(&ended, &Key::from(at.as_str())).await;
@@ -635,6 +640,45 @@ async fn a_line_that_moves_while_a_restore_copies_stops_it() {
     app.restore(&args, &live).await.unwrap();
     let now = keys_in(&live, "").current().await.unwrap();
     assert_eq!(now, Some(line(0, 0, Use::SealedOnly)));
+}
+
+/// The same at the end of the conversion of the app's files, which a restore brings in the
+/// clear. That a command notes since when every node follows a step stops none.
+#[tokio::test]
+async fn the_end_of_the_files_beside_a_restore_stops_it() {
+    use wasmkeep_server::state_keys::{FilesUse, OfFiles, Turn};
+    let of = |used, since| Current {
+        files: Some(OfFiles { used, oldest: 0 }),
+        turn: Turn { links: None, since },
+        ..line(0, 0, Use::Sealed)
+    };
+    for (to, stops) in [
+        (of(FilesUse::Sealed, Some(7)), false),
+        (of(FilesUse::SealedOnly, None), true),
+    ] {
+        let app = App::new(Use::Sealed).await;
+        let live = app.moved_on(Use::Sealed).await;
+        set_floor(&live, wasmkeep_cluster::upgrade::FILES_SEALING_RELEASE).await;
+        let from = line(0, 0, Use::Sealed);
+        let keys = keys_in(&live, "");
+        let began = keys.advance(app.own(), from, of(FilesUse::Sealed, None));
+        began.await.unwrap();
+        let target = moves_beside(&app, &live, to).await;
+        let mut args = app.args(&app.run, true);
+        args.writer = Some(wasmkeep_cluster::upgrade::FILES_SEALING_RELEASE);
+        let restored = app.restore(&args, &target).await;
+        assert_eq!(keys.current().await.unwrap(), Some(to));
+        if !stops {
+            restored.unwrap();
+            assert!(journal(&live).await.is_none());
+            continue;
+        }
+        why(restored, &["files=sealed-only", "no node serves it"]);
+        assert!(journal(&live).await.is_some(), "the fence is kept");
+        // Again, as it was asked: the app takes none of it.
+        let again = app.restore(&args, &live).await;
+        why(again, &["takes only encrypted files"]);
+    }
 }
 
 /// The same for one whose history the app still takes: run again, it ends.

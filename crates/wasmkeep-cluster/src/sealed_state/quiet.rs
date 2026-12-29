@@ -33,13 +33,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::SealedState;
+use super::{Current, SealedState};
 use crate::lease::LeaseConfig;
 use crate::node_lease::NodeState;
 
 /// How long what had left a process may still land. Longer than a bucket, or a
 /// gateway before it, keeps a connection on which nothing comes.
 pub const LATE_MS: u64 = 120_000;
+
+/// How long after every process follows a step of an app's files the next one waits (ADR 0063,
+/// section 8). As long as a link to the bucket lasts at most, which one gave out right before;
+/// and longer than a file takes to be stored that one began to write in the clear right before,
+/// since it asks once more before the last request of a large one.
+pub const FILES_QUIET_MS: u64 = 3_600_000;
 
 /// One node lease of the app: its object's body and time, of one answer.
 #[derive(Debug, Clone, Copy)]
@@ -77,11 +83,37 @@ struct Known {
     gone_ms: Option<u64>,
 }
 
+/// What a process says once it is done with what is older.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Follows {
+    /// All of the history that it still sends is sealed under this data key number, or a later
+    /// one.
+    Seals(u64),
+    /// It serves the app by a line that says `links` of its files, or more.
+    Links,
+    /// By one that says that they are encrypted.
+    Files,
+}
+
+impl Follows {
+    fn is_said(self, said: Option<&SealedState>) -> bool {
+        let line = said.and_then(SealedState::serves_by);
+        let files = |line: &Current| line.files.is_some();
+        match self {
+            Self::Seals(number) => {
+                said.is_some_and(|said| said.seals.is_some_and(|seals| seals >= number))
+            }
+            Self::Links => line.is_some_and(|line| line.turn.links.is_some() || files(&line)),
+            Self::Files => line.as_ref().is_some_and(files),
+        }
+    }
+}
+
 /// Follows the node leases of an app until all are done with what is older than a
-/// data key number.
+/// data key number, or than a step of its files.
 #[derive(Debug, Clone)]
 pub struct Quiet {
-    number: u64,
+    follows: Follows,
     /// How long a lease that is not written again lasts for everybody.
     lasts_ms: u64,
     /// [`LATE_MS`].
@@ -97,8 +129,14 @@ impl Quiet {
     /// For data key `number`, among nodes whose leases are `lease`'s.
     #[must_use]
     pub fn new(number: u64, lease: &LeaseConfig) -> Self {
+        Self::of(Follows::Seals(number), lease)
+    }
+
+    /// Until every process says that it `follows`, or is gone.
+    #[must_use]
+    pub fn of(follows: Follows, lease: &LeaseConfig) -> Self {
         Self {
-            number,
+            follows,
             lasts_ms: lease.ttl_ms().saturating_add(lease.grace_ms()),
             late_ms: LATE_MS,
             known: BTreeMap::new(),
@@ -132,9 +170,7 @@ impl Quiet {
             if before.is_some_and(|known| known.modified_ms > lease.modified_ms) {
                 continue;
             }
-            let says = lease
-                .said
-                .is_some_and(|said| said.seals.is_some_and(|seals| seals >= self.number));
+            let says = self.follows.is_said(lease.said);
             // Since the write that said it first, as far as was seen.
             let said_ms = before.and_then(|known| known.said_ms);
             let known = Known {
@@ -172,9 +208,8 @@ impl Quiet {
         let unsaid = leases.into_iter().filter(|lease| {
             let key = (lease.node.to_owned(), lease.instance.to_owned());
             let known = self.known.get(&key);
-            let says = lease.said.and_then(|said| said.seals);
             lease.state == NodeState::Live
-                && says.is_none_or(|seals| seals < self.number)
+                && !self.follows.is_said(lease.said)
                 && known.is_none_or(|known| lease.modified_ms > known.modified_ms)
         });
         unsaid.map(|lease| lease.node.to_owned()).collect()
@@ -252,6 +287,42 @@ mod tests {
     fn until(state: NodeState, said: Option<&SealedState>, now_ms: u64) -> Option<Option<u64>> {
         let left = quiet().look(now_ms, [lease("n", state, 1_000, said)]);
         left.first().map(|one| one.until_ms)
+    }
+
+    /// Of files a node says what it serves the app by, not what it once read: one that refuses
+    /// the app, or has a line that it did not check since it started, is not done.
+    #[test]
+    fn a_step_of_files_is_followed_by_what_a_node_serves_by() {
+        let says = |files: Option<&str>| SealedState {
+            keys: vec![2],
+            seen: Some(super::super::Seen {
+                number: 2,
+                oldest: 0,
+                used: "sealed".into(),
+                files: files.map(str::to_owned),
+            }),
+            ..SealedState::default()
+        };
+        let [none, links, sealed] = [None, Some("links"), Some("sealed:2")].map(says);
+        let refuses = SealedState {
+            refused: Some("no-key".into()),
+            ..sealed.clone()
+        };
+        let kept = SealedState {
+            keys: Vec::new(),
+            ..sealed.clone()
+        };
+        for (said, for_links, for_files) in [
+            (&none, false, false),
+            (&links, true, false),
+            (&sealed, true, true),
+            (&refuses, false, false),
+            (&kept, false, false),
+        ] {
+            assert_eq!(Follows::Links.is_said(Some(said)), for_links, "{said:?}");
+            assert_eq!(Follows::Files.is_said(Some(said)), for_files, "{said:?}");
+        }
+        assert!(!Follows::Links.is_said(None));
     }
 
     #[test]

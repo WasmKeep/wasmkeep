@@ -583,6 +583,7 @@ mod tests {
         let under = state.first(std::slice::from_ref(&secret)).await.unwrap();
         let from = Current {
             files: None,
+            turn: wasmkeep_server::state_keys::Turn::default(),
             number: 0,
             oldest: 0,
             used: Use::Unused,

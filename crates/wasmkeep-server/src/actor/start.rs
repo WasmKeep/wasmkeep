@@ -782,6 +782,12 @@ impl ActorService {
                 Arc::downgrade(&service.inner),
                 Arc::clone(&cluster),
             ));
+            // The files that an app had before they were encrypted (ADR 0063), on the
+            // same node.
+            tokio::spawn(old_files::old_files_loop(
+                Arc::downgrade(&service.inner),
+                Arc::downgrade(&cluster),
+            ));
             // The sweep of what this node's witness store holds of the app
             // that no owner lands (ADR 0046, amendment of 2026-12-12).
             if let Some(witness) = &service.inner.witness {
