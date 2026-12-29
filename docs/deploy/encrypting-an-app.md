@@ -234,6 +234,13 @@ back too, as it was when it was deleted: rare, since a removal deletes the histo
 run it. Move their folders away, and keep them until you are sure. One that you want back
 after all needs only a request.
 
+### A restore at the same time
+
+Do not run `--finish` beside a `wasmkeep backup restore` of the same app: what the restore brings
+may be in the clear, and the app would refuse it from then on. If they meet all the same, one of the
+two fails and says so. Do what it says: run the restore again, or restore the backup run that it made
+of the app before.
+
 ### Afterwards
 
 If a node had ended without a word, it is named, with one more thing to do: run

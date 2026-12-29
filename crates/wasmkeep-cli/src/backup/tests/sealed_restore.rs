@@ -586,6 +586,62 @@ async fn plain_history_is_not_restored_into_an_app_that_takes_none() {
     assert_eq!(forms(&live, "").await.1, BTreeMap::new());
 }
 
+/// The bucket of `live`, in which a `state seal --finish` that had read all of
+/// it before writes its line once a restore has written what it restored.
+async fn ends_beside(app: &App, live: &Store) -> Store {
+    let ended: Store = Arc::new(fork(live).await);
+    let from = line(0, 0, Use::Sealed);
+    let to = line(0, 0, Use::SealedOnly);
+    let keys = keys_in(&ended, "");
+    keys.advance(app.own(), from, to).await.unwrap();
+    let at = format!("{FORMATS}state-keys/current");
+    let body = body(&ended, &Key::from(at.as_str())).await;
+    Arc::new(Marking {
+        inner: Arc::clone(live),
+        at: "/restored-to",
+        app: Arc::clone(live),
+        writes: (at, body),
+    })
+}
+
+/// The end of a conversion is written while a restore copies: what was copied
+/// in the clear would never be read again. The restore says so and keeps its
+/// fence, and the run that undoes it brings the app back.
+#[tokio::test]
+async fn a_line_that_moves_while_a_restore_copies_stops_it() {
+    let app = App::new(Use::Sealed).await;
+    let live = app.moved_on(Use::Sealed).await;
+    let before = app.state(&live, "", &app.key).await;
+    let target = ends_beside(&app, &live).await;
+
+    let mut args = app.args(&app.app.run, true);
+    let restored = app.restore(&args, &target).await;
+    let journal = journal(&live).await.expect("the fence is kept");
+    let undo = journal["before_restore"].as_str().unwrap().to_owned();
+    why(restored, &["sealed-only", "no node serves it", &undo]);
+    // Again, as it was asked: the app takes none of it.
+    why(app.restore(&args, &live).await, &["sealed-only"]);
+    args.run = Some(undo);
+    app.restore(&args, &live).await.unwrap();
+    assert_eq!(app.state(&live, "", &app.key).await, before);
+    let now = keys_in(&live, "").current().await.unwrap();
+    assert_eq!(now, Some(line(0, 0, Use::SealedOnly)));
+}
+
+/// The same for one whose history the app still takes: run again, it ends.
+#[tokio::test]
+async fn a_line_that_moves_and_takes_what_was_restored_lets_it_end() {
+    let app = App::new(Use::Sealed).await;
+    let live = app.moved_on(Use::Sealed).await;
+    let target = ends_beside(&app, &live).await;
+    let args = app.args(&app.run, true);
+    let restored = app.restore(&args, &target).await;
+    why(restored, &["Run the same command again"]);
+    app.restore(&args, &live).await.unwrap();
+    assert_eq!(app.state(&live, "", &app.key).await, run_state());
+    assert!(journal(&live).await.is_none());
+}
+
 /// In place, an app that was not encrypted is from then on; one restored from
 /// a run that took no plain history takes it again, as the run that undoes this
 /// may hold some.
@@ -935,6 +991,10 @@ async fn an_app_encrypted_while_it_is_prepared_can_be_let_go() {
                     inner: Arc::clone(store),
                     at,
                     app: Arc::clone(&live),
+                    writes: (
+                        format!("{FORMATS}floor"),
+                        b"wasmkeep-floor 1\n0.19\nstate-sealed\n".to_vec(),
+                    ),
                 })
             };
             let (mut target, archive) = (hook(&live), hook(&app.archive()));
@@ -966,13 +1026,15 @@ async fn an_app_encrypted_while_it_is_prepared_can_be_let_go() {
     }
 }
 
-/// A bucket that marks the floor of `app` once a key that contains `at` is
-/// written.
+/// A bucket in which another command writes to `app` once a key that contains
+/// `at` is written.
 #[derive(Debug)]
 struct Marking {
     inner: Store,
     at: &'static str,
     app: Store,
+    /// Where, and what.
+    writes: (String, Vec<u8>),
 }
 impl std::fmt::Display for Marking {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -989,9 +1051,8 @@ impl ObjectStore for Marking {
     ) -> object_store::Result<object_store::PutResult> {
         let put = self.inner.put_opts(path, payload, options).await?;
         if path.as_ref().contains(self.at) {
-            let line = b"wasmkeep-floor 1\n0.19\nstate-sealed\n".to_vec();
-            let floor = Key::from(format!("{FORMATS}floor"));
-            self.app.put(&floor, line.into()).await?;
+            let (at, body) = self.writes.clone();
+            self.app.put(&Key::from(at), body.into()).await?;
         }
         Ok(put)
     }
