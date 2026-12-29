@@ -2924,6 +2924,13 @@ impl LeaseView {
             .is_some_and(|hold| hold.head.by_record.since.is_some())
     }
 
+    /// Has its release say that what it restored is the actor's history, and whether it will
+    /// ([`hold_cell::prove`]).
+    pub(crate) fn prove(&self) -> bool {
+        let (validity, epoch) = (&self.validity, self.epoch);
+        hold_cell::prove(&self.cell, || validity.valid_in(epoch))
+    }
+
     /// The hold goes on to run the actor ([`hold_cell::activated`]).
     pub(crate) fn activated(&self) {
         hold_cell::activated(&self.cell);

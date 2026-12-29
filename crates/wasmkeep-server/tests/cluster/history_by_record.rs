@@ -1332,6 +1332,232 @@ async fn a_gate_read_as_shut_is_read_again_for_a_stamp_that_only_an_open_one_lea
     assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
 }
 
+fn record_key(actor: &str) -> StorePath {
+    StorePath::from(test_key(Family::Owners, &format!("t/{actor}")))
+}
+
+/// The ownership record of the actor `name` of class t.
+async fn record_of(
+    store: &Arc<dyn ObjectStore>,
+    name: &str,
+) -> wasmkeep_cluster::node_lease::OwnerRecord {
+    use object_store::ObjectStoreExt as _;
+    let body = store.get(&record_key(name)).await.unwrap().bytes().await;
+    wasmkeep_cluster::node_lease::OwnerRecord::decode(&body.unwrap()).unwrap()
+}
+
+/// How a reader without a hold finds the history of `name`.
+async fn standing_of(
+    store: &Arc<dyn ObjectStore>,
+    name: &str,
+) -> wasmkeep_server::history::standing::Standing {
+    use wasmkeep_server::history;
+    let dir = tempfile::tempdir().unwrap();
+    let root = wasmkeep_cluster::state_root::StateRoot::new("", "default", "default");
+    let actor = wasmkeep_runtime::ActorAddress::new("default", "t", name).unwrap();
+    let (point, out) = (history::Point::Head, dir.path().join("x.db"));
+    let read = history::export(store, &root, &actor, point, &out, 1 << 30);
+    read.await.unwrap().standing
+}
+
+/// The record of `name` as a hold released it that only read, on a node that keeps no head
+/// in the records.
+async fn without_head(store: &Arc<dyn ObjectStore>, name: &str) {
+    use object_store::ObjectStoreExt as _;
+    let mut was = record_of(store, name).await;
+    assert_eq!(was.holder, None);
+    was.recorded = None;
+    was.generation += 1;
+    let body = was.encode().into();
+    store.put(&record_key(name), body).await.unwrap();
+}
+
+fn durable(name: &str) -> String {
+    format!("/actor/t/{name}/durable")
+}
+
+/// When the records of now are old enough for the pass.
+fn an_hour_on() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    u64::try_from(now.unwrap().as_millis()).unwrap() + 60 * 60 * 1_000
+}
+
+async fn unproven(state: &str) -> Option<u64> {
+    let series = format!(
+        "wasmkeep_unproven_actors{{tenant=\"default\",app=\"default\",state=\"{state}\"}} "
+    );
+    let page = metrics_page().await;
+    let found = page.lines().find_map(|l| l.strip_prefix(series.as_str()));
+    found.map(|n| n.trim().parse().unwrap())
+}
+
+/// Before the app is finalized a hold writes and dies, and the next one only reads and dies:
+/// nothing says that the history ends where it does. Another actor was let go by a node that
+/// keeps no head. The pass stamps both once, with no anchor, takes the first from the node
+/// that is gone, and leaves alone what a node has and what points at a witness.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_stamps_the_actors_that_sleep() {
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_server::history::standing::Standing;
+    let mut below = wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
+    below.minor -= 1;
+    let mut order = Order::new(below).await;
+    let shared = Arc::clone(&order.shared);
+    let first = order.node("n").await;
+    settle().await;
+    for name in ["other", "tailed"] {
+        let r = send(first.addr, "POST", &durable(name), "").await;
+        assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    }
+    stop_listening(first).await;
+    eventually("the releases of a clean stop", async || {
+        record_of(&shared, "other").await.holder.is_none()
+            && record_of(&shared, "tailed").await.holder.is_none()
+    })
+    .await;
+    without_head(&shared, "other").await;
+    let mut tailed = record_of(&shared, "tailed").await;
+    let recorded = tailed.recorded.as_mut().unwrap();
+    recorded.tail = Some(wasmkeep_cluster::recorded_head::Tail {
+        node: wasmkeep_cluster::recorded_head::NodeName::new("gone").unwrap(),
+        store: wasmkeep_cluster::recorded_head::StoreId([7; 16]),
+        generation: tailed.generation,
+    });
+    let body = tailed.encode().into();
+    shared.put(&record_key("tailed"), body).await.unwrap();
+
+    for (id, which) in [("a", 0), ("b", 1)] {
+        let node = order.node_on(id, order.cut[which].clone()).await;
+        settle().await;
+        if which == 0 {
+            let r = send(node.addr, "POST", PATH, "").await;
+            assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+        } else {
+            assert_eq!(read_on(&node, id).await, "1");
+        }
+        let cut = &order.cut[which];
+        cut.fail_owner_releases.store(true, Ordering::SeqCst);
+        cut.down.store(true, Ordering::SeqCst);
+        stop_listening(node).await;
+    }
+    finalize_at(&shared, new_minor()).await;
+    assert_eq!(held_at(&shared).await.0.as_deref(), Some("b"));
+    for name in ["x", "other"] {
+        let found = standing_of(&shared, name).await;
+        assert!(
+            matches!(found, Standing::Provisional(_)),
+            "{name}: {found:?}"
+        );
+    }
+
+    let c = order.node("c").await;
+    settle().await;
+    let r = send(c.addr, "POST", &durable("mine"), "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    let (mine, tailed) = (
+        record_of(&shared, "mine").await,
+        record_of(&shared, "tailed").await,
+    );
+    let anchored = anchors().await;
+    let had = [
+        record_of(&shared, "x").await.generation,
+        record_of(&shared, "other").await.generation,
+    ];
+    for (name, had) in ["x", "other"].into_iter().zip(had) {
+        // A round leaves x alone for as long as the lease of the node that is gone may run.
+        eventually("a round took it and let it go", async || {
+            c.service.prove_histories_at(an_hour_on()).await;
+            let now = record_of(&shared, name).await;
+            now.generation > had && now.holder.is_none()
+        })
+        .await;
+        let now = record_of(&shared, name).await;
+        assert_eq!(now.generation, had + 1, "{name}: one hold");
+        assert_eq!(now.recorded.unwrap().set_at, now.generation, "{name}");
+        assert_eq!(standing_of(&shared, name).await, Standing::Certified);
+    }
+    assert_eq!(record_of(&shared, "mine").await, mine, "held here");
+    assert_eq!(record_of(&shared, "tailed").await, tailed, "on a witness");
+    assert_eq!(unproven("waiting").await, Some(0));
+    assert_eq!(unproven("witness").await, Some(1));
+    assert_eq!(unproven("stuck").await, Some(0));
+
+    // Once: the next round takes nobody, and who wakes them finds a settled history.
+    c.service.prove_histories_at(an_hour_on()).await;
+    assert_eq!(record_of(&shared, "x").await.generation, had[0] + 1);
+    for name in ["x", "other"] {
+        let r = send(c.addr, "GET", &durable(name), "").await;
+        assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    }
+    assert_eq!(anchors().await, anchored);
+}
+
+/// Actors that sleep are woken, on the node of the pass and on another, while the pass goes
+/// over them. Every write is there once, and is told to whoever asks next.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_that_stamps_beside_wakes_loses_nothing() {
+    use wasmkeep_server::history::standing::Standing;
+    let mut order = Order::new(new_minor()).await;
+    let shared = Arc::clone(&order.shared);
+    let names: Vec<String> = (0..12).map(|n| format!("s{n}")).collect();
+    let first = order.node("n").await;
+    settle().await;
+    for name in &names {
+        let r = send(first.addr, "POST", &durable(name), "").await;
+        assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    }
+    stop_listening(first).await;
+    for name in &names {
+        eventually("the release of a clean stop", async || {
+            record_of(&shared, name).await.holder.is_none()
+        })
+        .await;
+        without_head(&shared, name).await;
+        let found = standing_of(&shared, name).await;
+        assert!(
+            matches!(found, Standing::Provisional(_)),
+            "{name}: {found:?}"
+        );
+    }
+    let (c, d) = (order.node("c").await, order.node("d").await);
+    settle().await;
+    let wakes = futures_util::future::join_all(names.iter().enumerate().map(|(n, name)| {
+        let to = if n % 2 == 0 { c.addr } else { d.addr };
+        async move {
+            tokio::time::sleep(Duration::from_millis(15 * n as u64)).await;
+            // Refused is not applied: whoever asks tries again.
+            for _ in 0..100 {
+                let r = send(to, "POST", &durable(name), "").await;
+                if r.status == 200 {
+                    return (name, r.body.trim().to_owned());
+                }
+                assert_eq!(r.status, 503, "{name}: {}{}", r.head, r.body);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("{name} never answered");
+        }
+    }));
+    let (woken, ()) = tokio::join!(wakes, c.service.prove_histories_at(an_hour_on()));
+    for (name, said) in woken {
+        assert_eq!(said, "2", "{name}");
+    }
+    stop_listening(c).await;
+    stop_listening(d).await;
+    for name in &names {
+        eventually("the release of a clean stop", async || {
+            record_of(&shared, name).await.holder.is_none()
+        })
+        .await;
+        assert_eq!(standing_of(&shared, name).await, Standing::Certified);
+    }
+    let last = order.node("e").await;
+    settle().await;
+    for name in &names {
+        let r = send(last.addr, "GET", &durable(name), "").await;
+        assert_eq!((r.status, r.body.trim()), (200, "2"), "{name}: {}", r.body);
+    }
+}
+
 /// `backup restore --in-place` of default/shop, by the version of these tests' nodes.
 async fn restore_in_place(run: &str, archive: &Arc<dyn ObjectStore>, live: &Arc<dyn ObjectStore>) {
     use clap::Parser;

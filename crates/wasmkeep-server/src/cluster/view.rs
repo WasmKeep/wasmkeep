@@ -1118,6 +1118,20 @@ impl Cluster {
         self.removes_released_leases()
     }
 
+    /// Whether the process `instance` of `node`, which a record names, may still live, by
+    /// this node's view. What it says of one that is gone is no proof of that: who takes the
+    /// actor asks for it.
+    pub(crate) fn may_live(&self, node: &str, instance: &str) -> bool {
+        if node == self.node_id {
+            return instance == self.instance;
+        }
+        let now = now_ms();
+        let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
+        peers.get(node).is_some_and(|peer| {
+            peer.believed_until_ms > now && peer.instance.as_deref().is_none_or(|i| i == instance)
+        })
+    }
+
     /// Whether this node seals the old history of actors that nobody holds again, under
     /// data key `number` (ADR 0051, section 7): the lowest-id live node of the app
     /// that seals under it, serves the app, and was not told to leave that alone.

@@ -1336,6 +1336,18 @@ pub(super) fn render_page(
             &m.reseal_actors,
         ),
         (
+            "wasmkeep_proved_actors_total",
+            "counter",
+            "Sleeping actors taken to have their ownership record say what their history is (ADR 0068), by tenant, app and outcome.",
+            &m.proved_actors,
+        ),
+        (
+            "wasmkeep_unproven_actors",
+            "gauge",
+            "Sleeping actors whose ownership record does not say yet what their history is (ADR 0068), as this node's pass found them, by tenant, app and state.",
+            &m.unproven_actors,
+        ),
+        (
             "wasmkeep_restore_left_out_objects_total",
             "counter",
             "Objects that an encrypted app takes no more, left out of its actors' restores (ADR 0051), by tenant and app.",

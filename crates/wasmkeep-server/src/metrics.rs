@@ -582,6 +582,10 @@ pub(crate) struct Metrics {
     pub(crate) resealed_actors: Family<AtomicU64>,
     /// The actors it is not done with, by `state` (a gauge).
     pub(crate) reseal_actors: Family<AtomicU64>,
+    /// Sleeping actors that the pass took to stamp their history (ADR 0068), by `outcome`.
+    pub(crate) proved_actors: Family<AtomicU64>,
+    /// Those whose record does not say yet what their history is, by `state` (a gauge).
+    pub(crate) unproven_actors: Family<AtomicU64>,
     /// Objects that an encrypted app takes no more, left out of its actors' restores
     /// (ADR 0051, section 7).
     pub(crate) left_out: Family<AtomicU64>,
@@ -1838,6 +1842,15 @@ pub(crate) fn resealed(app: &str, outcome: &str) {
 /// How many actors that pass is not done with, by `state`.
 pub(crate) fn reseal_actors(app: &str, state: &str, n: u64) {
     let gauge = METRICS.reseal_actors.get_in(app, &[("state", state)]);
+    gauge.store(n, Ordering::Relaxed);
+}
+/// What came of one sleeping actor whose history was to be stamped (ADR 0068).
+pub(crate) fn proved(app: &str, outcome: &str) {
+    inc(&METRICS.proved_actors.get_in(app, &[("outcome", outcome)]));
+}
+/// How many sleeping actors have a record that does not say yet what their history is.
+pub(crate) fn unproven_actors(app: &str, state: &str, n: u64) {
+    let gauge = METRICS.unproven_actors.get_in(app, &[("state", state)]);
     gauge.store(n, Ordering::Relaxed);
 }
 /// `n` objects that the app `app` names takes no more were left out of a restore.

@@ -254,6 +254,8 @@ pub struct ByRecord {
     pub since: Option<u64>,
     /// It went on to run the actor, so what it restored may have been told.
     pub activated: bool,
+    /// It restored the history to say that this is it, and told nobody ([`prove`]).
+    pub proven: bool,
     /// How many objects of its own it sent to the history of which it is not known whether
     /// they are there, or may still land.
     pub unconfirmed: u32,
@@ -267,13 +269,14 @@ impl HoldHead {
     /// actor's history, with its own generation as the stamp.
     ///
     /// In an app that goes by its records, one that ended before it activated told nobody,
-    /// and what it found stays, but for three that know more than the record does (ADR
+    /// and what it found stays, but for four that know more than the record does (ADR
     /// 0068, section 4):
     ///
     /// - it wrote `head` itself: the bucket answered for it, or it was read back;
     /// - it brought a witness's tail to the bucket, which `head` reaches, and its record
     ///   lets go of the tail;
-    /// - the hold just before stamped this very head.
+    /// - the hold just before stamped this very head;
+    /// - it restored for this alone ([`prove`]).
     ///
     /// None of them with an object of its own of which nobody knows what became: the next
     /// hold would be settled by the stamp, and tell what that object then goes on from.
@@ -292,7 +295,7 @@ impl HoldHead {
         };
         stands
             && self.by_record.unconfirmed == 0
-            && (own || self.peers.tail_resolved || passes_on())
+            && (own || self.by_record.proven || self.peers.tail_resolved || passes_on())
     }
 
     /// Whether whoever wrote the record it acquired may have gone by it, with the gate open
@@ -478,6 +481,25 @@ pub fn goes_by_record(cell: &Mutex<Option<Hold>>, epoch: u64) {
 /// what it runs then is acknowledged to nobody.
 pub fn activated(cell: &Mutex<Option<Hold>>) {
     on_record(cell, |by| by.activated = true);
+}
+
+/// The hold restored a sleeping actor to have its release say that this is its history, as
+/// an anchor would and for the price of one record less (ADR 0068, section 4). Whether it
+/// will: not for one that ended or is late, in an app that does not go by its records, for
+/// an actor without history, nor where a witness has a part of it.
+pub fn prove(cell: &Mutex<Option<Hold>>, valid: impl FnOnce() -> bool) -> bool {
+    let mut guard = cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(hold) = guard.as_mut().filter(|_| valid()) else {
+        return false;
+    };
+    let head = &mut hold.head;
+    head.by_record.proven = head.by_record.since.is_some()
+        && matches!(head.acknowledged, Some(Position::Known { .. }))
+        && head.peers.tail.is_none()
+        && head.peers.witness.is_none();
+    head.by_record.proven
 }
 
 /// An object of the hold's own goes to the history now ([`ByRecord::unconfirmed`]).
@@ -876,6 +898,49 @@ mod tests {
         let in_bucket = Some(at(1));
         assert!(of(Some(Requirement { in_bucket, ..wrote }), None));
         assert!(of(Some(wrote), Some(3)));
+    }
+
+    /// ADR 0068, section 4: a hold that restored for this alone stamps what it found, in an
+    /// app that goes by its records; not once it is late or has an object on its way, nor
+    /// where it found nothing or a witness has a part.
+    #[test]
+    fn a_hold_that_proves_a_history_stamps_it() {
+        use crate::recorded_head::{NodeName, StoreId, Witness};
+        let there = Position::Known {
+            generation: 1,
+            txid: 4,
+            checksum: 9,
+        };
+        let of = |found: Position, by_record: bool, change: &dyn Fn(&mut HoldHead)| {
+            let c = cell();
+            if by_record {
+                goes_by_record(&c, 1);
+            }
+            verify(&c, || true, found).unwrap();
+            change(&mut c.lock().unwrap().as_mut().unwrap().head);
+            let will = prove(&c, || true);
+            let head = c.lock().unwrap().as_ref().unwrap().head;
+            assert_eq!(will, head.by_record.proven);
+            head
+        };
+        let took = |head: &HoldHead| head.took(there, 3, true);
+        let none = |_: &mut HoldHead| {};
+        let proven = of(there, true, &none);
+        assert!(proven.by_record.proven && took(&proven));
+        assert!(!proven.took(there, 3, false), "its lease was another");
+        assert!(!took(&of(there, true, &|h| h.by_record.unconfirmed = 1)));
+        assert!(!of(Position::Empty, true, &none).by_record.proven);
+        assert!(!of(there, false, &none).by_record.proven);
+        let witness = Witness {
+            node: NodeName::new("w").unwrap(),
+            store: StoreId([1; 16]),
+        };
+        let named = of(there, true, &|h| h.peers.witness = Some(witness));
+        assert!(!named.by_record.proven && !took(&named));
+        let c = cell();
+        goes_by_record(&c, 1);
+        verify(&c, || true, there).unwrap();
+        assert!(!prove(&c, || false), "late");
     }
 
     /// ADR 0046, rule 5: "drained" lasts only until the next write is

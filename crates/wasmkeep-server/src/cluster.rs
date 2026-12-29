@@ -720,6 +720,8 @@ pub(crate) struct Cluster {
     unchanged: Mutex<HashMap<ActorAddress, (String, tokio::time::Instant)>>,
     pub(crate) idle_sweep: bool,
     pub(crate) idle_sweeper: tokio::sync::Mutex<crate::actor::idle_sweep::Sweep>,
+    /// The pass that stamps sleeping actors (ADR 0068, section 5).
+    pub(crate) proving: tokio::sync::Mutex<crate::actor::proving::Proving>,
     /// What is known of the pass over old history (ADR 0051, section 7).
     pub(crate) resealing: crate::actor::resealing::Resealing,
     /// [`ClusterConfig::lease_removal`].
@@ -1427,6 +1429,7 @@ impl Cluster {
             unchanged: Mutex::default(),
             idle_sweep: config.idle_sweep,
             idle_sweeper: tokio::sync::Mutex::default(),
+            proving: tokio::sync::Mutex::default(),
             resealing: crate::actor::resealing::Resealing::default(),
             lease_removal: config.lease_removal,
             data_dir_held: config.data_dir_held,

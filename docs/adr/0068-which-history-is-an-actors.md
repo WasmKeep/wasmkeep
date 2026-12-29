@@ -63,12 +63,14 @@ head is another.
 **4. Who else writes the stamp.**
 
 - *A release* after the hold activated stamps its own generation on the head it verified. A hold that ends before it
-  activated keeps the head and stamp it found, but for three, which stamp what they verified:
+  activated keeps the head and stamp it found, but for four, which stamp what they verified:
   - one whose own object the bucket confirmed: the delete of an idle expiry;
   - one that brought a witness's tail to the bucket. Its record lets go of the tail, so it names a head that reaches it;
-  - one that found the stamp of the hold just before it on this very end: a look of the idle expiry.
+  - one that found the stamp of the hold just before it on this very end: a look of the idle expiry;
+  - one that took a sleeping actor for this alone (5, "what stays provisional"), if no witness has a part of its history.
+    As an anchor, it says so after its own acquisition and restore, and what lands later is left out.
 
-  None of the three does so with an object of its own whose outcome is not known, since that object could land above what
+  None of the four does so with an object of its own whose outcome is not known, since that object could land above what
   the next hold tells, nor once its node's lease is over. Then the head and stamp stay as they were found. But one that
   brought a tail to the bucket, and verified it there, still names that end, by the stamp of the hold that wrote it, and
   lets go of the tail: the next hold is not settled by such a stamp, and nobody waits for a witness whose writes are in the
@@ -117,9 +119,12 @@ one case of no record, below.
   and the first hold would take the same. Where the restore wrote records, their stamp leaves it out.
 - **What stays provisional.** An actor whose hold wrote and died, taken over by one that only read: that one is settled by
   2 and writes no record, so the actor is provisional until it writes or releases, or, if that one dies too, until the next
-  wake. And each actor of an older app, until it is woken once. A nightly run would carry some for months, and the flag be
-  typed without a thought. So the idle pass takes such an actor, proves its history, and stamps it once (step 9, and its
-  model).
+  wake. And in an older app each actor whose last hold only read, until it is woken once. A nightly run would carry some for months, and the flag be
+  typed without a thought. So one node of the app goes over its records every half hour. It takes each actor that sleeps
+  and is provisional as an event would, from a node that is gone too, and restores it; the release says that this is its
+  history. It is one actor at a time, beside the serving, and stops where the node's lease is in doubt. An actor whose
+  record points at a witness it leaves alone and counts, and one that a live node has. It does not find an actor with a
+  long name, of which the key has only a hash, nor one without a record: their next wake stamps them.
 - **Certified is not complete.** A record with a tail can name writes that its witness alone has. The history that the
   bucket has is that actor's all the same, and a refusal would come just when a node is down. So nothing is refused, and
   it is said: a run counts these actors apart (`on_witness`), and each has the witness's node in its entry; `create`
@@ -174,7 +179,9 @@ copy a branch that the app left out. The upgrade page says so; tools are upgrade
 
 A hand-over after a clean release, with idle passes or looks of the idle expiry between or without: nothing. After a
 hold that died having uploaded something of its own: nothing. After a hold that died or gave up without one: one
-conditional write of the record, at the next wake, once. While the bucket refuses history objects only, readers are
+conditional write of the record, at the next wake, once. The pass over the sleeping actors reads each record once, and
+lists the history where the record does not settle it. For each that it takes there are two writes of the record and what
+a restore reads; a thousand of them take about an hour, once. While the bucket refuses history objects only, readers are
 still served.
 
 ## The order of the code
@@ -229,6 +236,5 @@ Not in it: a real witness (only the position its resolution takes), batched uplo
 
 ## Open
 
-- The switch of 7 has no test on nodes yet, with one that restarts in the middle of it. Nor has an idle pass that stamps
-  what it did not write.
+- The switch of 7 has no test on nodes yet, with one that restarts in the middle of it.
 - Whether an encrypted app's own look and this decision become one pass over the listing.

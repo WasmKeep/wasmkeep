@@ -68,6 +68,7 @@ mod memory;
 mod moving;
 mod owed;
 mod part_of;
+pub(crate) mod proving;
 mod rebalancing;
 pub(crate) mod reclaim;
 mod removal;
@@ -1594,6 +1595,16 @@ impl ActorService {
                 .await
                 .round(&self.inner, cluster, now)
                 .await;
+        }
+    }
+
+    /// Tests: one round of the pass that stamps sleeping actors (ADR 0068), at the supplied
+    /// clock, whichever node is elected.
+    #[doc(hidden)]
+    pub async fn prove_histories_at(&self, now: u64) {
+        if let Some(cluster) = &self.inner.cluster {
+            let mut proving = cluster.proving.lock().await;
+            proving.round(&self.inner, cluster, now, true).await;
         }
     }
 
