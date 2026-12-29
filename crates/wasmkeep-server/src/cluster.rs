@@ -42,6 +42,7 @@ mod lease_hold;
 mod lease_removal_task;
 mod node_lease_task;
 pub(crate) mod owner_tails;
+mod periodic;
 mod placing;
 pub(crate) mod pool_claims;
 mod process;

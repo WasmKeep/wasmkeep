@@ -1166,6 +1166,12 @@ From
 
 ### Bucket requests at rest
 
+The [0.27.0 comparison](../bench/results/2026-12-29-7213284c-dirty-idle-requests/README.md)
+measures the same three processes before and after sharing scheduled reads.
+With ten apps the discovery reads alone fall from 10 to 1 GET/s per
+process. The [current model](cluster.md#what-an-idle-cluster-asks-of-the-bucket)
+keeps the same discovery and control periods.
+
 **Measured on `d542bfc6` (0.18.0).** Three processes on one machine with the
 counter deployed, no actor traffic and the default periods, with 1, 2, 5 and 10
 apps in each process, 120 s for each. [`bench/idle-requests.py`](../bench/idle-requests.py)
@@ -1188,11 +1194,10 @@ node was within the model:
 Two changes of 0.17 are in it: the process reads each node once a period for
 all its apps, and an app's change marker replaces six reads a period. One app
 asks for 1.88 GET/s where 0.7.0 asked for 3.35, two for 3.97
-instead of 8.70. What still grows with the square of the apps is the listing
-of `nodes/`, which each app makes every 30 s and which reads every node of
-every app again: 0.1 GET/s with one app, 10 with ten, half of the GETs of
-`nodes/*` there. PUTs are the node leases, one an app every 2 s; before 0.10 it
-was one every 3 s.
+instead of 8.70. In 0.18.0 each app listed `nodes/` every 30 s and read
+every node of every app again. That cost 0.1 GET/s with one app and 10
+with ten, half of the GETs of `nodes/*` there. Each app writes a node
+lease every 2 s. Before 0.10 it was every 3 s.
 
 This counts requests on one machine. It says nothing of a remote bucket's latency
 or bill: retries and pagination add requests. The earlier counts, on 0.4.1, 0.6.0,
@@ -1200,6 +1205,10 @@ or bill: retries and pagination add requests. The earlier counts, on 0.4.1, 0.6.
 [archive](benchmarks-archive.md#bucket-requests-at-rest-041-to-016).
 
 ### Single operations behind a delay
+
+The [current request trace](../bench/results/2026-12-29-7213284c-dirty-idle-requests/README.md#one-operation-at-a-time)
+counts 16 turns for the first actor, with two format reads together.
+The latency figures below are historical.
 
 **Measured on 0.18.0** (the bench's own commit, `5d1a9a01`, changes nothing
 in the server). What one operation costs when the bucket is far: each runs

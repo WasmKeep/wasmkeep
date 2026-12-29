@@ -5,7 +5,7 @@
 //!
 //! [ADR 0020]: ../../../../docs/adr/0020-one-lease-per-node.md
 
-use wasmkeep_cluster::lease_removal::{Remover, Settings};
+use wasmkeep_cluster::lease_removal::{NodeListing, Remover, Settings};
 
 use super::*;
 
@@ -34,21 +34,46 @@ pub(super) async fn lease_removal_loop(cluster: std::sync::Weak<Cluster>) {
     drop(c);
     let mut remover = Remover::new();
     loop {
+        let Some(tick) = cluster
+            .upgrade()
+            .map(|c| c.transport.polls.removal.next(every))
+        else {
+            return;
+        };
         tokio::select! {
-            () = tokio::time::sleep(every) => {}
+            () = tokio::time::sleep_until(tick.start) => {}
             _ = done.wait_for(|d| *d) => return,
         }
         let Some(c) = cluster.upgrade() else {
             return;
         };
-        if c.identity_taken() || !c.removes_released_leases() {
+        if !c.joined.current() || c.identity_taken() {
+            return;
+        }
+        if !c.removes_released_leases() {
             continue;
         }
         // Each removal or end of a mark only while this node is still the
         // remover, its lease task running and its lease valid.
-        let go_on = || !*done.borrow() && !c.identity_taken() && c.removes_released_leases();
+        let go_on = || {
+            !*done.borrow()
+                && c.joined.current()
+                && !c.identity_taken()
+                && c.removes_released_leases()
+        };
+        let (listing, _) = c
+            .transport
+            .polls
+            .leases
+            .read(
+                tick,
+                NodeListing::read(&c.control_keys, &SystemClock),
+                NodeListing::is_ok,
+            )
+            .await;
         let round = remover
-            .round(
+            .round_from(
+                listing,
                 &c.control_keys,
                 &SystemClock,
                 &c.serves,

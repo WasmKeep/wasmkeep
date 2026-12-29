@@ -579,20 +579,20 @@ async fn a_failed_marker_read_preserves_the_command_retry() {
         .unwrap();
     let mut watch = control::ControlWatch::new();
     let mut asked_with = None;
-    let marker = node.refresh_control_if_changed(&mut watch).await;
+    let marker = node.poll_control(&mut watch, None).await;
     let unchanged = marker.clone();
     node.list_asks_if_changed(marker, &mut asked_with).await;
     assert_eq!(node.take_asks(), vec![key.clone()]);
 
     node.look_for_asks_again();
     *store.fail.lock().unwrap() = Some(control::CHANGED.into());
-    let marker = node.refresh_control_if_changed(&mut watch).await;
+    let marker = node.poll_control(&mut watch, None).await;
     assert_eq!(marker, None, "the injected marker read failed");
     node.list_asks_if_changed(marker, &mut asked_with).await;
     assert!(node.take_asks().is_empty());
 
     *store.fail.lock().unwrap() = None;
-    let marker = node.refresh_control_if_changed(&mut watch).await;
+    let marker = node.poll_control(&mut watch, None).await;
     assert_eq!(marker, unchanged, "no new command announcement");
     node.list_asks_if_changed(marker.clone(), &mut asked_with)
         .await;
@@ -7895,6 +7895,10 @@ pub(super) fn node_info(id: &str) -> NodeInfo {
 #[derive(Debug, Default)]
 struct SlowNodeReads {
     inner: Arc<object_store::memory::InMemory>,
+    lists: Mutex<HashMap<String, u64>>,
+    marker_gets: std::sync::atomic::AtomicU64,
+    fail_list: Mutex<Option<String>>,
+    delay_next_nodes: std::sync::atomic::AtomicU64,
     /// Every read of `nodes/` waits this long first (ms).
     delay_ms: std::sync::atomic::AtomicU64,
     /// Reads of this key never answer.
@@ -7973,6 +7977,10 @@ impl ObjectStore for SlowNodeReads {
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
         let key = location.as_ref();
+        if key == control::CHANGED {
+            self.marker_gets
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if key.starts_with("nodes/") {
             use std::sync::atomic::Ordering::SeqCst;
             self.node_gets.fetch_add(1, SeqCst);
@@ -8034,11 +8042,27 @@ impl ObjectStore for SlowNodeReads {
         let delay = self
             .others_delay_ms
             .load(std::sync::atomic::Ordering::SeqCst);
+        if let Some(p) = prefix {
+            *self.lists.lock().unwrap().entry(p.to_string()).or_default() += 1;
+            if self.fail_list.lock().unwrap().as_deref() == Some(p.as_ref()) {
+                return futures_util::stream::once(async {
+                    Err(object_store::Error::Generic {
+                        store: "test",
+                        source: "listing refused".into(),
+                    })
+                })
+                .boxed();
+            }
+        }
         let listing = self.inner.list(prefix);
         let nodes = prefix.is_some_and(|p| p.as_ref() == "nodes");
         let delay = if nodes {
             self.list_nodes_delay_ms
                 .load(std::sync::atomic::Ordering::SeqCst)
+                .max(
+                    self.delay_next_nodes
+                        .swap(0, std::sync::atomic::Ordering::SeqCst),
+                )
         } else {
             delay
         };
@@ -9627,7 +9651,7 @@ async fn the_runtimes_of_a_process_share_one_read_of_each_heartbeat() {
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
     // Four nodes (shop-1, blog-1, c, d) for 20 rounds: 80 reads shared,
-    // 160 read apart, and each runtime's listing (every ten rounds) reads
+    // 160 read apart, and the process listing (every ten rounds) reads
     // every body as well.
     let before = store.node_gets.load(SeqCst);
     tokio::time::sleep(Duration::from_millis(2_000)).await;
@@ -10357,13 +10381,13 @@ async fn a_rewritten_move_survives_the_deleted_moves_cache() {
     let cluster = fast_node("a", &(store.clone() as Arc<dyn ObjectStore>));
     let key = "state/t/default/moves/room/78/node-b";
     cluster.control_keys.put_empty(key).await.unwrap();
-    assert!(cluster.refresh_control().await);
+    assert!(cluster.refresh_control(None).await);
     let intent = cluster.moves()[0].clone();
     let started = Arc::new(tokio::sync::Notify::new());
     let resume = Arc::new(tokio::sync::Notify::new());
     *store.move_list_gate.lock().unwrap() = Some((started.clone(), resume.clone()));
     let reader = cluster.clone();
-    let stale = tokio::spawn(async move { reader.refresh_control().await });
+    let stale = tokio::spawn(async move { reader.refresh_control(None).await });
     started.notified().await;
     cluster.delete_move(&intent).await;
     cluster.control_keys.put_empty(key).await.unwrap();
@@ -10373,7 +10397,7 @@ async fn a_rewritten_move_survives_the_deleted_moves_cache() {
         cluster.moves().is_empty(),
         "an in-flight listing resurrected a deleted move"
     );
-    assert!(cluster.refresh_control().await);
+    assert!(cluster.refresh_control(None).await);
     assert_eq!(
         cluster.moves(),
         [intent],
@@ -10415,7 +10439,7 @@ async fn move_tie_warning_waits_for_a_successful_delete() {
                 .await
                 .unwrap();
         }
-        assert!(cluster.refresh_control().await);
+        assert!(cluster.refresh_control(None).await);
         store
             .fail_move_deletes
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -10685,7 +10709,7 @@ async fn a_node_deletes_only_the_move_request_with_its_id() {
             .await
             .unwrap();
     }
-    assert!(cluster.refresh_control().await);
+    assert!(cluster.refresh_control(None).await);
     // The newer, or on a tie the key that sorts first: node-a's.
     let kept = cluster.prune_moves().await;
     assert_eq!(kept.len(), 1, "{kept:?}");
@@ -10696,7 +10720,7 @@ async fn a_node_deletes_only_the_move_request_with_its_id() {
     // Asked again for node-b: a key of its own, listed and not suppressed.
     let again = format!("{base}/node-b.03");
     cluster.control_keys.put_empty(&again).await.unwrap();
-    assert!(cluster.refresh_control().await);
+    assert!(cluster.refresh_control(None).await);
     assert!(
         cluster.moves().iter().any(|m| m.key() == again),
         "{:?}",
@@ -11284,4 +11308,177 @@ async fn many_apps_wait_for_one_listing_also_when_it_fails() {
     assert_eq!(listings(), failed + 1);
     assert_eq!(all().await, [true; 20]);
     assert_eq!(listings(), failed + 1, "it is of this lease");
+}
+
+// Drive the actual periodic tasks on Tokio time. Keep the real start check
+// asleep and supply its verdict and validity here (the lease uses real time).
+fn idle_app(store: &Arc<SlowNodeReads>, process: &Arc<NodeProcess>, id: &str) -> Arc<Cluster> {
+    let mut config = ClusterConfig::over_one_client(id, "http://127.0.0.1", store.clone());
+    config.app = format!("t/{id}");
+    config.process = Some(process.clone());
+    config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
+    config.lease_removal_every = Some(Duration::from_secs(15));
+    let c = Cluster::new(&config, &StateRoot::new("", "t", id)).unwrap();
+    c.validity.set_until(Some(now_ms() + 10_000_000));
+    c.identity.send_replace(Identity::Unique);
+    c
+}
+
+async fn count_idle_requests(n: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let store = Arc::new(SlowNodeReads::default());
+    let process = NodeProcess::new();
+    // A stopped peer is read only at discovery.
+    put_b(&store, node_lease_body("b", "released", "beef", now_ms())).await;
+    store
+        .inner
+        .put(
+            &StorePath::from("nodes/p"),
+            node_lease_body("p", "live", "f00d", now_ms())
+                .into_bytes()
+                .into(),
+        )
+        .await
+        .unwrap();
+    let apps: Vec<_> = (0..n)
+        .map(|i| idle_app(&store, &process, &format!("app{i}")))
+        .collect();
+    tokio::time::sleep(Duration::from_secs(41)).await;
+    assert!(apps.iter().all(|c| c.removes_released_leases()));
+    store.lists.lock().unwrap().clear();
+    store.gets_by_key.lock().unwrap().clear();
+    store.marker_gets.store(0, Relaxed);
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    let lists = store.lists.lock().unwrap();
+    let gets = store.gets_by_key.lock().unwrap();
+    // Four discoveries, eight removal rounds, forty markers, two drain
+    // listings. Each app still lists its own intents.
+    assert_eq!(
+        (
+            lists["nodes"],
+            gets["nodes/b"],
+            store.marker_gets.load(Relaxed),
+            lists["control/drain"]
+        ),
+        (12, 4, 40, 2)
+    );
+    assert_eq!(gets["nodes/p"], 44);
+    for c in &apps {
+        for folder in ["moves", "deletes", "restores"] {
+            assert_eq!(lists[&format!("state/{}/{folder}", c.serves)], 2);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_requests_one_app() {
+    count_idle_requests(1).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_requests_ten_apps() {
+    count_idle_requests(10).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_requests_a_failed_listing_does_not_hide_another_apps_drain() {
+    let store = Arc::new(SlowNodeReads::default());
+    let process = NodeProcess::new();
+    let a = idle_app(&store, &process, "shop");
+    let b = idle_app(&store, &process, "blog");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    *store.fail_list.lock().unwrap() = Some("state/t/shop/moves".into());
+    for key in ["control/drain/shop", "control/drain/blog", control::CHANGED] {
+        store
+            .inner
+            .put(&StorePath::from(key), b"changed".to_vec().into())
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(!a.draining() && b.draining());
+    *store.fail_list.lock().unwrap() = None;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(a.draining());
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_requests_join_and_leave_during_a_slow_discovery() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let store = Arc::new(SlowNodeReads::default());
+    let process = NodeProcess::new();
+    let a = idle_app(&store, &process, "shop");
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    let blog = idle_app(&store, &process, "blog");
+    tokio::time::sleep(Duration::from_secs(17)).await;
+    a.validity.invalidate();
+    blog.validity.invalidate();
+    store.delay_next_nodes.store(20_000, Relaxed);
+    put_b(&store, node_lease_body("b", "released", "beef", now_ms())).await;
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert!(blog.known_nodes.lock().unwrap().iter().any(|id| id == "b"));
+    a.leave_process();
+    a.lease_stop.send_replace(true);
+    drop(a);
+    tokio::time::sleep(Duration::from_secs(21)).await;
+    store.lists.lock().unwrap().clear();
+    tokio::time::sleep(Duration::from_secs(65)).await;
+    let lists = store.lists.lock().unwrap();
+    assert!(!lists.contains_key("state/t/shop/moves"));
+    assert!(lists.contains_key("state/t/blog/moves"));
+}
+
+/// The same bucket through two clients. The first fails the process-wide
+/// drain LIST. Its sibling gets to try even in that same poll.
+#[tokio::test(start_paused = true)]
+async fn idle_requests_a_failed_shared_listing_is_not_an_empty_answer() {
+    let bad = Arc::new(SlowNodeReads::default());
+    let good = Arc::new(SlowNodeReads {
+        inner: bad.inner.clone(),
+        ..Default::default()
+    });
+    let process = NodeProcess::new();
+    let shop = idle_app(&bad, &process, "shop");
+    let blog = idle_app(&good, &process, "blog");
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let tick = shop.transport.polls.view.next(Duration::from_secs(5));
+    tokio::time::sleep_until(tick.start).await;
+    *bad.fail_list.lock().unwrap() = Some("control/drain".into());
+    for id in ["shop", "blog"] {
+        let key = StorePath::from(control::drain_key(id).unwrap());
+        good.inner.put(&key, Vec::new().into()).await.unwrap();
+    }
+    let mut a = control::ControlWatch::new();
+    let mut b = control::ControlWatch::new();
+    shop.poll_control(&mut a, Some(tick)).await;
+    blog.poll_control(&mut b, Some(tick)).await;
+    assert!(!shop.draining());
+    assert!(blog.draining());
+    assert!(a.should_list(Ok(None)));
+    assert!(!b.should_list(Ok(None)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_requests_a_shared_listing_cannot_prove_a_later_publication() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let store = Arc::new(SlowNodeReads::default());
+    let process = NodeProcess::new();
+    let apps = ["shop", "blog"].map(|id| idle_app(&store, &process, id));
+    tokio::time::sleep(Duration::from_secs(24)).await;
+    for c in &apps {
+        c.validity.invalidate(); // no removal listings
+    }
+    store.lists.lock().unwrap().clear();
+    store.delay_next_nodes.store(500, Relaxed);
+    tokio::time::sleep(Duration::from_millis(5_250)).await;
+    assert_eq!(store.lists.lock().unwrap()["nodes"], 1);
+    for c in &apps {
+        c.published_ms.store(now_ms(), Relaxed);
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(store.lists.lock().unwrap()["nodes"], 1);
+    assert!(apps.iter().all(|c| !c.peers_know()));
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(store.lists.lock().unwrap()["nodes"], 2);
+    assert!(apps.iter().all(|c| c.peers_know()));
 }
