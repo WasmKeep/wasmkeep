@@ -6,9 +6,11 @@
 //!
 //! In this order, each step made on what the one before found:
 //!
+//! 0. nothing is published yet, and nothing of the app is there: whoever waited at its plan while
+//!    another deploy was done changes nothing of that app;
 //! 1. the app's upgrade floor is raised to the release that serves such an app, so that no node
 //!    of before starts on it;
-//! 2. the line is read, then that nothing is published yet and nothing of the app is there;
+//! 2. the line is read, and then 0 is looked at once more;
 //! 3. a data key is drawn and the line says `sealed`, of files too, in one write, on the
 //!    condition that it still is what 2 read;
 //! 4. the version is published, on the condition that none is;
@@ -19,9 +21,12 @@
 //! node wrote in the clear until it read the line is still read, since 5 never comes.
 //! Two that encrypt: the second finds the first one's line in 2, and draws nothing.
 //!
-//! **Stopped anywhere:** run again, it goes on from what is there. Only between 4 and 5 it cannot,
-//! since nothing says whose version is published: the app is encrypted, and goes on to
-//! take what is in the clear. `state status` says so.
+//! **Stopped anywhere:** run again, it goes on from what is there. Between 4 and 5 it has to know
+//! whose version was published first: so 3 notes the id of the version that 4 will publish. A
+//! later deploy that is to encrypt the app too, and is given the secrets key, ends it if that very
+//! version is still the app's only one. Else it looks at every file: once none is in the clear, no
+//! such file is taken any more ([`AppRef::ends_encrypted`]). `state seal --finish` does that for
+//! state.
 
 use object_store::path::Path as StorePath;
 use wasmkeep_cluster::app_format::{self, floor};
@@ -31,6 +36,10 @@ use wasmkeep_cluster::upgrade::{self, FILES_SEALING_RELEASE};
 use super::*;
 use crate::state_keys::{Current, FilesUse, OfFiles, StateKeyError, Use};
 
+/// How long ago the line has to say `sealed` before a look at the files counts: longer than a
+/// node takes to store a file that it began to write in the clear before it read the line.
+pub(super) const QUIET: Duration = Duration::from_secs(3_600);
+
 impl AppRef {
     fn not_encrypted(&self, why: impl std::fmt::Display) -> DeployError {
         DeployError::Refused(format!("{}: {why}", self.name()))
@@ -39,9 +48,9 @@ impl AppRef {
     /// Whether a deploy that is to encrypt the app can, before anything is written or shown.
     /// `exists`: a version is published.
     pub(super) async fn check_encrypts(&self, exists: bool) -> Result<(), DeployError> {
-        let Some(copy) = &self.encrypts else {
+        if !self.encrypts {
             return Ok(());
-        };
+        }
         let refused = |why: &str| self.not_encrypted(format!("{why}. Nothing changed"));
         if !self.seals_files {
             return Err(refused(&format!(
@@ -57,9 +66,16 @@ impl AppRef {
             return Err(refused(
                 "it is there already, and its files cannot be encrypted yet: only an app that \
                  begins so has encrypted files. Its state can, with `wasmkeep state seal`. Deploy \
-                 without --encrypt",
+                 without --encrypt, or `encrypt` in the project file",
             ));
         }
+        let Some(copy) = self.copy.as_ref().filter(|_| !self.secrets_keys.is_empty()) else {
+            return Err(refused(
+                "its first deploy encrypts it, and needs the secrets key that its nodes have, and a \
+                 copy of it that you keep elsewhere: add --secrets-key FILE --key-is-backed-up \
+                 COPY. Whoever loses that key loses the app and every backup of it",
+            ));
+        };
         if !self.secrets_keys.iter().any(|key| key.is_same(copy)) {
             return Err(refused(
                 "the copy of the secrets key that was given is none of a key given with \
@@ -91,23 +107,41 @@ impl AppRef {
         }
     }
 
-    /// Steps 1 to 3: what the app's line says now. After the deploy was accepted, and before it
-    /// writes anything of the version.
-    pub(super) async fn begin_encrypted(&self) -> Result<Option<Current>, DeployError> {
-        let Some(copy) = &self.encrypts else {
-            return Ok(None);
-        };
+    /// No version is published, and the app holds nothing.
+    async fn check_begins(&self) -> Result<(), DeployError> {
+        if self.read_current().await?.is_some() {
+            return Err(DeployError::Conflict);
+        }
+        self.check_holds_nothing().await
+    }
+
+    /// Before the line says anything of files: no node of before starts on the app.
+    pub(super) async fn raise_for_files(&self) -> Result<(), DeployError> {
         let store = wasmkeep_cluster::object_store::ObjectStoreBucket::new(
             Arc::clone(&self.store),
             self.prefix.clone(),
         );
+        let floor = floor::relative_key(&self.tenant, &self.app);
+        let raised = floor::raise(&store, &floor, FILES_SEALING_RELEASE).await;
+        raised.map(drop).map_err(|e| self.not_encrypted(e))
+    }
+
+    /// Steps 0 to 3: what the app's line says now. After the deploy was accepted, and before it
+    /// writes anything of the version.
+    /// `version`: the one that 4 will publish.
+    pub(super) async fn begin_encrypted(
+        &self,
+        version: &str,
+    ) -> Result<Option<Current>, DeployError> {
+        let Some(copy) = self.copy.as_ref().filter(|_| self.encrypts) else {
+            return Ok(None);
+        };
+        // The plan was looked at meanwhile, for as long as somebody took.
+        self.check_begins().await?;
         // An encrypted app records where each hold ended. No node of it runs.
         let root = StateRoot::new(&self.prefix, &self.tenant, &self.app);
         enable_recorded_head(&self.store, &app_format::key_of(&root)).await?;
-        let floor = floor::relative_key(&self.tenant, &self.app);
-        floor::raise(&store, &floor, FILES_SEALING_RELEASE)
-            .await
-            .map_err(|e| self.not_encrypted(e))?;
+        self.raise_for_files().await?;
         // A node of before that waits for the app to come would not start under that floor.
         let row = upgrade::format("wasmkeep-sealed 2")
             .ok_or_else(|| self.not_encrypted("no gate for wasmkeep-sealed 2"))?;
@@ -120,10 +154,7 @@ impl AppRef {
         };
         let read = keys.read_current(&self.secrets_keys).await;
         let line = read.map_err(failed)?.map(|(line, _)| line);
-        if self.read_current().await?.is_some() {
-            return Err(DeployError::Conflict);
-        }
-        self.check_holds_nothing().await?;
+        self.check_begins().await?;
         if line.is_none_or(|line| line.files.is_none()) {
             let from = line.map(|line| line.number);
             let drawn = keys.begin_encrypted(&self.secrets_keys, from).await;
@@ -133,7 +164,106 @@ impl AppRef {
             };
         }
         keys.try_copy(copy).await.map_err(failed)?;
-        keys.current().await.map_err(failed)
+        let line = keys.current().await.map_err(failed)?;
+        if let Some(line) = line {
+            let noted = keys.note_first(line.number, version).await;
+            noted.map_err(failed)?;
+        }
+        Ok(line)
+    }
+
+    /// What a later deploy of an app does that is encrypted, and still takes files in the clear:
+    /// its first one was stopped right before step 5, or another first deploy came between.
+    /// `current`: its version. What to say if it cannot end that now; `None`: there is nothing left
+    /// to end.
+    ///
+    /// Nothing of the app was ever in the clear if its version is still the first, and the one that
+    /// the deploy which encrypted it was about to publish: then that is all. Else every file is
+    /// looked at, once no node writes one in the clear any more: each live one says that it read
+    /// the line, and the line is [`QUIET`] old.
+    pub(super) async fn ends_encrypted(
+        &self,
+        current: &super::manifest::Current,
+    ) -> Result<Option<String>, DeployError> {
+        if !self.encrypts {
+            return Ok(None);
+        }
+        let keys = self.state_keys();
+        let failed = |e: StateKeyError| self.not_encrypted(e);
+        let still = "it is encrypted, and still takes files in the clear, which somebody who may \
+                     write to the bucket could put there";
+        let line = keys.current().await.map_err(failed)?;
+        let Some((line, files)) = line
+            .and_then(|line| Some((line, line.files?)))
+            .filter(|(_, files)| files.used == FilesUse::Sealed)
+        else {
+            return Ok(None);
+        };
+        if self.secrets_keys.is_empty() {
+            return Ok(Some(format!(
+                "{still}: its first deploy was cut off, or another came between. Deploy with \
+                 --secrets-key FILE too, to end that"
+            )));
+        }
+        let first = keys.is_first(line.number, &current.version).await;
+        if current.seq == 1 && first.map_err(failed)? {
+            return self
+                .end_encrypted(line)
+                .await
+                .map(|()| None)
+                .map_err(failed);
+        }
+        let readers = self.readers().await?;
+        let behind: Vec<_> = readers
+            .live()
+            .filter(|node| crate::state_keys::seen(node).is_none_or(|seen| seen.files.is_none()))
+            .map(|node| node.id.clone())
+            .collect();
+        if !behind.is_empty() {
+            let behind = behind.join(", ");
+            return Ok(Some(format!(
+                "{still}. These nodes do not say yet that they encrypt files: {behind}. Deploy again \
+                 once they do"
+            )));
+        }
+        let written = keys
+            .current_written_ms()
+            .await
+            .map_err(failed)?
+            .unwrap_or(0);
+        let quiet = u64::try_from(self.quiet.as_millis()).unwrap_or(u64::MAX);
+        let left = written
+            .saturating_add(quiet)
+            .saturating_sub(self.bucket_now().await?);
+        if left > 0 && !self.quiet.is_zero() {
+            return Ok(Some(format!(
+                "{still}. A node may still store one that it began before it was encrypted: deploy \
+                 again in {} min to end that",
+                left.div_ceil(60_000)
+            )));
+        }
+        let (plain, named) = keys.plain_files().await.map_err(failed)?;
+        if plain > 0 {
+            return Ok(Some(format!(
+                "{still}, since {plain} of its files are in the clear: {}{}. Have the app write each \
+                 again, or delete it, and deploy again: that ends it once there is none",
+                named.join(", "),
+                if plain > named.len() as u64 {
+                    ", ..."
+                } else {
+                    ""
+                }
+            )));
+        }
+        let to = Current {
+            files: Some(OfFiles {
+                used: FilesUse::SealedOnly,
+                ..files
+            }),
+            ..line
+        };
+        let ended = keys.advance(&self.secrets_keys, line, to).await;
+        ended.map(|()| None).map_err(failed)
     }
 
     /// Step 5, once the version is published by this deploy; `line`: what the steps before left.

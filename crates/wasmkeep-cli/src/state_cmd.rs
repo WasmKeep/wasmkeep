@@ -173,7 +173,9 @@ pub(crate) struct SealArgs {
     #[arg(long, requires = "oldest")]
     sealed_only: bool,
     /// Say that the lost object said that the app's files are encrypted, and the oldest data key
-    /// number that one may be under. Required if one is there encrypted and no live node says it.
+    /// number that one may be under: 0, or for an app that was created again with `deploy
+    /// --recreate` the number that was drawn then. No rotation raises it, so too high a number gives
+    /// up files that are the app's own. Required if one is there encrypted and no live node says it.
     #[arg(long, value_name = "NUMBER", requires = "oldest")]
     files_oldest: Option<u64>,
 }

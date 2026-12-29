@@ -1639,7 +1639,7 @@ impl ObjectStore for HeldListing {
 }
 
 /// Encrypts the app `default/shop`, as `state seal` leaves it.
-async fn encrypts(store: &Arc<dyn ObjectStore>, keys: &[SecretsKey], used: Use) -> StateKeys {
+async fn encrypts_state(store: &Arc<dyn ObjectStore>, keys: &[SecretsKey], used: Use) -> StateKeys {
     let app = StateKeys::new(whole(store), PREFIX, "default", "shop");
     app.first(keys).await.unwrap();
     let unused = app.current().await.unwrap().unwrap();
@@ -1657,7 +1657,7 @@ async fn an_app_that_is_created_again_by_two_at_once_loses_nothing() {
     let key = SecretsKey::generate().unwrap();
     let keys = std::slice::from_ref(&key);
     deploy(&store).await.unwrap();
-    let app = encrypts(&store, keys, Use::Sealed).await;
+    let app = encrypts_state(&store, keys, Use::Sealed).await;
     delete(&store).await.unwrap();
 
     let late = Duration::from_millis(500);
@@ -1707,7 +1707,7 @@ async fn a_node_that_never_stopped_does_not_serve_the_app_created_again() {
         let key = SecretsKey::generate().unwrap();
         let keys = std::slice::from_ref(&key);
         deploy(&store).await.unwrap();
-        encrypts(&store, keys, Use::Sealed).await;
+        encrypts_state(&store, keys, Use::Sealed).await;
         let data = tempfile::tempdir().unwrap();
         let (node, follows) = app_node_adjusted("kept", data.path(), &store, seals(keys))
             .await
@@ -1765,7 +1765,7 @@ async fn a_line_put_back_does_not_hide_that_the_deleted_app_was_encrypted() {
     app.first(keys).await.unwrap();
     let at = StorePath::from("formats/default/shop/state-keys/current");
     let unused = store.get(&at).await.unwrap().bytes().await.unwrap();
-    encrypts(&store, keys, Use::Sealed).await;
+    encrypts_state(&store, keys, Use::Sealed).await;
     delete(&store).await.unwrap();
     store.put(&at, unused.into()).await.unwrap();
 
@@ -1850,11 +1850,11 @@ async fn an_app_is_encrypted_from_its_first_deploy_on() {
     let app = StateKeys::new(whole(&store), PREFIX, "default", "shop");
     let encrypts = |app: wasmkeep_server::apps::AppRef| {
         app.with_secrets_keys(keys.to_vec())
-            .that_is_encrypted(key.clone())
+            .that_is_encrypted(Some(key.clone()))
     };
     // Another key than the ones given: before anything is written.
     let other = SecretsKey::generate().unwrap();
-    let refused = deploys(&store, |app| encrypts(app).that_is_encrypted(other)).await;
+    let refused = deploys(&store, |app| encrypts(app).that_is_encrypted(Some(other))).await;
     assert!(refused.unwrap_err().to_string().contains("Nothing changed"));
     assert!(store.list(None).try_next().await.unwrap().is_none());
 
@@ -1907,7 +1907,7 @@ async fn only_an_app_that_begins_is_encrypted_with_its_files() {
     let keys = std::slice::from_ref(&key);
     let encrypts = |app: wasmkeep_server::apps::AppRef| {
         app.with_secrets_keys(keys.to_vec())
-            .that_is_encrypted(key.clone())
+            .that_is_encrypted(Some(key.clone()))
     };
     let said =
         |refused: Result<(), wasmkeep_server::apps::DeployError>| refused.unwrap_err().to_string();
@@ -1927,6 +1927,12 @@ async fn only_an_app_that_begins_is_encrypted_with_its_files() {
     assert!(why.contains("holds something already"), "{why}");
     store.delete(&file).await.unwrap();
 
+    // Without its keys: with the flags to give.
+    let why = said(deploys(&store, |app| app.that_is_encrypted(None)).await);
+    assert!(
+        why.contains("--secrets-key FILE --key-is-backed-up COPY"),
+        "{why}"
+    );
     // The version cannot be published, and then it can.
     let version = StorePath::from("apps/default/shop/current");
     deploys(&store, encrypts).await.unwrap();
@@ -1934,6 +1940,145 @@ async fn only_an_app_that_begins_is_encrypted_with_its_files() {
     store.delete(&version).await.unwrap();
     deploys(&store, encrypts).await.unwrap();
     assert_eq!(stands(&app).await, ENCRYPTED, "no other data key is drawn");
+    // A later one needs no key.
+    deploys(&store, |app| app.that_is_encrypted(None))
+        .await
+        .unwrap();
+}
+
+/// The first deploy dies between publishing its version and its last line. The next one ends it, if
+/// it has the key and the version is still that one, and never if another was published first.
+#[tokio::test]
+async fn a_later_deploy_ends_what_the_first_one_left() {
+    let key = SecretsKey::generate().unwrap();
+    let keys = std::slice::from_ref(&key);
+    let encrypts = |app: wasmkeep_server::apps::AppRef| {
+        app.with_secrets_keys(keys.to_vec())
+            .that_is_encrypted(Some(key.clone()))
+    };
+    let line = StorePath::from("formats/default/shop/state-keys/current");
+    let begun = " sealed files=sealed:";
+    for other in [false, true] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let app = StateKeys::new(whole(&store), PREFIX, "default", "shop");
+        // What its line says before the last step.
+        app.first(keys).await.unwrap();
+        let unused = app.current().await.unwrap().unwrap();
+        let sealed = wasmkeep_server::state_keys::Current {
+            used: Use::Sealed,
+            files: Some(wasmkeep_server::state_keys::OfFiles {
+                used: wasmkeep_server::state_keys::FilesUse::Sealed,
+                oldest: 0,
+            }),
+            ..unused
+        };
+        let store_ = whole(&store);
+        let floors = ObjectStoreBucket::new(store_, format!("{PREFIX}/"));
+        let release = wasmkeep_cluster::upgrade::FILES_SEALING_RELEASE;
+        floor::raise(&floors, &floor::relative_key("default", "shop"), release)
+            .await
+            .unwrap();
+        app.advance(keys, unused, sealed).await.unwrap();
+        let before = store.get(&line).await.unwrap().bytes().await.unwrap();
+        deploys(&store, encrypts).await.unwrap();
+        assert_eq!(stands(&app).await, ENCRYPTED);
+        store.put(&line, before.into()).await.unwrap();
+        if other {
+            // As another first deploy would have left it.
+            let noted = StorePath::from("formats/default/shop/state-keys/0000000000000000.first");
+            store.put(&noted, "another\n".into()).await.unwrap();
+        }
+        deploys(&store, |app| app).await.unwrap();
+        assert!(stands(&app).await.contains(begun), "nobody asked");
+        deploys(&store, |app| app.that_is_encrypted(None))
+            .await
+            .unwrap();
+        assert!(stands(&app).await.contains(begun), "no key to end it with");
+        // Of an app that another first deploy came to, every file is looked at.
+        let file = StorePath::from("state/default/shop/blobs/x/_front/main/0/a");
+        if other {
+            store.put(&file, "in the clear".into()).await.unwrap();
+        }
+        deploys(&store, encrypts).await.unwrap();
+        assert_eq!(stands(&app).await == ENCRYPTED, !other);
+        if other {
+            assert!(stands(&app).await.contains(begun), "a file is in the clear");
+            store.delete(&file).await.unwrap();
+            deploys(&store, encrypts).await.unwrap();
+            let line = stands(&app).await;
+            assert!(line.contains(" sealed files=sealed-only:"), "{line}");
+        }
+    }
+}
+
+/// Somebody looks at the plan of a deploy that encrypts, and another deploy is done meanwhile, by a
+/// `wasmkeep` of before, for nodes of before: nothing of that app changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_that_comes_too_late_to_encrypt_changes_nothing() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let [held, go] = [(); 2].map(|()| Arc::new(tokio::sync::Notify::new()));
+    let slow: Arc<dyn ObjectStore> = Arc::new(HeldListing {
+        store: Arc::clone(&store),
+        at: "state/default/shop",
+        held: Arc::clone(&held),
+        go: Arc::clone(&go),
+    });
+    let late = tokio::spawn(async move {
+        let key = SecretsKey::generate().unwrap();
+        let given = |app: wasmkeep_server::apps::AppRef| {
+            app.with_secrets_keys(vec![key.clone()])
+                .that_is_encrypted(Some(key))
+        };
+        deploys(&slow, given).await
+    });
+    // The look before the plan is shown.
+    held.notified().await;
+    deploy(&store).await.unwrap();
+    let formats = async || {
+        let folder = StorePath::from("formats");
+        let listed: Vec<_> = store.list(Some(&folder)).try_collect().await.unwrap();
+        let mut all = Vec::new();
+        for one in listed {
+            let body = store.get(&one.location).await.unwrap().bytes().await;
+            all.push((one.location, body.unwrap()));
+        }
+        all
+    };
+    let before = formats().await;
+    for _ in 0..9 {
+        go.notify_one();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let ended = late.await.unwrap();
+    assert!(
+        matches!(ended, Err(wasmkeep_server::apps::DeployError::Conflict)),
+        "{ended:?}"
+    );
+    assert_eq!(formats().await, before);
+}
+
+/// An app whose state was encrypted is deleted, and begins again with its files encrypted too. Its
+/// new data key has one line, which says so: no authentic line of that key says less.
+#[tokio::test]
+async fn the_new_life_of_an_encrypted_app_begins_with_its_files() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let key = SecretsKey::generate().unwrap();
+    let keys = std::slice::from_ref(&key);
+    let encrypts = |app: wasmkeep_server::apps::AppRef| {
+        app.with_secrets_keys(keys.to_vec())
+            .that_is_encrypted(Some(key.clone()))
+    };
+    deploy(&store).await.unwrap();
+    let app = encrypts_state(&store, keys, Use::Sealed).await;
+    delete(&store).await.unwrap();
+    let release = wasmkeep_cluster::upgrade::FILES_SEALING_RELEASE;
+    let again = encrypts(shop(&store).that_seals_files().as_version(release));
+    assert!(recreate_when_quiet(&again, Duration::from_millis(500)).await);
+    let [begun, ends] = ["sealed files=sealed", "sealed-only files=sealed-only"]
+        .map(|used| format!("{0:016x} {0:016x} {used}:{0:016x}", 1));
+    assert_eq!(stands(&app).await, begun);
+    deploys(&store, encrypts).await.unwrap();
+    assert_eq!(stands(&app).await, ends);
 }
 
 /// Another deploy, which encrypts nothing, publishes its version first: the one that encrypts is
@@ -1957,7 +2102,7 @@ async fn a_first_deploy_in_the_clear_at_the_same_time_loses_nothing() {
         tokio::spawn(async move {
             let given = |app: wasmkeep_server::apps::AppRef| {
                 app.with_secrets_keys(vec![key.clone()])
-                    .that_is_encrypted(key)
+                    .that_is_encrypted(Some(key))
             };
             deploys(&slow, given).await
         })
@@ -2015,7 +2160,7 @@ async fn files_end_to_end(store: Arc<dyn ObjectStore>) {
     let keys = std::slice::from_ref(&key);
     deploys(&store, |app| {
         app.with_secrets_keys(keys.to_vec())
-            .that_is_encrypted(key.clone())
+            .that_is_encrypted(Some(key.clone()))
     })
     .await
     .unwrap();
@@ -2068,6 +2213,16 @@ async fn files_end_to_end(store: Arc<dyn ObjectStore>) {
             "{at}"
         );
     }
+
+    // The data key is changed for good: a file stays under the one that it was sealed with.
+    let app = StateKeys::new(whole(&store), PREFIX, "default", "shop");
+    let before = app.read(keys, 0).await.unwrap();
+    let after = app.rotate(keys, 0).await.unwrap();
+    // As the nodes do it with state, and with no file.
+    seal_history(&whole(&store), &root("shop"), &[before], &after).await;
+    let line = app.current().await.unwrap().unwrap();
+    let finished = wasmkeep_server::state_keys::Current { oldest: 1, ..line };
+    app.advance(keys, line, finished).await.unwrap();
 
     let (b, _follows) = app_node_adjusted("b", dirs[1].path(), &store, of_the_release(keys))
         .await
