@@ -71,6 +71,23 @@
 
 ### Fixed
 
+- **A KV client's read cache could be older than its limit:** the time that a call took did not count. It counts
+  from before the call now, in every SDK.
+
+- **KV values close to 16 MiB that an older release stored** could not be read by a client. They come in two calls
+  now; shard and client need this release.
+
+- **A workflow's input close to 16 MiB** was accepted and could then not be read again. It is read in parts, and an
+  input over 16 MiB less 256 bytes is refused with `413` before anything is stored.
+
+- `wasmkeep map repair` that ended could delete the note of the next repair, which had begun in between.
+
+- **An HTTPS certificate renewed without one of its IP addresses** was taken, and that address stopped working. It is
+  refused as one that lacks a name is.
+
+- **Two runs of `install.sh` at once** could each install what the other had downloaded. Each has its own file now, and
+  one at a time puts it in place.
+
 - **Redis Cluster:** a write that was sent on to another node could run after a later write to the same slot, and
   win. Such a command now answers `TRYAGAIN` instead.
 
