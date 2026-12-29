@@ -20,15 +20,18 @@ pub const HEADER_APP: &str = "wasmkeep-restore 4";
 const READS_APP: (u32, u32, u32) = (0, 26, 1);
 
 /// Whether a node whose heartbeat says `version` reads a request under
-/// [`HEADER_APP`]. One of this very build does, whatever its number. One that
-/// does not refuses such a request and replaces nothing.
+/// [`HEADER_APP`]. One built from this very checkout does, whatever its number,
+/// if it is no release: a release says its number alone, and one of the number
+/// that this checkout still has may be older. One that does not read it refuses
+/// such a request and replaces nothing.
 pub fn reads_app(version: &str) -> bool {
     let read = || {
         let mut parts = version.split(['-', '+']).next()?.split('.');
         let mut next = || parts.next()?.parse::<u32>().ok();
         Some((next()?, next()?, next()?))
     };
-    version == env!("CARGO_PKG_VERSION") || read().is_some_and(|found| found >= READS_APP)
+    let this_build = version == crate::VERSION && version.contains('+');
+    this_build || read().is_some_and(|found| found >= READS_APP)
 }
 
 /// Validated description of a staged LTX snapshot. No credentials belong here.
@@ -260,13 +263,18 @@ mod tests {
     }
     #[test]
     fn a_node_says_by_its_version_whether_it_reads_the_app_of_a_request() {
+        // A build of this very checkout, which says so; not the release of its number.
+        if crate::VERSION.contains('+') {
+            assert!(reads_app(crate::VERSION));
+        }
         for (version, reads) in [
             ("0.26.1", true),
             ("0.26.1-rc1", true),
             ("0.27.0", true),
             ("1.0.0+build", true),
-            (env!("CARGO_PKG_VERSION"), true),
             ("0.26.0", false),
+            ("0.26.0+0123456789ab", false),
+            ("0.25.0", false),
             ("0.19.7", false),
             ("0.26", false),
             ("", false),

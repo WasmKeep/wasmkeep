@@ -1631,4 +1631,13 @@ An older node must not carry such a request out as if it said nothing, so it is 
 own, `wasmkeep-restore 4`, which older nodes refuse. That would leave no way to restore an actor
 while a cluster is upgraded. So beside a live node that does not read it (before 0.26.1), the
 command writes `wasmkeep-restore 3` as before, and warns that the app must not be deleted and
-created again until the restore has ended.
+created again, nor restored as a whole, until the restore has ended.
+
+Reading the actor and sending the staged database can take long, so the command looks at the
+nodes only after that, right before it writes the request, and reads the epoch, the tombstone
+and the fence once more, for either form. If the app is another one by then, it removes what it
+staged and asks for nothing. What is left beside an older node is the time from that look to the
+end of the restore, which the warning is about.
+
+The owner asks the 50 minutes again after its last look for the request, and once more right
+before the replacement is sent, since uploads before it may take their time.
