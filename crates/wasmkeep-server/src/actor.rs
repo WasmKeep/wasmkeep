@@ -63,6 +63,7 @@ mod host;
 pub(crate) mod idle_sweep;
 mod incarnation;
 mod load;
+mod local_copies;
 mod memory;
 mod moving;
 mod owed;
@@ -521,6 +522,7 @@ struct ServiceInner {
     scheduler_reconcile: Option<scheduler::Reconciler>,
     /// Its app's metric labels ([`crate::metrics::app_labels`]).
     app_labels: Arc<str>,
+    local_copies: Option<local_copies::Monitor>,
     usage: Arc<crate::metrics::usage::Usage>,
     /// Its app, `tenant/app`, for log lines (ADR 0038, section 9).
     app_name: Arc<str>,
@@ -881,6 +883,9 @@ impl ActorService {
     /// deadline (a clean stop), rather than dropping (an app deleted);
     /// ADR 0034, sections 6 and 10.
     async fn stop_actors(&self, limit: Duration, flush: bool, code: u16, reason: &str) {
+        if let Some(monitor) = &self.inner.local_copies {
+            monitor.stop();
+        }
         let started = tokio::time::Instant::now();
         let deadline = started + limit;
         if let Some(reconcile) = &self.inner.scheduler_reconcile {
@@ -1869,6 +1874,7 @@ impl ActorService {
     /// What the metrics page reads at scrape time.
     pub fn gauges(&self) -> crate::metrics::Gauges {
         crate::metrics::Gauges {
+            local_scan: self.inner.local_copies.as_ref().map(|m| m.snapshot()),
             socket_sessions: self.socket_sessions(),
             socket_requested: self.inner.sockets.budget.requested(),
             socket_effective: self.inner.sockets.budget.effective(),
@@ -1893,6 +1899,9 @@ impl ActorService {
     /// Marks the node as shutting down: `/_wasmkeep/ready` answers 503 from
     /// now on. Called by the server when its shutdown signal arrives.
     pub fn begin_shutdown(&self) {
+        if let Some(monitor) = &self.inner.local_copies {
+            monitor.stop();
+        }
         self.inner
             .shutting_down
             .store(true, std::sync::atomic::Ordering::Release);
