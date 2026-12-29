@@ -15,7 +15,7 @@ changes its form, and every component that you deployed runs as before. Everythi
 | [Connections to the bucket](#connections-to-the-bucket) | A node prefers the quick ones, and closes slow idle ones | You limit or count connections to your bucket |
 | [Clocks](#clocks) | Nodes compare them and warn; a clock that is set back gives a node no more time | Your machines set their clock by `systemd-timesyncd`, or by none |
 | [Creating an encrypted app again](#creating-an-encrypted-app-again) | `deploy --recreate` needs the secrets key | You ran `state seal`, and delete apps to use their name again <!-- not on main: #1164 --> |
-| [Alerts](#alerts) | Two more, for certificates; one that you add yourself, for clocks | You use our alert rules |
+| [Alerts](#alerts) | New ones, for certificates, clocks and scheduled backups | You use our alert rules |
 
 ## The order
 
@@ -68,7 +68,7 @@ So create no app between steps 4 and 6 with every node of 0.25 stopped, if you m
 - the options for HTTPS (`--https-listen`, `--http-listen`, `--tls-cert`, `--tls-key`, `--acme-webroot`,
   `--https-public-port`, `--max-connections-per-address`), and in a node file `https`, `http`, `acme-webroot`,
   `max-connections-per-address` and `[[certificate]]`. Your proxy has to be back first;
-- `requests-per-second`, `request-burst` and `actor-cpu-budget-ms` in a node file. <!-- not on main: #1164 -->
+- `requests-per-second`, `request-burst`, `actor-cpu-budget-ms`, `sql-cpu-budget-ms` and `max-sql-in-flight` in a node file.
 
 ## What changes by itself
 
@@ -111,7 +111,6 @@ less than 7 s apart.
   `wasmkeep cluster status`, and the metric `wasmkeep_clock_offset_milliseconds`. It does nothing else about it
   ([details](../protocols/leases.md#a-clock-that-is-off)). Nodes of 0.25 say nothing, so it is complete once all run 0.26.
 
-<!-- not on main: #1164, from here to its end; then link encrypting-an-app.md#deleting-the-app-and-using-its-name-again -->
 ### Creating an encrypted app again
 
 An app whose state was encrypted, deleted and created again under the same name, still opened the old app's state, if
@@ -125,21 +124,15 @@ wasmkeep deploy --app acme/shop --bucket s3://BUCKET/PREFIX --recreate --secrets
 - **Put the option into your scripts.** Without it the command refuses, and changes nothing.
 - **Use the command of 0.26.** An older one still creates the app without a new data key.
 - **Did you create an encrypted app again with 0.22 to 0.25?** `rotate-key` and its `--finish` close it from then on.
-  [What they cannot tell you](encrypting-an-app.md) is whether somebody put something back before.
-<!-- end of #1164 -->
-
+  [What they cannot tell you](encrypting-an-app.md#deleting-the-app-and-using-its-name-again) is whether somebody put something back before.
 ### Alerts
 
-Our [rules](../monitoring.md#alerts-worth-having) have two more, for nodes that serve HTTPS:
+Our [rules](../monitoring.md#alerts-worth-having) have new ones:
 
 - `WasmKeepCertificateEnding`: a certificate ends within 14 days and was not renewed;
-- `WasmKeepCertificateRefused`: a node has not taken the new files of a certificate for an hour.
-
-There is none for clocks. If you want one, add this expression, and let it hold for a few minutes:
-
-```text
-abs(wasmkeep_clock_offset_milliseconds{to="nodes"}) > 1000
-```
+- `WasmKeepCertificateRefused`: a node has not taken the new files of a certificate for an hour;
+- `WasmKeepClockOff`: a node's clock is more than a second off from the others' for five minutes;
+- one for [scheduled backups](backup-and-restore.md) without a verified run for 26 hours.
 
 ## What is new
 
@@ -148,12 +141,13 @@ Each is off until you choose it.
 | What | From when on |
 | --- | --- |
 | **[HTTPS without a proxy](https.md):** a node serves it with a certificate that you bring | As soon as that node runs 0.26 |
-| **Limits for each app:** requests per second, and CPU for each event, in the node file | Once every node runs 0.26. One without the limits passes requests on without counting them <!-- not on main: #1164, then link several-apps.md --> |
-| **Scheduled jobs:** an app calls its actors on a cron schedule | Once the app is finalized at 0.26 <!-- not on main: #1162, then link ../scheduled-jobs.md --> |
-| **Files encrypted in the bucket:** for an app that begins with it, `deploy --encrypt` | Once the app is finalized at 0.26 <!-- not on main: #967, then link ADR 0063 --> |
+| **[Limits for each app](several-apps.md):** requests per second, CPU for each event, and SQLite work, in the node file | Once every node runs 0.26. One without the limits passes requests on without counting them |
+| **[Scheduled jobs](../scheduled-jobs.md):** an app calls its actors on a cron schedule | Once the app is finalized at 0.26 |
+| **[Files encrypted in the bucket](../adr/0063-files-encrypted-in-the-bucket.md):** for an app that begins with it, `deploy --encrypt` | Once the app is finalized at 0.26 |
+| **[Backups on a schedule](backup-and-restore.md):** `backup schedule` makes one, reads all of it back and says when the last good one was | At once; it needs no node |
 
 **Jobs and encrypted files need the floor of 0.26,** and that floor never goes down. So decide about going back before you
-finalize: an app with either cannot be served by 0.25 again. <!-- not on main: #1162, #967 -->
+finalize: an app with either cannot be served by 0.25 again.
 
 ## What of this was run
 

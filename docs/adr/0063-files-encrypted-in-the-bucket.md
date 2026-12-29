@@ -289,7 +289,7 @@ key can go, has to know what is still being written under it.
 
 ```bash
 wasmkeep deploy --app acme/shop --bucket s3://live/prod --encrypt \
-  --secrets-key /etc/wasmkeep/secrets.key --key-is-backed-up /media/safe/copy.key ...
+  --secrets-key /etc/wasmkeep/secrets.key --key-is-backed-up COPY ...
 ```
 
 **On its first deploy, or with `--recreate`, and never after.** No node runs an app before its
