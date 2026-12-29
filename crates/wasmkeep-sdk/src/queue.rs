@@ -76,6 +76,10 @@ const DELAY: &str = "x-wasmkeep-queue-delay-ms";
 const MAX_BODY: usize = 16 * 1024 * 1024;
 // Leave room for the delivery frame, SQL results and a dead-letter reason.
 const MAX_MESSAGE: usize = MAX_BODY - 64 * 1024;
+// An older SDK stored larger ones. Up to this, one still fits in a lease, in
+// a delivery, and in its row and the listing once it is dead.
+#[cfg(feature = "actor")]
+const MAX_CARRIED: usize = MAX_BODY - 128;
 /// Messages one send may carry.
 pub const MAX_BATCH: usize = 1000;
 
@@ -787,14 +791,57 @@ pub mod store {
         Ok(buried > 0)
     }
 
+    /// Moves messages that no call can carry out of the first `max` visible
+    /// ones to the dead-letter table, before anything counts an attempt.
+    /// The largest rows leave no room for a reason: the listing gives it.
+    fn set_aside_too_large(max: u32, now: u64) -> Result<bool, Error> {
+        let mut changed = false;
+        loop {
+            let rows = storage::query(
+                "SELECT id FROM (SELECT id, length(body) AS size FROM wasmkeep_queue
+                 WHERE visible_at <= ?1 ORDER BY visible_at, id LIMIT ?2) WHERE size > ?3",
+                &params![
+                    int(now),
+                    i64::from(max.min(MAX_BATCH as u32)),
+                    MAX_CARRIED as i64
+                ],
+            )?;
+            if rows.is_empty() {
+                return Ok(changed);
+            }
+            for i in 0..rows.len() {
+                let id = int(uint(rows.get(i, "id")));
+                storage::exec(
+                    "INSERT OR REPLACE INTO wasmkeep_queue_dead
+                         (id, body, enqueued_at, attempts, failed_at, reason)
+                     SELECT id, body, enqueued_at, attempts, ?2, ''
+                     FROM wasmkeep_queue WHERE id = ?1",
+                    &params![id, int(now)],
+                )?;
+                storage::exec("DELETE FROM wasmkeep_queue WHERE id = ?1", &params![id])?;
+            }
+            changed = true;
+        }
+    }
+
+    /// Which rows a batch is of.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Of {
+        Visible,
+        Dead,
+        /// Without the bodies that no call can carry.
+        DeadForACall,
+    }
+
     // Select the same ordered prefix twice, first without loading blobs.
     // 1 KiB covers the result and column names, 512 bytes per row covers
-    // six SQL cells and their allocations, more than the wire frame.
-    fn batch_rows(dead: bool, limit: u32, now: u64) -> Result<crate::Rows, Error> {
+    // seven SQL cells and their allocations, more than the wire frame.
+    fn batch_rows(of: Of, limit: u32, now: u64) -> Result<crate::Rows, Error> {
+        let dead = of != Of::Visible;
         let (tail, extra, bytes) = if dead {
             (
                 "FROM wasmkeep_queue_dead ORDER BY failed_at, id LIMIT ?1",
-                ", failed_at, reason",
+                ", failed_at, reason, length(body) AS stored",
                 " + length(CAST(reason AS BLOB))",
             )
         } else {
@@ -804,11 +851,19 @@ pub mod store {
                 "",
             )
         };
+        let source = if of == Of::DeadForACall {
+            format!("CASE WHEN length(body) > {MAX_CARRIED} THEN x'' ELSE body END")
+        } else {
+            "body".into()
+        };
         let mut args = params![i64::from(limit.min(MAX_BATCH as u32))];
         if !dead {
             args.push(int(now).into());
         }
-        let sizes = storage::query(&format!("SELECT length(body){bytes} AS size {tail}"), &args)?;
+        let sizes = storage::query(
+            &format!("SELECT length({source}){bytes} AS size {tail}"),
+            &args,
+        )?;
         if sizes.is_empty() {
             return Ok(sizes);
         }
@@ -831,7 +886,7 @@ pub mod store {
         let body = if split {
             format!("substr(body, 1, {HALF})")
         } else {
-            "body".into()
+            source
         };
         let mut rows = storage::query(
             &format!("SELECT id, {body} AS body, enqueued_at, attempts{extra} {tail}"),
@@ -865,8 +920,9 @@ pub mod store {
         let now = now();
         let until = now.saturating_add(visibility_ms);
         in_transaction(|| {
+            let aside = set_aside_too_large(max, now)?;
             let buried = bury_exhausted(config, now)?;
-            let rows = batch_rows(false, max, now)?;
+            let rows = batch_rows(Of::Visible, max, now)?;
             let mut messages = Vec::with_capacity(rows.len());
             for i in 0..rows.len() {
                 let id = uint(rows.get(i, "id"));
@@ -886,7 +942,7 @@ pub mod store {
                         .to_vec(),
                 });
             }
-            let changed = buried || !messages.is_empty();
+            let changed = aside || buried || !messages.is_empty();
             Ok((messages, changed))
         })
     }
@@ -969,9 +1025,32 @@ pub mod store {
         })
     }
 
-    /// The oldest `limit` dead letters.
+    /// The oldest `limit` dead letters. Fewer when their bodies fill
+    /// 16 MiB, and one that alone is larger than a call can carry whole.
     pub fn dead_letters(limit: u32) -> Result<Vec<DeadLetter>, Error> {
-        let rows = batch_rows(true, limit, 0)?;
+        dead_batch(Of::Dead, limit)
+    }
+
+    /// As [`Client::dead_letters`] gets them: a body that no call can carry
+    /// is left out, and the reason says so.
+    pub(super) fn dead_letters_for_a_call(limit: u32) -> Result<Vec<DeadLetter>, Error> {
+        dead_batch(Of::DeadForACall, limit)
+    }
+
+    fn reason(rows: &crate::Rows, i: usize) -> String {
+        let size = uint(rows.get(i, "stored"));
+        if size > MAX_CARRIED as u64 {
+            return format!(
+                "too large: {size} bytes do not fit in one call. The body is kept, \
+                 and the queue's own class reads it with dead_letters"
+            );
+        }
+        let reason = rows.get(i, "reason").and_then(Value::as_str);
+        reason.unwrap_or_default().to_owned()
+    }
+
+    fn dead_batch(of: Of, limit: u32) -> Result<Vec<DeadLetter>, Error> {
+        let rows = batch_rows(of, limit, 0)?;
         Ok((0..rows.len())
             .map(|i| DeadLetter {
                 message: Message {
@@ -985,11 +1064,7 @@ pub mod store {
                         .to_vec(),
                 },
                 failed_at: uint(rows.get(i, "failed_at")),
-                reason: rows
-                    .get(i, "reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
+                reason: reason(&rows, i),
             })
             .collect())
     }
@@ -1152,7 +1227,7 @@ pub mod store {
             }
             (Method::Get, "/dead") => {
                 let limit = u32::try_from(number("limit").unwrap_or(100)).unwrap_or(u32::MAX);
-                dead_letters(limit).map(|d| encode_dead(&d))
+                dead_letters_for_a_call(limit).map(|d| encode_dead(&d))
             }
             _ => return (404, b"not a queue operation\n".to_vec()),
         };
@@ -1163,6 +1238,9 @@ pub mod store {
         }
     }
 }
+
+#[cfg(test)]
+mod upgrade_tests;
 
 #[cfg(test)]
 mod tests {

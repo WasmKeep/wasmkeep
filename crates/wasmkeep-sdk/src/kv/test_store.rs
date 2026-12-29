@@ -8,10 +8,14 @@ thread_local! {
     static DB: Connection = {
         let db = Connection::open_in_memory().unwrap();
         db.execute("CREATE TABLE alarm(at INTEGER)", []).unwrap();
+        // The largest value and the largest row, as on a node.
+        db.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 16 << 20).unwrap();
         db
     };
     pub(crate) static DURABLE: RefCell<Vec<(String, Option<u64>)>> = const { RefCell::new(Vec::new()) };
     pub(crate) static FAIL_COMMIT: Cell<bool> = const { Cell::new(false) };
+    /// How many more statements run before one fails.
+    pub(crate) static FAIL_EXEC: Cell<Option<u32>> = const { Cell::new(None) };
     pub(crate) static NOW: Cell<u64> = const { Cell::new(1000) };
 }
 
@@ -54,6 +58,15 @@ fn error(e: rusqlite::Error) -> SqlError {
     }
 }
 pub(crate) fn exec(sql: &str, args: &[Value]) -> Result<u64, SqlError> {
+    if let Some(left) = FAIL_EXEC.get() {
+        FAIL_EXEC.set(left.checked_sub(1));
+        if left == 0 {
+            return Err(SqlError {
+                kind: SqlErrorKind::Internal,
+                message: "cut off".into(),
+            });
+        }
+    }
     DB.with(|db| {
         db.execute(sql, params_from_iter(args.iter().map(param)))
             .map(|n| n as u64)

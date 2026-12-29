@@ -156,6 +156,8 @@
 
 - Messages and values near 16 MiB were stored and could then not be read. The limit is 16 MiB less 64 KiB now, and what
   is stored already can be read. A lease returns fewer messages when they would not fit in one answer.
+  A stored message that fits in no call stopped its queue. It goes to the dead letters now, without
+  counting an attempt ([details](../kv-and-queues.md#queues)).
 
 - A KV cache kept a value for longer than its lifetime if the write had waited. It takes the time from the shard now.
 
