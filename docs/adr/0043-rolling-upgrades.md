@@ -375,7 +375,12 @@ write exactly what `0.8.1` reads, and adds the writer and the readers of
   without completing its run, for every app it covers, and `cluster verify` and
   `upgrade status` say that the record is unreadable. The line is here, and not
   in an object of its own, because this is the one record of an app that every
-  node's credentials can read.
+  node's credentials can read. From a floor of 0.27 the line carries a count,
+  `state-sealed 4\n`, and an app whose mark was taken off says
+  `state-unsealed 5\n`
+  ([ADR 0051](0051-actor-state-encrypted-in-the-bucket.md#amendment-of-2026-12-29-a-mark-that-never-returns)):
+  no body is written twice, and versions before 0.27 read it as they read
+  `state-sealed` before 0.22.
 - **Absent** reads as "no floor": `0.8`, the last version without one.
 - **Unreadable fails closed.** A node does not start, and a writer does
   not write, with a message naming the key and its length.

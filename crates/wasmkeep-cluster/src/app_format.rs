@@ -80,14 +80,34 @@ pub fn decode(body: Option<&[u8]>) -> Result<AppFormat, Unknown> {
 /// writers never meet one, since no app is encrypted before its floor is above
 /// every such version; its backups do, and end there.
 ///
+/// **From a floor of [`floor::COUNTED`] that line carries a count,**
+/// `state-sealed <n>\n`, and an app whose mark was taken off says
+/// `state-unsealed <n>\n` ([ADR 0051], amendment of 2026-12-29). Every
+/// [`floor::mark`] and [`floor::unmark`] writes the next count, so no body is
+/// ever written twice: where the bucket's version of an object is a hash of
+/// its body, a write that was conditional on an earlier body cannot land on a
+/// later one that reads the same. Every version from [`floor::COUNTED`] reads
+/// both forms at any floor; below that floor the two older bodies are written,
+/// which is all that its nodes read.
+///
 /// [ADR 0020]: ../../../docs/adr/0020-one-lease-per-node.md
 /// [ADR 0043]: ../../../docs/adr/0043-rolling-upgrades.md
 /// [ADR 0051]: ../../../docs/adr/0051-actor-state-encrypted-in-the-bucket.md
 pub mod floor {
     /// The record's first line.
     pub const HEADER: &str = "wasmkeep-floor 1";
-    /// Its last line, of an app that was ever encrypted.
-    const SEALED: &str = "state-sealed\n";
+    /// Its last line, of an app that was ever encrypted; from [`COUNTED`],
+    /// followed by a space and a count.
+    const SEALED: &str = "state-sealed";
+    /// Its last line, of an app whose mark was taken off, before its count.
+    const UNSEALED: &str = "state-unsealed";
+
+    /// The first floor at which the last line carries a count: every node and
+    /// writer of an app at this floor reads it.
+    pub const COUNTED: Minor = Minor {
+        major: 0,
+        minor: 27,
+    };
 
     /// What the record says.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +117,42 @@ pub mod floor {
         /// The app's state is encrypted in the bucket, or a command was about
         /// to encrypt it: see [`mark`].
         pub sealed: bool,
+        /// How many times [`mark`] and [`unmark`] wrote the record since its
+        /// floor reached [`COUNTED`]. `0`: never, and the body is of the older
+        /// form, without a number.
+        pub count: u64,
     }
+
+    impl Record {
+        /// The record of an app at `floor` that was never encrypted.
+        pub const fn plain(floor: Minor) -> Self {
+            Self {
+                floor,
+                sealed: false,
+                count: 0,
+            }
+        }
+
+        /// This record once [`mark`] (`sealed`) or [`unmark`] wrote it.
+        /// `Ok(None)`: nothing to write, which only the older form has, of
+        /// which there are two bodies. A counted record is always written
+        /// anew, under the next count: that is what refuses a write still on
+        /// its way that was to replace this one.
+        fn turned(self, sealed: bool) -> Result<Option<Self>, Spent> {
+            if self.count == 0 && self.floor < COUNTED {
+                return Ok((self.sealed != sealed).then_some(Self { sealed, ..self }));
+            }
+            let count = self.count.checked_add(1).ok_or(Spent)?;
+            Ok(Some(Self {
+                sealed,
+                count,
+                ..self
+            }))
+        }
+    }
+
+    /// The count is at its last number.
+    struct Spent;
 
     /// A minor version, `major.minor`, ordered.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -213,6 +268,12 @@ pub mod floor {
         /// The bucket did not answer, or other writers kept winning.
         #[error("writing the app's upgrade floor: {0}")]
         Bucket(String),
+        /// The count of its last line is at its last number.
+        #[error("the app's upgrade floor `{key}` was marked too many times; nothing written")]
+        Spent {
+            /// The record's key.
+            key: String,
+        },
     }
 
     /// Raises the floor at `key` to `to` (ADR 0043, section 3), and keeps
@@ -229,16 +290,15 @@ pub mod floor {
         key: &str,
         to: Minor,
     ) -> Result<Raised, RaiseError> {
-        let raised = change(bucket, key, |found| match found {
-            Some(record) if record.floor >= to => None,
-            Some(record) => Some(Record {
-                floor: to,
-                ..record
-            }),
-            None => Some(Record {
-                floor: to,
-                sealed: false,
-            }),
+        let raised = change(bucket, key, |found| {
+            Ok(match found {
+                Some(record) if record.floor >= to => None,
+                Some(record) => Some(Record {
+                    floor: to,
+                    ..record
+                }),
+                None => Some(Record::plain(to)),
+            })
         });
         Ok(match raised.await? {
             Changed::Kept(record) => Raised::Kept(record.map_or(ABSENT, |record| record.floor)),
@@ -254,16 +314,15 @@ pub mod floor {
     /// by then, so that is an error to report, never a floor to guess. It writes
     /// as [`raise`] does.
     ///
+    /// From a floor of [`COUNTED`] it writes every time, also over a record
+    /// that says so already: an [`unmark`] that got no answer may still be on
+    /// its way to that record, and lands on nothing else.
+    ///
     /// # Errors
     /// Those of [`raise`]: whether it is written is then not known.
     pub async fn mark<B: crate::lease::Bucket>(bucket: &B, key: &str) -> Result<bool, RaiseError> {
-        let marked = change(bucket, key, |found| {
-            found.filter(|record| !record.sealed).map(|record| Record {
-                sealed: true,
-                ..record
-            })
-        });
-        Ok(!matches!(marked.await?, Changed::Kept(None)))
+        let marked = turn(bucket, key, true).await?;
+        Ok(!matches!(marked, Changed::Kept(None)))
     }
 
     /// Takes the mark of [`mark`] off again, and leaves the floor as it is: only for an app
@@ -273,13 +332,23 @@ pub mod floor {
     /// # Errors
     /// Those of [`raise`]: whether it is written is then not known.
     pub async fn unmark<B: crate::lease::Bucket>(bucket: &B, key: &str) -> Result<(), RaiseError> {
-        let unmarked = change(bucket, key, |found| {
-            found.filter(|record| record.sealed).map(|record| Record {
-                sealed: false,
-                ..record
-            })
-        });
-        unmarked.await.map(|_| ())
+        turn(bucket, key, false).await.map(|_| ())
+    }
+
+    /// [`mark`] (`sealed`) or [`unmark`]: nothing where there is no record.
+    async fn turn<B: crate::lease::Bucket>(
+        bucket: &B,
+        key: &str,
+        sealed: bool,
+    ) -> Result<Changed, RaiseError> {
+        let spent = |Spent| RaiseError::Spent {
+            key: key.to_owned(),
+        };
+        let turned = |found: Option<Record>| match found {
+            Some(record) => record.turned(sealed).map_err(spent),
+            None => Ok(None),
+        };
+        change(bucket, key, turned).await
     }
 
     /// What [`change`] did.
@@ -296,18 +365,21 @@ pub mod floor {
     /// given. So of two writers at once neither drops what the other wrote: the
     /// one that loses reads again. So does one whose write got no answer, since
     /// it may have landed: it is sent again only over what is there then. If
-    /// nothing is left to do by then, it is told as done here, though another may
-    /// have done it: a `finalize` that raised the floor waits before it lists the
-    /// nodes again, and one that found it raised does not.
+    /// nothing is left to do by then, or what it sent is there, it is told as
+    /// done here, though another may have done it: a `finalize` that raised the
+    /// floor waits before it lists the nodes again, and one that found it raised
+    /// does not.
     async fn change<B: crate::lease::Bucket>(
         bucket: &B,
         key: &str,
-        next: impl Fn(Option<Record>) -> Option<Record>,
+        next: impl Fn(Option<Record>) -> Result<Option<Record>, RaiseError>,
     ) -> Result<Changed, RaiseError> {
         use crate::lease::BucketError;
         let failed = |e: BucketError| RaiseError::Bucket(e.to_string());
         // What the first write that got no answer was to replace.
         let mut unanswered = None;
+        // What it was to be replaced by.
+        let mut sent = None;
         let mut patience = 3;
         // Every lost race means another writer landed: a few are plenty.
         for _ in 0..8 {
@@ -317,7 +389,11 @@ pub mod floor {
                 key: key.to_owned(),
                 len: e.len,
             })?;
-            let Some(record) = next(found) else {
+            // A counted mark always has a next one: its own is not written twice.
+            if let (Some(before), true) = (unanswered, found.is_some() && found == sent) {
+                return Ok(Changed::From(before));
+            }
+            let Some(record) = next(found)? else {
                 return Ok(unanswered.map_or(Changed::Kept(found), Changed::From));
             };
             let body = encode_record(record);
@@ -334,6 +410,7 @@ pub mod floor {
                         return Err(failed(e));
                     }
                     unanswered = unanswered.or(Some(found));
+                    sent = Some(record);
                 }
             }
         }
@@ -363,16 +440,18 @@ pub mod floor {
 
     /// The record's body for `floor`, of an app that was never encrypted.
     pub fn encode(floor: Minor) -> Vec<u8> {
-        encode_record(Record {
-            floor,
-            sealed: false,
-        })
+        encode_record(Record::plain(floor))
     }
 
     /// The record's body.
     pub fn encode_record(record: Record) -> Vec<u8> {
-        let sealed = if record.sealed { SEALED } else { "" };
-        format!("{HEADER}\n{}\n{sealed}", record.floor).into_bytes()
+        let last = match (record.sealed, record.count) {
+            (false, 0) => String::new(),
+            (true, 0) => format!("{SEALED}\n"),
+            (true, count) => format!("{SEALED} {count}\n"),
+            (false, count) => format!("{UNSEALED} {count}\n"),
+        };
+        format!("{HEADER}\n{}\n{last}", record.floor).into_bytes()
     }
 
     /// The record holds something this version cannot read.
@@ -396,15 +475,21 @@ pub mod floor {
         };
         let record = std::str::from_utf8(body).ok().and_then(|text| {
             let rest = text.strip_prefix(HEADER)?.strip_prefix('\n')?;
-            let (floor, sealed) = rest.split_once('\n')?;
+            let (floor, last) = rest.split_once('\n')?;
             let (major, minor) = floor.split_once('.')?;
             let floor = Minor {
                 major: number(major)?,
                 minor: number(minor)?,
             };
+            // Loosely: what does not encode back is refused below.
+            let (sealed, count) = match last.trim_end_matches('\n').split_once(' ') {
+                Some((word, count)) => (word == SEALED, count.parse().ok()?),
+                None => (!last.is_empty(), 0),
+            };
             Some(Record {
                 floor,
-                sealed: !sealed.is_empty(),
+                sealed,
+                count,
             })
         });
         // Nothing but what is written: another last line is a later form.
@@ -705,9 +790,14 @@ mod tests {
     }
 
     const fn record(minor: u32, sealed: bool) -> floor::Record {
+        counted(minor, sealed, 0)
+    }
+
+    const fn counted(minor: u32, sealed: bool, count: u64) -> floor::Record {
         floor::Record {
             floor: floor::Minor { major: 0, minor },
             sealed,
+            count,
         }
     }
 
@@ -783,6 +873,316 @@ mod tests {
         assert!(matches!(gave_up, Err(RaiseError::Bucket(_))));
         assert_eq!(bucket.record(), Some(record(19, false)));
         assert_eq!(bucket.writes(), 3);
+    }
+
+    /// From a floor of 0.27 the last line carries a count, and an app whose
+    /// mark was taken off says so: four shapes, each read at any floor.
+    #[test]
+    fn the_last_line_carries_a_count_from_0_27() {
+        use floor::{decode_record, encode_record};
+        for (record, body) in [
+            (
+                counted(27, true, 1),
+                &b"wasmkeep-floor 1\n0.27\nstate-sealed 1\n"[..],
+            ),
+            (
+                counted(27, false, 2),
+                b"wasmkeep-floor 1\n0.27\nstate-unsealed 2\n",
+            ),
+            (
+                counted(30, true, u64::MAX),
+                b"wasmkeep-floor 1\n0.30\nstate-sealed 18446744073709551615\n",
+            ),
+            (
+                counted(19, false, 7),
+                b"wasmkeep-floor 1\n0.19\nstate-unsealed 7\n",
+            ),
+            (record(27, true), b"wasmkeep-floor 1\n0.27\nstate-sealed\n"),
+            (record(27, false), b"wasmkeep-floor 1\n0.27\n"),
+        ] {
+            assert_eq!(encode_record(record), body);
+            assert_eq!(decode_record(Some(body)), Ok(Some(record)));
+        }
+        for bad in [
+            &b"wasmkeep-floor 1\n0.27\nstate-sealed 0\n"[..],
+            b"wasmkeep-floor 1\n0.27\nstate-unsealed 0\n",
+            b"wasmkeep-floor 1\n0.27\nstate-unsealed\n",
+            b"wasmkeep-floor 1\n0.27\nstate-sealed 01\n",
+            b"wasmkeep-floor 1\n0.27\nstate-sealed +1\n",
+            b"wasmkeep-floor 1\n0.27\nstate-sealed  1\n",
+            b"wasmkeep-floor 1\n0.27\nstate-sealed 1 \n",
+            b"wasmkeep-floor 1\n0.27\nstate-sealed 1",
+            b"wasmkeep-floor 1\n0.27\nstate-sealed 1\n\n",
+            b"wasmkeep-floor 1\n0.27\nstate-sealed 18446744073709551616\n",
+            b"wasmkeep-floor 1\n0.27\nstate-sealed 1\nstate-unsealed 2\n",
+            b"wasmkeep-floor 1\n0.27\nstate-sealed\nstate-sealed 1\n",
+            b"wasmkeep-floor 1\n0.27\nstate-open 1\n",
+            b"wasmkeep-floor 1\n0.27\nstate-sealed one\n",
+        ] {
+            assert_eq!(
+                decode_record(Some(bad)),
+                Err(floor::Unknown { len: bad.len() }),
+                "{:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    /// The record's decoder as 0.22 to 0.26 have it, byte for byte: what
+    /// their nodes and commands read, and nothing else.
+    fn read_by_0_26(body: &[u8]) -> bool {
+        let Ok(text) = std::str::from_utf8(body) else {
+            return false;
+        };
+        let read = || {
+            let rest = text.strip_prefix("wasmkeep-floor 1")?.strip_prefix('\n')?;
+            let (floor, sealed) = rest.split_once('\n')?;
+            let (major, minor) = floor.split_once('.')?;
+            let number = |s: &str| {
+                let ok = !s.is_empty()
+                    && s.bytes().all(|b| b.is_ascii_digit())
+                    && (s == "0" || !s.starts_with('0'));
+                if ok { s.parse::<u32>().ok() } else { None }
+            };
+            let sealed = if sealed.is_empty() {
+                ""
+            } else {
+                "state-sealed\n"
+            };
+            Some(format!(
+                "wasmkeep-floor 1\n{}.{}\n{sealed}",
+                number(major)?,
+                number(minor)?
+            ))
+        };
+        read().is_some_and(|again| again.as_bytes() == body)
+    }
+
+    /// One object whose version is its body, as a bucket's is that names a
+    /// version by a hash of the content: a body that comes back brings its
+    /// version back. While `holding`, writes get no answer and are kept, to
+    /// land later ([`Self::land`]), each on the condition it was sent with.
+    #[derive(Debug, Default)]
+    struct ByContent {
+        body: std::sync::Mutex<Option<Vec<u8>>>,
+        holding: std::sync::atomic::AtomicBool,
+        held: std::sync::Mutex<Vec<(Vec<u8>, Option<crate::lease::Version>)>>,
+        written: std::sync::Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl ByContent {
+        fn at(record: floor::Record) -> Self {
+            Self {
+                body: std::sync::Mutex::new(Some(floor::encode_record(record))),
+                ..Self::default()
+            }
+        }
+
+        fn version(body: &[u8]) -> crate::lease::Version {
+            crate::lease::Version(String::from_utf8_lossy(body).into_owned())
+        }
+
+        fn write(
+            &self,
+            body: Vec<u8>,
+            expected: Option<&crate::lease::Version>,
+        ) -> Result<crate::lease::Version, crate::lease::BucketError> {
+            use crate::lease::BucketError;
+            if self.holding.load(std::sync::atomic::Ordering::SeqCst) {
+                self.held.lock().unwrap().push((body, expected.cloned()));
+                return Err(BucketError::Unavailable("no answer".into()));
+            }
+            let mut now = self.body.lock().unwrap();
+            if now.as_deref().map(Self::version).as_ref() != expected {
+                return Err(BucketError::Conflict);
+            }
+            self.written.lock().unwrap().push(body.clone());
+            let version = Self::version(&body);
+            *now = Some(body);
+            Ok(version)
+        }
+
+        /// What `command` sends while nothing answers: one request and the
+        /// copies of it, none of which landed yet.
+        async fn unanswered<T>(&self, command: impl Future<Output = T>) -> T {
+            self.holding
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let said = command.await;
+            self.holding
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            said
+        }
+
+        /// The oldest request that got no answer lands now, if the bucket
+        /// still takes it.
+        fn land(&self) -> bool {
+            let (body, expected) = self.held.lock().unwrap().remove(0);
+            self.write(body, expected.as_ref()).is_ok()
+        }
+
+        fn record(&self) -> floor::Record {
+            let held = self.body.lock().unwrap();
+            floor::decode_record(held.as_deref()).unwrap().unwrap()
+        }
+    }
+
+    impl crate::lease::Bucket for ByContent {
+        async fn get(
+            &self,
+            _: &str,
+        ) -> Result<Option<(Vec<u8>, crate::lease::Version)>, crate::lease::BucketError> {
+            let held = self.body.lock().unwrap().clone();
+            Ok(held.map(|body| {
+                let version = Self::version(&body);
+                (body, version)
+            }))
+        }
+        async fn create(
+            &self,
+            _: &str,
+            body: Vec<u8>,
+        ) -> Result<crate::lease::Version, crate::lease::BucketError> {
+            self.write(body, None)
+        }
+        async fn replace(
+            &self,
+            _: &str,
+            body: Vec<u8>,
+            expected: &crate::lease::Version,
+        ) -> Result<crate::lease::Version, crate::lease::BucketError> {
+            self.write(body, Some(expected))
+        }
+    }
+
+    /// `state give-up-sealing` takes the mark off and gets no answer; `state
+    /// seal` then encrypts the app. `first`: a copy of the request landed
+    /// before the seal marked the floor. Then another copy arrives. Whether
+    /// the floor says at the end that the app is encrypted.
+    async fn sealed_after_a_late_unmark(minor: u32, first: bool) -> bool {
+        use floor::{mark, unmark};
+        let bucket = ByContent::at(record(minor, true));
+        let gave_up = bucket.unanswered(unmark(&bucket, "k")).await;
+        assert!(gave_up.is_err(), "{gave_up:?}");
+        if first {
+            assert!(bucket.land());
+            assert!(!bucket.record().sealed);
+        }
+        assert_eq!(mark(&bucket, "k").await, Ok(true));
+        assert!(bucket.record().sealed);
+        while !bucket.held.lock().unwrap().is_empty() {
+            bucket.land();
+        }
+        bucket.record().sealed
+    }
+
+    /// From 0.27 no body is written twice, so a request that was to replace
+    /// an earlier one finds a later one, however it reads.
+    #[tokio::test]
+    async fn a_late_unmark_does_not_land_on_a_later_mark() {
+        for first in [false, true] {
+            assert!(sealed_after_a_late_unmark(27, first).await, "{first}");
+            assert!(sealed_after_a_late_unmark(28, first).await, "{first}");
+        }
+    }
+
+    /// The known gap, below a floor of 0.27: the record has two bodies, which
+    /// is all that the nodes of 0.22 to 0.26 read, so the mark of an encrypted
+    /// app comes off. `cluster upgrade finalize` to 0.27 closes it. If this
+    /// fails, the gap is closed there too: say so in ADR 0051.
+    #[tokio::test]
+    async fn known_gap_below_0_27_a_late_unmark_lands_on_a_later_mark() {
+        for first in [false, true] {
+            assert!(!sealed_after_a_late_unmark(26, first).await, "{first}");
+        }
+    }
+
+    /// Readers first: below a floor of 0.27 nothing is written that 0.22 to
+    /// 0.26 do not read, whatever is done to the record. From it, every mark
+    /// and unmark writes a body that was never there.
+    #[tokio::test]
+    async fn the_count_is_written_only_from_a_floor_of_0_27() {
+        use floor::{Raised, mark, raise, unmark};
+        let m = |minor| floor::Minor { major: 0, minor };
+        let bucket = ByContent::at(record(22, false));
+        for _ in 0..3 {
+            assert_eq!(mark(&bucket, "k").await, Ok(true));
+            assert_eq!(mark(&bucket, "k").await, Ok(true));
+            unmark(&bucket, "k").await.unwrap();
+            unmark(&bucket, "k").await.unwrap();
+        }
+        mark(&bucket, "k").await.unwrap();
+        assert_eq!(
+            raise(&bucket, "k", m(26)).await,
+            Ok(Raised::Replaced(m(22)))
+        );
+        unmark(&bucket, "k").await.unwrap();
+        mark(&bucket, "k").await.unwrap();
+        assert_eq!(bucket.record(), record(26, true));
+        let below = std::mem::take(&mut *bucket.written.lock().unwrap());
+        assert_eq!(below.len(), 10);
+        for body in &below {
+            assert!(read_by_0_26(body), "{:?}", String::from_utf8_lossy(body));
+        }
+        // The raise keeps the line as it is: the floor's number is what changes.
+        assert_eq!(
+            raise(&bucket, "k", m(27)).await,
+            Ok(Raised::Replaced(m(26)))
+        );
+        assert_eq!(bucket.record(), record(27, true));
+        assert_eq!(mark(&bucket, "k").await, Ok(true));
+        assert_eq!(bucket.record(), counted(27, true, 1));
+        assert_eq!(mark(&bucket, "k").await, Ok(true));
+        assert_eq!(bucket.record(), counted(27, true, 2));
+        unmark(&bucket, "k").await.unwrap();
+        unmark(&bucket, "k").await.unwrap();
+        assert_eq!(bucket.record(), counted(27, false, 4));
+        assert_eq!(
+            raise(&bucket, "k", m(28)).await,
+            Ok(Raised::Replaced(m(27)))
+        );
+        assert_eq!(raise(&bucket, "k", m(28)).await, Ok(Raised::Kept(m(28))));
+        assert_eq!(mark(&bucket, "k").await, Ok(true));
+        assert_eq!(bucket.record(), counted(28, true, 5));
+        let written = std::mem::take(&mut *bucket.written.lock().unwrap());
+        let unique: std::collections::BTreeSet<_> = written.iter().collect();
+        assert_eq!((written.len(), unique.len()), (7, 7));
+        for body in written.iter().filter(|body| body.ends_with(b"5\n")) {
+            assert!(!read_by_0_26(body));
+        }
+        // An app that was never marked, and one without a record.
+        let bucket = ByContent::at(record(27, false));
+        unmark(&bucket, "k").await.unwrap();
+        assert_eq!(bucket.record(), counted(27, false, 1));
+        let bucket = ByContent::default();
+        assert_eq!(mark(&bucket, "k").await, Ok(false));
+        unmark(&bucket, "k").await.unwrap();
+        assert!(bucket.written.lock().unwrap().is_empty());
+    }
+
+    /// A counted mark that got no answer is looked for: what landed is not
+    /// written a second time under the next count.
+    #[tokio::test]
+    async fn a_counted_mark_without_an_answer_is_read_back() {
+        use floor::{RaiseError, mark};
+        for (landed, writes) in [(true, 1), (false, 2)] {
+            let old = Some(floor::encode_record(counted(27, true, 3)));
+            let bucket = Contended::new(old, None, vec![landed]);
+            assert_eq!(mark(&bucket, "k").await, Ok(true), "landed: {landed}");
+            assert_eq!(bucket.record(), Some(counted(27, true, 4)));
+            assert_eq!(bucket.writes(), writes);
+        }
+        // Another mark between the read and the write: one more.
+        let old = Some(floor::encode_record(counted(27, true, 3)));
+        let rival = Some(floor::encode_record(counted(27, true, 4)));
+        let bucket = Contended::new(old, rival, vec![]);
+        assert_eq!(mark(&bucket, "k").await, Ok(true));
+        assert_eq!(bucket.record(), Some(counted(27, true, 5)));
+        // The last number: nothing written.
+        let last = Some(floor::encode_record(counted(27, true, u64::MAX)));
+        let bucket = Contended::new(last, None, vec![]);
+        let spent = mark(&bucket, "k").await;
+        assert_eq!(spent, Err(RaiseError::Spent { key: "k".into() }));
+        assert_eq!(bucket.writes(), 0);
     }
 
     /// A node's version line (ADR 0043, section 5): three numbers, then
