@@ -10,7 +10,7 @@ use wasmkeep_cluster::object_store::ObjectStoreBucket;
 use wasmkeep_cluster::state_root::{Family, StateRoot};
 use wasmkeep_server::sealed::{Accept, DataKey, ObjectName, Opened, open, seal};
 use wasmkeep_server::secrets::SecretsKey;
-use wasmkeep_server::state_keys::{Current, StateKeys, Use};
+use wasmkeep_server::state_keys::{Current, FilesUse, OfFiles, StateKeys, Use};
 
 /// Draws the first data key of the app of `root`, wrapped under `key`, says
 /// that the app is `used`, and seals every plain object of its history.
@@ -25,6 +25,23 @@ pub async fn seal_app(
     let data_key = app.read(std::slice::from_ref(key), 0).await.unwrap();
     seal_history(store, root, &[], &data_key).await;
     app
+}
+
+/// The line of `app` says that its files are encrypted too, and takes none in the clear: as that of
+/// one that was encrypted at its first deploy.
+#[allow(dead_code)] // not every test crate
+pub async fn seal_files(app: &StateKeys, key: &SecretsKey) {
+    let line = app.current().await.unwrap().unwrap();
+    let to = Current {
+        files: Some(OfFiles {
+            used: FilesUse::SealedOnly,
+            oldest: line.oldest,
+        }),
+        ..line
+    };
+    app.advance(std::slice::from_ref(key), line, to)
+        .await
+        .unwrap();
 }
 
 /// [`seal_app`], its history left as it is: what `state seal` leaves to the nodes.

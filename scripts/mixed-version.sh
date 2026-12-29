@@ -33,6 +33,8 @@
 #   writes; a dormant app whose lease markers were never cleaned refuses
 #   the new node, naming the command of 0.14, then serves once they are,
 #   above the marker's seed;
+# - sealed files (ADR 0063): 0.25 copies their bytes through a backup and
+#   restore. It refuses an app with the new field and the raised floor.
 # - writes held by a peer (ADR 0046): before all that, on three nodes of its
 #   own (scripts/mixed-version/peer-held.py). A `peer-held` class is written to
 #   without a pause, each write with an id, while each node is drained, stopped
@@ -127,7 +129,7 @@
 #   BASE+70 for the trace collector and BASE+81..89 for the peer-held nodes.
 #   MIXED_VERSION_IDLE_SECS (default 15): the nodes' --idle-timeout-secs,
 #   short so that a room and its pusher leave memory within a minute.
-#   MIXED_VERSION_ONLY=peer-held or restore-counts: that phase alone, about five
+#   MIXED_VERSION_ONLY=peer-held, sealed-files or restore-counts: that phase alone, about five
 #   minutes. It is no pass of the check.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -208,8 +210,8 @@ moto_port=$((base + 50))
 sink_port=$((base + 70))
 held_base=$((base + 80))
 only=${MIXED_VERSION_ONLY:-}
-case $only in ''|peer-held|restore-counts) ;;
-  *) echo "MIXED_VERSION_ONLY is peer-held, restore-counts or unset, not '$only'" >&2; exit 2 ;; esac
+case $only in ''|peer-held|sealed-files|restore-counts) ;;
+  *) echo "MIXED_VERSION_ONLY is peer-held, sealed-files, restore-counts or unset, not '$only'" >&2; exit 2 ;; esac
 for p in "${port[@]}" "${cport[@]}" "${mport[@]}" "$moto_port" $((base + 60)) "$sink_port" \
   $(seq $((held_base + 1)) $((held_base + 9))); do
   if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
@@ -331,6 +333,8 @@ gate_restore_counts=0
 if [ $gated = 1 ] && minor_ge "$new_minor" 0.20 && ! minor_ge "$old_minor" 0.20 && minor_ge "$old_minor" 0.19; then gate_restore_counts=1; fi
 if [ "$only" = restore-counts ] && [ $gate_restore_counts = 0 ]; then
   echo "restore-counts is checked from 0.19 to 0.20, not from $old_minor to $new_minor" >&2; exit 2; fi
+if [ "$only" = sealed-files ] && [ "$old_minor" != 0.25 ]; then
+  echo "sealed-files needs an old side of 0.25" >&2; exit 2; fi
 # The words that 0.20 writes for 0.19 alone.
 gate_said_words=0
 if [ $gated = 1 ] && [ "$old_minor" = 0.19 ]; then gate_said_words=1; fi
@@ -1713,6 +1717,29 @@ only_ends() {
   [ "$fails" -eq 0 ]; exit
 }
 if [ "$only" = restore-counts ]; then restore_counts_step; only_ends; fi
+
+# Before the three nodes start, use the first two ports of the peer check.
+if [ "$old_minor" = 0.25 ] && [ "$only" != peer-held ]; then
+  phase=files
+  begin sealed-files
+  python3 -I scripts/mixed-version/sealed-files.py --old "$old_bin" --new "$new_bin" \
+    --endpoint "$AWS_ENDPOINT" --bucket "${BUCKET#s3://}" --guest "$test_actor" --test-actor \
+    --work "$run/sealed-files" --port "$((held_base + 1))" > "$run/sealed-files.txt" 2>&1
+  files_rc=$?
+  files_ended=0
+  while IFS= read -r line; do
+    case $line in
+      'PASS '*) pass "${line#PASS }" ;;
+      'FAIL '*) fail "${line#FAIL }" ;;
+      'END 0 failed') files_ended=1 ;;
+      *) note "$line" ;;
+    esac
+  done < "$run/sealed-files.txt"
+  if [ "$files_rc" != 0 ] || [ "$files_ended" != 1 ]; then
+    fail "sealed-files.py did not finish cleanly (exit $files_rc)"
+  fi
+  if [ "$only" = sealed-files ]; then only_ends; fi
+fi
 
 # ---------------------------------------------------------------- writes held by a peer
 # Its lines are counted here; one that ends without `END` was cut short.

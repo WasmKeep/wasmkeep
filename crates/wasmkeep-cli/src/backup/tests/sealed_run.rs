@@ -447,7 +447,7 @@ async fn a_run_cut_short_is_no_run() {
                     ..Default::default()
                 };
                 let lanes = Lanes::many(Settle::new());
-                verify(&inner, "", id, None, false, &keys, &lanes)
+                verify(&inner, "", id, None, files::Bodies::All, &keys, &lanes)
                     .await
                     .unwrap_or_else(|e| panic!("write {at}: {e:#}"));
             }
@@ -629,8 +629,7 @@ async fn a_run_that_a_prune_keeps_still_opens() {
     app.verify(&last, &[&app.file]).await.unwrap();
 }
 
-/// The files of an encrypted app are not encrypted, and `create` says so where
-/// there are any.
+/// Plain files stay plain when the app encrypts its state.
 #[tokio::test]
 async fn the_files_of_an_encrypted_app_stay_plain_and_that_is_said() {
     let app = App::sealed(Use::Sealed).await;
@@ -647,7 +646,10 @@ async fn the_files_of_an_encrypted_app_stay_plain_and_that_is_said() {
     let id = app.create(&[&app.file]).await.unwrap();
     let run = run_of(&app, &id).await;
     let note = encrypted_note(&run.apps[0]).unwrap().unwrap();
-    assert!(note.contains("files are NOT encrypted"), "{note}");
+    assert!(
+        note.contains("acme/shop's files are NOT encrypted"),
+        "{note}"
+    );
     let archived = Key::from(format!("data/{}", digest(bytes)));
     assert_eq!(body(&app.f.dest, &archived).await, bytes);
 }

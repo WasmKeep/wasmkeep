@@ -58,11 +58,11 @@ const SEALED_CHUNK: usize = CHUNK + TAG_LEN;
 const FIXED: usize = HEADER_LEN + 8 + 2;
 /// What to read first of an object: the header with any content type that is written today.
 /// [`form`] says when it is longer.
-pub(crate) const FIRST: usize = 1024;
+pub const FIRST: usize = 1024;
 
 /// What a file's object is, by its first bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FileForm {
+pub enum FileForm {
     /// Not sealed.
     Plain,
     /// Sealed.
@@ -81,7 +81,7 @@ pub(crate) enum FileForm {
 /// # Errors
 /// It begins as something sealed and is no sealed file that this version reads. An app can
 /// store such bytes itself: the caller says whether they can be a plain file.
-pub(crate) fn form(first: &[u8]) -> Result<FileForm, SealedError> {
+pub fn form(first: &[u8]) -> Result<FileForm, SealedError> {
     let Some(rest) = first.strip_prefix(MAGIC) else {
         return Ok(FileForm::Plain);
     };
@@ -103,7 +103,8 @@ pub(crate) fn form(first: &[u8]) -> Result<FileForm, SealedError> {
 }
 
 /// Whether an object that begins so is a sealed file, by its first bytes alone.
-pub(crate) fn is_sealed(first: &[u8]) -> bool {
+#[must_use]
+pub fn is_sealed(first: &[u8]) -> bool {
     first
         .strip_prefix(MAGIC)
         .is_some_and(|rest| rest.first() == Some(&FILE_FORM))
@@ -115,7 +116,7 @@ impl ObjectName {
     /// it lies under is not part of it: a restore has another, and keeps the bytes as they
     /// are.
     #[must_use]
-    pub(crate) fn file(root: &StateRoot, namespace: &str, file: &str) -> Self {
+    pub fn file(root: &StateRoot, namespace: &str, file: &str) -> Self {
         Self {
             tenant: root.tenant().to_owned(),
             app: root.app().to_owned(),
@@ -426,7 +427,7 @@ impl Sealer {
 ///
 /// # Errors
 /// As [`Salting::new`].
-pub(crate) fn seal_file(
+pub fn seal_file(
     key: &DataKey,
     name: &ObjectName,
     kind: &str,
@@ -444,7 +445,7 @@ pub(crate) fn seal_file(
 }
 
 /// A sealed file whose header was opened: its size and type are true.
-pub(crate) struct SealedFile {
+pub struct SealedFile {
     cipher: LessSafeKey,
     bound: Vec<u8>,
     header: u64,
@@ -464,9 +465,9 @@ impl std::fmt::Debug for SealedFile {
 
 /// The bytes to read of an object for a range of its file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Span {
+pub struct Span {
     /// Of the object, never empty.
-    pub(crate) object: std::ops::Range<u64>,
+    pub object: std::ops::Range<u64>,
     chunk: u64,
     /// What to leave out of the first chunk.
     skip: usize,
@@ -487,7 +488,7 @@ impl SealedFile {
     /// # Errors
     /// It is not the file `name`, was altered, is under a number that is not taken any more,
     /// or is not as long as it says. Without the key it is [`SealedError::NoKey`].
-    pub(crate) fn open<'k>(
+    pub fn open<'k>(
         keys: impl IntoIterator<Item = &'k DataKey>,
         name: &ObjectName,
         first: &[u8],
@@ -548,7 +549,7 @@ impl SealedFile {
     }
 
     /// The file's size.
-    pub(crate) fn size(&self) -> u64 {
+    pub fn size(&self) -> u64 {
         self.size
     }
 
@@ -558,7 +559,7 @@ impl SealedFile {
     }
 
     /// The data key it is sealed under.
-    pub(crate) fn number(&self) -> u64 {
+    pub fn number(&self) -> u64 {
         self.number
     }
 
@@ -567,7 +568,7 @@ impl SealedFile {
     ///
     /// # Errors
     /// They are not all in the file.
-    pub(crate) fn span(&self, start: u64, length: u64) -> Result<Option<Span>, SealedError> {
+    pub fn span(&self, start: u64, length: u64) -> Result<Option<Span>, SealedError> {
         let end = start.checked_add(length).filter(|end| *end <= self.size);
         let Some(end) = end else {
             return Err(SealedError::Outside { size: self.size });
@@ -588,7 +589,7 @@ impl SealedFile {
     }
 
     /// Opens the chunks of `span`.
-    pub(crate) fn read(self, span: Span) -> Opening {
+    pub fn read(self, span: Span) -> Opening {
         Opening {
             file: self,
             chunk: span.chunk,
@@ -603,7 +604,7 @@ impl SealedFile {
 /// Opens the chunks of a sealed file as they come, however they are cut, and gives out
 /// nothing that was not checked. It holds one chunk, beside what it was given.
 #[derive(Debug)]
-pub(crate) struct Opening {
+pub struct Opening {
     file: SealedFile,
     chunk: u64,
     skip: usize,
@@ -615,7 +616,7 @@ pub(crate) struct Opening {
 impl Opening {
     /// The next bytes of the object. Taken only once [`Self::next`] gave `None` for those
     /// before.
-    pub(crate) fn push(&mut self, bytes: Bytes) {
+    pub fn push(&mut self, bytes: Bytes) {
         debug_assert!(self.coming.is_empty(), "bytes that were not looked at");
         self.coming = bytes;
     }
@@ -626,7 +627,8 @@ impl Opening {
     ///
     /// # Errors
     /// The chunk is not the one that belongs there. Nothing more is given then.
-    pub(crate) fn next(&mut self) -> Result<Option<Bytes>, SealedError> {
+    #[allow(clippy::should_implement_trait)] // None asks for more input.
+    pub fn next(&mut self) -> Result<Option<Bytes>, SealedError> {
         if self.left == 0 {
             // The object has more than was asked for.
             return if self.coming.is_empty() && self.held.is_empty() {
@@ -664,7 +666,7 @@ impl Opening {
     ///
     /// # Errors
     /// Some were still to come.
-    pub(crate) fn end(&self) -> Result<(), SealedError> {
+    pub fn end(&self) -> Result<(), SealedError> {
         if self.left == 0 {
             return Ok(());
         }

@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use wasmkeep_server::sealed::{DataKey, Form, ObjectName, seal};
 use wasmkeep_server::secrets::SecretsKey;
 use wasmkeep_server::state_keys::{
-    Adoption, Bring, Current, NoAnswer, StateKeyError, StateKeys, Use,
+    Adoption, Bring, Current, FilesUse, NoAnswer, StateKeyError, StateKeys, Use,
 };
 use wasmkeep_server::{StateRoot, apps};
 
@@ -69,6 +69,7 @@ pub(super) struct Plan<'a> {
     run: &'a str,
     holds: Holds,
     needed: BTreeSet<u64>,
+    files: &'a files::Needs,
     /// The target is not where the run was made.
     copy: bool,
     /// Where the run was made, and the target, as they are compared.
@@ -192,6 +193,7 @@ impl<'a> Plan<'a> {
         run: &'a str,
         places: [String; 2],
         actors: impl Iterator<Item = anyhow::Result<Value>>,
+        files: &'a files::Needs,
     ) -> anyhow::Result<Self> {
         let mut holds = Holds::default();
         for actor in actors {
@@ -213,7 +215,13 @@ impl<'a> Plan<'a> {
             target,
             held,
             run,
-            needed: holds.sealed.keys().copied().collect(),
+            needed: holds
+                .sealed
+                .keys()
+                .chain(files.sealed.keys())
+                .copied()
+                .collect(),
+            files,
             holds,
             copy: places[0] != places[1],
             places,
@@ -237,6 +245,9 @@ impl<'a> Plan<'a> {
             );
         }
         let Some(held) = self.held else {
+            let files = stands.and_then(|now| now.files);
+            let only = files.is_some_and(|files| files.used == FilesUse::SealedOnly);
+            self.takes_plain(!only)?;
             return Ok(None);
         };
         if unread.is_some() {
@@ -255,8 +266,31 @@ impl<'a> Plan<'a> {
             .target
             .keys
             .plan_adoption(&self.target.secrets, self.bring(held));
-        let planned = planned.await;
-        planned.map(Some).map_err(|e| self.refused(&e))
+        let adoption = planned.await.map_err(|e| self.refused(&e))?;
+        // History can be sealed again. Files keep their bytes.
+        for (&number, rel) in &self.files.sealed {
+            ensure!(
+                adoption.takes_file(Some(number)),
+                "the file {rel} of backup run {run} is encrypted under data key {number}, which \
+                 {app} does not take in the target: it has another key of that number, or was \
+                 created again since. Restore into another prefix"
+            );
+        }
+        self.takes_plain(adoption.takes_file(None))?;
+        Ok(Some(adoption))
+    }
+
+    /// Refuses files in the clear for a target that takes none.
+    fn takes_plain(&self, takes: bool) -> anyhow::Result<()> {
+        let (app, run) = (&self.target.app, self.run);
+        if let Some(rel) = self.files.plain.as_ref().filter(|_| !takes) {
+            bail!(
+                "{app} takes only encrypted files in the target bucket, and backup run {run} holds \
+                 files in the clear ({rel} is one): it is from before the app was encrypted. \
+                 Restore it into another prefix"
+            );
+        }
+        Ok(())
     }
 
     fn bring<'b>(&'b self, held: &'b Held) -> Bring<'b> {
@@ -301,7 +335,9 @@ impl<'a> Plan<'a> {
         }
         let readers = app.readers().await?;
         let floor = raise.map_or_else(|| readers.floor().clone(), |floor| Ok(Some(floor)));
-        for form in ["wasmkeep-state-key 1", "wasmkeep-sealed 1"] {
+        let sealed = (!self.files.sealed.is_empty()).then_some("wasmkeep-sealed 2");
+        let forms = ["wasmkeep-state-key 1", "wasmkeep-sealed 1"];
+        for form in forms.into_iter().chain(sealed) {
             let row = upgrade::format(form).context("no gate for a form of encrypted state")?;
             let blocked = upgrade::gate(row, floor.clone(), readers.live());
             blocked.with_context(|| {
