@@ -118,3 +118,37 @@ async fn the_next_hold_waits_after_a_restore_that_must_be_tried_later() {
         assert_eq!(why, Some(waits), "{failed:?}");
     }
 }
+
+/// A database on this node where the bucket has no history becomes it, but not once an actor
+/// of the app may have been removed: it may be that one's, and is set aside.
+#[tokio::test]
+async fn a_database_over_no_history_is_set_aside_once_an_actor_may_have_been_removed() {
+    use wasmkeep_cluster::generation_floor::{GenerationFloor, key};
+    for (removed_up_to, stays) in [(0, true), (4, false)] {
+        let app = App::new().await;
+        let floor = GenerationFloor {
+            generation: removed_up_to,
+            ..GenerationFloor::ABSENT
+        };
+        let at = StorePath::from(key(&StateRoot::new("", "t", "default")));
+        let put = app.node.store.put(&at, floor.encode().into());
+        put.await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = storage(dir.path());
+        let mut db = storage.open("c", "x").unwrap();
+        db.exec("CREATE TABLE t(v)", &[]).unwrap();
+        drop(db);
+        let path = storage.db_path("c", "x");
+        assert!(path.exists());
+        let restored = app.restored(&storage, LeaseView::always_valid(5), 5).await;
+        assert!(restored.unwrap().needs_snapshot);
+        assert_eq!(path.exists(), stays, "{removed_up_to}");
+        // Its number is the time.
+        let mut files = std::fs::read_dir(path.parent().unwrap()).unwrap();
+        let aside = files.any(|file| {
+            let name = file.unwrap().file_name().into_string().unwrap();
+            name.starts_with("x.db.replaced.")
+        });
+        assert_eq!(aside, !stays, "{removed_up_to}");
+    }
+}
