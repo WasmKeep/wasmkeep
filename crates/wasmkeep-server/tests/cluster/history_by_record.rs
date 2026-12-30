@@ -1765,6 +1765,74 @@ async fn an_app_switches_to_recorded_heads_while_it_runs() {
     drop(c);
 }
 
+/// An actor that is written without a pause, on a slow bucket, does not hold the switch up:
+/// it is let go between two of its events. Every write that was acknowledged is there after
+/// it, and none is there twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_actor_that_is_never_idle_is_switched() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    markers_cleaned(&shared, "default", "default").await;
+    finalize_at(&shared, new_minor()).await;
+    let mut order = Order::on(Arc::clone(&shared));
+    order.cut[0].delay_wal_ms.store(100, Ordering::SeqCst);
+    let a = order.node_on("a", order.cut[0].clone()).await;
+    let b = order.node("b").await;
+    settle().await;
+    let r = send(a.addr, "POST", PATH, "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    let over = Arc::new(AtomicBool::new(false));
+    let writers: Vec<_> = (0..6)
+        .map(|n| {
+            let (over, to) = (Arc::clone(&over), if n == 0 { b.addr } else { a.addr });
+            tokio::spawn(async move {
+                let mut told = Vec::new();
+                let mut unknown = 0;
+                while !over.load(Ordering::SeqCst) {
+                    let r = send(to, "POST", PATH, "").await;
+                    if r.status == 200 {
+                        told.push(r.body.trim().parse::<u64>().unwrap());
+                    } else {
+                        unknown += 1;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+                (told, unknown)
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(record(&shared).await.unwrap().recorded, None);
+    switched_on(&shared).await;
+    let began = std::time::Instant::now();
+    gate_opens(&shared).await;
+    let took = began.elapsed();
+    over.store(true, Ordering::SeqCst);
+    let (mut told, mut unknown) = (vec![1], 0);
+    for writer in writers {
+        let (more, failed) = writer.await.unwrap();
+        told.extend(more);
+        unknown += failed;
+    }
+    let count = told.len();
+    told.sort_unstable();
+    told.dedup();
+    assert_eq!(told.len(), count, "a number was given twice");
+    let last: u64 = read_on_any(b.addr).await;
+    let most = u64::try_from(count + unknown).unwrap();
+    assert!(
+        told.last() <= Some(&last) && last <= most,
+        "{last}, {told:?}"
+    );
+    assert!(last >= u64::try_from(count).unwrap(), "{last} of {count}");
+    assert!(record(&shared).await.unwrap().recorded.is_some());
+    assert!(took < Duration::from_secs(12), "{took:?}");
+}
+
+/// What x says, whichever node has it.
+async fn read_on_any(addr: SocketAddr) -> u64 {
+    poll_get(addr, PATH).await.body.trim().parse().unwrap()
+}
+
 /// The switch of a node whose read of the setting has no answer when it is told: it reads it
 /// again at the next look, lets go of what it has, and the gate opens.
 #[tokio::test(flavor = "multi_thread")]

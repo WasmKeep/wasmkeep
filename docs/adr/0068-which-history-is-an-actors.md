@@ -179,10 +179,13 @@ older app is switched while it runs, by `app format --enable`:
   with a head from then on. One that missed it finds out at the first record with a head that it meets, and at its next
   lease.
 - What a node took before has a record without a head. The node lets go of it: it closes the actor's sockets as before a
-  move, and releases it once its events have run. Whoever asks for it next takes it with the head.
-- A node does not say `history-by-record` while it knows the setting as not enabled or has such a hold, a parked one and
-  a release that has not landed included. So the gate opens once each live node has followed; one that is lost counts
-  until its lease is over. One that starts reads the setting before it takes anything.
+  move, and releases it in its own queue, behind the events that waited. Whoever asks for it next takes it with the head.
+  It does not hibernate it: that takes a snapshot to the bucket first and gives way to each event that comes, so an actor
+  written several times a second is never through. Each actor is let go on its own; one in a long event delays the node's
+  word, since that event's writes are not in the bucket yet, and no other actor.
+- A node does not say `history-by-record` while it knows the setting as not enabled or has such a hold, one that it is
+  just taking, a parked one and a release that is tried again included. So the gate opens once each live node has
+  followed; one that is lost counts until its lease is over. One that starts reads the setting before it takes anything.
 
 A tool of 0.26 or older that reads a live bucket checks nothing there: it plans from the listing alone and can show or
 copy a branch that the app left out. The upgrade page says so; tools are upgraded with the nodes.

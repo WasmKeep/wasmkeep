@@ -6703,6 +6703,55 @@ async fn a_shared_control_marker_switches_each_apps_own_format() {
     assert!(!mail.has_switched());
 }
 
+/// The setting is read while an actor's record is on its way without a head. The node does not
+/// say meanwhile that it goes by the records alone: it is about to hold that actor.
+#[tokio::test(start_paused = true)]
+async fn an_acquisition_on_its_way_without_a_head_holds_back_the_word() {
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    use wasmkeep_cluster::app_format;
+    let bucket: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    // An app from before the setting: a new one is born with it.
+    let release = wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
+    let floor = StorePath::from(app_format::floor::key("", "t", "default"));
+    let body = app_format::floor::encode(release);
+    bucket.put(&floor, body.into()).await.unwrap();
+    let slow = ThrottleConfig {
+        wait_get_per_call: Duration::from_millis(10),
+        wait_put_per_call: Duration::from_secs(1),
+        ..Default::default()
+    };
+    let slow = Arc::new(ThrottledStore::new(Arc::clone(&bucket), slow));
+    let mut config = ClusterConfig::over_one_client("a", "http://a", slow);
+    config.version = Some(format!("{release}.0"));
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    a.identity().await.unwrap();
+    while !a.node_lease_valid() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let address = ActorAddress::new("t", "c", "x").unwrap();
+    let takes = tokio::spawn({
+        let (a, address) = (Arc::clone(&a), address.clone());
+        async move { LeaseHold::acquire(&a, &address).await }
+    });
+    // The seed of its first generation is written before the record.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let setting = StorePath::from(app_format::key("", "t", "default"));
+    let body = app_format::ENABLED_BODY.to_vec();
+    bucket.put(&setting, body.into()).await.unwrap();
+    let marker = Some(b"changed".to_vec());
+    assert!(!a.has_switched() && !a.records_heads_alone());
+    a.follow_format(Some(&marker), &mut None).await;
+    assert!(a.has_switched() && !takes.is_finished());
+    assert!(
+        !a.records_heads_alone(),
+        "said while the record is on its way"
+    );
+    let held = takes.await.unwrap().unwrap();
+    assert!(a.is_without_head(&address) && !a.records_heads_alone());
+    assert_eq!(held.release().await, LeaseReturn::Released);
+    assert!(a.records_heads_alone());
+}
+
 /// What a record carries as its idle origin is read once for each version of it, by every
 /// expiry pass after it: not again until it is another, and again after a read that failed.
 #[tokio::test]

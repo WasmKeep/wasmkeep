@@ -288,10 +288,13 @@ wasmkeep app format --app acme/shop --bucket s3://my-bucket/prefix --enable  # s
 
 **The app goes on serving.** [Finalize it](#versions-the-upgrade-floor-and-finalize) first: until then the
 command refuses while a node runs the app. It writes `formats/<tenant>/<app>/recorded-head`, outside
-the app's own prefixes, which deploys, rollbacks, `app delete --recreate` and `backup restore` keep, and tells
-the nodes. Each node then lets go of the actors that it had taken before: their open sockets close with 1012, as
-before a move, and the next request takes the actor again. The command waits up to three
-minutes until every node says that it is through, and names those that are not. They go on
+the app's own prefixes, which deploys, rollbacks, `app delete --recreate` and `backup restore` keep,
+and tells the nodes. Each node then lets go of the actors that it had taken before: their open
+sockets close with 1012, as before a move, and the next request takes the actor again. An actor is
+let go right behind the requests that waited for it, however many come after them. Only a request
+that runs is waited for, since its writes may still be on their way: the node names an actor in its
+log if that takes longer than 10 s, and the others do not wait for it. The command waits up to three
+minutes until every node says that it is through, and says meanwhile which ones are not. They go on
 without it. Run it again to look.
 
 With every node of the app stopped, the command needs no finalize. It then refuses within 40 s of
