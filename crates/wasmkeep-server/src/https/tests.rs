@@ -9,6 +9,7 @@ use certificates::{made, made_for};
 mod acme;
 
 mod authority;
+mod in_bucket;
 
 struct Files {
     _dir: tempfile::TempDir,

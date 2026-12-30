@@ -1,9 +1,10 @@
-//! The certificates of the HTTPS port: read from files, chosen by the name a client asks
-//! for, and changed for renewed ones while connections stay open. A certificate counts at a
-//! handshake only.
+//! The certificates of the HTTPS port: read from files or the bucket, chosen by the name a
+//! client asks for, and changed for renewed ones while connections stay open. A certificate
+//! counts at a handshake only.
 //!
 //! No error here holds anything of a key file, nor does any `Debug`.
 
+use std::fmt::Display;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -15,9 +16,17 @@ use rustls::sign::CertifiedKey;
 use zeroize::Zeroizing;
 
 pub mod bucket;
+mod followed;
+use followed::Followed;
 
 /// How often the files are looked at.
 const LOOK_EVERY: Duration = Duration::from_secs(15);
+/// How often the bucket is, for each hostname.
+const LOOK_IN_BUCKET_EVERY: Duration = Duration::from_secs(60);
+/// Hostnames looked for in the bucket at a time.
+const AT_ONCE: usize = 8;
+/// The longest that a start waits for the bucket's certificates.
+const FIRST_LOOK: Duration = Duration::from_secs(10);
 /// The largest file of certificates or of a key.
 const MAX_FILE: u64 = 1024 * 1024;
 
@@ -93,7 +102,7 @@ pub(crate) struct State {
     /// Its first name, or a name that a refused renewal would lose.
     pub(crate) name: String,
     pub(crate) not_after: i64,
-    /// Its files hold another now, which is not taken.
+    /// Its files, or the bucket, hold another now, which is not taken.
     pub(crate) refused: bool,
 }
 
@@ -104,6 +113,8 @@ const ENDS_SOON: i64 = 14 * 86_400;
 #[derive(Debug)]
 pub struct Certificates {
     pairs: Vec<Pair>,
+    /// Those in the bucket. For a name that one of `pairs` is for, that one is served.
+    followed: Vec<Followed>,
     /// The hostnames of the process's apps, where it has a table of them.
     hostnames: Vec<String>,
     look_every: Duration,
@@ -117,14 +128,33 @@ impl Certificates {
     /// There is none, or a file cannot be read, is not private, or does not hold what it
     /// should. An expired certificate is no error, but a warning.
     pub fn load(files: Vec<CertificateFiles>, hostnames: Vec<String>) -> Result<Self, String> {
-        if files.is_empty() {
+        Self::load_and_follow(files, hostnames, Vec::new())
+    }
+
+    /// [`Self::load`], and follows in the bucket the certificate of each hostname of
+    /// `followed`, by its app's store. A hostname has none until the bucket has a good one:
+    /// its clients are refused then, not given another's.
+    ///
+    /// # Errors
+    /// As [`Self::load`]; or a hostname cannot have a certificate in the bucket. That it has
+    /// none yet is no error.
+    pub fn load_and_follow(
+        files: Vec<CertificateFiles>,
+        hostnames: Vec<String>,
+        followed: Vec<(bucket::CertificateStore, String)>,
+    ) -> Result<Self, String> {
+        if files.is_empty() && followed.is_empty() {
             return Err("HTTPS needs a certificate".into());
         }
+        let followed = followed
+            .into_iter()
+            .map(|(store, host)| Followed::new(store, host))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut pairs = Vec::new();
         for files in files {
             let (print, read) = look(&files);
             let loaded = read?;
-            loaded.tell(&files, "serving");
+            loaded.tell(&files.cert.display(), "serving");
             let now = now();
             if loaded.not_after <= now {
                 tracing::warn!(cert = %files.cert.display(), "the certificate has expired: clients refuse it");
@@ -149,11 +179,12 @@ impl Certificates {
         }
         let all = Self {
             pairs,
+            followed,
             hostnames,
             look_every: LOOK_EVERY,
         };
         for host in &all.hostnames {
-            if !all.covers(host) {
+            if !all.covers(host) && !all.followed.iter().any(|f| f.host == *host) {
                 tracing::warn!(
                     host,
                     "no certificate covers this hostname: its clients refuse the first one"
@@ -185,21 +216,35 @@ impl Certificates {
 
     /// Whether a certificate that is served is for `host`.
     pub(crate) fn covers(&self, host: &str) -> bool {
+        self.a_file_covers(host) || self.in_bucket(host).is_some_and(|f| f.now().is_some())
+    }
+
+    fn a_file_covers(&self, host: &str) -> bool {
         self.pairs.iter().any(|p| p.now().covers(host))
     }
 
-    /// The certificate for `name`: that of the name itself, else of a wildcard, else the
-    /// first.
+    fn in_bucket(&self, host: &str) -> Option<&Followed> {
+        self.followed.iter().find(|f| f.host == host)
+    }
+
+    /// The certificate for `name`: of the files that of the name itself, else of a wildcard;
+    /// else the name's own in the bucket, or none while it has none; else the first of the
+    /// files. A name that is not known never gets one of the bucket's: it would be told
+    /// whose names are here.
     fn choose(&self, name: Option<&str>) -> Option<Arc<CertifiedKey>> {
         let all: Vec<_> = self.pairs.iter().map(Pair::now).collect();
         let named = name.map(|n| n.strip_suffix('.').unwrap_or(n).to_ascii_lowercase());
-        let named = named.and_then(|name| {
-            all.iter().find(|c| c.names.contains(&name)).or_else(|| {
-                all.iter()
-                    .find(|c| c.names.iter().any(|n| is_for(n, &name)))
-            })
+        let of_files = named.as_deref().and_then(|name| {
+            all.iter()
+                .find(|c| c.names.iter().any(|n| n == name))
+                .or_else(|| all.iter().find(|c| c.names.iter().any(|n| is_for(n, name))))
         });
-        named.or(all.first()).map(|c| Arc::clone(&c.key))
+        let in_bucket = named.and_then(|name| self.in_bucket(&name));
+        let chosen = match (of_files, in_bucket) {
+            (None, Some(own)) => own.now(),
+            (of_files, _) => of_files.or(all.first()).cloned(),
+        };
+        chosen.map(|c| Arc::clone(&c.key))
     }
 
     pub(crate) fn states(&self) -> Vec<State> {
@@ -225,7 +270,16 @@ impl Certificates {
         };
         // One line for a name: of two certificates for it, the one that ends first.
         let mut all: std::collections::BTreeMap<String, State> = Default::default();
-        for new in self.pairs.iter().flat_map(states) {
+        let in_bucket = self.followed.iter().filter_map(|f| {
+            // Of one that is not served nobody needs to hear.
+            let of = f.now().filter(|_| !self.a_file_covers(&f.host))?;
+            Some(State {
+                name: f.host.clone(),
+                not_after: of.not_after,
+                refused: f.refused(),
+            })
+        });
+        for new in self.pairs.iter().flat_map(states).chain(in_bucket) {
             match all.get_mut(&new.name) {
                 Some(known) => {
                     known.not_after = known.not_after.min(new.not_after);
@@ -247,15 +301,40 @@ impl Certificates {
                 tracing::warn!(
                     name = %state.name,
                     ends = %utc(state.not_after),
-                    "a certificate ends soon, or has ended, and no newer one was taken from its files"
+                    "a certificate ends soon, or has ended, and no newer one was taken"
                 );
             }
         }
     }
 
-    /// Looks at the files again and again.
+    /// Looks at the files and in the bucket again and again.
     pub(crate) async fn follow(self: Arc<Self>) {
         *SERVED.lock().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(&self);
+        tokio::join!(self.follow_files(), self.follow_bucket());
+    }
+
+    /// Looks in the bucket before the port opens: a process that takes over from another
+    /// would else refuse clients at first. It opens after a while all the same.
+    pub(crate) async fn first_look(&self) {
+        // Each look says itself what went wrong.
+        let _ = tokio::time::timeout(FIRST_LOOK, self.look_in_bucket()).await;
+    }
+
+    async fn look_in_bucket(&self) {
+        use futures_util::StreamExt as _;
+        futures_util::stream::iter(&self.followed)
+            .for_each_concurrent(AT_ONCE, Followed::look)
+            .await;
+    }
+
+    async fn follow_bucket(&self) {
+        while !self.followed.is_empty() {
+            self.look_in_bucket().await;
+            tokio::time::sleep(LOOK_IN_BUCKET_EVERY).await;
+        }
+    }
+
+    async fn follow_files(self: &Arc<Self>) {
         let mut told: Option<tokio::time::Instant> = None;
         loop {
             if told.is_none_or(|at| at.elapsed() >= Duration::from_secs(86_400)) {
@@ -263,7 +342,7 @@ impl Certificates {
                 self.tell_ends();
             }
             tokio::time::sleep(self.look_every).await;
-            let this = Arc::clone(&self);
+            let this = Arc::clone(self);
             let looked = tokio::task::spawn_blocking(move || this.look_again()).await;
             if let Err(e) = looked {
                 tracing::warn!(error = %e, "looking at the certificates failed");
@@ -284,12 +363,7 @@ impl Certificates {
             let mut missing = Vec::new();
             let taken = read.and_then(|new| {
                 let now = now();
-                if new.not_after <= now {
-                    return Err("it has expired".into());
-                }
-                if new.not_before > now {
-                    return Err("it is not valid yet".into());
-                }
+                new.valid_at(now)?;
                 missing = self.lost_names(pair, &old, &new, now);
                 if !missing.is_empty() {
                     return Err(format!(
@@ -303,7 +377,7 @@ impl Certificates {
                 Ok(new) => {
                     // The same, written again.
                     if new.fingerprint != old.fingerprint {
-                        new.tell(&pair.files, "a new certificate");
+                        new.tell(&pair.files.cert.display(), "a new certificate");
                     }
                     *pair.served.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(new);
                     None
@@ -347,7 +421,8 @@ impl Certificates {
                         .iter()
                         .filter(|other| !std::ptr::eq(pair, *other))
                         .map(Pair::now)
-                        .any(|c| c.not_before <= now && now < c.not_after && c.covers(host))
+                        .chain(self.in_bucket(host).and_then(Followed::now))
+                        .any(|c| c.valid_at(now).is_ok() && c.covers(host))
             })
             .collect()
     }
@@ -424,9 +499,19 @@ impl Loaded {
         })
     }
 
-    fn tell(&self, files: &CertificateFiles, what: &str) {
+    fn valid_at(&self, now: i64) -> Result<(), &'static str> {
+        if self.not_after <= now {
+            return Err("it has expired");
+        }
+        if self.not_before > now {
+            return Err("it is not valid yet");
+        }
+        Ok(())
+    }
+
+    fn tell(&self, from: &dyn Display, what: &str) {
         tracing::info!(
-            cert = %files.cert.display(),
+            cert = %from,
             names = %self.names.join(", "),
             sha256 = %self.fingerprint,
             ends = %utc(self.not_after),
@@ -473,7 +558,16 @@ fn look(files: &CertificateFiles) -> ([u8; 32], Result<Loaded, String>) {
         hash.update((bytes.len() as u64).to_be_bytes());
         hash.update(bytes);
     }
-    let loaded = cert.and_then(|cert| parse(files, &cert, &key?));
+    let loaded = cert.and_then(|cert| {
+        let (cert_at, key_at) = (files.cert.display(), files.key.display());
+        // The parser's own errors can quote a line of the file.
+        let key = PrivateKeyDer::from_pem_slice(&key?).map_err(|_| {
+            format!(
+                "{key_at}: no whole private key in it (PEM; one with a passphrase cannot be read)"
+            )
+        })?;
+        parse(&cert_at, &key_at, &cert, &key)
+    });
     (hash.finalize().into(), loaded)
 }
 
@@ -516,19 +610,21 @@ fn check_folders(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn parse(files: &CertificateFiles, cert: &[u8], key: &[u8]) -> Result<Loaded, String> {
-    let (cert_at, key_at) = (files.cert.display(), files.key.display());
+/// The certificate whose chain, in PEM, is `cert`. Errors call the two by `cert_at` and
+/// `key_at`.
+fn parse(
+    cert_at: &dyn Display,
+    key_at: &dyn Display,
+    cert: &[u8],
+    key: &PrivateKeyDer<'_>,
+) -> Result<Loaded, String> {
     let chain = CertificateDer::pem_slice_iter(cert)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| format!("{cert_at}: not whole, or not PEM"))?;
     let leaf = chain
         .first()
         .ok_or_else(|| format!("{cert_at}: no certificate in it"))?;
-    // The parser's own errors can quote a line of the file.
-    let key = PrivateKeyDer::from_pem_slice(key).map_err(|_| {
-        format!("{key_at}: no whole private key in it (PEM; one with a passphrase cannot be read)")
-    })?;
-    let key = rustls::crypto::ring::sign::any_supported_type(&key).map_err(|_| {
+    let key = rustls::crypto::ring::sign::any_supported_type(key).map_err(|_| {
         format!("{key_at}: a kind of key that is not supported (RSA, P-256, P-384 and Ed25519 are)")
     })?;
     let unreadable = || format!("{cert_at}: the certificate does not decode");

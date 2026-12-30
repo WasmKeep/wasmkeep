@@ -11,7 +11,6 @@ use instant_acme::{
 use rustls::pki_types::PrivatePkcs8KeyDer;
 
 use super::acme::{Authority, Fault, Issues, Step};
-use super::certificates::pem;
 use super::*;
 
 const NAME: &str = "shop.test";
@@ -72,13 +71,14 @@ fn request_of(name: &str, key: &rcgen::KeyPair) -> Vec<u8> {
     params.serialize_request(key).unwrap().der().to_vec()
 }
 
+/// What a node finds of the two when they are current for [`NAME`].
 fn judged(chain: &str, key: &rcgen::KeyPair) -> Result<Loaded, String> {
-    let files = CertificateFiles {
-        cert: "cert".into(),
-        key: "key".into(),
+    let certificate = bucket::Certificate {
+        directory: Authority::directory(),
+        chain: chain.to_owned(),
+        key: bucket::PrivateKey::new(Zeroizing::new(key.serialize_der())),
     };
-    let key = pem("PRIVATE KEY", &key.serialize_der());
-    parse(&files, chain.as_bytes(), key.as_bytes())
+    followed::good(&certificate, NAME, u64::try_from(now()).unwrap() * 1000)
 }
 
 /// An order for [`NAME`] that is ready to be finalized.
@@ -272,13 +272,15 @@ async fn it_issues_what_must_not_be_taken_when_told_to() {
         at.behave(|b| b.issues = issues);
         let key = new_key();
         let chain = ordered(&mine, &web, &key).await.unwrap();
-        match (issues, judged(&chain, &key)) {
-            (Issues::OtherKey, Err(why)) => assert!(why.contains("not the key of"), "{why}"),
-            (Issues::HalfOfIt, Err(why)) => assert!(why.contains("not whole"), "{why}"),
-            (Issues::OtherName, Ok(of)) => assert_eq!(of.names, ["other.test"]),
-            (Issues::Expired, Ok(of)) => assert!(of.not_after < now()),
-            (_, of) => panic!("{issues:?}: {of:?}"),
-        }
+        let why = judged(&chain, &key).unwrap_err();
+        let want = match issues {
+            Issues::OtherKey => "not the key of",
+            Issues::HalfOfIt => "not whole",
+            Issues::OtherName => "not for shop.test",
+            Issues::Expired => "it has expired",
+            Issues::Good => unreachable!(),
+        };
+        assert!(why.contains(want), "{issues:?}: {why}");
     }
     // A request for a name that was not ordered.
     let mut order = ready(&mine, &web).await;

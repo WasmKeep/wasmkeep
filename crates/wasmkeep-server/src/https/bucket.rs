@@ -22,6 +22,7 @@
 //! No node orders yet.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::TryStreamExt as _;
 use object_store::path::Path as StorePath;
@@ -29,6 +30,7 @@ use object_store::{
     ObjectStore, ObjectStoreExt as _, PutMode, PutOptions, PutPayload, UpdateVersion,
 };
 use rustls::pki_types::PrivatePkcs8KeyDer;
+use wasmkeep_cluster::object_store::ObjectStoreBucket;
 use zeroize::Zeroizing;
 
 use crate::secret_store::bucket_description;
@@ -51,6 +53,8 @@ const MAX_TEXT: usize = 8 * 1024;
 const MAX_WHY: usize = 500;
 /// Numbers tried for a certificate before giving up.
 const ATTEMPTS: usize = 8;
+/// How long the bucket's clock is counted on from one reading.
+const CLOCK_FOR: Duration = Duration::from_secs(3600);
 
 /// Why the bucket did not give or take one of these objects. Never holds a key.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -226,6 +230,8 @@ pub struct CertificateStore {
     app: String,
     /// Those that open what is sealed.
     keys: Vec<SecretsKey>,
+    /// The bucket's clock when it was read last, and when that was.
+    clock: Arc<tokio::sync::Mutex<Option<(u64, tokio::time::Instant)>>>,
 }
 
 /// An object's body, and its version for a replace.
@@ -248,7 +254,28 @@ impl CertificateStore {
             tenant: tenant.to_owned(),
             app: app.to_owned(),
             keys,
+            clock: Arc::default(),
         }
+    }
+
+    /// The time by the bucket's clock, in milliseconds since 1970. It is read once an hour,
+    /// for that writes: this machine counts on from there, whatever its own clock says.
+    ///
+    /// # Errors
+    /// The bucket's. The machine's clock does not stand in for it.
+    pub async fn now_ms(&self) -> Result<u64, TlsError> {
+        let mut clock = self.clock.lock().await;
+        if let Some((read, at)) = *clock
+            && at.elapsed() < CLOCK_FOR
+        {
+            return Ok(read.saturating_add(millis(at.elapsed())));
+        }
+        let bucket = ObjectStoreBucket::new(Arc::clone(&self.store), &self.prefix);
+        let read = bucket.clock_ms().await;
+        let read = read.map_err(|e| TlsError::Bucket(e.to_string()))?;
+        // Behind by the time that took, never ahead.
+        *clock = Some((read, tokio::time::Instant::now()));
+        Ok(read)
     }
 
     /// The app's account, if it has one.
@@ -539,8 +566,17 @@ impl CertificateStore {
     }
 }
 
+fn millis(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+}
+
 fn bucket(e: object_store::Error) -> TlsError {
     TlsError::Bucket(bucket_description(&e))
+}
+
+/// Refuses a hostname that no object is named by.
+pub(super) fn check_host(host: &str) -> Result<(), TlsError> {
+    of_host(host, "current").map(drop)
 }
 
 /// `tls/<host>/<tail>`. A public authority certifies names of two labels at least, which

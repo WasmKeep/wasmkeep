@@ -914,7 +914,13 @@ pub(crate) async fn serve_served(
     // Ended with this function.
     let mut followers = tokio::task::JoinSet::new();
     let ports = async {
-        let listener = listener.await?;
+        let first_look = async {
+            if let Some((_, certificates)) = &edge.https {
+                certificates.first_look().await;
+            }
+        };
+        let (listener, ()) = tokio::join!(listener, first_look);
+        let listener = listener?;
         let Some((socket, certificates)) = edge.https else {
             return Ok((listener, None, None));
         };
