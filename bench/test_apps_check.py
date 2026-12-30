@@ -58,6 +58,7 @@ def cell(run):
         (run / "jobs.json").write_text(json.dumps({**shown, app: jobs}))
         put(run / f"files-{app}.json", {"files": 12, "marked_files": 12 if app == "sealed" else 0})
         put(run / f"verify-{app}.log", "fine", "verify-exit=0")
+    put(run / "rule.jsonl", json.dumps({"at": 0, "nodes": {}, "apps": {app: {"floor": "0.28", "live": 3, "say": 3, "heads": True} for app in ("kill/open", "kill/sealed")}}))
     put(run / "scan.jsonl", {"round": 3, "last": True})
     put(run / "keyless.jsonl", {"exit": 1, "said": "needs a key"})
     put(run / "flood.jsonl", {"node": "a", "seconds": 20, "told": {"200": 870, "429": 5000}})

@@ -24,9 +24,11 @@ ctl() { curl -fsS -m 70 -X POST "http://$1:$KILL_CTL/$2"; }
 t=() h=()
 for x in $targets; do t+=(--target "$x"); h+=(--target "http://$x"); done
 
+. "$here/end.sh"
 say "start: $secs s, a kill every $every s"
 "$KILL_BIN" --version >> run.log; sha256sum "$KILL_BIN" "$KILL_TOOLS/ledgerload" "$KILL_TOOLS/soak" >> run.log
 python3 -I "$here/collect.py" owners --binary "$KILL_BIN" --bucket "$KILL_BUCKET" --every 30 --out owners.jsonl & owners=$!
+ruled
 load=()
 for c in ledger ledgerb ledgerh; do
   host=t; [ $c = ledgerh ] && host=held
@@ -34,6 +36,12 @@ for c in ledger ledgerb ledgerh; do
     --duration "$secs" --give-up-secs 120 --gen g --log logs/$c.log & load+=($!)
   python3 -I "$here/extra.py" tokens "${t[@]}" --host $host --class $c --actors 4 --rate 3 \
     --duration "$secs" --log logs/tokens-$c.log & load+=($!)
+done
+# Actors that are only read after their first writes: a node that has one and dies wrote nothing of it.
+for c in ledger ledgerh; do
+  host=t; [ $c = ledgerh ] && host=held
+  python3 -I "$here/extra.py" reads "${t[@]}" --host $host --class $c --actors 6 --rate 0.2 \
+    --duration "$secs" --log logs/reads-$c.log & load+=($!)
 done
 python3 -I "$here/extra.py" rooms "${t[@]}" --host t --rooms 4 --clients 3 --rate 1 \
   --duration "$secs" --log logs/rooms.log & load+=($!)
@@ -56,6 +64,5 @@ for p in "${load[@]}"; do wait "$p" || bad=1; done
 kill "$owners"
 [ $bad = 0 ] || { say "a load generator failed"; echo "a load generator failed" > stopped; }
 
-. "$here/end.sh"
 ending ledger=10 ledgerb=10 ledgerh=10
 say "done: check.py needs events-a.jsonl, events-b.jsonl and events-c.jsonl here (--kills $wanted)"

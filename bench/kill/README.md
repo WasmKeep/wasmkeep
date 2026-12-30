@@ -2,8 +2,8 @@
 
 Three nodes on three machines and a real bucket, one node killed with SIGKILL
 every few minutes, and afterwards every acknowledged durable write looked for,
-through each node and in the bucket alone. See the [test criteria](../results/2026-12-29-v0.27.0-kill-test/gates.md)
-and [results for 0.27.0 on 2026-12-29](../results/2026-12-29-v0.27.0-kill-test/README.md).
+through each node and in the bucket alone. See the [test criteria](../results/2026-12-30-v0.28.0-kill-test/gates.md)
+and [results for 0.28.0 on 2026-12-30](../results/2026-12-30-v0.28.0-kill-test/README.md).
 
 - `crates/wasmkeep-cli/tests/soak.rs` drives the [main load and kills](../../docs/benchmarks.md#what-the-soak-measures).
 - `bench/ledgerload` and `extra.py` add writes that carry an id, in a strict, a
@@ -22,7 +22,10 @@ and [results for 0.27.0 on 2026-12-29](../results/2026-12-29-v0.27.0-kill-test/R
   ([gates](../results/2026-12-29-v0.26.0-kill-test/gates.md)).
   Its rounds `hung` need `uploads.py` before each node's bucket: a relay that reads the
   requests, signs them again and holds only the uploads of segments
-  ([gates](PLAN.md#uploads-that-hang-the-gates)).
+  ([gates](PLAN.md#uploads-that-hang-the-gates)). So do its rounds `told`, in which an upload of a
+  dead node lands after another node answered a read ([gates](PLAN.md#what-a-read-said-stands-the-gates)).
+- `rule.py` notes all through a cell whether the apps go by their ownership records, and what
+  the nodes count of it.
 - `tenures.sh` runs the cells in which nodes hold their actors for long, and the one
   about starts: `tenures.py` makes the load, the deaths, the clean stops and the
   starts, and `tenures_check.py` judges. `pairs.sh` runs the rounds of `pairs.py` as

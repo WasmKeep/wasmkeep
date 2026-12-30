@@ -113,7 +113,10 @@ REVIEWED_PATHS = {
     "bench/kill/relay.py": {"/pass", "/rule", "/rule?from=IP&how=HOW"},
     "bench/kill/getprobe/src/main.rs": {"/wal/"},
     "bench/kill/sample.py": {"/metrics"},
-    "bench/kill/pairs.py": {"/actor/class_/{path}", "/kill", "/_wasmkeep/ready"},
+    "bench/kill/rule.py": {"/metrics"},
+    "bench/kill/pairs.py": {"/actor/class_/{path}", "/actors/c/n/wal/", "/kill", "/_wasmkeep/ready"},
+    "bench/kill/pairs_check.py": {"/actors/"},
+    "bench/test_pairs_check.py": {"/b/x/state/kill/main/actors/a/wal/2-6-6.ltx"},
     # Routes of its control, and parts of S3 requests; the same in its test.
     "bench/kill/uploads.py": {"/actors/.+/wal/", "/hold", "/hold?how=late", "/hold?how=lost", "/pass", "/s3/aws4_request", "/{scope}"},
     "bench/test_uploads.py": {

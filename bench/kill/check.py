@@ -22,6 +22,9 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import ledger_check  # noqa: E402
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import rule  # noqa: E402
+
 LEDGERS = ("ledger", "ledgerb", "ledgerh")
 MODE = {"ledger": "strict", "ledgerb": "batched", "ledgerh": "peer-held", "room": "room", "t": "strict", "tb": "batched",
         "hledger": "strict", "hledgerb": "batched"}
@@ -215,6 +218,46 @@ def judge_restores(verdict, run):
     verdict.valid("restores in every mode", {"strict", "batched", "peer-held"} <= set(by_mode), str({m: len(r) for m, r in by_mode.items()}))
 
 
+def judge_rule(verdict, run, anchors=False):
+    """Whether the apps went by their ownership records (rule.py)."""
+    if (run / "rule.jsonl").exists():
+        for name, good, detail in rule.judge(run, anchors):
+            verdict.gate(name, good, detail)
+    else:
+        verdict.gate("the ownership records", False, "nothing was noted of them")
+
+
+def judge_reads(verdict, run, class_, folders):
+    """The actors that were only read after their first writes (extra.py reads)."""
+    said, acked = collections.defaultdict(list), collections.defaultdict(list)
+    for line in (run / "logs" / f"reads-{class_}.log").read_text(encoding="utf-8").splitlines():
+        kind, _, actor, *more = line.split()
+        if kind == "told":
+            said[actor].append(more[0])
+        elif kind == "ack":
+            acked[actor].append(f"{more[1]}:{more[0]}")
+    bad = []
+    for actor, whole in acked.items():
+        bad += [f"{actor} once said {told[:80]}" for told in set(said[actor]) if told != ",".join(whole)]
+        for name, folder in folders.items():
+            lines = lines_of(folder, class_, actor)
+            if lines is None or [":".join(line.split(" ", 1)) for line in lines] != whole:
+                bad.append(f"{actor}, {name}: {'not readable' if lines is None else f'{len(lines)} rows'}")
+    answers = sum(map(len, said.values()))
+    verdict.gate(f"{class_}, no answer to a read taken back", not bad, "; ".join(bad[:5]) or f"{answers} answers of {len(acked)} actors, each the same")
+    verdict.valid(f"{class_}, actors that are only read", len(acked) >= 6 and all(len(v) == 5 for v in acked.values()) and answers > 0, f"{len(acked)} actors, {answers} answers")
+    mode = MODE[class_]
+    metric(f"kill/{mode}/read_answers", answers)
+
+
+def judge_all_open(verdict, run):
+    """Every actor that the bucket lists, whatever wrote it, opened by each node."""
+    listed = json.loads((run / "read/bucket1/actors.json").read_text(encoding="utf-8"))
+    every = [(c, n) for c, names in listed.items() for n in names]
+    shut = [f"{c}/{n} on {node}" for node in "abc" for c, n in every if lines_of(run / "read/nodes" / node, c, n) is None]
+    verdict.gate("no actor that a node does not open", bool(every) and not shut, "; ".join(shut[:5]) or f"{len(every)} actors through each node")
+
+
 def judge(run, wanted_kills):
     verdict = Verdict()
     read = run / "read"
@@ -282,6 +325,11 @@ def judge(run, wanted_kills):
         metric(f"kill/{mode}/failed_attempts", sum(n for why, n in errors.items() if why != "socket-open"))
         for label, p in (("p50", 0.5), ("p99", 0.99), ("max", 1)):
             metric(f"kill/{mode}/ack_{label}", round(percentile(took, p) * 1e6), "ns")
+
+    for class_ in ("ledger", "ledgerh"):
+        judge_reads(verdict, run, class_, folders)
+    judge_all_open(verdict, run)
+    judge_rule(verdict, run, anchors=True)
 
     for class_ in LEDGERS:
         mode = MODE[class_]

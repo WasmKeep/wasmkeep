@@ -1,3 +1,9 @@
+# What the ownership records say, all through a cell (rule.py): `ruled` begins it, and the end of a cell ends it.
+ruled() {
+  python3 -I "$here/rule.py" --target "$KILL_A:$KILL_METRICS" --target "$KILL_B:$KILL_METRICS" --target "$KILL_C:$KILL_METRICS" \
+    --binary "$KILL_BIN" --bucket "$KILL_BUCKET" --out rule.jsonl 2>> run.log & rule=$!
+}
+
 # The end of every cell (PLAN.md), sourced by run.sh and tenures.sh after the load:
 # the bucket at once, every actor through each node, one more write to each ledger
 # through each node, the nodes stopped, the bucket again and `cluster verify --deep`.
@@ -16,6 +22,7 @@ ending() {
   done
   # The tamper of a dry run: the verdict must then be FAIL.
   [ -z "${KILL_TAMPER_END:-}" ] || bash -c "$KILL_TAMPER_END" >> run.log 2>&1
+  kill "$rule"
   for n in "$KILL_A" "$KILL_B" "$KILL_C"; do say "$(ctl "$n" stop)"; done
   say "reading the bucket with every node stopped"
   python3 -I "$here/collect.py" bucket --binary "$KILL_BIN" --bucket "$KILL_BUCKET" --out read/bucket2 2>> run.log || say "bucket2: some actors not read"

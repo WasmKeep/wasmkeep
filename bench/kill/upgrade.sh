@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The upgrade in the middle of many deaths (run.sh, KILL_UPGRADE): the nodes began with
 # an earlier version and each comes back as VERSION after its first death. Once all three
-# run it, both apps are finalized, the load going on. Its last line is `upgraded` then.
+# run it, both apps are finalized, the load going on, and an app whose records carry no
+# head is switched (docs/cluster-upgrades.md). Its last line is `upgraded` then.
 #
 #   upgrade.sh VERSION SECONDS     from the environment, as run.sh
 set -uo pipefail
@@ -26,5 +27,15 @@ for app in kill/main kill/held; do
     sleep 5
   done
   say "$app: $(tail -1 <<< "$out" | cut -c1-200)"
+done
+for app in kill/main kill/held; do
+  while true; do
+    out=$("$KILL_BIN" app format --enable --app $app --bucket "$KILL_BUCKET" 2>&1) && break
+    # It names the nodes that are not through yet: it is run again to look.
+    say "$app: not switched yet: $(tail -1 <<< "$out" | cut -c1-300)"
+    [ $SECONDS -lt $until ] || { say "$app was never switched"; exit 1; }
+    sleep 5
+  done
+  say "$app: $(tail -1 <<< "$out" | cut -c1-300)"
 done
 echo upgraded

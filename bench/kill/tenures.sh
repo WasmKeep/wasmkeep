@@ -16,12 +16,13 @@ ctl() { curl -fsS -m 70 -X POST "http://$1:$KILL_CTL/$2"; }
 t=(); for x in "$KILL_A" "$KILL_B" "$KILL_C"; do t+=(--target "$x:$KILL_HTTP"); done
 do=(); for x in "$@"; do do+=(--do "$x"); done
 
+. "$here/end.sh"
 say "start: $secs s: $*"
 "$KILL_BIN" --version >> run.log; sha256sum "$KILL_BIN" >> run.log
+ruled
 python3 -I "$here/tenures.py" --out "$PWD" --node "a=$KILL_A" --node "b=$KILL_B" --node "c=$KILL_C" --http "$KILL_HTTP" --ctl "$KILL_CTL" \
   --metrics "$KILL_METRICS" --binary "$KILL_BIN" --bucket "$KILL_BUCKET" --seconds "$secs" --every "$every" "${do[@]}" > tenures.log 2>&1
 code=$?
 [ $code = 0 ] || { say "tenures.py ended with $code"; echo "tenures.py ended with $code: $(tail -1 tenures.log)" > stopped; }
-. "$here/end.sh"
 ending ledger=24 ledgerb=24 hledger=24 hledgerb=24 ledgerh=48
 say "done: tenures_check.py needs events-[abc].jsonl and node-[abc].log here"

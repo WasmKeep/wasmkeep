@@ -17,6 +17,11 @@ A round `hung` is another one: the first node's uploads hang (uploads.py before 
 node's bucket, its control at --relay), so that it gives its actors up, the second
 node, their witness, is killed alone, and then the bucket answers again.
 
+A round `told` is about what a reader was told (PLAN.md, "What a read said stands"): an
+actor's node is killed with an upload on its way, then the next one too, built without the
+first. The first upload lands, the third node answers a read, the second upload lands, and
+the third node goes.
+
 A round's name may end in `-take` (a write is taken away from an actor that lost
 one node only) or `-again` (a lost id is sent again): rounds that the checker
 must fail.
@@ -36,7 +41,7 @@ import time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import collect  # noqa: E402
 
-HELD, STRICT = "ledgerh", "ledger"
+HELD, STRICT, HEADS = "ledgerh", "ledger", "hledger"
 # A `hung` round: how long the uploads hang. A node gives an upload up after about 21 s
 # and an event after 30, and takes such an actor again 15 s later.
 HANG = 36
@@ -104,6 +109,10 @@ class Round:
         self.third = next(n for n in "abc" if n not in self.pair)
         self.actors = [(HELD, f"r{number}-{i}") for i in range(args.held)]
         self.actors += [(STRICT, f"r{number}-{i}") for i in range(args.strict)]
+        if self.ending == "told":
+            # Classes whose write is acknowledged by the bucket, in both apps.
+            self.actors = [(STRICT, f"r{number}-{i}") for i in range(args.held)]
+            self.actors += [(HEADS, f"r{number}-{i}") for i in range(args.strict)]
         self.out = {"round": number, "ending": self.ending, "fault": self.fault, "pair": self.pair,
                     "actors": [f"{c}/{n}" for c, n in self.actors], "ops": [], "kills": [], "wait": [],
                     "readings": {}, "operator": [], "steps": []}
@@ -190,7 +199,7 @@ class Round:
         """Every actor's ownership record of this round, as it is in the bucket."""
         bucket = self.args.bucket
         with tempfile.TemporaryDirectory(dir=self.args.out) as folder:
-            for class_ in (HELD, STRICT):
+            for class_ in sorted({c for c, _ in self.actors}):
                 app = collect.APP[class_]
                 subprocess.run(["aws", "--endpoint-url", os.environ["AWS_ENDPOINT"], "s3", "cp", "--recursive", "--quiet",
                                 "--exclude", "*", "--include", f"r{self.out['round']}-*",
@@ -368,6 +377,125 @@ class Round:
         await self.ready("abc")
         self.step("done")
 
+    async def relay(self, node, there, seconds=30):
+        """What the relay of `node` says, once `there` is true of it."""
+        end = time.monotonic() + seconds
+        while not there(said := json.loads(await self.hang(node, ""))):
+            if time.monotonic() > end:
+                raise RuntimeError(f"the relay of {node}: {said['held']} held, {len(said['late'])} landed late")
+            await asyncio.sleep(0.1)
+        return said
+
+    async def asked(self, node, seconds=90):
+        """Every actor read once through `node`: {actor: [begun, answered, by, rows]}."""
+        async def one(class_, name):
+            client, end = Client(self.target(node)), time.monotonic() + seconds
+            while True:
+                begun = time.time()
+                status, by, body = await client.ask("GET", class_, f"{name}/export", 45)
+                if status == 200 or time.monotonic() > end:
+                    client.close()
+                    return f"{class_}/{name}", [begun, time.time(), letter(by), rows(body)] if status == 200 else None
+                await asyncio.sleep(0.25)
+        return dict(await asyncio.gather(*(one(c, n) for c, n in self.actors)))
+
+    async def cut(self, node, word):
+        """One write to each actor through `node`, whose upload is held, and the node is
+        killed: an upload on its way that nobody waits for."""
+        await self.hang(node, "hold?how=late")
+        before = json.loads(await self.hang(node, ""))["held"]
+        clients = [Client(self.target(node)) for _ in self.actors]
+        sent = [asyncio.create_task(self.write(client, c, n, f"{self.prefix}-{i}-{word}", 45))
+                for i, (client, (c, n)) in enumerate(zip(clients, self.actors))]
+        try:
+            await self.relay(node, lambda said: said["held"] - before >= len(self.actors), 15)
+            self.out["kills"].append({"node": node})
+            await self.kill(self.out["kills"][-1], 0)
+        finally:
+            await asyncio.gather(*sent)
+            for client in clients:
+                client.close()
+        self.step(f"{node} killed with {len(sent)} uploads on their way")
+
+    async def land(self, node):
+        """The uploads of the dead `node` land."""
+        await self.hang(node, "pass")
+        mine = [f"/actors/{c}/{n}/wal/" for c, n in self.actors]
+
+        def all_of(said):
+            return sum(any(m in late["path"] for m in mine) for late in said["late"]) >= len(mine)
+        said = await self.relay(node, all_of)
+        self.out["late"][node] = [late for late in said["late"] if any(m in late["path"] for m in mine)]
+        self.step(f"the uploads of {node} landed")
+
+    async def rule(self, node):
+        """What a node counted of the ownership records (docs/monitoring.md)."""
+        page, found = await self.page(node), {}
+        for name, labels, n in re.findall(r"^wasmkeep_(ownership_anchors_total|restore_late_objects_total)\{([^}]*)\} (\d+)", page, re.M):
+            outcome = re.search('outcome="([a-z]+)"', labels)
+            key = f"{name}/{outcome[1]}" if outcome else name
+            found[key] = found.get(key, 0) + int(n)
+        return found
+
+    async def told(self):
+        out, (first, second), third = self.out, self.pair, self.third
+        out["late"], out["rule"], out["third"] = {}, {}, third
+        out["how"] = ("kill", "stop")[out["round"] % 2]
+        await self.ready("abc")
+
+        async def begin(index, class_, name):
+            client = Client(self.target(first))
+            for n in range(5):
+                end = time.monotonic() + 60
+                # The same id again until it is there: the actor may be on its way to the node.
+                while not (await self.write(client, class_, name, f"{self.prefix}-{index}-{n}", 45))[0]:
+                    if time.monotonic() > end:
+                        raise RuntimeError(f"{class_}/{name} takes no write")
+                    await asyncio.sleep(0.5)
+            client.close()
+        await asyncio.gather(*(begin(i, c, n) for i, (c, n) in enumerate(self.actors)))
+        self.step("written to")
+        await self.cut(first, "first")
+        out["between"] = await self.asked(second)
+        self.step(f"{second} answered")
+        await self.cut(second, "second")
+        await self.land(first)
+        out["rule"]["before"] = await self.rule(third)
+        out["told"] = await self.asked(third)
+        self.step(f"{third} answered")
+        out["records"] = await asyncio.to_thread(self.records)
+        await self.land(second)
+        await self.from_bucket("bucket after the late upload")
+        out["rule"]["after"] = await self.rule(third)
+        await asyncio.gather(*(self.control(n, "start") for n in self.pair))
+        await self.ready(self.pair)
+        if out["how"] == "kill":
+            out["kills"].append({"node": third})
+            await self.kill(out["kills"][-1], 0)
+        else:
+            out["steps"].append([time.time(), await self.control(third, "stop")])
+        self.step(f"{third} is gone ({out['how']})")
+        for node in self.pair:
+            await self.from_node(f"after the late upload, node {node}", node)
+        out["rule"]["then"] = [await self.rule(node) for node in self.pair]
+        await self.more(self.pair)
+        out["started"] = time.time()
+        out["steps"].append([time.time(), await self.control(third, "start")])
+        await self.ready(third)
+        for node in "abc":
+            await self.from_node(f"back, node {node}", node)
+        await self.landed()
+        for node in "abc":
+            await self.control(node, "stop")
+        self.step("all stopped")
+        await self.from_bucket("bucket at the end")
+        for app in ("kill/main", "kill/held"):
+            await self.operator("cluster", "verify", "--app", app)
+        for node in "abc":
+            await self.control(node, "start")
+        await self.ready("abc")
+        self.step("done")
+
     async def more(self, nodes):
         """20 more writes to each actor."""
         async def one(index, class_, name):
@@ -380,6 +508,9 @@ class Round:
     async def run(self):
         if self.ending == "hung":
             await self.hung()
+            return
+        if self.ending == "told":
+            await self.told()
             return
         out = self.out
         await self.ready("abc")
@@ -534,7 +665,7 @@ async def main():
     parser.add_argument("--binary", required=True)
     parser.add_argument("--bucket", required=True)
     parser.add_argument("--rounds", required=True)
-    parser.add_argument("--relay", help="the control port of uploads.py on each node, for `hung`")
+    parser.add_argument("--relay", help="the control port of uploads.py on each node, for `hung` and `told`")
     parser.add_argument("--first", type=int, default=0, help="the first round's number")
     parser.add_argument("--held", type=int, default=12)
     parser.add_argument("--strict", type=int, default=4)

@@ -1,0 +1,12 @@
+2026-12-30T05:38:18Z versions: a=0.27.0 b=0.27.0 c=0.27.0
+2026-12-30T05:41:38Z versions: a= b=0.27.0 c=0.27.0
+2026-12-30T05:42:55Z versions: a=0.28.0 b=0.27.0 c=0.27.0
+2026-12-30T05:44:38Z versions: a=0.28.0 b= c=0.27.0
+2026-12-30T05:45:56Z versions: a=0.28.0 b=0.28.0 c=0.27.0
+2026-12-30T05:47:38Z versions: a=0.28.0 b=0.28.0 c=
+2026-12-30T05:48:55Z versions: a=0.28.0 b=0.28.0 c=0.28.0
+2026-12-30T05:49:21Z kill/main: kill/main: finalized at 0.28
+2026-12-30T05:49:47Z kill/held: kill/held: finalized at 0.28
+2026-12-30T05:52:49Z kill/main: kill/main: not every node has followed yet (b). They go on by themselves; run this again to look.
+2026-12-30T05:52:50Z kill/held: kill/held: the recorded-head format is already enabled
+upgraded

@@ -1,0 +1,20 @@
+round,ending,pair,verdict,actors_that_lost_both,actors_that_lost_writes,writes_lost,oldest_lost_ms,widest_loss_ms,numbers_given_twice
+0,back,ab,PASS,2,0,0,0,0,0
+1,gone,bc,PASS,3,3,24,5925,797,23
+2,late,ca,VOID: no actor that lost both was being written to,4,3,42,5326,635,42
+3,gone,ba,PASS,3,3,37,1237,1201,26
+4,late,cb,PASS,4,2,17,5501,359,17
+5,back,ac,PASS,4,0,0,0,0,0
+6,late,ab,PASS,3,3,120,2264,1803,60
+7,back,bc,PASS,2,0,0,0,0,0
+8,gone,ca,PASS,3,3,73,1042,1002,60
+9,back,ba,PASS,7,0,0,0,0,0
+10,gone,cb,PASS,5,5,168,2839,1933,100
+11,late,ac,PASS,4,4,105,2137,1762,64
+26,late,ca,PASS,6,6,195,2048,1795,120
+totals: both 50, lost 781, actors_that_lost 32, numbers_given_twice 512, waited_with_one 0, acknowledged 73040
+kill/held goes by its ownership records: yes: from 0 s on, 38 looks, 0 later ones with a node that did not say so
+kill/main goes by its ownership records: yes: from 0 s on, 38 looks, 0 later ones with a node that did not say so
+no sleeping actor whose restore failed: yes: none at the end
+records written before an actor ran: yes: ownership_anchors_total/written 40
+RESULT PASS: valid rounds {'back': 4, 'gone': 4, 'late': 4}, 8 of them lost an acknowledged write
