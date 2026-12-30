@@ -95,6 +95,9 @@ pub enum ReleaseFault {
     SupersededLanded,
     /// Whether the lease was valid is asked after the answer.
     LapseAskedLate,
+    /// A hold that ran nothing says that it took the history, whichever epoch of the lease
+    /// its release is sent in.
+    StandsUnasked,
 }
 
 /// The releases of one node.
@@ -160,6 +163,10 @@ where
     /// Whether this node's lease is the one that `hold` was acquired in, as far as its
     /// release goes by that.
     fn stands(&self, hold: &Hold) -> bool {
+        #[cfg(madsim)]
+        if self.fault == ReleaseFault::StandsUnasked {
+            return true;
+        }
         let since = hold.head.by_record.since;
         since.is_none_or(|epoch| self.validity.valid_in(epoch))
     }

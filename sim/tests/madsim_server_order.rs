@@ -57,7 +57,8 @@
 //! `linked_back` route, where the base is trusted on its label alone). In an app
 //! whose nodes go by the ownership record alone, which each seed runs too: a restore that
 //! takes what the record says is not of the history, and an actor that is opened
-//! though its hold has to anchor. And the
+//! though its hold has to anchor; and in one, the release of a hold that ran nothing, sent
+//! once its node's lease is back, that says that it took the history. And the
 //! upload itself, broken: one that is acknowledged without a look at the hold
 //! loses a write here, for the record of a hold that was let go meanwhile does
 //! not ask for it.
@@ -92,9 +93,9 @@ use wasmkeep_cluster::replication::{
     EMPTY, Listing, Plan, Segment, SegmentId, collectable, segment_key, snapshot_key,
 };
 use wasmkeep_cluster::tenure::{
-    Alone, Anchors, Cell, Chain, Discovery, Failure, HistoryStore, LeaseView, NodeValidity,
-    NotRestored, Note, RestoreFault, RestoreNote, Restored, Restores, Restoring, Stall,
-    UploadFault, Uploads, Without,
+    Alone, Anchors, Cell, Chain, Discovery, Failure, HistoryStore, Landed, LeaseView, NodeValidity,
+    NotRestored, Note, ReleaseFault, Releases, Releasing, RestoreFault, RestoreNote, Restored,
+    Restores, Restoring, Stall, UploadFault, Uploads, Without,
 };
 use wasmkeep_sim::driver::{SimTimer, stall_by};
 use wasmkeep_sim::rng::Rng;
@@ -420,8 +421,9 @@ struct Proc {
     owners: Owners<Mem, SimClock>,
     instance: String,
     local: Mutex<LocalHeads>,
-    /// Lapsed holds whose release has not landed (`Pending::end_all`).
-    pending: Mutex<Vec<Hold>>,
+    /// Lapsed holds whose release has not landed (`Pending::end_all`), each with the lease
+    /// it was acquired in.
+    pending: Mutex<Vec<(Hold, Arc<Validity>)>>,
 }
 
 /// One node: its process (replaced on a crash) and its disk.
@@ -491,6 +493,8 @@ enum Breaks {
     LeavesNothingOut,
     /// The actor is opened though its hold has to anchor it first.
     NeverAnchors,
+    /// A release that waited for the lease to be back says what it would have before.
+    StampsAfterALapse,
 }
 
 impl Breaks {
@@ -508,9 +512,18 @@ impl Breaks {
             Self::PausesUnasked => RestoreFault::PausesUnasked,
             Self::OpensUnverified => RestoreFault::OpensUnverified,
             Self::LeavesNothingOut => RestoreFault::LeavesNothingOut,
-            Self::None | Self::Mislabel | Self::Unchecked | Self::NeverAnchors => {
-                RestoreFault::None
-            }
+            Self::None
+            | Self::Mislabel
+            | Self::Unchecked
+            | Self::NeverAnchors
+            | Self::StampsAfterALapse => RestoreFault::None,
+        }
+    }
+
+    fn release(self) -> ReleaseFault {
+        match self {
+            Self::StampsAfterALapse => ReleaseFault::StandsUnasked,
+            _ => ReleaseFault::None,
         }
     }
 }
@@ -542,6 +555,8 @@ enum Counter {
     Anchored,
     /// The hold ended before its anchor was answered.
     NotAnchored,
+    /// Releases, sent once the lease was back, of holds that restored and ran nothing.
+    RanNothing,
     Lapses,
     Crashes,
     Collections,
@@ -805,7 +820,7 @@ async fn end_hold(
     node: &Node,
     proc: &Arc<Proc>,
     cell: &Cell,
-    valid: &Validity,
+    valid: &Arc<Validity>,
     ending: Ending,
     delay: u64,
 ) {
@@ -831,7 +846,7 @@ async fn end_hold(
             sleep(Duration::from_millis(delay % 3)).await;
             if let Some(hold) = hold_cell::end(cell) {
                 proc.local.lock().unwrap().register(&hold);
-                proc.pending.lock().unwrap().push(hold);
+                proc.pending.lock().unwrap().push((hold, Arc::clone(valid)));
             }
             fence(&ctx.mem, node.name, &proc.instance);
             ctx.count(Counter::Lapses);
@@ -891,18 +906,38 @@ struct Shape {
     dies: bool,
 }
 
+/// What a pass over the pending releases does of each is transcribed below.
+struct Passing;
+
+impl Releasing for Passing {
+    fn identity_taken(&self) -> bool {
+        false
+    }
+
+    fn attempt(&self) -> Duration {
+        Duration::from_secs(1)
+    }
+
+    async fn gate(&self, _hold: &Hold) {}
+
+    fn landed(&self, _hold: &Hold, _landed: Landed) {}
+
+    fn superseded(&self, _hold: &Hold) {}
+
+    fn pending(&self, _hold: Hold, _gave_up: bool) {}
+}
+
 /// A pending release retried (`Pending` in lease_hold.rs); a stale one
 /// must not change a successor's record.
 async fn retry_pending(ctx: &Ctx, proc: &Arc<Proc>) {
     let entries = std::mem::take(&mut *proc.pending.lock().unwrap());
-    for hold in entries {
+    for (hold, valid) in entries {
         let before = ctx.mem.record();
-        // Of a hold whose lease is over (`tenure::Releases::one_try`).
-        let r = proc
-            .owners
-            .release_answer_if(&hold, || false)
-            .await
-            .released;
+        // The node's lease is back, in a later epoch.
+        let _ = valid.publish(Some(SimClock.now().plus(600_000_000)));
+        let releases =
+            Releases::new(&Passing, &proc.owners, &valid).with_fault(ctx.breaks.release());
+        let r = releases.one_try(&hold).await.released;
         let after = ctx.mem.record();
         if let (Some(b), Some(a)) = (&before, &after)
             && b.generation > hold.generation
@@ -915,13 +950,32 @@ async fn retry_pending(ctx: &Ctx, proc: &Arc<Proc>) {
                 ));
             }
         }
+        // It ran nothing, and wrote nothing: what it found stays as it was found.
+        if r == Released::Released
+            && hold.head.by_record.since.is_some()
+            && hold.head.acknowledged.is_some()
+            && !hold.head.by_record.activated
+            && !hold.head.anchored
+        {
+            ctx.count(Counter::RanNothing);
+            let said = after.as_ref().and_then(|a| a.recorded);
+            if said.is_some_and(|said| said.set_at == hold.generation) {
+                ctx.fail(format!(
+                    "the release of generation {} was sent in a later lease, and says that it \
+                     took a history of which it told nothing",
+                    hold.generation
+                ));
+            }
+        }
         match r {
             Released::Released => proc
                 .local
                 .lock()
                 .unwrap()
                 .released(&hold.key, hold.generation),
-            Released::Pending | Released::Unchanged => proc.pending.lock().unwrap().push(hold),
+            Released::Pending | Released::Unchanged => {
+                proc.pending.lock().unwrap().push((hold, valid));
+            }
             Released::Superseded => {}
         }
     }
@@ -1018,6 +1072,15 @@ async fn hand_over(
             late_cycle = true;
             continue;
         };
+        // What a node learns of the actor before it may run (`tenure::activate`).
+        if ctx.by_record && shape.early && restored.is_ok() {
+            let takes = rng.lock().unwrap().below(300);
+            sleep(Duration::from_millis(takes)).await;
+            if cell.lock().unwrap().is_none() {
+                late_cycle = true;
+                restored = Err(NotRestored::Late);
+            }
+        }
         if let Ok(opened) = &restored {
             let anchors = Anchors::new(&proc.owners, Duration::from_millis(200));
             if !opened.must_anchor || ctx.breaks == Breaks::NeverAnchors {
@@ -1399,6 +1462,7 @@ fn hand_overs_in_the_server_order_keep_every_acknowledged_write() {
         Counter::LeftOut,
         Counter::Anchored,
         Counter::NotAnchored,
+        Counter::RanNothing,
         Counter::Lapses,
         Counter::Crashes,
         Counter::Collections,
@@ -1424,9 +1488,13 @@ fn broken_orderings_are_caught() {
         Breaks::OpensUnverified,
         Breaks::LeavesNothingOut,
         Breaks::NeverAnchors,
+        Breaks::StampsAfterALapse,
     ] {
         let mut mislabelled = 0;
-        let by_record = matches!(breaks, Breaks::LeavesNothingOut | Breaks::NeverAnchors);
+        let by_record = matches!(
+            breaks,
+            Breaks::LeavesNothingOut | Breaks::NeverAnchors | Breaks::StampsAfterALapse
+        );
         let caught = (0..seeds())
             .filter(|&seed| {
                 let o = simulate(seed, by_record, breaks);
@@ -1441,6 +1509,10 @@ fn broken_orderings_are_caught() {
             eprintln!("{mislabelled} seeds in which `linked_back` took such a snapshot");
             // The others have a local file at that head, and read nothing of it.
             (mislabelled / 3).max(1)
+        } else if breaks == Breaks::StampsAfterALapse {
+            // The lease has to end between a restore and the actor, and nobody may take the
+            // actor before it is back.
+            (seeds() / 50).max(1)
         } else {
             (seeds() / 20).max(1)
         };
