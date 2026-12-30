@@ -4,6 +4,9 @@
 //! A parked room with an open socket: `websockets.rs`.
 
 use super::deletes::{read, write};
+use super::witness_takeover::by_record::{
+    anchors, bucket_at, goes_by_record, held_at, new_minor, stamped,
+};
 use super::*;
 
 /// How often the collecting node runs a pass in these tests.
@@ -366,6 +369,122 @@ async fn an_alarm_the_listing_missed_is_armed_by_the_expiry() {
             "the alarm the listing missed was never delivered"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// ADR 0068: an expiry that keeps the actor ran none of its code, but it restored the
+/// history, and found there what the hold just before it stamped. Its release moves that
+/// stamp on, as an idle pass does, so the wake after it writes no record more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_after_an_expiry_that_kept_the_actor_writes_no_record_more() {
+    let store = bucket_at(new_minor()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (idle, limit) = (Duration::from_millis(200), Duration::from_secs(1));
+    let a = expiring_adjusted("a", dir.path(), &store, idle, limit, goes_by_record).await;
+    settle().await;
+    write(a.addr, "x", 2).await;
+    let r = send(a.addr, "POST", "/actor/t/x/alarm?in=600000", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    eventually("indexed", async || {
+        !index_entries_for(&store, "x").await.is_empty()
+    })
+    .await;
+    eventually("released", async || {
+        a.service.resident() == 0 && held_at(&store).await.0.is_none()
+    })
+    .await;
+    let (head, written, _) = stamped(&store).await;
+    // Only the actor's database has the alarm now.
+    for key in index_entries_for(&store, "x").await {
+        use object_store::ObjectStoreExt as _;
+        let key = object_store::path::Path::from(key);
+        store.delete(&key).await.unwrap();
+    }
+    eventually("the expiry judged it", async || {
+        let (holder, generation) = held_at(&store).await;
+        holder.is_none() && generation > written
+    })
+    .await;
+    assert!(!deleted(&store, "x").await);
+    let (_, generation) = held_at(&store).await;
+    let (at, stamp, _) = stamped(&store).await;
+    assert_eq!((at, stamp), (head, generation));
+    let before = anchors().await;
+    assert_eq!(read(a.addr, "x").await, "2");
+    assert_eq!(anchors().await, before);
+}
+
+/// And one that deletes the actor put an object of its own in the bucket, which the bucket
+/// answered for: its release says that the history ends there.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_release_of_an_expiry_that_deleted_the_actor_names_the_delete() {
+    let store = bucket_at(new_minor()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (idle, limit) = (Duration::from_millis(200), Duration::from_secs(1));
+    // Its second erase, which is a hold of its own, comes after the test.
+    let a = expiring_adjusted("a", dir.path(), &store, idle, limit, |config| {
+        goes_by_record(config);
+        config.cluster.as_mut().unwrap().late_landing = Duration::from_secs(600);
+    })
+    .await;
+    settle().await;
+    write(a.addr, "x", 2).await;
+    eventually("the idle actor expired", async || {
+        deleted(&store, "x").await && held_at(&store).await.0.is_none()
+    })
+    .await;
+    let (_, generation) = held_at(&store).await;
+    let (head, stamp, _) = stamped(&store).await;
+    assert_eq!((head.generation, stamp), (generation, generation));
+    let before = anchors().await;
+    assert_eq!(read(a.addr, "x").await, "0");
+    assert_eq!(anchors().await, before);
+}
+
+/// Nobody answers for the delete's own objects, its reset or the snapshot after it. Nothing
+/// that was there before is deleted then, and the release says of the history what the
+/// expiry found, though the reset may be in the bucket: the next hold decides.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expiry_whose_delete_nobody_answers_for_deletes_nothing_and_keeps_the_stamp() {
+    for reset_lands in [false, true] {
+        let shared = bucket_at(new_minor()).await;
+        let flaky = Arc::new(Flaky::new(
+            Arc::clone(&shared),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let store: Arc<dyn ObjectStore> = flaky.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let (idle, limit) = (Duration::from_millis(200), Duration::from_secs(3));
+        let a = expiring_adjusted("a", dir.path(), &store, idle, limit, goes_by_record).await;
+        settle().await;
+        write(a.addr, "x", 2).await;
+        eventually("released", async || {
+            a.service.resident() == 0 && held_at(&shared).await.0.is_none()
+        })
+        .await;
+        let (head, writer, _) = stamped(&shared).await;
+        let before = actor_keys(&shared, "x").await;
+        flaky.fail_snapshot_puts.store(u32::MAX, Ordering::SeqCst);
+        if !reset_lands {
+            flaky.wal_left.store(0, Ordering::SeqCst);
+        }
+        eventually("two expiries gave it up", async || {
+            let (holder, generation) = held_at(&shared).await;
+            holder.is_none() && generation > writer + 1
+        })
+        .await;
+        let after = actor_keys(&shared, "x").await;
+        assert!(
+            before.iter().all(|k| after.contains(k)),
+            "{before:?} {after:?}"
+        );
+        assert_eq!(after.len() > before.len(), reset_lands);
+        let (at, stamp, _) = stamped(&shared).await;
+        assert_eq!(
+            (at, stamp),
+            (head, writer),
+            "the reset lands: {reset_lands}"
+        );
     }
 }
 

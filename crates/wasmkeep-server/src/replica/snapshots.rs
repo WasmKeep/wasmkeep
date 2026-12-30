@@ -619,6 +619,13 @@ impl Replica {
         self.needs_snapshot
     }
 
+    /// The hold, and whether what it restored may be told only once it is anchored (ADR
+    /// 0068), which it is not yet.
+    pub(crate) fn unanchored(&self) -> (LeaseView, bool) {
+        let waits = self.must_anchor && self.lease.anchored() != Some(true);
+        (self.lease.clone(), waits)
+    }
+
     /// Uploads a snapshot of the whole database: an actor's first at a new
     /// position, the others at the current one. The caller captures it
     /// right after `start_capture`, or with nothing pending.

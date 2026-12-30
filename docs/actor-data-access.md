@@ -97,6 +97,15 @@ generation past the head whose recorded head is exactly the head still matches;
 in version 1 such an actor is refused with `--require-owner-match` until it
 next writes.
 
+**An app that [goes by its ownership records](protocols/hand-over.md#which-history-is-the-actors)**
+needs none of these guesses. The commands read the record before and after the listing, take the history that
+the app itself would restore, and say how certain it is. *Certified*: the record says that the
+history ends there. *Provisional*: nothing says so yet, and why
+([when that is](deploy/backup-and-restore.md#how-certain-a-backed-up-actor-is)). Uploads of earlier
+holds that no later one built on are left out, and counted. `--require-owner-match` then
+refuses what is provisional. `actor history`, `actor sql` and `inspect` say the same (in JSON:
+`standing`, `left_out`, `provisional_because`), and the change feed reads a provisional actor again at its next poll.
+
 `--at` takes an RFC3339 timestamp with timezone or a relative duration such
 as `-15m`, `-2h`, `-1d` (also seconds). Relative durations use the operator's
 clock. Absolute and relative times select the longest retained prefix of
@@ -216,6 +225,14 @@ outcome are in the live bucket, so `--resume` takes neither `--from` nor
 `--from-env`. `--if-head GEN:TXID` refuses a
 changed head; `--no-wait` returns the request id immediately, and `--wait`
 defaults to 120 seconds (maximum 3000).
+
+In an app that [goes by its ownership
+records](deploy/backup-and-restore.md#how-certain-a-backed-up-actor-is), a provisional history is
+refused: a live one until it is settled, one in a run without `--accept-provisional`.
+The request for a live one also says which transaction was read, by its generation, number and
+checksum, and the owner looks for it in the history that it has. If it is not there, since a node
+that was lost had written it and the app went on without it, the restore is refused and nothing is
+replaced.
 
 Finish upgrading every node of the app before restoring an actor.
 Just after an upgrade, or a start of the actor's node, the

@@ -40,6 +40,9 @@ pub struct Requirement {
     pub set_at: u64,
     /// Whether it covers every acknowledgement of its holder.
     pub completeness: Completeness,
+    /// The last position that the bucket confirmed to its holder, or the one that hold began
+    /// from, where `head` may be on a witness only (ADR 0068, section 4).
+    pub in_bucket: Option<Position>,
 }
 
 impl Requirement {
@@ -51,6 +54,18 @@ impl Requirement {
             head: r.head,
             set_at: r.set_at,
             completeness: r.completeness,
+            in_bucket: r.in_bucket,
+        })
+    }
+
+    /// What is left of it once the witness that may have the rest is given up: the same
+    /// stamp, on the last head that the bucket confirmed. `None` if it names no such head.
+    pub fn without_the_witness(&self) -> Option<Self> {
+        Some(Self {
+            head: self.in_bucket?,
+            completeness: Completeness::LowerBound,
+            in_bucket: None,
+            ..*self
         })
     }
 
@@ -78,8 +93,8 @@ impl Requirement {
                     _ => Completeness::LowerBound,
                 },
                 idle_since_ms,
-                witness: None,
-                tail: None,
+                in_bucket: r.in_bucket,
+                ..RecordedHead::UNKNOWN
             },
         }
     }
@@ -89,14 +104,40 @@ impl Requirement {
     /// complete, established in its own generation (the head itself may
     /// be older). An unverified one proves only what it inherited,
     /// unchanged, stamp included; nothing if it inherited nothing.
+    ///
+    /// In an app that goes by its records, so does a verified one that ended before it told
+    /// anything ([`HoldHead::took`](crate::hold_cell::HoldHead::took)). But one whose second
+    /// write of its record was sent counts as landed while it is not known: the stamp may be
+    /// in the bucket, and is never taken back.
     pub fn frozen(hold: &Hold) -> Option<Self> {
-        match hold.head.acknowledged {
-            Some(head) => Some(Self {
-                head,
-                set_at: hold.generation,
+        let sent = hold.head.peers.rewrite.is_some_and(|attempt| attempt.sent);
+        Self::left(hold, sent, true)
+    }
+
+    /// What the release of an ended hold writes, if no second write of its record landed
+    /// unseen: [`Self::frozen`] without that doubt. The release is conditional on the version
+    /// that the hold knows, so a write that did land is found by it.
+    ///
+    /// `stands`: see [`HoldHead::took`](crate::hold_cell::HoldHead::took).
+    pub fn released(hold: &Hold, stands: bool) -> Option<Self> {
+        Self::left(hold, false, stands)
+    }
+
+    fn left(hold: &Hold, stamped: bool, stands: bool) -> Option<Self> {
+        let (own, head) = (hold.generation, &hold.head);
+        match (head.acknowledged, head.inherited) {
+            (Some(at), _) if stamped || head.took(at, own, stands) => Some(Self {
+                head: at,
+                set_at: own,
                 completeness: Completeness::Complete,
+                in_bucket: head.behind(at),
             }),
-            None => hold.head.inherited,
+            // An idle pass, whose own listing still ends there.
+            (None, Some(found)) if head.by_record.passes_on && stands => Some(Self {
+                set_at: own,
+                ..found
+            }),
+            (_, found) => head.brought(own).or(found),
         }
     }
 }

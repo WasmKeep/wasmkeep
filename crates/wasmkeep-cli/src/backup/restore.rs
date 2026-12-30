@@ -424,6 +424,35 @@ fn app_actor(actor: Value, source_root: &str) -> anyhow::Result<Option<(String, 
     Ok(Some((actor_name(prefix, source_root)?.to_owned(), actor)))
 }
 
+/// The ownership record of an actor that a restore brought back, in an app that goes by its
+/// records: nobody has it, and it ends where the run does. The hold that says so is one that
+/// never was, of the generation that the app's generation floor has: above every hold of
+/// before the restore, so that what one of those may still upload is left out, and just below
+/// the first after it, for which the history is settled.
+fn restored_record(actor: &Value, floor: u64) -> anyhow::Result<Vec<u8>> {
+    use wasmkeep_cluster::recorded_head::{Completeness, Position, RecordedHead};
+    let record = OwnerRecord {
+        holder: None,
+        generation: floor,
+        recorded: Some(RecordedHead {
+            head: Position::Known {
+                generation: number(actor, "generation")?,
+                txid: number(actor, "txid")?,
+                checksum: number(actor, "checksum")?,
+            },
+            set_at: floor,
+            completeness: Completeness::Complete,
+            ..RecordedHead::UNKNOWN
+        }),
+    };
+    let body = record.encode();
+    ensure!(
+        OwnerRecord::decode(&body).as_ref() == Some(&record),
+        "an ownership record that no node would read"
+    );
+    Ok(body)
+}
+
 /// One key under the app's state root, with what it holds if it is a record
 /// of generations: the app's floor, an ownership record or a marker.
 async fn record(
@@ -662,13 +691,25 @@ async fn wait_settled(settle: &wasmkeep_server::settle::Settle, late_ms: u64, wh
 
 /// Deletes everything under the app's state root, several objects at once,
 /// and lists again until nothing is left.
+///
+/// First what certifies a history (ADR 0068), the ownership records and what the last restore
+/// said, and only once that is gone the rest: whoever asks for no fence and reads meanwhile
+/// is not told that half a history is whole. Nothing here reads either again: what is needed
+/// of them is in the journal.
 async fn clear_state(target: &Store, state: &str, lanes: &Lanes) -> anyhow::Result<()> {
     for _ in 0..10 {
-        let keys = list_bounded(target, state).await?;
+        let mut keys = list_bounded(target, state).await?;
         if keys.is_empty() {
             break;
         }
         lanes.step("removing the app's state", 0, keys.len() as u64);
+        let certifies =
+            |tail: &str, _: &mut ObjectMeta| tail.starts_with("owners/") || tail == "restored-to";
+        let first: Vec<_> = keys
+            .extract_if(.., |tail, meta| certifies(tail, meta))
+            .map(|(_, meta)| meta)
+            .collect();
+        delete_all(target, first.into_iter(), lanes).await?;
         delete_all(target, keys.into_values(), lanes).await?;
     }
     ensure!(
@@ -676,6 +717,22 @@ async fn clear_state(target: &Store, state: &str, lanes: &Lanes) -> anyhow::Resu
         "state keeps appearing; fence retained"
     );
     Ok(())
+}
+
+/// Why the ownership record of the restored actor `name` was not written, if another is there,
+/// and how to go on; `undo`: the run that a restore in place is undone with.
+fn not_its_record(name: &str, undo: Option<&str>) -> String {
+    let way_out = match undo {
+        Some(undo) => format!(
+            "restore the undo run over it, --run {undo} --in-place --deploy backup, then restore \
+             the backup again"
+        ),
+        None => "end it with --abort, then restore again".to_owned(),
+    };
+    format!(
+        "writing the ownership record of {name}. If there is one that this restore did not write, \
+         a write of an earlier node landed late, and to resume meets it again: {way_out}"
+    )
 }
 
 /// Deletes the app's deploy and secrets, never a marker of its lifecycle.
@@ -949,6 +1006,7 @@ async fn verify_target(
     target: &Store,
     opener: &history::Opener,
     state: &str,
+    by_record: bool,
     lanes: &Lanes,
 ) -> anyhow::Result<Keepers> {
     let keepers = std::sync::Mutex::new(Keepers::default());
@@ -981,6 +1039,13 @@ async fn verify_target(
         ensure!(
             expected.contains(actor_name(&prefix, &root)?),
             "unexpected restored actor: {prefix}"
+        );
+    }
+    if by_record {
+        let owners = list_bounded(target, &format!("{}/", key(state, "owners"))).await?;
+        ensure!(
+            owners.keys().eq(&expected),
+            "the ownership records are not those of the restored actors"
         );
     }
     let mut keepers = keepers.into_inner().unwrap_or_else(|p| p.into_inner());
@@ -1317,6 +1382,30 @@ async fn execute_in(
         .context("app absent from run")?;
     let (_, sp) = crate::parse_bucket(text(&run.complete, "source")?)?;
     let source_root = format!("{}/", key(sp, &format!("state/{name}/actors")));
+    // An undo is never refused for that, and a restore that began was accepted then.
+    let undo = partial_undo || run.complete[super::standing::UNDO] == true;
+    let (mut named, mut behind, mut of) = (Vec::new(), Vec::new(), 0);
+    let by_the_listing = super::standing::by_the_listing(&run.complete, app)?;
+    if run.complete["format"] == super::RUN_FORMAT_BY_RECORD || by_the_listing.is_some() {
+        for path in &run.actors {
+            let Some((_, actor)) = app_actor(disk_actor(path)?, &source_root)? else {
+                continue;
+            };
+            of += 1;
+            if by_the_listing.is_some() || super::standing::provisional(&actor).is_some() {
+                named.push(super::standing::named(&actor)?);
+            }
+            behind.extend(super::standing::behind(&actor)?);
+        }
+    }
+    ensure!(
+        named.is_empty() || existing.is_some() || undo || args.accept_provisional,
+        "{}. Nothing was changed",
+        super::standing::refusal(&id, &named, of, by_the_listing.as_deref())
+    );
+    if let Some(note) = super::standing::restored_behind(&id, &behind, of) {
+        eprintln!("Warning: {note}");
+    }
     let state = format!("{}/", key(tp, &format!("state/{name}")));
     let choice = args.deploy.unwrap_or(if args.in_place {
         DeployChoice::Keep
@@ -1474,15 +1563,16 @@ async fn execute_in(
     };
     // An app that is encrypted had the recorded-head format where the run was made: it is
     // not encrypted without. Where it is new, it gets it from this restore.
-    let format = (!args.in_place && reading.held(&name).is_some()).then(|| {
+    let heads_at = {
         let root = wasmkeep_cluster::state_root::StateRoot::new(tp, &args.app.0, &args.app.1);
         wasmkeep_cluster::app_format::key_of(&root)
-    });
+    };
+    let format = (!args.in_place && reading.held(&name).is_some()).then_some(&heads_at);
     let gated = match format {
         Some(_) => gated.that_will_record_heads(),
         None => gated,
     };
-    if let Some(at) = &format {
+    if let Some(at) = format {
         let there = optional(target, at).await?;
         wasmkeep_cluster::app_format::decode(there.as_deref())
             .map_err(|e| unchanged(anyhow::anyhow!("{name}: its recorded-head setting: {e}")))?;
@@ -1858,10 +1948,13 @@ async fn execute_in(
         let settled = plan.settle().await?;
         // Here no node is live, and nothing that one sent may still land. Also on a resume,
         // which finds it written or writes it.
-        if let Some(at) = &format
-            && apps::enable_recorded_head(target, at).await?
+        // Any other app gets it too, once the floor lets it go by its ownership records:
+        // this restore writes those (ADR 0068, section 7).
+        if (format.is_some() || gated.may_go_by_records().await?)
+            && apps::enable_recorded_head(target, &heads_at).await?
         {
-            println!("{name} records heads here from now on, for good (`wasmkeep app format`): an encrypted app needs it.");
+            let why = if format.is_some() { ": an encrypted app needs it" } else { "" };
+            println!("{name} records heads here from now on, for good (`wasmkeep app format`){why}.");
         }
         if journal["phase"] == "clear" {
             nodes(args, target, tp, clock.now_ms()).await?;
@@ -1936,6 +2029,29 @@ async fn execute_in(
         wasmkeep_cluster::restored_to::write(&keys, &wasmkeep_cluster::restored_to::key(&root), &restored)
             .await
             .map_err(|e| anyhow::anyhow!("{name}: what was restored: {e}"))?;
+        // Then who has each actor: nobody, since this restore (ADR 0068). On every run too:
+        // what a resume finds is what it writes, by the generations in the journal.
+        let of_the_app = wasmkeep_cluster::state_root::StateRoot::new(tp, &args.app.0, &args.app.1);
+        let by_record = history::standing::will_go_by_records(target, &of_the_app)
+            .await
+            .map_err(|why| anyhow::anyhow!("{name}: whether it goes by its ownership records: {why}"))?;
+        if by_record {
+            lanes.step("writing the actors' ownership records", actors, 0);
+            let way_out = journal["before_restore"].as_str();
+            lanes.each(&run.actors, |path| {
+                let (source_root, state) = (&source_root, &state);
+                async move {
+                    let (actor, _held) = lanes.actor(path).await?;
+                    let Some((name, actor)) = app_actor(actor, source_root)? else { return Ok(()); };
+                    let path = key(state, &format!("owners/{name}"));
+                    let record = restored_record(&actor, collected)?;
+                    lanes.carry(0, async || same_or_create(target, &path, record.clone()).await).await
+                        .with_context(|| not_its_record(&name, way_out))?;
+                    lanes.did(1, 0);
+                    Ok(())
+                }
+            }).await?;
+        }
         // Then the alarm index derived from the verified committed databases.
         lanes.step("writing the actors' alarms", actors, 0);
         let nonce = text(&journal, "nonce")?;
@@ -2028,7 +2144,7 @@ async fn execute_in(
         nodes(args, target, tp, clock.now_ms()).await?;
         lanes.step("checking the restored actors", actors, objects);
         let keepers =
-            verify_target(&run, &source_root, target, &settled.opener, &state, lanes).await?;
+            verify_target(&run, &source_root, target, &settled.opener, &state, by_record, lanes).await?;
         // How the app stands, once all of it was read back and before a node may.
         let says = settled.finish(args.in_place, journal["before_restore"].as_str()).await?;
         // Once the fence is gone a node may write: nothing of this restore

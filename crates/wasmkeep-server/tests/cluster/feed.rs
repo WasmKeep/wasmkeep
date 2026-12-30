@@ -7,6 +7,8 @@ use object_store::{ObjectStoreExt, path::Path as StorePath};
 enum Op {
     List,
     Get,
+    /// A read of whether the app's ownership records carry a head.
+    Setting,
     Put,
     Delete,
 }
@@ -38,6 +40,10 @@ impl Counted {
     }
 
     fn note(&self, op: Op, key: &str) {
+        // Counted apart ([`settings`]): only a version that goes by the ownership records (ADR
+        // 0068) asks it, and these tests run as one from before too.
+        let setting = op == Op::Get && key.ends_with("/recorded-head");
+        let op = if setting { Op::Setting } else { op };
         self.log.lock().unwrap().push(Logged {
             op,
             key: key.to_owned(),
@@ -137,6 +143,12 @@ impl ObjectStore for Counted {
     }
 }
 
+/// One poll asks at most once whether the app's records carry a head.
+fn settings(poll: &[Logged]) {
+    let asked = poll.iter().filter(|e| e.op == Op::Setting).count();
+    assert!(asked <= 1, "{asked} reads of the setting: {poll:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn feed_one_poll_projection_cost_and_read_only() {
     feed_one_poll_projection_cost_and_read_only_on(Arc::new(InMemory::new())).await;
@@ -145,6 +157,8 @@ async fn feed_one_poll_projection_cost_and_read_only() {
 async fn feed_one_poll_projection_cost_and_read_only_on(store: Arc<dyn ObjectStore>) {
     use clap::Parser;
     use wasmkeep_cli::feed::{Args, poll};
+    // What an app that goes by its ownership records asks more is another test's.
+    super::without_heads(&store).await;
 
     let dir = tempfile::tempdir().unwrap();
     let node = node_with(
@@ -190,11 +204,13 @@ async fn feed_one_poll_projection_cost_and_read_only_on(store: Arc<dyn ObjectSto
     let (reader, log) = Counted::over(&store);
     assert_eq!(poll(&args, &reader, "").await.unwrap(), 0);
     let first = log.lock().unwrap().clone();
+    settings(&first);
     assert_eq!(first.iter().filter(|e| e.op == Op::List).count(), 1);
     assert!(first.iter().filter(|e| e.op == Op::Get).all(|e| {
         e.key.starts_with("state/default/default/actors/")
             || e.key.starts_with("apps/default/default/")
             || e.key == "formats/default/default/state-keys/current"
+            || e.key == "formats/default/default/floor"
     }));
     let keys = wasmkeep_server::history::list_objects(&store, "state/default/default/actors/t/a/")
         .await
@@ -210,8 +226,8 @@ async fn feed_one_poll_projection_cost_and_read_only_on(store: Arc<dyn ObjectSto
     let plan_b = wasmkeep_cluster::replication::plan_restore(&listing).unwrap();
     assert_eq!(
         first.iter().filter(|e| e.op == Op::Get).count(),
-        // Four markers, and whether the app is sealed.
-        5 + plan_a.segments.len()
+        // Four markers, the app's upgrade floor, and whether the app is sealed.
+        6 + plan_a.segments.len()
             + usize::from(plan_a.snapshot.is_some())
             + plan_b.segments.len()
             + usize::from(plan_b.snapshot.is_some())
@@ -221,9 +237,10 @@ async fn feed_one_poll_projection_cost_and_read_only_on(store: Arc<dyn ObjectSto
     log.lock().unwrap().clear();
     assert_eq!(poll(&args, &reader, "").await.unwrap(), 0);
     let second = log.lock().unwrap().clone();
+    settings(&second);
     assert_eq!(second.iter().filter(|e| e.op == Op::List).count(), 1);
-    // Four markers, and whether the app is sealed.
-    assert_eq!(second.iter().filter(|e| e.op == Op::Get).count(), 5);
+    // Four markers, the app's upgrade floor, and whether the app is sealed.
+    assert_eq!(second.iter().filter(|e| e.op == Op::Get).count(), 6);
     assert_eq!(
         std::fs::read_dir(output.path().join("_wk_states"))
             .unwrap()
@@ -250,6 +267,7 @@ async fn feed_one_poll_projection_cost_and_read_only_on(store: Arc<dyn ObjectSto
         vec![("a".into(), 3), ("b".into(), 3)]
     );
     let third = log.lock().unwrap().clone();
+    settings(&third);
     assert_eq!(third.iter().filter(|e| e.op == Op::List).count(), 1);
     assert!(
         third
@@ -421,6 +439,8 @@ async fn feed_snapshot_head_preserves_commit_stamp() {
     use wasmkeep_cluster::replication::{Listing, plan_restore};
     use wasmkeep_server::history;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    // What an app that goes by its ownership records asks more is another test's.
+    super::without_heads(&store).await;
     let dir = tempfile::tempdir().unwrap();
     let node = node_with(
         "feed-snapshot",
@@ -496,8 +516,9 @@ async fn feed_snapshot_head_preserves_commit_stamp() {
     let (reader, log) = Counted::over(&store);
     assert_eq!(poll(&args, &reader, "").await.unwrap(), 0);
     let log = log.lock().unwrap();
+    settings(&log);
     assert_eq!(log.iter().filter(|e| e.op == Op::List).count(), 1);
-    assert_eq!(log.iter().filter(|e| e.op == Op::Get).count(), 7);
+    assert_eq!(log.iter().filter(|e| e.op == Op::Get).count(), 8);
     use parquet::file::reader::{FileReader, SerializedFileReader};
     use parquet::record::Field;
     let file = std::fs::read_dir(out.path().join("_wk_states"))
@@ -584,6 +605,7 @@ fn latest_kind(out: &Path, name: &str) -> (String, Option<String>) {
 async fn feed_f4_delete_restore_and_absent() {
     use wasmkeep_cli::feed::poll;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    super::without_heads(&store).await;
     let dir = tempfile::tempdir().unwrap();
     let node = node_with(
         "feed-kinds",
@@ -667,13 +689,14 @@ async fn feed_f4_delete_restore_and_absent() {
     );
     log.lock().unwrap().clear();
     assert_eq!(poll(&args, &reader, "").await.unwrap(), 0);
+    settings(&log.lock().unwrap());
     assert_eq!(
         log.lock()
             .unwrap()
             .iter()
             .filter(|e| e.op == Op::Get)
             .count(),
-        5
+        6
     );
     assert_eq!(
         write_after_delete(node.addr, "/actor/t/a/durable").await,

@@ -262,16 +262,17 @@ async fn an_ownership_record_is_read_under_the_prefix() {
             .await
             .unwrap()
             .map(|(l, _)| l);
+        let version = listed.as_ref().unwrap().version.clone();
         assert_eq!(
             listed.map(|l| l.idle_origin_ms()),
             Some(1_234),
             "{prefix:?}"
         );
         // Read only for an actor judged, or refused, here.
-        assert_eq!(c.carried_idle_since(&actor(PLAIN)).await, None);
+        assert_eq!(c.carried_idle_since(&actor(PLAIN), &version).await, None);
         c.note_judged(&actor(PLAIN));
         assert_eq!(
-            c.carried_idle_since(&actor(PLAIN)).await,
+            c.carried_idle_since(&actor(PLAIN), &version).await,
             Some(1_234),
             "{prefix:?}"
         );

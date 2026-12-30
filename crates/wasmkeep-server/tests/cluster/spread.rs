@@ -2832,6 +2832,9 @@ async fn three_live_past_their_load_with(
     dirs: &[tempfile::TempDir],
     adjust: impl Fn(&str, &mut ActorConfig),
 ) -> (Vec<Node>, Arc<Flaky>, Arc<Flaky>) {
+    // c wakes an edge while it reads no heartbeat. In an app that goes by its ownership
+    // records it would not, once it cannot tell whether every node does.
+    super::without_heads(store).await;
     let flaky = || Arc::new(Flaky::new(Arc::clone(store), Arc::default()));
     let (of_a, of_c) = (flaky(), flaky());
     let mut nodes = Vec::new();

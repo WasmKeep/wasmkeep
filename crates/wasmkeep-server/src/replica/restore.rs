@@ -685,6 +685,52 @@ impl Without {
     }
 }
 
+/// What the ownership record says of the history, where it decides ([ADR 0068]).
+///
+/// [ADR 0068]: ../../../../docs/adr/0068-which-history-is-an-actors.md
+#[derive(Debug, Default)]
+pub(super) struct ByRecord {
+    /// The gate is open.
+    open: bool,
+    /// The head it carries, with its stamp; `None` where the gate is shut, or it carries
+    /// none.
+    recorded: Option<Requirement>,
+    /// How many objects the last listing showed that it leaves out.
+    left_out: usize,
+}
+
+impl ByRecord {
+    /// Takes them out of `listed`, before anything else looks at an object.
+    fn take_out(&mut self, listed: &mut Vec<(String, object_store::ObjectMeta)>) {
+        let keys = |listing: &Listing| {
+            let segments = listing.segments.iter().map(segment_key);
+            let snapshots = listing.snapshots.iter().map(|id| snapshot_key(*id));
+            segments
+                .chain(snapshots)
+                .collect::<std::collections::HashSet<_>>()
+        };
+        let mut listing = Listing::from_keys(listed.iter().map(|(key, _)| key.as_str()));
+        let mut gone = keys(&listing);
+        self.left_out = ancestry::leave_out(&mut listing, self.recorded.as_ref());
+        if self.left_out == 0 {
+            return;
+        }
+        for kept in keys(&listing) {
+            gone.remove(&kept);
+        }
+        listed.retain(|(key, _)| !gone.contains(key));
+    }
+
+    /// Says what was left out of a restore that ended well.
+    fn end(&self, cluster: &Cluster, address: &ActorAddress, head: SegmentId) {
+        if self.left_out == 0 {
+            return;
+        }
+        crate::metrics::late_objects(cluster.sealing().labels(), self.left_out as u64);
+        tracing::info!(app = %crate::logging::named(cluster.serves()), actor = %crate::logging::actor(address), objects = self.left_out, ?head, "objects of earlier holds were left out of an actor's restore: they are not of the history that its ownership record names. Uploads that landed after their hold had ended, never acknowledged");
+    }
+}
+
 /// The pauses between the at most ten listings of that discovery (ms).
 const RELIST_MS: [u64; 9] = [100, 200, 400, 800, 1_600, 1_600, 1_600, 1_600, 1_600];
 
@@ -1238,13 +1284,37 @@ impl Replica {
         // chain; a listing that does not show it is listed again, at most
         // ten times within the discovery deadline, then refused.
         let (floor, key) = lease.floor();
+        // Asked once for the hold: its tail's resolution, its restore and whether it must be
+        // anchored before it tells anything go by one answer.
+        let read = match lease.may_be_of_an_open_gate() {
+            true => cluster.history_by_record_now().await,
+            false => cluster.history_by_record().await,
+        };
+        let mut by_record = match read {
+            Ok(open) => {
+                if open {
+                    lease.goes_by_record();
+                }
+                ByRecord {
+                    open,
+                    recorded: floor.filter(|_| open),
+                    left_out: 0,
+                }
+            }
+            Err(why) => {
+                crate::metrics::inc(&crate::metrics::METRICS.restore_failures);
+                return Err(ReplicaError::Bucket(format!(
+                    "whether the app's nodes go by the ownership record alone: {why}"
+                )));
+            }
+        };
         // ADR 0046, rule 2: a tail the record carries is resolved first;
         // the restore must then list what the resolution saw.
         let resolving = std::time::Instant::now();
         let tail = lease
             .peers()
             .is_some_and(|p| p.tail.is_some() && !p.tail_resolved);
-        let resolved = Self::resolve_tail(cluster, address, &lease).await;
+        let resolved = Self::resolve_tail(cluster, address, &lease, by_record.recorded).await;
         if tail {
             restore_part(RestorePart::Tail, resolving);
         }
@@ -1274,6 +1344,7 @@ impl Replica {
                 max_db_bytes,
                 floor.as_ref(),
                 reach,
+                &mut by_record,
                 without.as_mut(),
             )
             .await;
@@ -1321,7 +1392,7 @@ impl Replica {
             cluster.pending.refused(key);
             tracing::warn!(app = %crate::logging::named(cluster.serves()), actor = %crate::logging::actor(address), generation, required = ?floor, attempts = listings.attempt + 1, elapsed = ?started.elapsed(), reason = %why, "refused to activate: the recorded head is not visible");
         }
-        let restored = restored.and_then(|replica| {
+        let restored = restored.and_then(|mut replica| {
             // The verified head goes into the hold cell, under its
             // lock and validity check, before activation (ADR 0035,
             // section 2): a hold that lapsed meanwhile is late.
@@ -1338,10 +1409,14 @@ impl Replica {
                     .map_err(|_| ReplicaError::Late)?;
                 cluster.owner_tails.forget(address);
             }
+            replica.must_anchor = by_record.open && replica.lease.must_anchor(replica.head);
             Ok(replica)
         });
-        if let (Ok(_), Some(key)) = (&restored, &key) {
-            cluster.pending.clear_cooldown(key);
+        if let Ok(replica) = &restored {
+            by_record.end(cluster, address, replica.head);
+            if let Some(key) = &key {
+                cluster.pending.clear_cooldown(key);
+            }
         }
         if restored.is_err() {
             crate::metrics::inc(&crate::metrics::METRICS.restore_failures);
@@ -1361,6 +1436,7 @@ impl Replica {
         max_db_bytes: u64,
         floor: Option<&Requirement>,
         reach: Option<wasmkeep_cluster::witness::Position>,
+        by_record: &mut ByRecord,
         mut without: Option<&mut Without>,
     ) -> Result<Self, ReplicaError> {
         let store = Arc::clone(&cluster.store);
@@ -1368,6 +1444,8 @@ impl Replica {
         let listing = std::time::Instant::now();
         let mut listed = list_to_restore(&store, &prefix).await?;
         restore_part(RestorePart::List, listing);
+        // Before the look of an encrypted app: what is not of the history needs no key.
+        by_record.take_out(&mut listed);
         if let Some(without) = without.as_deref_mut() {
             without.take_out(cluster, &mut listed).await?;
         }
@@ -1468,6 +1546,7 @@ impl Replica {
             snapshot_retry_min: cluster.snapshot_retry_min,
             db_path,
             needs_snapshot: plan.head() == EMPTY,
+            must_anchor: false,
             put_back: None,
             checksum: DbChecksum::default(),
             max_db_bytes,

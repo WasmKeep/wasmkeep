@@ -36,6 +36,7 @@ mod failover_wait;
 mod forwarding;
 mod handoff;
 mod hello;
+mod history_gate;
 pub(crate) mod identity;
 mod job_dispatch;
 mod lease_hold;
@@ -624,6 +625,8 @@ pub(crate) struct Cluster {
     /// asked, and whether it found the gate open (ADR 0046):
     /// [`Owners::witness_format_read`] follows it.
     witness_gate: Mutex<Option<(tokio::time::Instant, bool)>>,
+    /// The gate of ADR 0068 as last read ([`Self::history_by_record`]).
+    history_gate: tokio::sync::Mutex<history_gate::HistoryGate>,
     /// This node's own witness store, once open.
     local_witness: std::sync::OnceLock<std::sync::Weak<witness::Witness>>,
     /// Whether the node's witness store is open, or it opens none; `Some(false)` if
@@ -644,6 +647,8 @@ pub(crate) struct Cluster {
     /// Ownership records a sweep judgement released with their idle origin
     /// carried (ADR 0030, decision 8): an expiry pass reads it back.
     pub(crate) judged: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// By the record's key: the ETag of the version that such a pass read, and what it said.
+    carried: std::sync::Mutex<std::collections::HashMap<String, (String, Option<u64>)>>,
     membership: Membership<ObjectStoreBucket, SystemClock>,
     /// Live nodes by id, with their addresses; refreshed with every
     /// listing of the heartbeats.
@@ -717,6 +722,8 @@ pub(crate) struct Cluster {
     unchanged: Mutex<HashMap<ActorAddress, (String, tokio::time::Instant)>>,
     pub(crate) idle_sweep: bool,
     pub(crate) idle_sweeper: tokio::sync::Mutex<crate::actor::idle_sweep::Sweep>,
+    /// The pass that stamps sleeping actors (ADR 0068, section 5).
+    pub(crate) proving: tokio::sync::Mutex<crate::actor::proving::Proving>,
     /// What is known of the pass over old history (ADR 0051, section 7).
     pub(crate) resealing: crate::actor::resealing::Resealing,
     /// [`ClusterConfig::lease_removal`].
@@ -1368,6 +1375,7 @@ impl Cluster {
             .with_reads(Arc::clone(&transport.lease_reads))
             .with_report(report_owners_event),
             witness_gate: Mutex::new(None),
+            history_gate: tokio::sync::Mutex::default(),
             local_witness: std::sync::OnceLock::new(),
             witness_known: tokio::sync::watch::Sender::new((!opens_witness).then_some(true)),
             witness_said: std::sync::Mutex::default(),
@@ -1376,6 +1384,7 @@ impl Cluster {
             witness_sent: Mutex::default(),
             pending: Pending::default(),
             judged: std::sync::Mutex::default(),
+            carried: std::sync::Mutex::default(),
             membership,
             peers: RwLock::new(HashMap::new()),
             #[cfg(test)]
@@ -1423,6 +1432,7 @@ impl Cluster {
             unchanged: Mutex::default(),
             idle_sweep: config.idle_sweep,
             idle_sweeper: tokio::sync::Mutex::default(),
+            proving: tokio::sync::Mutex::default(),
             resealing: crate::actor::resealing::Resealing::default(),
             lease_removal: config.lease_removal,
             data_dir_held: config.data_dir_held,
@@ -1536,6 +1546,10 @@ impl Cluster {
             ended_deletes: Mutex::new(Vec::new()),
             ended_restores: Mutex::new(Vec::new()),
         });
+        // One whose service is gone holds nothing.
+        let says = Arc::downgrade(&cluster);
+        let says = move || says.upgrade().is_none_or(|c| c.records_heads_alone());
+        cluster.membership.set_heads_source(Box::new(says));
         let peers = Arc::downgrade(&cluster);
         cluster.sealing.ask_peers(Box::new(move || {
             peers

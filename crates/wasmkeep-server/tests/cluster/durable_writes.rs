@@ -119,6 +119,10 @@ enum Lands {
 /// event's (4 s), and the lease's (over 4 s left at any time).
 async fn a_write_cut_mid_upload(lands: Lands) {
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    if lands == Lands::UnderAReader {
+        // An app that goes by its ownership records leaves it out: `history_by_record.rs`.
+        super::without_heads(&shared).await;
+    }
     let flaky = Arc::new(Flaky::new(
         Arc::clone(&shared),
         Arc::new(AtomicBool::new(false)),

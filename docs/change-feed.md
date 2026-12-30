@@ -81,6 +81,12 @@ does the same.
 
 ## What a poll reads
 
+In an app that [goes by its ownership
+records](deploy/backup-and-restore.md#how-certain-a-backed-up-actor-is) the feed follows the history that the
+app has: an upload that a record leaves out writes nothing. An actor whose record does not say yet
+where its history ends is written as it is found, and looked at again by the next poll. If its history
+was another, that one is written then, as any later state. The poll says how many there were.
+
 The shared backup/feed history grouper allows **32 MiB (33,554,432 bytes) per
 actor** of retained listing allocations: full key, ETag and version string
 capacities and metadata vector slots (including spare capacity). Object bodies
@@ -106,8 +112,10 @@ further overlap because store offsets strip trailing slashes; overlapping
 keys are discarded locally. For 100,000 actors with 20 objects each,
 the baseline remains 2,000 pages per poll, about 86.4 million LISTs in 30 days
 at one poll per minute. Changed actors also cost a full restore; unchanged
-actors need no history GETs. There are four marker GETs per poll, and one that
-asks whether the app is encrypted (three, if it is). These LIST
+actors need no history GETs. There are four marker GETs per poll, one of the app's upgrade
+floor, and one that asks whether the app is encrypted (three, if it is). In an app that [goes by its ownership
+records](deploy/backup-and-restore.md#how-certain-a-backed-up-actor-is) a poll also reads the app's settings and its
+live nodes' heartbeats, and for each changed actor its record, twice, around a listing of its history. These LIST
 costs assume server-side offsets, as in regular S3. A backend that filters
 offsets locally can re-list earlier ranges; use concurrency 1 there.
 

@@ -151,8 +151,8 @@ provider opens it.
 - **Finish the [upgrade](../cluster-upgrades.md) on every node** before encrypting.
 - **The app has the
   [recorded-head format](../cluster-upgrades.md#the-recorded-head-ownership-format).**
-  `state seal` refuses without it. It is a one-way switch, made with the app's nodes
-  stopped, so do it at a time of your choice: `wasmkeep app format --app acme/shop
+  `state seal` refuses without it. A new app has it. For any other it is a one-way switch, made while the
+  app runs, which closes its open sockets once: `wasmkeep app format --app acme/shop
   --enable`.
 - **Upgrade command hosts too**, including backup servers, CI and laptops.
   With `--backups-are-upgraded` you confirm that every backup job for this

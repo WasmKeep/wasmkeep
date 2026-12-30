@@ -582,9 +582,17 @@ pub(crate) struct Metrics {
     pub(crate) resealed_actors: Family<AtomicU64>,
     /// The actors it is not done with, by `state` (a gauge).
     pub(crate) reseal_actors: Family<AtomicU64>,
+    /// Sleeping actors that the pass took to stamp their history (ADR 0068), by `outcome`.
+    pub(crate) proved_actors: Family<AtomicU64>,
+    /// Those whose record does not say yet what their history is, by `state` (a gauge).
+    pub(crate) unproven_actors: Family<AtomicU64>,
     /// Objects that an encrypted app takes no more, left out of its actors' restores
     /// (ADR 0051, section 7).
     pub(crate) left_out: Family<AtomicU64>,
+    /// Ownership records written once more before the actor ran, by outcome (ADR 0068).
+    pub(crate) anchors: Family<AtomicU64>,
+    /// Objects of earlier holds that an ownership record leaves out (ADR 0068).
+    pub(crate) late_objects: Family<AtomicU64>,
     /// Objects of the history of an app that this node refuses for its
     /// encryption, not written (ADR 0051).
     pub(crate) sealed_writes_refused: Family<AtomicU64>,
@@ -1836,9 +1844,29 @@ pub(crate) fn reseal_actors(app: &str, state: &str, n: u64) {
     let gauge = METRICS.reseal_actors.get_in(app, &[("state", state)]);
     gauge.store(n, Ordering::Relaxed);
 }
+/// What came of one sleeping actor whose history was to be stamped (ADR 0068).
+pub(crate) fn proved(app: &str, outcome: &str) {
+    inc(&METRICS.proved_actors.get_in(app, &[("outcome", outcome)]));
+}
+/// How many sleeping actors have a record that does not say yet what their history is.
+pub(crate) fn unproven_actors(app: &str, state: &str, n: u64) {
+    let gauge = METRICS.unproven_actors.get_in(app, &[("state", state)]);
+    gauge.store(n, Ordering::Relaxed);
+}
 /// `n` objects that the app `app` names takes no more were left out of a restore.
 pub(crate) fn left_out(app: &str, n: u64) {
     let counter = METRICS.left_out.get_in(app, &[]);
+    counter.fetch_add(n, Ordering::Relaxed);
+}
+/// An ownership record was to be written once more before the actor of the app that `app`
+/// names ran: `written` or `failed`.
+pub(crate) fn anchored(app: &str, outcome: &str) {
+    inc(&METRICS.anchors.get_in(app, &[("outcome", outcome)]));
+}
+/// `n` objects of earlier holds, not of the history that the actor's ownership record
+/// names, were left out of a restore in the app that `app` names.
+pub(crate) fn late_objects(app: &str, n: u64) {
+    let counter = METRICS.late_objects.get_in(app, &[]);
     counter.fetch_add(n, Ordering::Relaxed);
 }
 /// An object of the history of the app `app` names was not written: the app is

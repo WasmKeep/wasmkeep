@@ -39,6 +39,7 @@ fn a_verified_hold_freezes_a_complete_head_stamped_with_its_generation() {
     assert_eq!(
         Requirement::frozen(&h),
         Some(Requirement {
+            in_bucket: None,
             head: at(4, 9),
             set_at: 5,
             completeness: Completeness::Complete,
@@ -46,6 +47,7 @@ fn a_verified_hold_freezes_a_complete_head_stamped_with_its_generation() {
     );
     // Unverified: what it inherited, stamp unchanged; or nothing.
     let inherited = Requirement {
+        in_bucket: None,
         head: at(4, 9),
         set_at: 5,
         completeness: Completeness::Complete,
@@ -55,6 +57,175 @@ fn a_verified_hold_freezes_a_complete_head_stamped_with_its_generation() {
         Some(inherited)
     );
     assert_eq!(Requirement::frozen(&hold(7, None, None)), None);
+}
+
+/// ADR 0068, section 4, in an app that goes by its records: a hold that ended before it ran
+/// the actor keeps the head, the stamp and the tail that it found, but for three that know
+/// more, and none of these with an object of its own that may still land, or once the lease
+/// it did that in is over. Then one that brought a tail to the bucket still says how far that
+/// reaches, by the stamp of the hold that wrote it, and lets go of it.
+#[test]
+fn a_hold_that_told_nothing_says_only_what_it_proved() {
+    use crate::hold_cell::{ByRecord, Peers};
+    use crate::recorded_head::{NodeName, StoreId, Tail};
+    let found = |set_at| {
+        Some(Requirement {
+            in_bucket: None,
+            head: at(4, 9),
+            set_at,
+            completeness: Completeness::Complete,
+        })
+    };
+    let ran_nothing = |acknowledged, set_at| {
+        let mut h = hold(7, Some(acknowledged), found(set_at));
+        h.head.by_record.since = Some(1);
+        h
+    };
+    let own = |h: &Hold| {
+        Some(Requirement {
+            in_bucket: None,
+            head: h.head.acknowledged.unwrap(),
+            set_at: 7,
+            completeness: Completeness::Complete,
+        })
+    };
+    let tail = Tail {
+        node: NodeName::new("w").unwrap(),
+        store: StoreId([1; 16]),
+        generation: 5,
+    };
+    let left = |h: &Hold, stands| {
+        let says = Requirement::released(h, stands);
+        (says, h.head.released_tail(says.as_ref(), 7).unwrap())
+    };
+
+    // Whatever it verified, by an older stamp or by one that names another end.
+    for h in [ran_nothing(at(4, 9), 5), ran_nothing(at(5, 12), 6)] {
+        assert_eq!(left(&h, true), (h.head.inherited, None));
+        assert_eq!(Requirement::frozen(&h), h.head.inherited);
+    }
+
+    let wrote = ran_nothing(at(7, 10), 5);
+    let mut brought = ran_nothing(at(5, 12), 4);
+    brought.head.peers = Peers {
+        tail: Some(tail),
+        tail_resolved: true,
+        ..Peers::default()
+    };
+    let moves_on = ran_nothing(at(4, 9), 6);
+    for h in [wrote, brought.clone(), moves_on] {
+        assert_eq!(left(&h, true), (own(&h), None));
+        assert_eq!(Requirement::frozen(&h), own(&h));
+        let mut kept = (h.head.inherited, None);
+        if h.head.peers.tail.is_some() {
+            kept.0 = Some(Requirement {
+                head: at(5, 12),
+                set_at: 5,
+                completeness: Completeness::LowerBound,
+                in_bucket: None,
+            });
+        }
+        assert_eq!(left(&h, false), kept, "its lease is over");
+        let mut sent = h.clone();
+        sent.head.by_record.unconfirmed = 1;
+        assert_eq!(left(&sent, true), kept, "one of its own may still land");
+        assert_eq!(Requirement::frozen(&sent), kept.0);
+        // One that ran the actor, one whose record says so already, and an app that does
+        // not go by its records: always its own word.
+        sent.head.by_record.activated = true;
+        assert_eq!(left(&sent, false), (own(&h), None));
+        sent.head.by_record.activated = false;
+        sent.head.anchored = true;
+        assert_eq!(left(&sent, false), (own(&h), None));
+        sent.head.anchored = false;
+        sent.head.by_record = ByRecord::default();
+        assert_eq!(left(&sent, false), (own(&h), None));
+    }
+
+    // A tail that is not resolved stays, and the stamp of the hold just before with it.
+    let mut waits = ran_nothing(at(4, 9), 6);
+    waits.head.peers.tail = Some(tail);
+    assert_eq!(left(&waits, true), (found(6), Some(tail)));
+
+    // A tail that was resolved, and one of its own may still land.
+    let sent = |acknowledged, set_at| {
+        let mut h = ran_nothing(acknowledged, set_at);
+        h.head.peers = brought.head.peers;
+        h.head.by_record.unconfirmed = 1;
+        h
+    };
+    let says = |head, set_at| {
+        Some(Requirement {
+            head,
+            set_at,
+            completeness: Completeness::LowerBound,
+            in_bucket: None,
+        })
+    };
+    // The witness held nothing: the end is the one that its hold stamped.
+    assert_eq!(left(&sent(at(4, 9), 5), true), (says(at(4, 9), 5), None));
+    // One after it had the tail too, and went on.
+    assert_eq!(left(&sent(at(6, 13), 5), true), (says(at(6, 13), 6), None));
+    // Not of the tail, and not what the record says: nothing is let go of.
+    assert_eq!(left(&sent(at(4, 10), 5), true), (found(5), Some(tail)));
+    // The hold's own would settle the next one.
+    assert_eq!(left(&sent(at(7, 13), 5), true), (found(5), Some(tail)));
+    // Nothing verified.
+    let mut unread = sent(at(5, 12), 5);
+    unread.head.acknowledged = None;
+    assert_eq!(left(&unread, true), (found(5), Some(tail)));
+}
+
+/// ADR 0068, section 4: what a hold leaves of writes that its witness alone has. The head is
+/// its last acknowledged one, beside the last that the bucket answered for, or the one it
+/// began from. Nothing of it once the bucket has all, or in another app.
+#[test]
+fn a_hold_says_how_far_the_bucket_has_what_it_acknowledged() {
+    use crate::hold_cell::{self, ByRecord};
+    use crate::recorded_head::{NodeName, StoreId, Witness};
+    let mut taken = hold(7, None, None);
+    taken.head.by_record = ByRecord {
+        since: Some(1),
+        activated: true,
+        ..ByRecord::default()
+    };
+    taken.head.peers.witness = Some(Witness {
+        node: NodeName::new("w").unwrap(),
+        store: StoreId([1; 16]),
+    });
+    let cell = std::sync::Mutex::new(Some(taken));
+    let says = || {
+        let hold = cell.lock().unwrap().clone().unwrap();
+        let says = Requirement::released(&hold, true).unwrap();
+        assert_eq!(Requirement::frozen(&hold), Some(says));
+        (says.head, says.in_bucket)
+    };
+    hold_cell::verify(&cell, || true, at(5, 11)).unwrap();
+    assert_eq!(says(), (at(5, 11), None));
+    for txid in [12, 13] {
+        hold_cell::acknowledge_on_witness(&cell, || true, Some(at(7, txid))).unwrap();
+        assert_eq!(says(), (at(7, txid), Some(at(5, 11))));
+    }
+    hold_cell::reached_the_bucket(&cell, at(7, 12));
+    assert_eq!(says(), (at(7, 13), Some(at(7, 12))));
+    let released = cell.lock().unwrap().clone().unwrap();
+    let left = Requirement::frozen(&released)
+        .unwrap()
+        .without_the_witness();
+    let left = left.unwrap();
+    assert_eq!(
+        (left.head, left.set_at, left.in_bucket),
+        (at(7, 12), 7, None)
+    );
+    assert_eq!(left.without_the_witness(), None);
+    hold_cell::reached_the_bucket(&cell, at(7, 13));
+    assert_eq!(says(), (at(7, 13), None));
+    // A strict write.
+    hold_cell::acknowledge(&cell, || true, Some(at(7, 14))).unwrap();
+    assert_eq!(says(), (at(7, 14), None));
+    hold_cell::acknowledge_on_witness(&cell, || true, Some(at(7, 15))).unwrap();
+    cell.lock().unwrap().as_mut().unwrap().head.by_record = ByRecord::default();
+    assert_eq!(says(), (at(7, 15), None));
 }
 
 /// The heart of case 2: a re-acquire while the release of H is still
@@ -308,6 +479,7 @@ fn only_exact_ancestry_or_a_later_generation_proves_a_floor() {
     use crate::replication::SegmentId;
     let id = |generation, txid| SegmentId { generation, txid };
     let floor = Requirement {
+        in_bucket: None,
         head: at(4, 10),
         set_at: 5,
         completeness: Completeness::Complete,
@@ -349,6 +521,7 @@ fn a_snapshot_above_a_listed_floor_links_back_to_it() {
         })
     };
     let floor = Requirement {
+        in_bucket: None,
         head: at(5, 3),
         set_at: 5,
         completeness: Completeness::Complete,
@@ -405,6 +578,7 @@ fn a_floor_its_own_holder_collected_is_proven_by_what_it_left() {
         })
     };
     let floor = |generation, txid, set_at| Requirement {
+        in_bucket: None,
         head: at(generation, txid),
         set_at,
         completeness: Completeness::LowerBound,
@@ -452,6 +626,7 @@ fn a_floor_its_own_holder_collected_is_proven_by_what_it_left() {
 #[test]
 fn combining_follows_the_later_hold_of_the_lineage() {
     let r = |txid| Requirement {
+        in_bucket: None,
         head: at(4, txid),
         set_at: 4,
         completeness: Completeness::Complete,

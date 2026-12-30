@@ -71,9 +71,9 @@ pub enum OperateError {
     /// Its ownership records do not say where a hold's acknowledged writes ended, nor
     /// how long an actor was idle.
     #[error(
-        "the app does not have the recorded-head format, which an encrypted app needs: stop the \
-         app's nodes, run `wasmkeep app format --app {0} --enable`, start them again, and run \
-         this once more. Nothing written"
+        "the app does not have the recorded-head format, which an encrypted app needs: run \
+         `wasmkeep app format --app {0} --enable`, which switches an app while it runs once its \
+         upgrade is finalized, and run this once more. Nothing written"
     )]
     NoRecordedHead(String),
     /// Live nodes that could not serve the app then, each with why.

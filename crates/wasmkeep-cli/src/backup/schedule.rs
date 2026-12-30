@@ -253,8 +253,9 @@ impl Job {
         Ok(())
     }
 
-    /// How many actors the run has, and when its copy began (Unix seconds).
-    async fn check(&self, id: &str) -> anyhow::Result<(usize, u64)> {
+    /// How many actors the run has, what else it counts of them, as the log has it, and when
+    /// its copy began (Unix seconds).
+    async fn check(&self, id: &str) -> anyhow::Result<(usize, String, u64)> {
         let lanes = Lanes::one().with_scratch()?;
         let run = load_in(&self.dest, &self.dp, id, &lanes).await?;
         ensure!(
@@ -290,7 +291,15 @@ impl Job {
         )
         .await?;
         let began = began_ms(id, &checked.complete).context("invalid start of the run")?;
-        Ok((checked.actors.len(), u64::try_from(began)? / 1000))
+        let counts = [super::standing::COUNT, super::standing::BEHIND].map(|field| {
+            let count = checked.complete[field].as_u64();
+            count.map_or_else(String::new, |n| format!(" {field}={n}"))
+        });
+        Ok((
+            checked.actors.len(),
+            counts.concat(),
+            u64::try_from(began)? / 1000,
+        ))
     }
 }
 
@@ -455,12 +464,12 @@ pub(super) async fn run(args: &Schedule) -> anyhow::Result<()> {
             state["next"] = json!(next);
         }
         let outcome = match &result {
-            Ok((actors, began)) => {
+            Ok((actors, counts, began)) => {
                 state["result"] = json!("verified");
                 state["last_verified"] = json!(finished);
                 // By the clock of the archive, which may be ahead of this one.
                 state[COPY_BEGAN] = json!((*began).min(finished));
-                format!("verified actors={actors}")
+                format!("verified actors={actors}{counts}")
             }
             Err(e) => {
                 let why = reason(e, creating);

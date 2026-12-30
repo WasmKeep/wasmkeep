@@ -3,15 +3,20 @@
 This page covers the `wasmkeep` binary. To roll out application code, see
 [Deploying](cluster-deploying.md#deploying).
 
-## From 0.26 to 0.27
+## From 0.27 to 0.28
 
-**One node at a time, while the cluster serves.** Start with **0.26.1** on every
-node: this pair passed the [mixed-version check](releasing.md#the-mixed-version-check).
-From an older version, move up one minor version at a time, by the guide in the
-Git tag of each release you move to. Between any other two versions,
-[stop every node](#with-every-node-stopped).
+**One node at a time, while the cluster serves.** From an older version, move up one
+minor version at a time, by the guide in the Git tag of each release you move to. Between
+any other two versions, [stop every node](#with-every-node-stopped).
 
-1. **Finalize every app at 0.26** with the 0.26.1 command. Check the plan before
+**Nodes of 0.27 and 0.28 may serve one app side by side.** Until step 5, a node of 0.28
+writes nothing that one of 0.27 does not read, and takes over an actor by the same rules.
+The new rule, by which [the ownership record says which history is an actor's](protocols/hand-over.md#which-history-is-the-actors),
+begins for an app once it is finalized at 0.28 and each of its live nodes says that it follows
+it. Until then a lost node can still take back what a read had answered. No acknowledged write
+is at risk meanwhile. Keep the cluster mixed only for the upgrade.
+
+1. **Finalize every app at 0.27** with the 0.27 command. Check the plan before
    passing `--yes`.
 
    ```sh
@@ -19,8 +24,8 @@ Git tag of each release you move to. Between any other two versions,
    wasmkeep cluster upgrade finalize --bucket s3://BUCKET/PREFIX --yes
    ```
 
-2. With the **0.27** binary run `wasmkeep cluster upgrade status --bucket s3://BUCKET/PREFIX`.
-   Check that every app shows `floor: 0.26`. Resolve any refusal before moving a node.
+2. With the **0.28** binary run `wasmkeep cluster upgrade status --bucket s3://BUCKET/PREFIX`.
+   Check that every app shows `floor: 0.27`. Resolve any refusal before moving a node.
    [Make a backup](deploy/backup-and-restore.md).
 3. **Move one node at a time.** Wait for `serving` and check
    [every app](deploy/several-apps.md) before the next node. Include nodes that
@@ -35,27 +40,35 @@ Git tag of each release you move to. Between any other two versions,
    wasmkeep cluster status --bucket s3://BUCKET/PREFIX
    ```
 
-   Keep the cluster mixed only for the upgrade.
-4. **Upgrade every machine that runs commands, including backup hosts, to 0.27.**
-   Run the plan from step 1 with 0.27. It names encrypted apps whose floor
-   record will number the `state-sealed` line (for example, `state-sealed 4`).
-   A 0.26 backup job cannot read that record and completes **no run for any
-   app it covers**. Check the writers with `wasmkeep backup list --from ARCHIVE`.
+4. **Upgrade every machine that runs commands, including backup hosts, to 0.28.**
+   A 0.27 backup job copies what the bucket lists, not what the ownership records say. A
+   restore refuses such a run of an app that goes by its records, without
+   [`--accept-provisional`](deploy/backup-and-restore.md#how-certain-a-backed-up-actor-is).
+   A 0.27 command cannot read the runs that 0.28 makes of such an app.
 5. **When you will no longer go back**, repeat the finalize with `--yes` using
-   0.27. Check `cluster upgrade status` for every app. Only then can you
-   [encrypt an existing app's files](deploy/encrypting-an-app.md#the-files-of-an-app-that-is-there-already).
+   0.28. No backup may be running at that moment, by any version, nor at the switch of step 6: it
+   can be of the app as it was before, and does not say so. Check `cluster upgrade status` for every app.
+6. **Switch each app whose records carry no head.** `wasmkeep app format --app TENANT/APP`
+   says which it is. [The switch](#the-recorded-head-ownership-format) is made while the app
+   runs, and closes its open sockets once.
 
-Until step 5 you can return to 0.26.1 by the same steps, one node at a time.
-**If you may go back, do not create an app once the last 0.26 node is
-gone.** The new app can start with a floor of 0.27. Once an app has that
-floor, you cannot serve it with 0.26. You can restore a backup made before
+   ```sh
+   wasmkeep app format --app TENANT/APP --bucket s3://BUCKET/PREFIX --enable
+   ```
+
+   An app that recorded heads already goes by its records from the finalize on. A node then keeps the actors that it
+   has, and what one of them had read can still be taken back once, until it has been taken again. Actors that sleep are
+   gone through in the background, up to 500 every half hour. Until then a backup counts them as provisional.
+   `wasmkeep_unproven_actors` in [the metrics](monitoring.md#metrics) says how many of them the node still has to take. It
+   does not count actors with very long names or without an ownership record: these stay provisional until their next wake.
+
+Until step 5 you can return to 0.27 by the same steps, one node at a time.
+**If you may go back, do not create an app once the last 0.27 node is
+gone.** The new app can start with a floor of 0.28. Once an app has that
+floor, you cannot serve it with 0.27. You can restore a backup made before
 finalization into another prefix.
 
 For the command output and refusal cases see [the walkthrough](deploy/operating.md).
-Update install scripts to [verify the signed checksums](deploy/single-node.md#1-install-the-binary)
-and extract [components from the release archive](kv-and-queues.md#a-store-on-a-map-preview).
-Rebuild the queue class as well as its callers for [dead-letter pagination
-and deletion](kv-and-queues.md#queues).
 
 ### What the check of a pair covers
 
@@ -265,26 +278,32 @@ does not show it yet, the node lists again (at most ten times within
 the record and waits 1, 2, 4, 8, 16, then 30 s before that actor's next
 try. Nothing is served from the older history.
 
-It is off until you enable it, one app at a time:
+A new app has it, and so has an app that a whole-app restore brings back, if the app's upgrade
+floor is at this version. Switch any other app yourself:
 
 ```bash
 wasmkeep app format --app acme/shop --bucket s3://my-bucket/prefix           # show
 wasmkeep app format --app acme/shop --bucket s3://my-bucket/prefix --enable  # switch
 ```
 
-Before `--enable`, **stop and drain the app**. The command refuses, writing
-nothing, while a node still runs the app, or within 40 s of the last one stopping. It then
-writes `formats/<tenant>/<app>/recorded-head`, outside the app's own
-prefixes: deploys, rollbacks, `app delete --recreate` and `backup
-restore` keep it. Start the nodes again: their records are converted on
-first use, starting with no recorded position.
+**The app goes on serving.** [Finalize it](#versions-the-upgrade-floor-and-finalize) first: until then the
+command refuses while a node runs the app. It writes `formats/<tenant>/<app>/recorded-head`, outside
+the app's own prefixes, which deploys, rollbacks, `app delete --recreate` and `backup restore` keep, and tells
+the nodes. Each node then lets go of the actors that it had taken before: their open sockets close with 1012, as
+before a move, and the next request takes the actor again. The command waits up to three
+minutes until every node says that it is through, and names those that are not. They go on
+without it. Run it again to look.
+
+With every node of the app stopped, the command needs no finalize. It then refuses within 40 s of
+the last node stopping.
 
 **There is no way back.** An enabled app cannot return to version 1
 records.
 
 What it does not cover: a node that crashes after writing (it records no
 head), where the next owner relies on the bucket's strongly consistent
-listing, as before. Nor does a clean stop always count as complete: a
+listing. What it then took is in the record
+before anybody is answered ([which history is the actor's](protocols/hand-over.md#which-history-is-the-actors)). Nor does a clean stop always count as complete: a
 node gives each actor 3 s for its release, after which it writes its own
 lease `released` and its remaining actors take the crash path (their
 last recorded floor still holds). `cluster diagnose` checks the bucket's

@@ -123,7 +123,11 @@ impl Collector {
         stop: &(dyn Fn() -> bool + Send + Sync),
         let_go: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<IdleCollected, ReplicaError> {
-        let rule = |listing: &Listing| idle_collectable(listing, self.generation);
+        let rule = |listing: &Listing| {
+            // Before anything is deleted, by the one listing of this try (ADR 0068).
+            self.lease.passes_on(listing);
+            idle_collectable(listing, self.generation)
+        };
         self.collect_by(&rule, retention, batch, stop, let_go).await
     }
 

@@ -108,9 +108,10 @@ A `gated` hold is a `batched` hold, with a **gate** in front of all that leaves 
   can be marked there. Its position is the next boundary: after the commit or the rollback, at the event's end at the latest.
 - The gate is **open to a position** once the segment that covers it was uploaded while the
   hold was valid. That is the acknowledgement rule of ADR 0007, and nothing else opens it.
-- **What a hold restored is not durable by itself** (G8). The gate starts open to it only if the last hold
-  before this one wrote the end of the history, or nothing was there. Otherwise the hold writes one row of its own first, and the first
-  answers wait for that upload.
+- **What a hold restored is not durable by itself** (G8). The gate starts open to it only if it is settled as
+  [ADR 0068](0068-which-history-is-an-actors.md) says: the hold just before this one wrote the end of the history, or stamped it in its
+  record. Otherwise the hold writes its record once more, before any guest code runs. An empty history is no exception, but for an
+  actor that never had a record.
 
 An answer leaves in pieces: the head, then each frame of the body. Each has its position.
 So an event that answers and works on does not delay its answer, and a long body shows
@@ -195,7 +196,7 @@ bound: `2r` in place of `2r + e` (ADR 0034, section 3).
 | G4 | A hold ends before its release is sent: it can acknowledge nothing more, so its gate opens no further. Then the gate closes, and what is still held fails. At a lapse the lease's own task sends the release before the actor closes its gate. That is harmless. | The next owner serves while the old one acknowledges |
 | G5 | A held answer belongs to the hold it ran under, never to the actor | After a hold is taken again on the same node, the new one's upload frees the old one's answer |
 | G6 | An event that asks another actor flushes first | See "Two actors that wait for each other" |
-| G7 | A failed answer is always "unknown", never "not run" | A peer runs the write a second time |
+| G7 | Once guest code ran in the hold, a failed answer is "unknown", never "not run". Before that, a hold whose record write of G8 failed has run nothing, and says "not run". | A peer runs the write a second time |
 | G8 | What was restored counts as durable once no earlier hold can change it | A reader is told of a commit that a late upload of a hold in between then takes away |
 | G9 | The pieces of one body leave in order, and it breaks off after those that may still go | A caller gets a body with a hole, or loses a piece that was durable |
 
@@ -352,7 +353,8 @@ The one for G8 was not found in 150 seeds by chance, so its three late uploads a
 - **A restored history can still be taken back** (G8). Three holds in a row upload late. The third one restores what the first one left, and answers a
   read of it. Then the upload of the second one lands. It is of a later hold, so the next restore takes it, and what was read is gone. ADR 0007
   speaks of acknowledged writes, and none is lost here: the first writer was told "unknown". But somebody was told.
-  The server has the rule already for a delete and for the alarm index, as a fence. It costs one upload, and only after a hold that ended without a write of its own.
+  The server has the rule already for a delete and for the alarm index, as a fence. In the model here it is a row of the hold's own, with an upload. [ADR 0068](0068-which-history-is-an-actors.md) makes it a write of the
+  record, and has the orders that broke the row.
 - **G4 was too strong.** At a lapse the release goes out before the gate closes, and nothing breaks. What must not happen is that the
   hold goes on until its release was answered.
 - **The standstill of two actors** needs two broken rules, not one (above).
@@ -478,7 +480,7 @@ more shards.
 
 ## Open
 
-- Whether a read of a strict class needs G8 too. By the server's code nothing holds it back after a restore. No test has shown it on a node yet.
+- A read of a strict class needs G8 too: nothing holds it back after a restore, and it was shown on nodes. ADR 0068 is for every class.
 - Whether an event that wrote nothing and sent nothing may fail as "not run", so that a peer can
   try it again.
 - The bounds of section 5. They are guesses until a run.

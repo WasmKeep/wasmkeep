@@ -7,6 +7,8 @@ use super::*;
 #[test]
 fn claims_ride_line_11_and_an_older_reader_skips_them() {
     let m = Membership::new(Dir, Fixed(1_000), "a", "http://a", 10_000, 1_000).unwrap();
+    // Whatever version these tests run as.
+    let m = m.with_version("0.27.3");
     let bare = m.lease_payload();
     assert!(!String::from_utf8_lossy(&bare).contains("pool:"));
     let n = m.set_pool_claims(std::collections::BTreeMap::from([

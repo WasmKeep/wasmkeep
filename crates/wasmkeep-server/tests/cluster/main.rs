@@ -1551,6 +1551,10 @@ struct Flaky {
     fail_node_gets: Arc<AtomicBool>,
     /// Writes of ownership records (`owners/...`) fail while set.
     fail_owner_puts: Arc<AtomicBool>,
+    /// What becomes of an ownership record written once more by its holder with its own
+    /// generation as the stamp and no witness: the anchor of ADR 0068. `Lost`: it lands
+    /// with no answer, and this node reads the record no more ([`Self::fail_gets_of`]).
+    anchors: std::sync::Mutex<Option<Anchors>>,
     /// Writes of ownership records (`owners/...`) sent, landed or not.
     owner_puts: Arc<std::sync::atomic::AtomicU32>,
     /// Releases of ownership records (a record naming nobody) fail
@@ -1615,6 +1619,21 @@ struct Flaky {
     owner_lists_done: Arc<std::sync::atomic::AtomicU32>,
 }
 
+/// See [`Flaky::anchors`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Anchors {
+    Refused,
+    Lost,
+}
+
+fn is_anchor(body: &[u8]) -> bool {
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    OwnerRecord::decode(body).is_some_and(|record| {
+        let stamped = record.recorded.as_ref().map(|r| r.set_at) == Some(record.generation);
+        record.holder.is_some() && stamped && record.witness().is_none()
+    })
+}
+
 impl Flaky {
     fn new(inner: Arc<dyn ObjectStore>, down: Arc<AtomicBool>) -> Self {
         Self {
@@ -1641,6 +1660,7 @@ impl Flaky {
             fail_gets_of: Arc::default(),
             fail_node_gets: Arc::default(),
             fail_owner_puts: Arc::default(),
+            anchors: std::sync::Mutex::default(),
             owner_puts: Arc::default(),
             fail_owner_releases: Arc::default(),
             lost_owner_release_replies: Arc::default(),
@@ -2065,6 +2085,20 @@ impl ObjectStore for Flaky {
             return Err(object_store::Error::Generic {
                 store: "flaky",
                 source: "ownership record write failed".into(),
+            });
+        }
+        let anchors = *self.anchors.lock().unwrap();
+        if let Some(how) = anchors
+            && location.as_ref().starts_with(&test_key(Family::Owners, ""))
+            && is_anchor(&bytes::Bytes::from(payload.clone()))
+        {
+            if how == Anchors::Lost {
+                self.inner.put_opts(location, payload, opts).await?;
+                *self.fail_gets_of.lock().unwrap() = Some(location.to_string());
+            }
+            return Err(object_store::Error::Generic {
+                store: "flaky",
+                source: "anchor: no answer".into(),
             });
         }
         if self.ignore_conditions.load(Ordering::SeqCst) {
@@ -2579,8 +2613,7 @@ async fn wait_drain_line_within(
 }
 
 /// The node holding actor `t/<name>`, if one does: its ownership record
-/// (`wasmkeep-owner 1`, then `<node> <instance>`, or `- -` once released,
-/// then the generation; ADR 0020).
+/// (ADR 0020).
 async fn lease_holder(store: &Arc<dyn ObjectStore>, name: &str) -> Option<String> {
     let (holder, _) = owner_record(store, name).await?;
     holder
@@ -2592,15 +2625,28 @@ async fn owner_record(store: &Arc<dyn ObjectStore>, name: &str) -> Option<(Optio
     use object_store::ObjectStoreExt as _;
     let key = object_store::path::Path::from(test_key(Family::Owners, &format!("t/{name}")));
     let body = match store.get(&key).await {
-        Ok(r) => String::from_utf8(r.bytes().await.unwrap().to_vec()).unwrap(),
+        Ok(r) => r.bytes().await.unwrap(),
         Err(object_store::Error::NotFound { .. }) => return None,
         Err(e) => panic!("{e}"),
     };
-    let lines: Vec<&str> = body.lines().collect();
-    assert_eq!(lines[0], "wasmkeep-owner 1", "{body}");
-    let node = lines[1].split(' ').next().unwrap();
-    let generation = lines[2].parse().unwrap();
-    Some(((node != "-").then(|| node.to_owned()), generation))
+    let record = wasmkeep_cluster::node_lease::OwnerRecord::decode(&body)
+        .unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(&body)));
+    Some((record.holder.map(|(node, _)| node), record.generation))
+}
+
+/// default/default as an app that was finalized and not switched: its ownership records carry
+/// no head (ADR 0068, section 7), whichever version runs these tests. Before its first node.
+async fn without_heads(store: &Arc<dyn ObjectStore>) {
+    without_heads_in(store, "default", "default").await;
+}
+
+/// The same of another app.
+async fn without_heads_in(store: &Arc<dyn ObjectStore>, tenant: &str, app: &str) {
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_cluster::app_format::floor;
+    let floor = floor::encode(wasmkeep_cluster::upgrade::this_minor().unwrap());
+    let key = floor::relative_key(tenant, app).into();
+    store.put(&key, floor.into()).await.unwrap();
 }
 
 /// Asks `id` to drain and waits until its heartbeat says so (`draining`,

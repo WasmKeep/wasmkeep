@@ -18,9 +18,9 @@ use crate::replica::list_listed;
 use super::compaction::{Entry, PushAbsent, address_of};
 use super::*;
 
-const PERIOD_MS: u64 = 30 * 60 * 1000;
-const MARGIN_MS: u64 = 10 * 60 * 1000;
-const SKIP_MAX: usize = 200_000;
+pub(super) const PERIOD_MS: u64 = 30 * 60 * 1000;
+pub(super) const MARGIN_MS: u64 = 10 * 60 * 1000;
+pub(super) const SKIP_MAX: usize = 200_000;
 const JUDGED_MAX: usize = 1_000;
 const QUEUED_MAX: usize = 500;
 const PARALLEL: usize = 4;
@@ -168,7 +168,7 @@ impl Sweep {
 
 /// Listings of `owners/` a round makes before it gives up on one that
 /// stalls.
-const LIST_ATTEMPTS: u32 = 3;
+pub(super) const LIST_ATTEMPTS: u32 = 3;
 
 /// A record a round may judge, in the order the round judges them: oldest
 /// first, by last-modified time and then location.
@@ -309,7 +309,7 @@ impl Gathered {
 }
 
 /// Why a listing ended early.
-enum Stopped {
+pub(super) enum Stopped {
     /// No key came for a request's limit: listed again.
     Stalled,
     /// The bucket refused it.
@@ -321,7 +321,7 @@ enum Stopped {
 /// (a page of up to 1,000 keys is one request): a long listing is never
 /// cut while keys keep coming. An empty prefix names no actor and lists
 /// nothing.
-async fn stream_listing(
+pub(super) async fn stream_listing(
     cluster: &Cluster,
     prefix: &str,
     mut each: impl FnMut(ObjectMeta),

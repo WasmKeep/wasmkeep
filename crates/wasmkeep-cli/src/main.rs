@@ -236,7 +236,7 @@ enum AppCommand {
     /// Show the app's ownership-format setting (ADR 0035): version 1
     /// records, the recorded-head format enabled, or an unreadable
     /// setting; with --enable, switch the app to the recorded-head format,
-    /// one way, once no node runs it.
+    /// one way, while it runs.
     Format(AppFormatArgs),
 }
 
@@ -253,9 +253,11 @@ struct AppFormatArgs {
     #[arg(long)]
     bucket: String,
 
-    /// Enable the recorded-head format (cannot be undone): refused while
-    /// a node runs the app, and within the late-write window after the
-    /// last stopped.
+    /// Enable the recorded-head format (cannot be undone). An app that runs is
+    /// switched where it is, once its upgrade is finalized: each node lets go of the
+    /// actors that it has, and their open sockets are closed as for a move. Before that
+    /// it is refused while a node runs the app, and within the late-write window after
+    /// the last stopped.
     #[arg(long)]
     enable: bool,
 }

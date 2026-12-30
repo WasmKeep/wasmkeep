@@ -474,6 +474,7 @@ impl ActorService {
                         cluster,
                         held: None,
                         owner_hint: None,
+                        acquired: false,
                         behind_deploy: false,
                         activation_interrupted: false,
                         waiting: None,
@@ -666,6 +667,7 @@ impl ActorService {
                 rebalance: Default::default(),
                 shutting_down: std::sync::atomic::AtomicBool::new(false),
                 disk_low: std::sync::atomic::AtomicBool::new(false),
+                disk_short: std::sync::atomic::AtomicBool::new(false),
                 disk_sampled_ms: std::sync::atomic::AtomicU64::new(0),
                 owner_hints: std::sync::Mutex::default(),
                 slow_routes: Default::default(),
@@ -772,6 +774,13 @@ impl ActorService {
             tokio::spawn(idle_sweep::sweep_loop(
                 Arc::downgrade(&service.inner),
                 Arc::downgrade(&cluster),
+            ));
+            // Sleeping actors whose record does not say yet what their history is (ADR
+            // 0068), on the same node.
+            tokio::spawn(proving::proving_loop(
+                Arc::downgrade(&service.inner),
+                Arc::downgrade(&cluster),
+                !config.no_alarms,
             ));
             // What `state seal` and `state rotate-key` left under an older key, or in
             // the clear (ADR 0051, section 7): this node's own actors, and on the

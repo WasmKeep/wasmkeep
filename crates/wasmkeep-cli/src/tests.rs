@@ -652,6 +652,7 @@ fn a_move_target_that_cannot_take_it_gets_a_warning() {
         can_witness: false,
         can_wasi3: false,
         can_run_jobs: false,
+        can_history_by_record: false,
         can_load_moves: false,
         can_sealed_state: false,
         sealed_state: None,
@@ -2315,6 +2316,116 @@ fn accept_loss_by_node_gives_up_only_that_nodes_pointers() {
     // Run again: nothing left of n3's but the live holder's.
     let again = accept_loss_lines(&rt, &args, &store).unwrap();
     assert_eq!(again.len(), 1, "{again:?}");
+}
+
+/// ADR 0068: in an app that goes by its records, the head that the bucket has stays with its
+/// stamp, and the record says whose writes were given up. One that only the witness had
+/// goes, for the one that the record says the bucket has, if it is there. A history that is
+/// not whole is left alone.
+#[test]
+fn accept_loss_by_record_keeps_the_head_that_the_bucket_has() {
+    use clap::Parser as _;
+    use object_store::{ObjectStore, ObjectStoreExt as _, memory::InMemory, path::Path};
+    use wasmkeep_cluster::app_format::floor;
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    use wasmkeep_cluster::recorded_head::{NodeName, Position, RecordedHead, StoreId, Tail};
+    use wasmkeep_cluster::replication::{Segment, SegmentId, segment_key, snapshot_key};
+    let release = wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
+    if wasmkeep_cluster::upgrade::this_minor().unwrap() < release {
+        // No tool of an older version writes to such an app.
+        return;
+    }
+    let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let put = |key: String, body: Vec<u8>| {
+        rt.block_on(store.put(&Path::from(key), body.into()))
+            .unwrap();
+    };
+    put("wk/formats/acme/shop/floor".into(), floor::encode(release));
+    let owner = |name: &str| format!("wk/state/acme/shop/owners/c/{name}");
+    let found = RecordedHead {
+        head: Position::Known {
+            generation: 4,
+            txid: 3,
+            checksum: 9,
+        },
+        set_at: 4,
+        tail: Some(Tail {
+            node: NodeName::new("n3").unwrap(),
+            store: StoreId([3; 16]),
+            generation: 4,
+        }),
+        ..RecordedHead::UNKNOWN
+    };
+    let record = OwnerRecord {
+        holder: None,
+        generation: 5,
+        recorded: Some(found),
+    };
+    let at_2 = Position::Known {
+        generation: 4,
+        txid: 2,
+        checksum: 8,
+    };
+    let mut behind = record.clone();
+    behind.recorded.as_mut().unwrap().in_bucket = Some(at_2);
+    for (name, segments) in [
+        ("behind", &[2][..]),
+        ("gone", &[2]),
+        ("there", &[2, 3]),
+        ("torn", &[3]),
+    ] {
+        let record = if name == "behind" { &behind } else { &record };
+        put(owner(name), record.encode());
+        let folder = format!("wk/state/acme/shop/actors/c/{name}");
+        let at = |txid| SegmentId {
+            generation: 4,
+            txid,
+        };
+        put(format!("{folder}/{}", snapshot_key(at(1))), vec![0]);
+        for txid in segments {
+            let segment = Segment {
+                id: at(*txid),
+                parent_generation: 4,
+            };
+            put(format!("{folder}/{}", segment_key(&segment)), vec![0]);
+        }
+    }
+    let args = "wasmkeep actor accept-loss --app acme/shop --node n3 --bucket s3://b/wk";
+    let super::Command::Actor(super::ActorCommand::AcceptLoss(args)) =
+        super::Cli::try_parse_from(args.split(' ')).unwrap().command
+    else {
+        unreachable!()
+    };
+    let lines = accept_loss_lines(&rt, &args, &store).unwrap();
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert!(lines[0].contains("c/behind: gave up") && lines[0].contains("had confirmed before"));
+    assert!(lines[1].contains("c/gone: gave up") && lines[1].contains("with no recorded head"));
+    assert!(lines[2].contains("c/there: gave up") && lines[2].contains("which the bucket has"));
+    assert!(lines[3].contains("c/torn: left alone"), "{lines:?}");
+    let read = |name: &str| {
+        let key = Path::from(owner(name));
+        let body = rt.block_on(async { store.get(&key).await.unwrap().bytes().await.unwrap() });
+        OwnerRecord::decode(&body).unwrap()
+    };
+    let marked = RecordedHead {
+        loss_accepted: Some(4),
+        ..RecordedHead::UNKNOWN
+    };
+    assert_eq!(read("gone").recorded, Some(marked));
+    let kept = RecordedHead {
+        head: at_2,
+        set_at: found.set_at,
+        ..marked
+    };
+    assert_eq!(read("behind").recorded, Some(kept));
+    let kept = RecordedHead {
+        head: found.head,
+        set_at: found.set_at,
+        ..marked
+    };
+    assert_eq!(read("there").recorded, Some(kept));
+    assert_eq!(read("torn"), record);
 }
 
 /// `actor accept-loss` run by a script: `out` gets its lines, nobody is asked.

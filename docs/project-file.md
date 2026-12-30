@@ -408,8 +408,7 @@ The deploy is refused, saying what to do, while a live node
 of the app does not announce `witness` (one
 without a cluster listener or started with `--no-witness`: each is
 named), then while the app writes ownership records
-of version 1 (`wasmkeep app format --enable`, which needs the app's nodes
-stopped: [enabling the recorded-head format](what-saved-means.md#enabling-the-recorded-head-format)). A rollback to such a version and a whole-app restore that
+of version 1 ([enabling the recorded-head format](what-saved-means.md#enabling-the-recorded-head-format)). A rollback to such a version and a whole-app restore that
 carries one are checked the same way. `wasmkeep dev` runs one node, which
 has no witness: the class acknowledges at the bucket there. A deploy that
 moves a class from `peer-held` to another mode takes effect at each

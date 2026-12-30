@@ -1470,8 +1470,7 @@ impl Process {
         };
         // What was restored is durable only if no upload of a hold in between can still take the
         // end of the history from it.
-        let anchored =
-            rows.is_empty() || settled(Some(head.generation), held.generation - 1, None, QUIET_MS);
+        let anchored = settled(Some(head.generation), held.generation - 1, None, QUIET_MS);
         if anchored || w.rule == Switch::RestoredIsDurable {
             gate.open(rows.len());
         }

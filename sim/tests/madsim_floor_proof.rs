@@ -332,6 +332,7 @@ fn world(rng: &mut Rng, more: &mut Rng, breaks: Breaks) -> World {
             },
             set_at,
             completeness: Completeness::Complete,
+            in_bucket: None,
         },
         above,
     }
@@ -522,6 +523,7 @@ async fn discover(
         },
         set_at: 4,
         completeness: Completeness::Complete,
+        in_bucket: None,
     };
     let mut attempts = 0;
     loop {

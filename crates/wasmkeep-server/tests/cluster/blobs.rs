@@ -2014,6 +2014,7 @@ async fn a_swept_record_of_the_live_incarnation_never_removes_its_files() {
 #[tokio::test(flavor = "multi_thread")]
 async fn without_the_recorded_head_an_idle_actor_with_no_file_there_is_not_acquired() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    super::without_heads(&store).await;
     let d = tempfile::tempdir().unwrap();
     let a = class_node_with(
         Some(("a", &store)),
@@ -3079,6 +3080,7 @@ async fn delete_each_way(addr: SocketAddr, store: &Arc<dyn ObjectStore>, records
 async fn what_a_delete_left_goes_in_an_app_without_recorded_heads() {
     let faulty = Arc::new(Faulty::default());
     let store: Arc<dyn ObjectStore> = faulty.clone();
+    super::without_heads(&store).await;
     let d = tempfile::tempdir().unwrap();
     let idle = Duration::from_millis(200);
     let a = idle_sweeping_node_with("a", d.path(), &store, idle, 6_000, 100, |_| {}).await;

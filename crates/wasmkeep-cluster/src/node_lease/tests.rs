@@ -3483,6 +3483,8 @@ fn a_version_2_record_is_read_but_never_written_over() {
     run(lease.start(None)).unwrap();
     let a = Owners::new(&mem, At(&t), "a", "i1", "nodes/", cfg());
     let recorded = RecordedHead {
+        in_bucket: None,
+        loss_accepted: None,
         head: Position::Known {
             generation: 4,
             txid: 9,
@@ -3579,6 +3581,7 @@ fn an_invalid_version_2_record_is_never_written() {
     let a = Owners::new(&mem, At(&t), "a", "i1", "nodes/", cfg());
     a.set_recorded_head(true);
     let bad = Requirement {
+        in_bucket: None,
         head: Position::Known {
             generation: 9,
             txid: 3,
@@ -4790,6 +4793,7 @@ mod peers {
         assert_eq!(
             Requirement::of_record(&record),
             Some(Requirement {
+                in_bucket: None,
                 head,
                 set_at: generation,
                 completeness: crate::recorded_head::Completeness::LowerBound,
@@ -4804,6 +4808,407 @@ mod peers {
             a.rewriting(&cell, || true, None),
             Err(crate::hold_cell::NoRewrite::NotReady)
         );
+    }
+
+    /// ADR 0068, section 3: the anchor is one second write to no witness, with the head as
+    /// verified and the hold's own generation as the stamp, also over a record that names
+    /// none already. It is the one of its tenure, so no record of the tenure is written
+    /// twice; a witness is named after it as before.
+    #[test]
+    fn a_hold_is_anchored_once_and_never_writes_a_record_twice() {
+        use crate::hold_cell::NoRewrite;
+        let mem = Mem::default();
+        let t = Cell::new(1_000);
+        let a = setup(&mem, &t);
+        let head = Position::Known {
+            generation: 1,
+            txid: 2,
+            checksum: 7,
+        };
+        let acquire = || run(a.acquire("owners/x", || true, async || Ok(1))).unwrap();
+        let first = acquire();
+        assert!(first.head.first_record && !first.head.anchored);
+        assert_eq!(run(a.release(&first)), Released::Released);
+        let second = acquire();
+        assert!(!second.head.first_record, "over the record of the first");
+        let generation = second.generation;
+        let cell = Mutex::new(Some(second));
+        let anchored = || cell.lock().unwrap().as_ref().unwrap().head.anchored;
+        assert_eq!(a.anchoring(&cell, || true), Err(NoRewrite::NotReady));
+        hold_cell::verify(&cell, || true, head).unwrap();
+        assert_eq!(a.anchoring(&cell, || false), Err(NoRewrite::Late));
+        let mut written = vec![bytes(&mem)];
+        assert_eq!(a.anchoring(&cell, || true).unwrap().head, head);
+        assert_eq!(a.anchoring(&cell, || true), Err(NoRewrite::Unresolved));
+        assert!(!anchored(), "only once it is known to have landed");
+        assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Written);
+        assert!(anchored());
+        written.push(bytes(&mem));
+        let recorded = read(&mem).recorded.unwrap();
+        assert_eq!((recorded.head, recorded.set_at), (head, generation));
+        assert_eq!((recorded.witness, recorded.tail), (None, None));
+        assert_eq!(a.anchoring(&cell, || true), Err(NoRewrite::Spent));
+        a.rewriting(&cell, || true, Some(other())).unwrap();
+        assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Written);
+        written.push(bytes(&mem));
+        assert_eq!(a.rewriting(&cell, || true, None), Err(NoRewrite::Spent));
+        let distinct: std::collections::BTreeSet<_> = written.iter().collect();
+        assert_eq!(distinct.len(), written.len());
+        // Naming a witness first anchors the hold too.
+        let ended = hold_cell::end(&cell).unwrap();
+        assert_eq!(run(a.release(&ended)), Released::Released);
+        let cell = Mutex::new(Some(acquire()));
+        hold_cell::verify(&cell, || true, head).unwrap();
+        a.rewriting(&cell, || true, Some(other())).unwrap();
+        assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Written);
+        assert!(cell.lock().unwrap().as_ref().unwrap().head.anchored);
+        // One that carries a tail: once that is resolved, and the tail goes.
+        mem.overwrite(
+            "owners/x",
+            Some(&record(None, 9, None, Some(tail(9))).encode()),
+        );
+        let cell = Mutex::new(Some(acquire()));
+        hold_cell::verify(&cell, || true, head).unwrap();
+        assert_eq!(a.anchoring(&cell, || true), Err(NoRewrite::NotReady));
+        hold_cell::resolved(&cell, || true).unwrap();
+        a.anchoring(&cell, || true).unwrap();
+        assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Written);
+        assert_eq!(read(&mem).tail(), None);
+        assert_eq!(read(&mem).recorded.unwrap().set_at, 10);
+    }
+
+    /// The anchor of a hold that names a witness goes on naming it, whatever is acknowledged
+    /// there meanwhile: the next hold finds it (ADR 0046, rule 1).
+    #[test]
+    fn an_anchor_keeps_the_witness_of_its_hold() {
+        use crate::hold_cell::NoRewrite;
+        let mem = Mem::default();
+        let t = Cell::new(1_000);
+        let a = setup(&mem, &t);
+        let head = |txid| Position::Known {
+            generation: 1,
+            txid,
+            checksum: 7,
+        };
+        let cell = held(&a);
+        let generation = read(&mem).generation;
+        let bytes = read(&mem).encode();
+        hold_cell::verify(&cell, || true, head(2)).unwrap();
+        // The record names a witness already: no gate has to be open for one that still does.
+        a.set_witness_format(false);
+        a.anchoring(&cell, || true).unwrap();
+        // Acknowledged there while the record is on its way.
+        hold_cell::acknowledge_on_witness(&cell, || true, Some(head(3))).unwrap();
+        assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Written);
+        a.set_witness_format(true);
+        let anchored = read(&mem);
+        assert_ne!(anchored.encode(), bytes);
+        assert_eq!(anchored.witness(), Some(&witness()));
+        let recorded = anchored.recorded.unwrap();
+        assert_eq!((recorded.head, recorded.set_at), (head(2), generation));
+        let again = |to| a.rewriting(&cell, || true, to);
+        assert_eq!(again(None), Err(NoRewrite::Backlog));
+        hold_cell::drained(&cell).unwrap();
+        assert_eq!(a.anchoring(&cell, || true), Err(NoRewrite::Spent));
+        assert_eq!(again(Some(witness())), Err(NoRewrite::Same));
+        hold_cell::acknowledge_on_witness(&cell, || true, Some(head(4))).unwrap();
+        // Its process dies: the next hold carries the tail.
+        let ended = hold_cell::end(&cell).unwrap();
+        let kept = ended.head.peers.released_tail(generation);
+        assert_eq!(kept, Ok(Some(tail(generation))));
+        run(a.acquire("owners/x", || true, async || Ok(1))).unwrap();
+        assert_eq!(read(&mem).tail(), Some(&tail(generation)));
+    }
+
+    /// An anchor that names nobody is not the tenure's one "no witness": that one is
+    /// allowed as soon as the head it carries is another, so the bytes are too.
+    #[test]
+    fn an_anchored_tenure_may_still_leave_its_witness_once() {
+        use crate::hold_cell::NoRewrite;
+        let mem = Mem::default();
+        let t = Cell::new(1_000);
+        let a = setup(&mem, &t);
+        let head = |txid| Position::Known {
+            generation: 1,
+            txid,
+            checksum: 7,
+        };
+        let hold = run(a.acquire("owners/x", || true, async || Ok(1))).unwrap();
+        let cell = Mutex::new(Some(hold));
+        hold_cell::verify(&cell, || true, head(2)).unwrap();
+        let mut written = std::collections::BTreeSet::from([read(&mem).encode()]);
+        // One that nothing was sent for leaves nothing behind.
+        a.anchoring(&cell, || true).unwrap();
+        assert!(hold_cell::rewrite_dropped(&cell));
+        a.anchoring(&cell, || true).unwrap();
+        let mut lands = || {
+            assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Written);
+            assert!(written.insert(read(&mem).encode()), "written twice");
+        };
+        lands();
+        let naming = |to| a.rewriting(&cell, || true, to);
+        naming(Some(other())).unwrap();
+        lands();
+        assert_eq!(naming(None), Err(NoRewrite::Spent), "the anchor's bytes");
+        hold_cell::acknowledge(&cell, || true, Some(head(3))).unwrap();
+        naming(None).unwrap();
+        lands();
+        naming(Some(witness())).unwrap();
+        lands();
+        hold_cell::acknowledge(&cell, || true, Some(head(4))).unwrap();
+        assert_eq!(naming(None), Err(NoRewrite::Spent), "once");
+    }
+
+    /// An accepted loss stays in the record through everybody who writes one, whatever else
+    /// changes in it: a hold taken over nobody and over a dead one, its anchor, a naming, a
+    /// "no witness", its release (verified, or not), an idle pass, and the release of an
+    /// acquisition that nobody knew had landed.
+    #[test]
+    fn every_writer_of_a_record_carries_an_accepted_loss() {
+        let mem = Mem::default();
+        let t = Cell::new(1_000);
+        let a = setup(&mem, &t);
+        let head = |txid| Position::Known {
+            generation: 1,
+            txid,
+            checksum: 7,
+        };
+        let lost = |holder: Option<(&str, &str)>, generation, loss_accepted| {
+            let holder = holder.map(|(n, i)| (n.to_owned(), i.to_owned()));
+            let recorded = crate::recorded_head::RecordedHead {
+                head: head(2),
+                set_at: 4,
+                loss_accepted,
+                ..crate::recorded_head::RecordedHead::UNKNOWN
+            };
+            OwnerRecord {
+                holder,
+                generation,
+                recorded: Some(recorded),
+            }
+            .encode()
+        };
+        for loss in [None, Some(3)] {
+            let mut seen = Vec::new();
+            let mut carried = |writer: &'static str| {
+                assert_eq!(read(&mem).recorded.unwrap().loss_accepted, loss, "{writer}");
+                seen.push((writer, read(&mem).encode()));
+            };
+            let acquire = || run(a.acquire("owners/x", || true, async || Ok(1))).unwrap();
+            // Of the process before the one that has that node's lease.
+            mem.overwrite("owners/x", Some(&lost(Some(("b", "i1")), 5, loss)));
+            acquire();
+            carried("an acquisition over a dead holder");
+            mem.overwrite("owners/x", Some(&lost(None, 6, loss)));
+            let cell = Mutex::new(Some(acquire()));
+            carried("an acquisition");
+            hold_cell::verify(&cell, || true, head(2)).unwrap();
+            let writes = || assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Written);
+            a.anchoring(&cell, || true).unwrap();
+            writes();
+            carried("an anchor");
+            a.rewriting(&cell, || true, Some(other())).unwrap();
+            writes();
+            carried("a naming");
+            hold_cell::acknowledge(&cell, || true, Some(head(3))).unwrap();
+            a.rewriting(&cell, || true, None).unwrap();
+            writes();
+            carried("a \"no witness\"");
+            let ended = hold_cell::end(&cell).unwrap();
+            assert_eq!(run(a.release(&ended)), Released::Released);
+            carried("a release");
+            assert_eq!(run(a.release(&acquire())), Released::Released);
+            carried("a release that verified nothing");
+            let pass = run(a.acquire_unchanged("owners/x", |_| true, || true)).unwrap();
+            carried("an idle pass");
+            assert_eq!(run(a.release(&pass)), Released::Released);
+            carried("an idle pass's release");
+            mem.overwrite("owners/x", Some(&lost(Some(("a", "i1")), 20, loss)));
+            let resolved = run(a.resolve("owners/x", 20, None, false));
+            assert_eq!(resolved, Released::Released);
+            carried("a resolver");
+            let all: std::collections::BTreeSet<_> = seen.iter().map(|(_, body)| body).collect();
+            assert_eq!(all.len(), seen.len(), "each wrote a record of its own");
+        }
+    }
+
+    /// What the bucket has of a head that only a witness may have alone stays in the record
+    /// with the tail, through everybody who writes it, and goes with the tail.
+    #[test]
+    fn every_writer_of_a_tail_carries_what_the_bucket_has() {
+        let mem = Mem::default();
+        let t = Cell::new(1_000);
+        let a = setup(&mem, &t);
+        let head = |generation, txid| Position::Known {
+            generation,
+            txid,
+            checksum: 7,
+        };
+        let said = || {
+            let recorded = read(&mem).recorded.unwrap();
+            (recorded.head, recorded.set_at, recorded.in_bucket)
+        };
+        let acquire = || run(a.acquire("owners/x", || true, async || Ok(1))).unwrap();
+        for its_release_lands in [true, false] {
+            let before = OwnerRecord {
+                holder: None,
+                generation: 6,
+                recorded: Some(crate::recorded_head::RecordedHead {
+                    head: head(1, 11),
+                    set_at: 6,
+                    ..crate::recorded_head::RecordedHead::UNKNOWN
+                }),
+            };
+            mem.overwrite("owners/x", Some(&before.encode()));
+            // Hold 7 tells (1,11), and its witness alone has (7,12).
+            let cell = Mutex::new(Some(acquire()));
+            hold_cell::goes_by_record(&cell, 1);
+            hold_cell::verify(&cell, || true, head(1, 11)).unwrap();
+            hold_cell::activated(&cell);
+            a.rewriting(&cell, || true, Some(witness())).unwrap();
+            assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Written);
+            assert_eq!(said(), (head(1, 11), 7, None));
+            hold_cell::acknowledge_on_witness(&cell, || true, Some(head(7, 12))).unwrap();
+            let ended = hold_cell::end(&cell).unwrap();
+            let left = (head(7, 12), 7, Some(head(1, 11)));
+            let next = if its_release_lands {
+                assert_eq!(run(a.release(&ended)), Released::Released);
+                assert_eq!((said(), read(&mem).tail()), (left, Some(&tail(7))));
+                acquire()
+            } else {
+                // What this process keeps of it, over its own record.
+                let kept = Requirement::frozen(&ended).unwrap();
+                let prepare = |_: Option<&OwnerRecord>, _| Ok(Some((kept, 7)));
+                run(a.acquire_prepared("owners/x", || true, async || Ok(1), prepare)).unwrap()
+            };
+            assert_eq!((said(), read(&mem).tail()), (left, Some(&tail(7))));
+            // The witness is silent: nothing was verified.
+            assert_eq!(run(a.release(&next)), Released::Released);
+            assert_eq!((said(), read(&mem).tail()), (left, Some(&tail(7))));
+            let mut lost = read(&mem);
+            lost.generation = 20;
+            lost.holder = Some(("a".into(), "i1".into()));
+            // As a held record says it.
+            let recorded = lost.recorded.as_mut().unwrap();
+            recorded.completeness = crate::recorded_head::Completeness::LowerBound;
+            mem.overwrite("owners/x", Some(&lost.encode()));
+            let resolved = run(a.resolve("owners/x", 20, None, false));
+            assert_eq!(resolved, Released::Released);
+            assert_eq!((said(), read(&mem).tail()), (left, Some(&tail(7))));
+            // It answers: what it had is in the bucket, and the hold ends before it runs.
+            let cell = Mutex::new(Some(acquire()));
+            hold_cell::goes_by_record(&cell, 1);
+            hold_cell::resolved(&cell, || true).unwrap();
+            hold_cell::verify(&cell, || true, head(7, 12)).unwrap();
+            hold_cell::sending(&cell);
+            let brought = hold_cell::end(&cell).unwrap();
+            assert_eq!(run(a.release(&brought)), Released::Released);
+            assert_eq!(said(), (head(7, 12), 7, None));
+            assert_eq!(read(&mem).tail(), None);
+        }
+    }
+
+    /// An anchor that landed while its hold did not know is not taken back: the release
+    /// finds it, and stamps the same head with the same generation. So does what this
+    /// process keeps of the hold. One that landed as the hold ended anchors nobody.
+    #[test]
+    fn a_landed_anchor_is_never_taken_back() {
+        let mem = Mem::default();
+        let t = Cell::new(1_000);
+        let a = setup(&mem, &t);
+        let head = Position::Known {
+            generation: 1,
+            txid: 2,
+            checksum: 7,
+        };
+        let stamped = Requirement {
+            in_bucket: None,
+            head,
+            set_at: 4,
+            completeness: crate::recorded_head::Completeness::Complete,
+        };
+        let inherited = crate::recorded_head::RecordedHead {
+            head: Position::Empty,
+            set_at: 2,
+            ..crate::recorded_head::RecordedHead::UNKNOWN
+        };
+        for hold_ended in [false, true] {
+            mem.overwrite(
+                "owners/x",
+                Some(
+                    &OwnerRecord {
+                        holder: None,
+                        generation: 3,
+                        recorded: Some(inherited),
+                    }
+                    .encode(),
+                ),
+            );
+            let hold = run(a.acquire("owners/x", || true, async || Ok(1))).unwrap();
+            assert_eq!(read(&mem).recorded.unwrap().set_at, 2);
+            let cell = Mutex::new(Some(hold));
+            hold_cell::verify(&cell, || true, head).unwrap();
+            a.anchoring(&cell, || true).unwrap();
+            let ended = if hold_ended {
+                let ended = hold_cell::rewrite_sending(&cell, || true).unwrap();
+                assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Written);
+                ended
+            } else {
+                // Neither the answer nor the read after it.
+                mem.lose_next_reply.set(true);
+                mem.fail_get_after.set(Some(0));
+                assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Unresolved);
+                let ended = hold_cell::end(&cell).unwrap();
+                assert!(!ended.head.anchored);
+                ended
+            };
+            assert_eq!(read(&mem).recorded.unwrap().set_at, 4, "it landed");
+            assert_eq!(Requirement::frozen(&ended), Some(stamped));
+            assert_eq!(run(a.release(&ended)), Released::Released);
+            let released = read(&mem);
+            assert_eq!(released.holder, None);
+            assert_eq!(Requirement::of_record(&released), Some(stamped));
+        }
+    }
+
+    /// Which hold must be anchored, from what its acquisition found.
+    #[test]
+    fn a_hold_is_settled_by_the_record_it_was_acquired_over() {
+        use crate::replication::{EMPTY, SegmentId};
+        let mem = Mem::default();
+        let t = Cell::new(1_000);
+        let a = setup(&mem, &t);
+        let acquire = || run(a.acquire("owners/x", || true, async || Ok(1))).unwrap();
+        let at = |generation, txid| SegmentId { generation, txid };
+        let new = acquire();
+        assert!(new.is_settled(EMPTY), "an actor that never had a record");
+        // Put there by a restore of the app, for one.
+        assert!(!new.is_settled(at(7, 2)));
+        let lost = acquire();
+        assert!(!lost.is_settled(EMPTY), "a hold was lost before this one");
+        assert!(lost.is_settled(at(1, 2)), "the hold before wrote it");
+        assert!(!lost.is_settled(at(7, 2)));
+        let recorded = crate::recorded_head::RecordedHead {
+            head: Position::Known {
+                generation: 1,
+                txid: 2,
+                checksum: 7,
+            },
+            set_at: 5,
+            ..crate::recorded_head::RecordedHead::UNKNOWN
+        };
+        for (generation, settled) in [(5, true), (6, false)] {
+            let before = OwnerRecord {
+                holder: None,
+                generation,
+                recorded: Some(recorded),
+            };
+            mem.overwrite("owners/x", Some(&before.encode()));
+            let hold = acquire();
+            assert_eq!(hold.is_settled(at(1, 2)), settled, "stamped by 5");
+            assert!(!hold.is_settled(at(1, 3)), "another end");
+            assert!(!hold.is_settled(EMPTY));
+        }
     }
 
     /// A rewrite that landed with its hold not knowing: the hold's

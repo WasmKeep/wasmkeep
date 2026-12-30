@@ -15,6 +15,11 @@ pub const HEADER: &str = "wasmkeep-restore 3";
 /// ([`Request::app`]): the node looks whether it is still that one.
 pub const HEADER_APP: &str = "wasmkeep-restore 4";
 
+/// The first line of a request that says which transaction of the live history it brings back
+/// ([`Request::origin`]), beside its app: the node looks whether that is of the history it
+/// has. Only in an app that goes by its records (ADR 0068), every node of which reads it.
+pub const HEADER_ORIGIN: &str = "wasmkeep-restore 5";
+
 /// The first version whose nodes read a request under [`HEADER_APP`]: major,
 /// minor and patch.
 const READS_APP: (u32, u32, u32) = (0, 26, 1);
@@ -37,7 +42,8 @@ pub fn reads_app(version: &str) -> bool {
 /// Validated description of a staged LTX snapshot. No credentials belong here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
-    /// Source position or backup run, for operator diagnostics.
+    /// Source position or backup run, for operator diagnostics. It begins with [`LIVE`] if
+    /// that was the live history.
     pub source: String,
     /// Encoded LTX byte count.
     pub size: u64,
@@ -51,12 +57,47 @@ pub struct Request {
     /// was deleted and created again, or restored as a whole. `None`: by a command
     /// that does not say, or beside a node that would not read it.
     pub app: Option<String>,
+    /// What was read of the live history, in an app that goes by its records. Written beside
+    /// `app` only. `None`: of an archive, or of an app that goes by the listing.
+    pub origin: Option<Origin>,
     /// Of an actor of a sharded map: the deploy (`seq` of the app's `current`)
     /// under which the map was held. Every deploy and rollback raises it, so
     /// another one is found out, whether or not it held the map again.
     pub hold: Option<Hold>,
     /// Of `--at`, from the live history: the moment asked for.
     pub moment: Option<Moment>,
+}
+/// How [`Request::source`] begins if the live history was read.
+pub const LIVE: &str = "live ";
+
+/// A transaction of a history: where the chain that was read for a restore ends. A number
+/// alone is no such name: two holds can have written one of the same number, of which one is
+/// not of the history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Origin {
+    /// Its generation and number.
+    pub end: SegmentId,
+    /// The LTX checksum of the database after it.
+    pub checksum: u64,
+}
+impl Origin {
+    fn encode(&self) -> String {
+        let Self { end, checksum } = self;
+        format!("from {}:{} {checksum:016x}\n", end.generation, end.txid)
+    }
+    fn decode(line: &str) -> Option<Self> {
+        let (end, checksum) = line.strip_prefix("from ")?.split_once(' ')?;
+        let (generation, txid) = end.split_once(':')?;
+        let origin = Self {
+            end: SegmentId {
+                generation: generation.parse().ok()?,
+                txid: txid.parse().ok()?,
+            },
+            checksum: u64::from_str_radix(checksum, 16).ok()?,
+        };
+        // In no other spelling.
+        (origin.encode().trim_end() == line).then_some(origin)
+    }
 }
 /// The moment that a restore goes back to, and the last write before it that the
 /// bucket had. A write that a witness acknowledged can be of before that moment, and
@@ -113,9 +154,11 @@ impl Request {
     pub fn encode(&self) -> Vec<u8> {
         let hold = self.hold.as_ref().map(Hold::encode).unwrap_or_default();
         let moment = self.moment.as_ref().map(Moment::encode);
-        let (header, app) = match &self.app {
-            Some(app) => (HEADER_APP, format!("app {app}\n")),
-            None => (HEADER, String::new()),
+        let (header, app) = match (&self.app, &self.origin) {
+            (Some(app), Some(origin)) => (HEADER_ORIGIN, format!("app {app}\n{}", origin.encode())),
+            (Some(app), None) => (HEADER_APP, format!("app {app}\n")),
+            // Without it a node that goes by the records refuses what is of the live history.
+            (None, _) => (HEADER, String::new()),
         };
         format!(
             "{header}\n{}\n{} {} {}\n{}\n{app}{hold}{}",
@@ -135,9 +178,10 @@ impl Request {
             return None;
         }
         let mut lines = std::str::from_utf8(bytes).ok()?.lines();
-        let names_app = match lines.next()? {
-            HEADER => false,
-            HEADER_APP => true,
+        let (names_app, names_origin) = match lines.next()? {
+            HEADER => (false, false),
+            HEADER_APP => (true, false),
+            HEADER_ORIGIN => (true, true),
             _ => return None,
         };
         let source = lines.next()?.to_owned();
@@ -177,6 +221,11 @@ impl Request {
         } else {
             None
         };
+        let origin = if names_origin {
+            Some(Origin::decode(lines.next()?)?)
+        } else {
+            None
+        };
         // Each at most once, in this order.
         let mut more = lines.next();
         let mut hold = None;
@@ -198,6 +247,7 @@ impl Request {
             checksum,
             if_head,
             app,
+            origin,
             hold,
             moment,
         })
@@ -295,6 +345,7 @@ mod tests {
                 txid: 10,
             }),
             app: None,
+            origin: None,
             hold: None,
             moment: None,
         };
@@ -357,7 +408,7 @@ mod tests {
                 && body.ends_with("\n5:10\napp 0123456789abcdef\nhold 7\nat -7 5:9\n"),
             "{body}"
         );
-        assert_eq!(Request::decode(body.as_bytes()), Some(of_app));
+        assert_eq!(Request::decode(body.as_bytes()), Some(of_app.clone()));
         for (was, is) in [
             ("app 0123456789abcdef\n", ""),
             ("app 0123456789abcdef", "app 0123456789ABCDEF"),
@@ -369,6 +420,33 @@ mod tests {
             ),
             // A node that reads no `app` must not take it for the form it knows.
             (HEADER_APP, HEADER),
+        ] {
+            let other = body.replace(was, is);
+            assert!(Request::decode(other.as_bytes()).is_none(), "{other}");
+        }
+        // And with what was read of the live history.
+        let from = Request {
+            origin: Some(Origin {
+                end: last,
+                checksum: 0x80ab_cdef_0123_4567,
+            }),
+            ..of_app
+        };
+        let body = String::from_utf8(from.encode()).unwrap();
+        assert!(
+            body.starts_with("wasmkeep-restore 5\n")
+                && body.contains("\napp 0123456789abcdef\nfrom 5:9 80abcdef01234567\nhold 7\n"),
+            "{body}"
+        );
+        assert_eq!(Request::decode(body.as_bytes()), Some(from));
+        for (was, is) in [
+            ("from 5:9 80abcdef01234567\n", ""),
+            ("from 5:9 80abcdef01234567", "from 5:9"),
+            ("from 5:9 80abcdef01234567", "from 9 80abcdef01234567"),
+            ("from 5:9 80abcdef01234567", "from 05:9 80abcdef01234567"),
+            ("from 5:9 80abcdef01234567", "from 5:9 80ABCDEF01234567"),
+            ("from 5:9 80abcdef01234567", "from 5:9 80abcdef01234567 x"),
+            (HEADER_ORIGIN, HEADER_APP),
         ] {
             let other = body.replace(was, is);
             assert!(Request::decode(other.as_bytes()).is_none(), "{other}");

@@ -647,6 +647,7 @@ pub(super) async fn control_loop(cluster: std::sync::Weak<Cluster>, every: Durat
     }
     let mut watch = control::ControlWatch::new();
     let mut asked_with = None;
+    let mut format_with = None;
     loop {
         let next = tokio::time::Instant::now() + every;
         let Some(c) = cluster.upgrade() else {
@@ -656,6 +657,7 @@ pub(super) async fn control_loop(cluster: std::sync::Weak<Cluster>, every: Durat
             return;
         }
         let marker = c.refresh_control_if_changed(&mut watch).await;
+        c.follow_format(marker.as_ref(), &mut format_with).await;
         c.list_asks_if_changed(marker, &mut asked_with).await;
         drop(c);
         tokio::time::sleep_until(next).await;
@@ -1116,6 +1118,20 @@ impl Cluster {
     /// an older peer cannot suppress discovery (ADR 0042 amendment).
     pub(crate) fn sweeps_idle(&self) -> bool {
         self.removes_released_leases()
+    }
+
+    /// Whether the process `instance` of `node`, which a record names, may still live, by
+    /// this node's view. What it says of one that is gone is no proof of that: who takes the
+    /// actor asks for it.
+    pub(crate) fn may_live(&self, node: &str, instance: &str) -> bool {
+        if node == self.node_id {
+            return instance == self.instance;
+        }
+        let now = now_ms();
+        let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
+        peers.get(node).is_some_and(|peer| {
+            peer.believed_until_ms > now && peer.instance.as_deref().is_none_or(|i| i == instance)
+        })
     }
 
     /// Whether this node seals the old history of actors that nobody holds again, under

@@ -153,13 +153,16 @@ has one: the minor version below which no node may serve it. Such a run is
 backup format 2 (with `--all`, as soon as one app of the run has a floor), and
 one in which no app has a floor is format 1. An unreadable floor record fails
 the backup. The recorded-head setting
-(`formats/<tenant>/<app>/recorded-head`) is not carried: after a restore into
-another prefix, run `wasmkeep app format --enable` again there.
+(`formats/<tenant>/<app>/recorded-head`) is not carried: the restore makes it where the app's upgrade floor is
+at this version. Below that, finalize the app and [switch it](../cluster-upgrades.md#the-recorded-head-ownership-format).
 
 A run with an [encrypted app](#an-app-that-is-encrypted-in-the-bucket) uses
 format 3. `backup create` reports when a run raises the archive's format.
 An in-place restore can do this too. Its undo run backs up the target and
-becomes the archive's latest run. [Upgrade backup hosts before finalizing](../cluster-upgrades.md#from-026-to-027).
+becomes the archive's latest run. [Upgrade backup hosts before finalizing](../cluster-upgrades.md#from-027-to-028).
+
+A run in which an app [goes by its ownership records](#how-certain-a-backed-up-actor-is) uses
+format 4. The same holds for it.
 
 Online create refuses all virtual-hosted-style settings (including an explicit
 false value) and bucket overrides. Explicit endpoint URLs must be origins
@@ -279,6 +282,55 @@ the cached database checksum. A new snapshot beyond the cached head starts a
 fresh replay. Destination reads therefore exceed ADR 0033's optimized estimates.
 Concurrent prune markers refuse completion conservatively; completed markers
 permit later creates. The stopped-cluster copy and drill below remain available.
+
+### How certain a backed-up actor is
+
+A node that dies can leave an upload on its way, which lands later. No node takes such an
+object once the actor's ownership record names another end of its history. `backup create`
+reads that record too, in an app that
+[goes by its records](../protocols/hand-over.md#which-history-is-the-actors). Each actor in the run is then one of two:
+
+- **Certified:** the record says that the actor's history ends where the copy does. In a
+  `peer-held` class it can still lack writes that only the witness has, as said above
+  and below.
+- **Provisional:** nothing says so yet. The copy may lack the last writes that a node had
+  told somebody, or hold a branch that the app left out. The run says why.
+
+An actor is provisional while a node is waking it, for a moment. It stays so for longer
+when its last node died, and the one that took it over has only answered reads since: until
+the actor's next write, or its next sleep after a wake. So are the sleeping actors of an app
+that was switched a short time ago. A node of the app settles these in the background, up to 500
+every half hour. It does not find an actor with a very long name, or one without an ownership
+record, and leaves one that points at a witness: their next wake settles them. Credentials that may not read
+`owners/` still make a run; all its actors are provisional. So are all actors of such an app in
+a run made by an older `wasmkeep` that does not read these records: it copies what the bucket
+lists, and does not say whether that is what the app has. If `create` cannot tell whether the app goes by its ownership
+records, since `formats/` or `nodes/` was not read, it makes no run of it: run it again.
+
+`create` reads each provisional actor once more before it copies the app's files. Then it says how many are
+left and names the first ten. It still ends with 0: the run is whole. `backup list` and `backup verify` give
+the number, and so does the schedule's log line (`verified actors=900 provisional=2 on_witness=1`).
+
+`backup restore` refuses a run in which actors of the app are provisional, before it changes
+anything, and names them. Take another run, or give `--accept-provisional` to restore
+them as they are. `actor restore --from` asks for the same flag, for its one actor only. A
+`backup restore` of an undo run never asks: that run was made while no node could have told
+anything. `actor restore --from` of an undo run does.
+
+A node can let go of a `peer-held` actor whose last writes are only on its witness, when the bucket does not
+answer it for example. If the witness is down then, the bucket lacks these writes until it is back. Such an
+actor stays certified, since its history is not in doubt, and nothing refuses it. But `create` counts these
+actors apart, names the first ten with their witness, and keeps the number in the run. `backup list`,
+`backup verify`, `backup restore` and `actor restore --from` say it again. To have the writes in the archive,
+bring the witness back, call the actor once, and make another run. An actor whose writes were given up with
+`actor accept-loss` is not counted: nobody has them. Nor is one that a node holds now, or held when it died:
+the bucket does not tell how far behind that one is.
+
+With `--history all` a run also keeps the objects that the app left out. It says by which
+record each history was read, and whoever reads the archive leaves the same objects out.
+
+For an actor that nothing touched since the run before, `create` asks nothing: it lists the
+app's ownership records once. Another actor costs two small reads more than before.
 
 ### Files and assets
 
@@ -641,6 +693,9 @@ deploy checks. The archive and target must have disjoint bucket/prefix locations
 Both use the `AWS_*` environment, unless `--from-env` gives the archive its own
 (below).
 
+A run in which actors of the app are [provisional](#how-certain-a-backed-up-actor-is) is
+refused without `--accept-provisional`.
+
 `--force` permits a partial undo backup, with an explicit
 warning naming every actor the undo cannot recover. It never permits a live
 app node, a tombstone, or a partial selected run (except the pinned partial
@@ -654,6 +709,11 @@ command waits only for writes an old holder of the app may still land (the
 quiet wait, below). It rebuilds generation floors and the alarm index, then
 installs versions and current pointers, and removes `restoring` last.
 
+**In an app that goes by its ownership records**, the restore writes the record of each
+actor too, before it removes `restoring`: nobody holds the actor, and its history ends where the
+backup does. What an old node of the app had on its way is then left out if it lands, and a
+backup made right after the restore is certified. **[Idle expiry](../cluster-operations.md#idle-expiry) counts from the restore:** an
+actor that nobody calls afterwards is deleted once its class's limit has passed since.
 ### An archive in another account, region or endpoint
 
 `--from-env FILE` opens the archive with the settings in `FILE`,
@@ -962,7 +1022,7 @@ objects first; neither `--abort` nor `--force` can reconstruct missing data.
 
 Each actor returns to its own backed-up moment. Due alarms may fire again;
 external effects can repeat, sockets reconnect, and old operator intents and
-ownership records are not restored. A restore drill is still required to
+ownership records are not restored (an app that goes by its records gets new ones, above). A restore drill is still required to
 validate your infrastructure and operational procedure.
 
 To look at a restored copy without running the app's side effects a second

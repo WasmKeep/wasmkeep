@@ -20,21 +20,22 @@ a guarantee that every item will ship in the next version.
 
 ## Now
 
-**[0.27.0](docs/changelog/0.27.0.md)** encrypts the files that an app already has
-([how](docs/deploy/encrypting-an-app.md#the-files-of-an-app-that-is-there-already)) and lists and deletes the dead
-letters of a queue page by page, in every SDK with a queue client. A release has 7 files instead of 50.
-Before it, **[0.26.0](docs/changelog/0.26.0.md)** brought [scheduled jobs](docs/scheduled-jobs.md),
+**[0.28.0](CHANGELOG.md)** is about answers and backups to trust. What an actor answered stays true after the node that
+gave the answer is lost ([how](docs/protocols/hand-over.md#which-history-is-the-actors)), and
+[backups](docs/deploy/backup-and-restore.md#how-certain-a-backed-up-actor-is) say how certain they are of each actor.
+Projects [deploy from GitHub Actions](docs/deploy/from-github.md), and a node counts its
+[local copies that are not in use](docs/monitoring.md#local-copies-not-in-use).
+Before it came [encrypted apps](docs/deploy/encrypting-an-app.md), [scheduled jobs](docs/scheduled-jobs.md),
 [limits per app](docs/deploy/several-apps.md), [HTTPS](docs/deploy/https.md),
-[scheduled backups](docs/deploy/backup-and-restore.md#schedule-a-backup),
-[`wasmkeep logs`](docs/monitoring.md#read-one-apps-logs) and a cluster page in the [inspector](docs/inspector.md).
+[scheduled backups](docs/deploy/backup-and-restore.md#schedule-a-backup) and a cluster page in the
+[inspector](docs/inspector.md).
 
 ## Next
 
 | Release | Theme | Planned work |
 | --- | --- | --- |
-| **0.28** | Recovery and backups to trust | After two crashes in a row an actor never goes back behind an answer that it gave ([#1169](https://github.com/WasmKeep/wasmkeep/issues/1169)), and backups and restores follow the same record. A count of local copies that are not in use ([#484](https://github.com/WasmKeep/wasmkeep/issues/484)). Deploys from GitHub. |
 | **0.29** | Stability, speed and measurements | No new features. The simulation runs the server's own code for ownership and uploads. The kill test also pauses a node and moves its clock. A shorter pause when a node dies, and one upload for several durable writes of a busy actor ([#816](https://github.com/WasmKeep/wasmkeep/issues/816), [designed](docs/adr/0067-answers-held-until-their-write-is-durable.md)). Fewer requests at rest. Then new measurements beside `workerd`, celld and Rivet, with everything needed to repeat them. |
-| **0.30** | Comfortable to run | Drain a node or go back one deploy from the local web page, delete everything about one person, try a copy of an app with its own data, and certificates that a node orders and renews. |
+| **0.30** | Comfortable to run | Drain a node or go back one deploy from the local web page, delete everything about one person, try a copy of an app with its own data, and certificates that a node orders and renews. Local copies that are not in use go by themselves ([#484](https://github.com/WasmKeep/wasmkeep/issues/484)). |
 
 Then Beta and 1.0, below. The [release gates](docs/releasing.md) apply to each release commit, with the checks of a
 cluster that runs two versions. A new API, protocol or stored form belongs in a minor release. The changelog and the

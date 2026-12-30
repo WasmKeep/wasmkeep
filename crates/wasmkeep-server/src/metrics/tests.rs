@@ -437,6 +437,8 @@ fn the_alert_rules_use_only_metrics_that_exist() {
     ));
     m.state_keys_denied.get_in(&app, &[]);
     m.reseal_actors.get_in(&app, &[("state", "stuck")]);
+    m.proved_actors.get_in(&app, &[("outcome", "stamped")]);
+    m.unproven_actors.get_in(&app, &[("state", "waiting")]);
     m.connect_pool_connections
         .get_in(&app, &[("binding", "main"), ("state", "in_use")]);
     m.connect_pool_claim
@@ -496,6 +498,14 @@ fn the_alert_rules_use_only_metrics_that_exist() {
         (
             "wasmkeep_reseal_actors",
             "tenant=\"acme\",app=\"shop\",state=\"stuck\"",
+        ),
+        (
+            "wasmkeep_proved_actors_total",
+            "tenant=\"acme\",app=\"shop\",outcome=\"stamped\"",
+        ),
+        (
+            "wasmkeep_unproven_actors",
+            "tenant=\"acme\",app=\"shop\",state=\"waiting\"",
         ),
         (
             "wasmkeep_connect_pool_connections",

@@ -9,6 +9,10 @@ use wasmkeep_runtime::ActorAddress;
 use wasmkeep_server::history::{self, Point};
 use wasmkeep_storage::{SqlValue, readonly};
 
+use super::witness_takeover::by_record::{
+    anchors, bucket_at, goes_by_record, held_at, new_minor, stamped,
+};
+
 /// The retention window of these tests: long next to a burst of writes
 /// and a hibernation, so what the passes delete is what the window kept.
 const WINDOW: Duration = Duration::from_secs(3);
@@ -24,6 +28,17 @@ async fn compacting(
     store: &Arc<dyn ObjectStore>,
     retention: Duration,
 ) -> Node {
+    compacting_with(id, data, store, retention, |_| ()).await
+}
+
+/// The same with `adjust` made to its configuration.
+async fn compacting_with(
+    id: &str,
+    data: &Path,
+    store: &Arc<dyn ObjectStore>,
+    retention: Duration,
+    adjust: fn(&mut ActorConfig),
+) -> Node {
     let node = node_configured(
         id,
         data,
@@ -38,6 +53,7 @@ async fn compacting(
             let cluster = c.cluster.as_mut().unwrap();
             cluster.history_retention = retention;
             cluster.idle_compaction = true;
+            adjust(c);
         },
     )
     .await;
@@ -490,6 +506,8 @@ async fn a_chain_continues_after_a_release_whose_answer_was_lost() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_idle_pass_leaves_the_snapshot_and_its_segment_and_the_same_database() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    // With a head in the record the owner match below holds: another test's.
+    super::without_heads(&store).await;
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let a = compacting("a", da.path(), &store, WINDOW).await;
     let b = compacting("b", db.path(), &store, WINDOW).await;
@@ -1047,8 +1065,19 @@ async fn rested(
     name: &str,
     retention: Duration,
 ) -> (Node, Vec<String>) {
+    rested_with(dir, hooked, name, retention, |_| ()).await
+}
+
+/// The same with `adjust` made to the node's configuration.
+async fn rested_with(
+    dir: &Path,
+    hooked: &Arc<Hooked>,
+    name: &str,
+    retention: Duration,
+    adjust: fn(&mut ActorConfig),
+) -> (Node, Vec<String>) {
     let store: Arc<dyn ObjectStore> = Arc::clone(hooked) as Arc<dyn ObjectStore>;
-    let a = compacting("a", dir, &store, retention).await;
+    let a = compacting_with("a", dir, &store, retention, adjust).await;
     settle().await;
     let released = refusing_history_deletes(hooked, async || {
         writes(&a, name, 0, 3).await;
@@ -1341,6 +1370,69 @@ async fn bucket_errors_under_hold_continue_to_done() {
 #[tokio::test(flavor = "multi_thread")]
 async fn three_bucket_errors_under_hold_stop_the_chain() {
     failure_under_hold(false, 3).await;
+}
+
+/// ADR 0068: in an app that goes by its records, a pass whose own listing ends where the
+/// hold just before it stamped moves that stamp on to its own generation, each one of a
+/// chain too. So the wake after them finds a settled history, and writes no record more
+/// than after a clean release.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_after_idle_passes_writes_no_record_more() {
+    let hooked = Hooked::new(bucket_at(new_minor()).await);
+    let dir = tempfile::tempdir().unwrap();
+    let window = Duration::from_millis(500);
+    let (a, before) = rested_with(dir.path(), &hooked, "x", window, goes_by_record).await;
+    let store = &hooked.inner;
+    let (head, writer, _) = stamped(store).await;
+    assert_eq!(writer, 2, "the writer's release stamped what it wrote");
+    a.service.limit_idle_passes(Some((2, 1)));
+    let passes = (before.len() - 2).div_ceil(2) as u64;
+    assert!(passes > 1, "not several batches: {before:?}");
+    for pass in 1..=passes {
+        let last = pass == passes;
+        let outcome = if last { "done" } else { "continued" };
+        assert_eq!(run_one_pass(&a).await, outcome, "pass {pass}");
+        let (at, stamp, _) = stamped(store).await;
+        assert_eq!((at, stamp), (head, writer + pass), "pass {pass}");
+    }
+    assert_eq!(actor_keys(store, "x").await.len(), 2);
+
+    let written = anchors().await;
+    let r = send_runnable(a.addr, "GET", "/actor/t/x/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "6"), "{}", r.body);
+    let (_, generation) = held_at(store).await;
+    assert_eq!(generation, writer + passes + 1);
+    assert_eq!(anchors().await, written, "settled by the last pass's stamp");
+}
+
+/// A pass that could not list says nothing of the history: its release keeps the stamp it
+/// found. Nor does the pass after it, which finds the stamp of a hold before the last: an
+/// upload of the hold in between could be on its way for all that it knows. The wake after
+/// them restores, and anchors that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_after_an_unverified_release_keeps_the_stamp() {
+    let hooked = Hooked::new(bucket_at(new_minor()).await);
+    let dir = tempfile::tempdir().unwrap();
+    let window = Duration::from_millis(500);
+    let (a, _) = rested_with(dir.path(), &hooked, "x", window, goes_by_record).await;
+    let store = &hooked.inner;
+    let (head, writer, _) = stamped(store).await;
+    hooked.fail_lists.store(3, Ordering::SeqCst);
+    for outcome in ["continued", "done"] {
+        assert_eq!(run_one_pass(&a).await, outcome);
+        let (at, stamp, _) = stamped(store).await;
+        assert_eq!((at, stamp), (head, writer), "{outcome}");
+    }
+    // Another node: this one's own memory of its holds is no part of it.
+    let other = tempfile::tempdir().unwrap();
+    let shared: Arc<dyn ObjectStore> = Arc::clone(store);
+    let b = compacting_with("b", other.path(), &shared, window, goes_by_record).await;
+    let written = anchors().await;
+    let r = send_runnable(b.addr, "GET", "/actor/t/x/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "6"), "{}", r.body);
+    let (_, generation) = held_at(store).await;
+    assert_eq!(generation, writer + 3);
+    assert_eq!(anchors().await, (written.0 + 1, written.1));
 }
 
 fn sweep_now() -> u64 {

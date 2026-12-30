@@ -564,6 +564,7 @@ impl<T> Queue<T> {
         let acknowledged = if at_landing {
             hold_cell::acknowledge(cell, valid, Some(entry.position))
         } else {
+            hold_cell::reached_the_bucket(cell, entry.position);
             Ok(())
         };
         if acknowledged.is_err() {

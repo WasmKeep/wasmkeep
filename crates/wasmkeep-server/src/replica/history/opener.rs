@@ -123,7 +123,8 @@ impl Opener {
         }
     }
 
-    pub(super) const fn root(&self) -> &StateRoot {
+    /// The app whose history it opens.
+    pub const fn root(&self) -> &StateRoot {
         &self.root
     }
 

@@ -627,6 +627,33 @@ impl Pending {
         heads
     }
 
+    /// Whether a record that this process wrote and that carries no head is still its own:
+    /// of a live hold, a parked one, or one whose release has not landed.
+    fn any_without_head(&self) -> bool {
+        let live = {
+            let holds = self.holds.lock().unwrap_or_else(|p| p.into_inner());
+            holds.values().any(without_head)
+        };
+        live || self.parked().iter().any(|(hold, _)| !hold.head.recorded)
+            || self
+                .entries
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .any(|e| matches!(e, PendingEntry::Release(hold) if !hold.head.recorded))
+    }
+
+    /// Whether this node holds the actor whose record is `key`, live or parked, by a record
+    /// that carries no head.
+    fn is_without_head(&self, key: &str) -> bool {
+        let holds = self.holds.lock().unwrap_or_else(|p| p.into_inner());
+        holds.get(key).is_some_and(without_head)
+            || self
+                .parked()
+                .iter()
+                .any(|(hold, _)| hold.key == key && !hold.head.recorded)
+    }
+
     /// Whether this node holds the actor whose record is `key`.
     fn holds(&self, key: &str) -> bool {
         self.holds
@@ -1022,12 +1049,7 @@ impl LeaseHold {
                 // The setting may have been enabled since it was read:
                 // read again before the next acquisition. Not if another
                 // acquisition has read it so since.
-                cluster
-                    .pending
-                    .format
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .take_if(|(_, format)| *format == AppFormat::Version1);
+                cluster.forget_version_1();
                 Err(OwnershipError::Unavailable(
                     "the ownership record is in the recorded-head format (wasmkeep-owner 2), \
                      which this node had not seen the app enable: reading the setting again"
@@ -1386,7 +1408,7 @@ impl LeaseHold {
                 .release_attempt()
                 .min(left.max(Duration::from_millis(50)));
             let invalid = !cluster.node_lease_valid();
-            let answer = tokio::time::timeout(bound, cluster.owners.release_answer(&hold))
+            let answer = tokio::time::timeout(bound, cluster.release_now(&hold))
                 .await
                 .unwrap_or(ReleaseAnswer::PENDING);
             let (sent, written) = (answer.released, answer.written);
@@ -1430,7 +1452,90 @@ impl LeaseHold {
     }
 }
 
+/// How many actors [`Cluster::note_judged`] keeps, and how many answers about them.
+const JUDGED_MAX: usize = 100_000;
+
+/// Whether the live hold in `cell` wrote a record that carries no head.
+fn without_head(cell: &Cell) -> bool {
+    let hold = cell.lock().unwrap_or_else(|p| p.into_inner());
+    hold.as_ref().is_some_and(|hold| !hold.head.recorded)
+}
+
 impl Cluster {
+    /// Reads the app's ownership-format setting again once `marker` (`control/changed`, as
+    /// just read) is another than after the last read of it: the switch of a running app
+    /// (ADR 0068, section 7). Only a node that knows it as not enabled, whose version goes by
+    /// the records: it goes one way. A read without an answer is tried again next time.
+    pub(super) async fn follow_format(
+        &self,
+        marker: Option<&Option<Vec<u8>>>,
+        with: &mut Option<Option<Vec<u8>>>,
+    ) {
+        let Some(marker) = marker.filter(|now| with.as_ref() != Some(*now)) else {
+            return;
+        };
+        // Not known: a read of it failed, or an acquisition met a record with a head. One that
+        // has taken nothing without a head reads it before it takes anything.
+        let behind = match self.format_known() {
+            Some(AppFormat::RecordedHead) => false,
+            Some(AppFormat::Version1) => true,
+            None => self.holds_without_head(),
+        };
+        if !self.may_switch() || !behind {
+            return;
+        }
+        self.forget_version_1();
+        match self.format_gate(self.validity.epoch()).await {
+            Ok(_) => *with = Some(marker.clone()),
+            Err(e) => {
+                tracing::debug!(error = ?e, "reading the app's ownership-format setting again failed; tried again");
+            }
+        }
+    }
+
+    /// This build switches while it runs: from the release that goes by the records on.
+    pub(crate) fn may_switch(&self) -> bool {
+        let release = wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
+        self.own_minor.as_ref().is_ok_and(|this| *this >= release)
+    }
+
+    /// The setting as last read, in whichever epoch.
+    fn format_known(&self) -> Option<AppFormat> {
+        let format = self.pending.format.lock();
+        format.unwrap_or_else(|p| p.into_inner()).map(|(_, f)| f)
+    }
+
+    fn forget_version_1(&self) {
+        self.pending
+            .format
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take_if(|(_, format)| *format == AppFormat::Version1);
+    }
+
+    /// Whether this node read that the app's records carry a head, and may have taken
+    /// actors before it did.
+    pub(crate) fn has_switched(&self) -> bool {
+        self.may_switch() && self.format_known() == Some(AppFormat::RecordedHead)
+    }
+
+    /// Whether a record that this process wrote without a head is still its own.
+    pub(crate) fn holds_without_head(&self) -> bool {
+        self.pending.any_without_head()
+    }
+
+    /// The same of one actor, live or parked.
+    pub(crate) fn is_without_head(&self, address: &ActorAddress) -> bool {
+        self.pending.is_without_head(&self.owner_key(address))
+    }
+
+    /// Whether nothing keeps this node from going by the ownership records alone, as its
+    /// heartbeat says: it does not know the setting as not enabled, and has nothing that it
+    /// took without a head. One that has not read it yet reads it before it takes anything.
+    pub(super) fn records_heads_alone(&self) -> bool {
+        self.format_known() != Some(AppFormat::Version1) && !self.holds_without_head()
+    }
+
     /// The app's ownership-format setting (ADR 0035, section 5), read
     /// once per lease epoch (so again after a lapse), before any
     /// acquisition. Absent: version 1, as before. Enabled: version 2
@@ -1792,6 +1897,67 @@ impl Cluster {
         }
     }
 
+    /// Anchors what the hold `lease` restored (ADR 0068, section 3): writes its record once
+    /// more, with the head that it verified and its own generation as the stamp, or finds
+    /// that a second write of it that names a witness did so. Asked before any guest code
+    /// runs in the hold. Sent at most twice, each for a lease attempt: the same bytes on
+    /// the same version, so a first one that landed with its answer lost is found, or fails
+    /// the second.
+    ///
+    /// # Errors
+    /// Why the hold may run nothing. The write may have landed, or may still: the hold's
+    /// release is conditional on the version that the hold knows, and finds it
+    /// ([`Owners::release`]). It then stamps the same head with the same generation, so
+    /// what landed is never taken back.
+    pub(crate) async fn anchor_hold(
+        &self,
+        address: &ActorAddress,
+        lease: &LeaseView,
+    ) -> Result<(), String> {
+        let key = self.owner_key(address);
+        let lock = self.pending.lock_of(&key);
+        let _locked = lock.lock().await;
+        let valid = || lease.validity.valid_in(lease.epoch);
+        let mut last = Rewritten::NotSent;
+        for _ in 0..2 {
+            // Under the lock, so that no other write of this record is on its way from
+            // here: one before this may have ended either way.
+            match lease.anchored() {
+                None => return Err("the hold ended".into()),
+                Some(true) => break,
+                Some(false) => {}
+            }
+            // One recorded and never sent, by a call cut before it, may name a store that
+            // was not asked: it goes. One that was sent stays.
+            hold_cell::rewrite_dropped(&lease.cell);
+            match self.owners.anchoring(&lease.cell, valid) {
+                // The attempt before, still without an answer: sent again as it is.
+                Ok(_) | Err(hold_cell::NoRewrite::Unresolved) => {}
+                Err(why) => return Err(format!("its record cannot be written now: {why:?}")),
+            }
+            let sent = self.owners.rewrite(&lease.cell, valid);
+            last = tokio::time::timeout(self.lease_attempt, sent)
+                .await
+                .unwrap_or(Rewritten::Unresolved);
+            match last {
+                Rewritten::Written | Rewritten::Unresolved => {}
+                Rewritten::Superseded => return Err("another node holds the actor".into()),
+                Rewritten::NotSent => {
+                    hold_cell::rewrite_dropped(&lease.cell);
+                    return Err("nothing was sent: this node may not write it now".into());
+                }
+            }
+        }
+        // After the answer, not before it: the hold may have ended, or this node's lease
+        // run out, while it was awaited.
+        if lease.anchored() != Some(true) {
+            return Err(format!("its record was not written: {last:?}"));
+        }
+        lease
+            .acknowledge(None)
+            .map_err(|_| "the hold ended while its record was written".to_owned())
+    }
+
     /// The hold's generation, and where the bucket is for it as an open
     /// tells a store: its acknowledged head (a position of an earlier
     /// generation, or none, while nothing of its own has landed). `None`:
@@ -1849,7 +2015,7 @@ impl Cluster {
     pub(crate) fn note_judged(&self, address: &ActorAddress) {
         let key = self.owner_key(address);
         let mut judged = self.judged.lock().unwrap_or_else(|p| p.into_inner());
-        if judged.len() >= 100_000 {
+        if judged.len() >= JUDGED_MAX {
             judged.clear();
         }
         judged.insert(key.into());
@@ -1857,9 +2023,14 @@ impl Cluster {
 
     /// The idle origin an actor's version 2 record carries (`idle-since`,
     /// ADR 0035), for an idle expiry pass: read only for actors this node
-    /// refused, whose refused cycles rewrote the record. `None`: none,
-    /// unreadable, or not refused here.
-    pub(crate) async fn carried_idle_since(&self, address: &ActorAddress) -> Option<u64> {
+    /// refused, whose refused cycles rewrote the record, and once for each
+    /// `version` of it (the listing's `ETag`). `None`: none, unreadable, or
+    /// not refused here.
+    pub(crate) async fn carried_idle_since(
+        &self,
+        address: &ActorAddress,
+        version: &str,
+    ) -> Option<u64> {
         if !self.owners.recorded_head() {
             return None;
         }
@@ -1872,15 +2043,29 @@ impl Cluster {
         if !self.pending.was_refused(&key) && !judged {
             return None;
         }
-        let read = tokio::time::timeout(self.lease_attempt, async {
-            self.store.get(&self.location(&key)).await?.bytes().await
+        let carried = || self.carried.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, since)) = carried().get(&*key).filter(|(of, _)| of == version) {
+            return *since;
+        }
+        let (read, of) = tokio::time::timeout(self.lease_attempt, async {
+            let got = self.store.get(&self.location(&key)).await?;
+            let of = got.meta.e_tag.clone();
+            Ok::<_, object_store::Error>((got.bytes().await?, of))
         })
         .await
         .ok()?
         .ok()?;
-        wasmkeep_cluster::node_lease::OwnerRecord::decode(&read)?
-            .recorded?
-            .idle_since_ms
+        let record = wasmkeep_cluster::node_lease::OwnerRecord::decode(&read)?;
+        let since = record.recorded.and_then(|recorded| recorded.idle_since_ms);
+        // Another version than was listed, or none that could be told: read again.
+        if !version.is_empty() && of.as_deref() == Some(version) {
+            let mut carried = carried();
+            if carried.len() >= JUDGED_MAX {
+                carried.clear();
+            }
+            carried.insert(key.into(), (version.to_owned(), since));
+        }
+        since
     }
 
     /// The generation of `address`'s parked hold if its wake gives no tail
@@ -1973,6 +2158,15 @@ impl Cluster {
         self.lease_attempt.min(Duration::from_secs(1))
     }
 
+    /// One try at the release of `hold`. What a hold that ran nothing may say of the history
+    /// is asked last, right before the write: this node's lease must be the one it was
+    /// acquired in, without a lapse since (ADR 0068, section 4).
+    async fn release_now(&self, hold: &Hold) -> ReleaseAnswer {
+        let since = hold.head.by_record.since;
+        let stands = || since.is_none_or(|epoch| self.validity.valid_in(epoch));
+        self.owners.release_answer_if(hold, stands).await
+    }
+
     /// One release, bounded by [`Self::release_attempt`]. One sent while
     /// this node's lease is not valid, with a hold in hand, is counted if
     /// it lands (ADR 0020, section 1, amendment of 2026-11-14): sent
@@ -1994,7 +2188,7 @@ impl Cluster {
             return Released::Pending;
         }
         let invalid = !self.node_lease_valid();
-        let answer = tokio::time::timeout(self.release_attempt(), self.owners.release_answer(hold))
+        let answer = tokio::time::timeout(self.release_attempt(), self.release_now(hold))
             .await
             .unwrap_or(ReleaseAnswer::PENDING);
         let (sent, written) = (answer.released, answer.written);
@@ -2824,6 +3018,70 @@ impl LeaseView {
         )
     }
 
+    /// Whether the hold may tell a history that ends at `end` only once it is anchored (ADR
+    /// 0068, section 2), in an app whose nodes go by the record. False for a hold that
+    /// ended: whatever follows finds that.
+    pub(crate) fn must_anchor(&self, end: wasmkeep_cluster::replication::SegmentId) -> bool {
+        let cell = self.cell.lock().unwrap_or_else(|p| p.into_inner());
+        cell.as_ref()
+            .is_some_and(|hold| hold.head.recorded && !hold.is_settled(end))
+    }
+
+    /// The app goes by its records, as this hold finds before it restores or lists
+    /// ([`hold_cell::goes_by_record`]).
+    pub(crate) fn goes_by_record(&self) {
+        hold_cell::goes_by_record(&self.cell, self.epoch);
+    }
+
+    /// Whether the record that it acquired may be of an open gate
+    /// ([`HoldHead::may_be_of_an_open_gate`](hold_cell::HoldHead::may_be_of_an_open_gate)).
+    pub(crate) fn may_be_of_an_open_gate(&self) -> bool {
+        let cell = self.cell.lock().unwrap_or_else(|p| p.into_inner());
+        cell.as_ref()
+            .is_some_and(|hold| hold.head.may_be_of_an_open_gate())
+    }
+
+    /// Whether it found that the app does.
+    pub(crate) fn by_record(&self) -> bool {
+        let cell = self.cell.lock().unwrap_or_else(|p| p.into_inner());
+        cell.as_ref()
+            .is_some_and(|hold| hold.head.by_record.since.is_some())
+    }
+
+    /// Has its release say that what it restored is the actor's history, and whether it will
+    /// ([`hold_cell::prove`]).
+    pub(crate) fn prove(&self) -> bool {
+        let (validity, epoch) = (&self.validity, self.epoch);
+        hold_cell::prove(&self.cell, || validity.valid_in(epoch))
+    }
+
+    /// The hold goes on to run the actor ([`hold_cell::activated`]).
+    pub(crate) fn activated(&self) {
+        hold_cell::activated(&self.cell);
+    }
+
+    /// An object of the hold's own goes to the history ([`hold_cell::sending`]).
+    pub(crate) fn sending(&self) {
+        hold_cell::sending(&self.cell);
+    }
+
+    /// What became of one is known ([`hold_cell::answered`]).
+    pub(crate) fn answered(&self) {
+        hold_cell::answered(&self.cell);
+    }
+
+    /// What an idle pass's own listing says of the stamp it found
+    /// ([`hold_cell::passes_on`]).
+    pub(crate) fn passes_on(&self, listing: &wasmkeep_cluster::replication::Listing) {
+        hold_cell::passes_on(&self.cell, listing);
+    }
+
+    /// Whether the hold's record is known to carry its own stamp; `None` once it ended.
+    pub(crate) fn anchored(&self) -> Option<bool> {
+        let cell = self.cell.lock().unwrap_or_else(|p| p.into_inner());
+        cell.as_ref().map(|hold| hold.head.anchored)
+    }
+
     /// The requirement the hold inherited at acquisition (tests).
     #[cfg(test)]
     pub(crate) fn inherited(&self) -> Option<wasmkeep_cluster::local_heads::Requirement> {
@@ -2947,5 +3205,101 @@ mod pending_tests {
         stop.store(true, Ordering::SeqCst);
         passes.join().unwrap();
         assert_eq!(empty, 0, "read as empty with an entry pending");
+    }
+}
+
+#[cfg(test)]
+mod anchor_tests {
+    use object_store::memory::InMemory;
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    use wasmkeep_cluster::replication::SegmentId;
+
+    use super::*;
+
+    /// ADR 0068, section 3: the write of the anchor is confirmed, but while its answer was
+    /// awaited the hold ended, or this node's lease did. The hold runs nothing, though the
+    /// record has its stamp.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_confirmed_anchor_of_a_hold_that_is_over_activates_nothing() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Meanwhile {
+            Nothing,
+            HoldEnds,
+            LeaseEnds,
+        }
+        for meanwhile in [
+            Meanwhile::Nothing,
+            Meanwhile::HoldEnds,
+            Meanwhile::LeaseEnds,
+        ] {
+            let slow = Arc::new(ThrottledStore::new(
+                InMemory::new(),
+                ThrottleConfig::default(),
+            ));
+            let store: Arc<dyn ObjectStore> = slow.clone();
+            let format = StorePath::from(app_format::key("", "t", "default"));
+            let body = app_format::ENABLED_BODY.to_vec();
+            store.put(&format, body.into()).await.unwrap();
+            let mut config = ClusterConfig::over_one_client("a", "http://a", store.clone());
+            config.app = "t/default".into();
+            config.lease = LeaseConfig::new(3_000, 200, 500, 100).unwrap();
+            config.heartbeat = Duration::from_millis(500);
+            let node = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+            node.identity().await.unwrap();
+            while !node.node_lease_valid() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let x = ActorAddress::new("t", "c", "x").unwrap();
+            // Its third hold, on what the first wrote: no record names that end.
+            for _ in 0..2 {
+                let before = LeaseHold::acquire(&node, &x).await.unwrap();
+                assert_eq!(before.release().await, LeaseReturn::Released);
+            }
+            let hold = LeaseHold::acquire(&node, &x).await.unwrap();
+            let view = hold.view();
+            view.verify(Position::Known {
+                generation: 1,
+                txid: 2,
+                checksum: 7,
+            })
+            .unwrap();
+            assert!(view.must_anchor(SegmentId {
+                generation: 1,
+                txid: 2
+            }));
+            // A second write that was recorded, and cut before anything was sent.
+            node.owners.set_witness_format(true);
+            let witness = wasmkeep_cluster::recorded_head::Witness {
+                node: wasmkeep_cluster::recorded_head::NodeName::new("w").unwrap(),
+                store: wasmkeep_cluster::recorded_head::StoreId([3; 16]),
+            };
+            let cut = node.owners.rewriting(&view.cell, || true, Some(witness));
+            cut.unwrap();
+            slow.config_mut(|c| c.wait_put_per_call = Duration::from_millis(600));
+            let anchor = node.anchor_hold(&x, &view);
+            let ends = async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                match meanwhile {
+                    Meanwhile::Nothing => {}
+                    Meanwhile::HoldEnds => {
+                        hold_cell::end(&view.cell).unwrap();
+                    }
+                    Meanwhile::LeaseEnds => {
+                        let _ = view.validity.publish(None);
+                    }
+                }
+            };
+            let (anchored, ()) = tokio::join!(anchor, ends);
+            assert_eq!(
+                anchored.is_ok(),
+                meanwhile == Meanwhile::Nothing,
+                "{meanwhile:?}: {anchored:?}"
+            );
+            let key = node.location(&node.owner_key(&x));
+            let body = store.get(&key).await.unwrap().bytes().await.unwrap();
+            let record = wasmkeep_cluster::node_lease::OwnerRecord::decode(&body).unwrap();
+            assert_eq!(record.witness(), None);
+            assert_eq!(record.recorded.unwrap().set_at, record.generation);
+        }
     }
 }

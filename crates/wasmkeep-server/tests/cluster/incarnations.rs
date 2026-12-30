@@ -221,6 +221,14 @@ pub(super) async fn replace_history(store: &Store, name: &str, stage: &Stage) {
             .await
             .unwrap();
     }
+    // The record says nothing any more of where the history ends.
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    use wasmkeep_cluster::recorded_head::RecordedHead;
+    let owner = Key::from(test_key(Family::Owners, &format!("t/{name}")));
+    let record = store.get(&owner).await.unwrap().bytes().await.unwrap();
+    let mut record = OwnerRecord::decode(&record).unwrap();
+    record.recorded = record.recorded.map(|_| RecordedHead::UNKNOWN);
+    store.put(&owner, record.encode().into()).await.unwrap();
 }
 
 /// What an `actor restore` to `stage` by a node before 0.18 leaves: the

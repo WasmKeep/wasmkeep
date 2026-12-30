@@ -1,18 +1,27 @@
 //! `wasmkeep app format`: an app's ownership-format setting ([ADR 0035],
 //! section 5), as the nodes read it, and with `--enable` the one-way switch
-//! to the recorded-head format: only while no node of the app is live (the
-//! app stopped and drained), and the last of them stopped longer ago than the late-write
+//! to the recorded-head format. An app that runs is switched where it is, once its upgrade
+//! floor lets it go by its ownership records ([ADR 0068], section 7): its nodes are told, and
+//! each lets go of what it took before. Below that floor only while no node of the app is
+//! live, and the last of them stopped longer ago than the late-write
 //! window. `cluster diagnose` probes the bucket's semantics, not this
 //! setting; its result says nothing about either.
 //!
 //! [ADR 0035]: ../../../docs/adr/0035-a-recorded-head-on-hand-over.md
+//! [ADR 0068]: ../../../docs/adr/0068-which-history-is-an-actors.md
 
 use object_store::ObjectStoreExt as _;
-use wasmkeep_cluster::app_format::{self, AppFormat};
+use wasmkeep_cluster::app_format::{self, AppFormat, floor::Minor};
+use wasmkeep_cluster::membership::{self, NodeInfo};
+use wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
 
 use wasmkeep_server::apps::enable_recorded_head;
 
 use crate::AppFormatArgs;
+
+/// How long the command waits for the nodes to follow, and how often it looks.
+const FOLLOWS: std::time::Duration = std::time::Duration::from_secs(180);
+const LOOKS: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// `wasmkeep app format`.
 pub(crate) fn run(args: &AppFormatArgs) -> anyhow::Result<()> {
@@ -39,14 +48,11 @@ pub(crate) fn run(args: &AppFormatArgs) -> anyhow::Result<()> {
         println!("{}", describe(tenant, app, &key, body.as_deref()));
         return Ok(());
     }
-    match app_format::decode(body.as_deref()) {
-        Ok(AppFormat::RecordedHead) => {
-            println!("{tenant}/{app}: the recorded-head format is already enabled");
-            return Ok(());
-        }
+    let enabled = match app_format::decode(body.as_deref()) {
+        Ok(format) => format == AppFormat::RecordedHead,
         Err(e) => anyhow::bail!("{tenant}/{app}: {e}; nothing written"),
-        Ok(AppFormat::Version1) => {}
-    }
+    };
+    let served = format!("{tenant}/{app}");
     let prefixed = wasmkeep_cluster::state_root::StateRoot::new(&prefix, tenant, app)
         .prefix()
         .to_owned();
@@ -54,20 +60,27 @@ pub(crate) fn run(args: &AppFormatArgs) -> anyhow::Result<()> {
         std::sync::Arc::clone(&store),
         prefixed,
     );
-    let nodes = rt.block_on(wasmkeep_cluster::membership::all_heartbeats(&keys))?;
+    let nodes = rt.block_on(membership::all_heartbeats(&keys))?;
     let horizon = wasmkeep_server::heartbeat_horizon_ms(
         wasmkeep_server::DEFAULT_HEARTBEAT,
         &wasmkeep_cluster::lease::LeaseConfig::default_safe(),
     );
     // After the listing, and by the bucket's clock: this machine's, if it is
     // ahead, would find no node live and the late writes over.
-    let now = rt
+    let clock = rt
         .block_on(crate::status::BucketClock::read(&keys))
-        .map_err(|why| anyhow::anyhow!("{tenant}/{app}: {why}; nothing written"))?
-        .now_ms();
-    let late = u64::try_from(wasmkeep_server::apps::LATE_WRITES.as_millis()).unwrap_or(u64::MAX);
-    enable_check(&nodes, &format!("{tenant}/{app}"), now, horizon, late)
-        .map_err(|why| anyhow::anyhow!("{tenant}/{app}: {why}; nothing written"))?;
+        .map_err(|why| anyhow::anyhow!("{served}: {why}; nothing written"))?;
+    let now = clock.now_ms();
+    let runs = !live(&nodes, &served, now, horizon).is_empty();
+    if enabled {
+        println!("{served}: the recorded-head format is already enabled");
+        // Told once more: a node may have missed it, or the command was stopped here.
+        if !behind(&nodes, &served, now, horizon).is_empty() {
+            crate::announce_intent(&rt, &keys);
+            rt.block_on(followed(&keys, &served, &clock, horizon));
+        }
+        return Ok(());
+    }
     // The writer itself (ADR 0043, sections 3 and 5): not a `wasmkeep`
     // older than the app's upgrade floor.
     let readers = rt.block_on(wasmkeep_server::apps::Readers::read(
@@ -78,7 +91,11 @@ pub(crate) fn run(args: &AppFormatArgs) -> anyhow::Result<()> {
     ))?;
     wasmkeep_cluster::upgrade::this_minor()
         .and_then(|this| readers.settings_writer(this))
-        .map_err(|why| anyhow::anyhow!("{tenant}/{app}: {why}; nothing written"))?;
+        .map_err(|why| anyhow::anyhow!("{served}: {why}; nothing written"))?;
+    let late = u64::try_from(wasmkeep_server::apps::LATE_WRITES.as_millis()).unwrap_or(u64::MAX);
+    let floor = readers.floor().clone().ok().flatten();
+    enable_check(&nodes, &served, now, horizon, late, floor)
+        .map_err(|why| anyhow::anyhow!("{served}: {why}; nothing written"))?;
     let change = args.record.recording().change(
         &store,
         &prefix,
@@ -87,41 +104,112 @@ pub(crate) fn run(args: &AppFormatArgs) -> anyhow::Result<()> {
     );
     change.run_blocking(&rt, || {
         rt.block_on(enable_recorded_head(&store, &key))
-            .map_err(|e| anyhow::anyhow!("{tenant}/{app}: {e}"))
+            .map_err(|e| anyhow::anyhow!("{served}: {e}"))
     })?;
     println!(
-        "{tenant}/{app}: the recorded-head format is enabled, for good. Start only nodes of \
+        "{served}: the recorded-head format is enabled, for good. Start only nodes of \
          this version or later; a server outside the bucket's registrations must be upgraded \
          too before it starts."
     );
+    if runs {
+        crate::announce_intent(&rt, &keys);
+        rt.block_on(followed(&keys, &served, &clock, horizon));
+    }
     Ok(())
 }
 
+/// The live nodes of the app.
+fn live<'a>(
+    nodes: &'a [NodeInfo],
+    served: &str,
+    now_ms: u64,
+    horizon_ms: u64,
+) -> Vec<&'a NodeInfo> {
+    let mine = nodes.iter().filter(|n| membership::serves(n, served));
+    mine.filter(|n| membership::is_live(n, now_ms, horizon_ms))
+        .collect()
+}
+
+/// Those that do not say yet that they go by the ownership records: they have not read the
+/// setting, or still hold what they took before.
+fn behind<'a>(nodes: &'a [NodeInfo], served: &str, now_ms: u64, horizon_ms: u64) -> Vec<&'a str> {
+    let live = live(nodes, served, now_ms, horizon_ms).into_iter();
+    live.filter(|n| !n.can_history_by_record)
+        .map(|n| n.id.as_str())
+        .collect()
+}
+
+/// Waits until every live node of the app has followed the switch, and says so. They do it
+/// by themselves, whether somebody waits or not.
+async fn followed(
+    keys: &wasmkeep_cluster::object_store::ObjectStoreBucket,
+    served: &str,
+    clock: &crate::status::BucketClock,
+    horizon_ms: u64,
+) {
+    println!(
+        "{served}: its nodes let go of the actors that they took before, and close their open \
+         sockets as for a move. Waiting for them."
+    );
+    let until = tokio::time::Instant::now() + FOLLOWS;
+    loop {
+        tokio::time::sleep(LOOKS).await;
+        let nodes = membership::all_heartbeats(keys).await;
+        let left = match &nodes {
+            Ok(nodes) => behind(nodes, served, clock.now_ms(), horizon_ms).join(", "),
+            Err(e) => format!("not known, the bucket did not answer: {e}"),
+        };
+        if left.is_empty() {
+            println!("{served}: every node goes by the ownership records from now on.");
+            return;
+        }
+        if tokio::time::Instant::now() >= until {
+            println!(
+                "{served}: not every node has followed yet ({left}). They go on by themselves; \
+                 run this again to look."
+            );
+            return;
+        }
+    }
+}
+
 /// Whether the app may switch to the recorded-head format now (ADR 0035,
-/// section 5), from its nodes' heartbeats.
+/// section 5; ADR 0068, section 7), from its nodes' heartbeats and its upgrade floor.
 pub(crate) fn enable_check(
-    nodes: &[wasmkeep_cluster::membership::NodeInfo],
+    nodes: &[NodeInfo],
     served: &str,
     now_ms: u64,
     horizon_ms: u64,
     late_ms: u64,
+    floor: Option<Minor>,
 ) -> Result<(), String> {
-    let mine: Vec<_> = nodes
-        .iter()
-        .filter(|n| wasmkeep_cluster::membership::serves(n, served))
-        .collect();
-    let live: Vec<&str> = mine
-        .iter()
-        .filter(|n| wasmkeep_cluster::membership::is_live(n, now_ms, horizon_ms))
-        .map(|n| n.id.as_str())
-        .collect();
+    let since = HISTORY_BY_RECORD_RELEASE;
+    let live = live(nodes, served, now_ms, horizon_ms);
     if !live.is_empty() {
-        return Err(format!(
-            "nodes still run the app ({}): stop and drain it first",
-            live.join(", ")
-        ));
+        let older = |n: &&&NodeInfo| Minor::of_node_version(&n.version).is_none_or(|v| v < since);
+        let names = |nodes: Vec<&&NodeInfo>| {
+            let names: Vec<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
+            names.join(", ")
+        };
+        let too_old: Vec<_> = live.iter().filter(older).collect();
+        if floor.is_none_or(|floor| floor < since) {
+            return Err(format!(
+                "nodes still run the app ({}): finish its upgrade to {since} first (`wasmkeep \
+                 cluster upgrade finalize`), and it is switched while it runs; or stop and drain \
+                 it",
+                names(live.iter().collect())
+            ));
+        }
+        if !too_old.is_empty() {
+            return Err(format!(
+                "these nodes of the app are older than {since}: {}. Upgrade or stop them",
+                names(too_old)
+            ));
+        }
+        return Ok(());
     }
-    if let Some(last) = mine.iter().map(|n| n.written_at_ms).max()
+    let mine = nodes.iter().filter(|n| membership::serves(n, served));
+    if let Some(last) = mine.map(|n| n.written_at_ms).max()
         && now_ms < last.saturating_add(late_ms)
     {
         return Err(format!(
@@ -174,25 +262,55 @@ mod tests {
     #[test]
     fn enabling_waits_for_stopped_nodes() {
         let (horizon, late) = (15_000, 40_000);
+        let below = HISTORY_BY_RECORD_RELEASE.previous();
         let now = 1_000_000;
         let ok = [node("a", now - 60_000, true), node("b", now - 70_000, true)];
-        assert_eq!(enable_check(&ok, "t/a", now, horizon, late), Ok(()));
+        assert_eq!(enable_check(&ok, "t/a", now, horizon, late, below), Ok(()));
         let live = [node("a", now - 1_000, false)];
         assert!(
-            enable_check(&live, "t/a", now, horizon, late)
+            enable_check(&live, "t/a", now, horizon, late, below)
                 .unwrap_err()
                 .contains("stop")
         );
         let recent = [node("a", now - 20_000, true)];
         assert!(
-            enable_check(&recent, "t/a", now, horizon, late)
+            enable_check(&recent, "t/a", now, horizon, late, below)
                 .unwrap_err()
                 .contains("wait")
         );
         // Another app's nodes do not count.
         let mut other = node("x", now, false);
         other.app = "t/other".into();
-        assert_eq!(enable_check(&[other], "t/a", now, horizon, late), Ok(()));
+        assert_eq!(
+            enable_check(&[other], "t/a", now, horizon, late, below),
+            Ok(())
+        );
+    }
+
+    /// ADR 0068, section 7: an app that runs is switched where it is once its floor and its
+    /// nodes let it; those that do not say yet that they follow are waited for.
+    #[test]
+    fn an_app_that_runs_is_switched_once_its_upgrade_is_finished() {
+        let (horizon, late, now) = (15_000, 40_000, 1_000_000);
+        let since = Some(HISTORY_BY_RECORD_RELEASE);
+        let of = |id: &str, version: &str, says: bool| NodeInfo {
+            version: version.to_owned(),
+            can_history_by_record: says,
+            ..node(id, now - 1_000, false)
+        };
+        let both = [of("a", "0.28.0", true), of("b", "0.28.1", false)];
+        assert_eq!(
+            enable_check(&both, "t/a", now, horizon, late, since),
+            Ok(())
+        );
+        assert_eq!(behind(&both, "t/a", now, horizon), ["b"]);
+        assert_eq!(behind(&both, "t/other", now, horizon), [""; 0]);
+        let mixed = [of("a", "0.28.0", true), of("b", "0.27.3", false)];
+        let why = enable_check(&mixed, "t/a", now, horizon, late, since).unwrap_err();
+        assert!(why.contains(": b."), "{why}");
+        let below = HISTORY_BY_RECORD_RELEASE.previous();
+        let why = enable_check(&both, "t/a", now, horizon, late, below).unwrap_err();
+        assert!(why.contains("finalize"), "{why}");
     }
 
     /// The write is create-only: enabled once, then already enabled; an

@@ -201,6 +201,8 @@ pub(super) struct ActorState {
     pub(super) held: Option<Held>,
     /// Another node's lease seen on the bucket: (owner, expiry in ms).
     pub(super) owner_hint: Option<(String, u64)>,
+    /// The last [`Self::ensure_owner_with`] took the actor, whatever came of it then.
+    pub(super) acquired: bool,
     /// The last `ensure_ready` failed because the actor already ran a newer
     /// deploy than this node has: a temporary refusal (503), not an error.
     pub(super) behind_deploy: bool,
@@ -1089,6 +1091,7 @@ impl ActorState {
                 until_ms: *until,
             });
         }
+        self.acquired = false;
         let _timed = self.timing.work(super::timing::Work::Restore);
         // Whatever ran before may be stale now: close it all. The database
         // is rebuilt from the bucket unless it is already current.
@@ -1171,6 +1174,7 @@ impl ActorState {
         match LeaseHold::acquire_for(&cluster, &self.address, listed, peer_held).await {
             Ok(hold) => {
                 self.owner_hint = None;
+                self.acquired = true;
                 let (view, generation) = (hold.view(), hold.generation().unwrap_or(0));
                 // Its level (ADR 0046) is fixed now, for the tenure.
                 let level = self.peer_level_for(&cluster, &view);
@@ -1644,6 +1648,40 @@ impl ActorState {
             }
         }
         Ok(db)
+    }
+
+    /// Before the hold's first guest code: anchors what it restored, if that is not settled
+    /// (ADR 0068, section 3), and says that the hold goes on to run the actor. After the
+    /// first snapshot of an empty history, so that the record names what the bucket has.
+    ///
+    /// # Errors
+    /// Why nothing may run in this hold.
+    async fn anchor(&mut self) -> Result<(), String> {
+        let (Some(cluster), Some(slot)) = (self.cluster.clone(), self.replica().cloned()) else {
+            return Ok(());
+        };
+        let (lease, waits) = slot.lock().await.unanchored();
+        if !waits {
+            lease.activated();
+            return Ok(());
+        }
+        let anchored = cluster.anchor_hold(&self.address, &lease).await;
+        let outcome = if anchored.is_ok() {
+            "written"
+        } else {
+            "failed"
+        };
+        crate::metrics::anchored(&self.app_labels, outcome);
+        match &anchored {
+            Ok(()) => {
+                lease.activated();
+                tracing::info!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), "wrote the actor's ownership record again before it runs: a hold before this one was lost, and an upload of it may still land");
+            }
+            Err(why) => {
+                crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %why, "the actor's ownership record could not be written before it runs: the event is not run, and the actor is given up");
+            }
+        }
+        anchored
     }
 
     /// After an event: uploads what it committed (and a periodic snapshot).
@@ -2511,6 +2549,18 @@ impl ActorState {
                     self.db = Some(db);
                     return Err(e);
                 }
+            }
+            // Last before any guest code can run, start functions included: what was
+            // restored is told from here on (ADR 0068, section 3).
+            if let Err(why) = self.anchor().await {
+                // Nothing ran: the event is not run, and another node may take the actor.
+                self.drop_hold(Dropped::Failure);
+                drop(db);
+                self.activation_interrupted = true;
+                if let Some(service) = self.service.get().and_then(std::sync::Weak::upgrade) {
+                    service.mailboxes.hibernate(&self.address);
+                }
+                return Err(format!("activation not anchored: {why}; retry"));
             }
             let mut host = ActorHost::new(
                 db,

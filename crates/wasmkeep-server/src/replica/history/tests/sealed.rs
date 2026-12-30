@@ -363,7 +363,8 @@ async fn the_other_two_readers_open_with_the_same_opener() {
     let dir = tempfile::tempdir().unwrap();
     let feed = async |opener: &Opener, file: &str| {
         let (out, listed) = (dir.path().join(file), listed.clone());
-        export_from_listing(store, opener, "c", ENCODED, listed, &out, 1 << 20).await
+        let gate = &standing::Gate::Shut;
+        export_from_listing(store, opener, "c", ENCODED, gate, listed, &out, 1 << 20).await
     };
     let opener = Opener::new(store, &app.f.root, app.own());
     let (read, _) = feed(&opener, "feed.db").await.unwrap();
@@ -386,7 +387,8 @@ async fn the_other_two_readers_open_with_the_same_opener() {
 }
 
 /// Requests, one by one: an app that is not sealed costs one small read more
-/// than before, and a listing only when a secrets key is given.
+/// than before, and a listing only when a secrets key is given. The app's upgrade floor is
+/// read beside that: whether it goes by its ownership records.
 #[tokio::test]
 async fn an_app_that_is_not_sealed_costs_one_small_read() {
     let app = App::plain().await;
@@ -401,6 +403,7 @@ async fn an_app_that_is_not_sealed_costs_one_small_read() {
         "LIST prefix/state/acme/shop/actors/c/a%2525%2520b".to_owned(),
     ];
     asked.push(format!("GET {}", app.state_key("current")));
+    asked.push("GET prefix/formats/acme/shop/floor".to_owned());
     asked.sort();
     let (store, log) = Log::of(&app.f.store);
     let (n, _) = app.read_from(&store, &[], Point::Head).await.unwrap();
@@ -441,7 +444,7 @@ async fn a_sealed_app_costs_three_small_reads() {
         .unwrap();
     let asked = log.taken();
     let of_keys = asked.iter().filter(|r| r.contains("state-keys")).count();
-    assert_eq!((of_keys, asked.len()), (3, 6 + 3), "{asked:?}");
+    assert_eq!((of_keys, asked.len()), (3, 7 + 3), "{asked:?}");
     assert_eq!(asked.iter().filter(|r| r.starts_with("LIST")).count(), 1);
 
     // An older data key, for three objects: its copy and its reservation.
@@ -451,7 +454,7 @@ async fn a_sealed_app_costs_three_small_reads() {
         .unwrap();
     let asked = log.taken();
     let of_keys = asked.iter().filter(|r| r.contains("state-keys")).count();
-    assert_eq!((of_keys, asked.len()), (5, 6 + 5), "{asked:?}");
+    assert_eq!((of_keys, asked.len()), (5, 7 + 5), "{asked:?}");
 }
 
 /// A refused app is refused first: where a file would have gone is not even
@@ -471,7 +474,9 @@ async fn a_refusal_comes_before_any_file() {
     assert!(matches!(read, Err(Error::NeedsKey { .. })), "{read:?}");
     let keyless = Opener::new(store, root, Vec::new());
     let (listed, out) = (BTreeMap::new(), nowhere.join("out.db"));
-    let read = export_from_listing(store, &keyless, "c", ENCODED, listed, &out, 1 << 20).await;
+    let gate = &standing::Gate::Shut;
+    let read =
+        export_from_listing(store, &keyless, "c", ENCODED, gate, listed, &out, 1 << 20).await;
     assert!(matches!(read, Err(Error::NeedsKey { .. })), "{read:?}");
 }
 
@@ -720,7 +725,7 @@ async fn credentials_for_the_history_alone_read_an_app_that_is_not_sealed() {
     assert!(warning.contains(folder), "{warning}");
     assert!(warning.contains("was not checked"), "{warning}");
     let asked = log.taken();
-    assert_eq!(asked.len(), 7, "one request more, as with them: {asked:?}");
+    assert_eq!(asked.len(), 8, "one request more, as with them: {asked:?}");
     let read = plain.read_from(&store, &plain.own(), Point::Head).await;
     refused(read.map(|(n, _)| n), &["may not read"]);
     // They may read it: nothing to warn of, but of a key for nothing.

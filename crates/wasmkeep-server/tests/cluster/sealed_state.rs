@@ -2098,15 +2098,15 @@ async fn a_first_deploy_in_the_clear_at_the_same_time_loses_nothing() {
     let key = SecretsKey::generate().unwrap();
     let keys = std::slice::from_ref(&key);
     let app = StateKeys::new(whole(&store), PREFIX, "default", "shop");
-    // Held at its look at what the app holds, after it read that there is no version.
+    // Held at each look at what the app holds, after it read that there is no version.
     let [held, go] = [(); 2].map(|()| Arc::new(tokio::sync::Notify::new()));
-    let slow: Arc<dyn ObjectStore> = Arc::new(HeldListing {
-        store: Arc::clone(&store),
-        at: "state/default/shop",
-        held: Arc::clone(&held),
-        go: Arc::clone(&go),
-    });
-    let encrypts = {
+    let encrypts = |store: &Arc<dyn ObjectStore>| {
+        let slow: Arc<dyn ObjectStore> = Arc::new(HeldListing {
+            store: Arc::clone(store),
+            at: "state/default/shop",
+            held: Arc::clone(&held),
+            go: Arc::clone(&go),
+        });
         let key = key.clone();
         tokio::spawn(async move {
             let given = |app: wasmkeep_server::apps::AppRef| {
@@ -2116,15 +2116,26 @@ async fn a_first_deploy_in_the_clear_at_the_same_time_loses_nothing() {
             deploys(&slow, given).await
         })
     };
-    // Until the look that comes right before the data key.
-    let begun = StorePath::from("formats/default/shop/recorded-head");
+    // The one that comes right before the data key: as many as another such deploy has.
+    let line = StorePath::from("formats/default/shop/state-keys/current");
+    let another: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut looks = 0;
+    let mut deploy = encrypts(&another);
     loop {
-        held.notified().await;
-        if store.head(&begun).await.is_ok() {
-            break;
+        tokio::select! {
+            ended = &mut deploy => break ended.unwrap().unwrap(),
+            () = held.notified() => {
+                looks += usize::from(another.head(&line).await.is_err());
+                go.notify_one();
+            }
         }
+    }
+    let encrypts = encrypts(&store);
+    for _ in 1..looks {
+        held.notified().await;
         go.notify_one();
     }
+    held.notified().await;
     deploys(&store, |app| app).await.unwrap();
     let data = tempfile::tempdir().unwrap();
     let (node, _follows) = app_node_adjusted("a", data.path(), &store, of_the_release(keys))
@@ -2335,21 +2346,22 @@ async fn old_files_end_to_end(store: Arc<dyn ObjectStore>) {
             Duration::from_millis(50),
         )
         .with_files_quiet(hour);
+    // It ends as soon as the nodes have said so: 30 s were not enough on a slow machine.
     let wait = |secs| Wait {
         most: Duration::from_secs(secs),
         say: &|_| {},
     };
     // An app whose state is in the clear has no key for a file.
-    let none = operator.links(keys, wait(30)).await;
+    let none = operator.links(keys, wait(120)).await;
     assert!(matches!(none, Err(OperateError::NotSealed)), "{none:?}");
-    operator.seal(keys, &key, wait(30)).await.unwrap();
-    let first = operator.seal_files(keys, &key, wait(30)).await;
+    operator.seal(keys, &key, wait(120)).await.unwrap();
+    let first = operator.seal_files(keys, &key, wait(120)).await;
     assert!(
         matches!(first, Err(OperateError::FilesLinksFirst)),
         "{first:?}"
     );
 
-    let links = operator.links(keys, wait(30)).await.unwrap();
+    let links = operator.links(keys, wait(120)).await.unwrap();
     assert!(!links.already && links.waiting.is_empty() && links.current.turn.since.is_some());
     let shown = links.current.shown();
     assert!(shown.contains(" files=links:") && stands(&app).await == shown);
@@ -2357,7 +2369,7 @@ async fn old_files_end_to_end(store: Arc<dyn ObjectStore>) {
     assert!(!operator.give_links_up(keys).await.unwrap());
     assert!(!stands(&app).await.contains("files="));
 
-    operator.links(keys, wait(30)).await.unwrap();
+    operator.links(keys, wait(120)).await.unwrap();
     let early = operator.seal_files(keys, &key, wait(0)).await;
     assert!(
         matches!(early, Err(OperateError::FilesTooEarly(_))),
@@ -2366,7 +2378,7 @@ async fn old_files_end_to_end(store: Arc<dyn ObjectStore>) {
     write(a.addr, "z", b"in between").await;
     assert_eq!((files().await.len(), sealed().await), (3, 0));
 
-    let began = operator.seal_files(keys, &key, wait(30)).await.unwrap();
+    let began = operator.seal_files(keys, &key, wait(120)).await.unwrap();
     assert!(!began.already && began.waiting.is_empty(), "{began:?}");
     assert!(operator.give_links_up(keys).await.is_err());
     write(b.addr, "new", b"encrypted at once").await;
@@ -2381,7 +2393,7 @@ async fn old_files_end_to_end(store: Arc<dyn ObjectStore>) {
     deploys(&store, encrypts).await.unwrap();
     assert!(stands(&app).await.contains(" files=sealed:"));
 
-    let ended = operator.finish_files(keys, &[], wait(30)).await.unwrap();
+    let ended = operator.finish_files(keys, &[], wait(120)).await.unwrap();
     assert!(!ended.already);
     assert!(stands(&app).await.contains(" files=sealed-only:"));
     eventually("both nodes know", async || {

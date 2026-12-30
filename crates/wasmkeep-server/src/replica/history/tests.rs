@@ -229,7 +229,7 @@ impl ObjectStore for ReadOnlyRace {
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
         // Before the listing: how the app stands.
-        if path.as_ref().ends_with("/state-keys/current") {
+        if path.as_ref().ends_with("/state-keys/current") || path.as_ref().ends_with("/floor") {
             return self.inner.get_opts(path, options).await;
         }
         assert!(
@@ -749,6 +749,7 @@ async fn copied_objects_listed_with_another_etag_are_read_when_proven() {
         &Opener::new(&f.store, &f.root, Vec::new()),
         "c",
         "a%25%20b",
+        &standing::Gate::Shut,
         list_objects(
             &f.store,
             &format!("{}/", f.root.bucket_key(Family::History, "c/a%25%20b")),
@@ -853,3 +854,4 @@ async fn matching_etags_still_refuse_a_replacement_between_list_and_get() {
 }
 
 mod sealed;
+mod standing_tests;

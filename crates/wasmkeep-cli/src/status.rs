@@ -2943,10 +2943,13 @@ mod tests {
         // every node says.
         assert_eq!(j["apps"][0]["manifest_format"], 3);
         assert_eq!(j["apps"][1]["manifest_format"], 1);
-        assert_eq!(
-            j["nodes"][0]["words"],
-            serde_json::json!(["place", "witness"])
-        );
+        let mut words = vec!["place", "witness"];
+        if wasmkeep_cluster::upgrade::this_minor().unwrap()
+            >= wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE
+        {
+            words.push(wasmkeep_cluster::ancestry::WORD);
+        }
+        assert_eq!(j["nodes"][0]["words"], serde_json::json!(words));
         let text = r.to_text();
         assert!(text.contains("WORDS") && text.contains("FORMAT"), "{text}");
         assert!(text.contains("place witness"), "{text}");

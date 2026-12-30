@@ -17,6 +17,7 @@ mod sealed;
 mod sealed_files;
 mod sealed_restore;
 mod sealed_run;
+mod standing;
 mod state_keys;
 mod support;
 use support::{FailMutation, Fixture, ReadOnly, Unreadable, actor_archive, verify_now};
@@ -102,7 +103,7 @@ async fn a_run_of_a_later_format_is_refused() {
         json_put(&f.dest, &root_key, &root, true).await.unwrap();
     };
     let mut later = run.complete.clone();
-    later["format"] = json!(4);
+    later["format"] = json!(5);
     write(&later).await;
     let refused = load(&f.dest, "", &id).await.map(drop).unwrap_err();
     assert!(
@@ -251,6 +252,7 @@ async fn a_listed_key_that_keeps_missing_is_retried_then_a_gap() {
             prefix,
             history::list_objects(&source, prefix).await.unwrap(),
             None,
+            &Gate::Shut,
         )
         .await
         .unwrap();
@@ -289,6 +291,7 @@ async fn source_is_list_get_only_and_idle_actor_costs_no_gets() {
             prefix,
             history::list_objects(&source, prefix).await.unwrap(),
             None,
+            &Gate::Shut,
         )
         .await
         .unwrap();
@@ -298,6 +301,7 @@ async fn source_is_list_get_only_and_idle_actor_costs_no_gets() {
             prefix,
             history::list_objects(&source, prefix).await.unwrap(),
             Some(&first),
+            &Gate::Shut,
         )
         .await
         .unwrap();
@@ -443,6 +447,7 @@ async fn collector_between_listing_and_get_forces_a_fresh_plan() {
             prefix,
             history::list_objects(&source, prefix).await.unwrap(),
             None,
+            &Gate::Shut,
         )
         .await
         .unwrap();
@@ -516,6 +521,7 @@ async fn snapshot_must_match_its_boundary_even_when_both_ltx_files_are_valid() {
                 prefix,
                 history::list_objects(&f.source, prefix).await.unwrap(),
                 None,
+                &Gate::Shut,
             )
             .await
             .unwrap_err();
@@ -613,6 +619,7 @@ async fn history_all_reports_listed_get_miss() {
             prefix,
             history::list_objects(&source, prefix).await.unwrap(),
             None,
+            &Gate::Shut,
         )
         .await
         .unwrap();
@@ -1072,6 +1079,7 @@ async fn newer_snapshot_cannot_hide_a_broken_historical_chain() {
             prefix,
             history::list_objects(&f.source, prefix).await.unwrap(),
             None,
+            &Gate::Shut,
         )
         .await
         .unwrap_err();
@@ -1276,7 +1284,10 @@ async fn rereview_retry_observations_include_vanished_non_head() {
         all: true,
         retention: std::time::Duration::ZERO,
     };
-    let actor = copier.actor(prefix, initial, None).await.unwrap();
+    let actor = copier
+        .actor(prefix, initial, None, &Gate::Shut)
+        .await
+        .unwrap();
     // Every key observed by any attempt is accounted for: the first
     // snapshot, gone from below the second and its segment, as collected;
     // the head the first listing named, which nothing explains, as a gap.
@@ -1464,7 +1475,12 @@ async fn fix4_retry_preserves_copied_reference_after_expiry() {
         retention: std::time::Duration::ZERO,
     };
     let actor = copier
-        .actor(prefix, list_bounded(&source, prefix).await.unwrap(), None)
+        .actor(
+            prefix,
+            list_bounded(&source, prefix).await.unwrap(),
+            None,
+            &Gate::Shut,
+        )
         .await
         .unwrap();
     assert!(
@@ -1564,7 +1580,12 @@ async fn fix4_retry_references_require_current_size_etag_and_version() {
             retention: std::time::Duration::ZERO,
         };
         let actor = copier
-            .attempt(prefix, &listed, None, &mut validated)
+            .attempt(
+                prefix,
+                &Looked::by_listing(listed.clone()),
+                None,
+                &mut validated,
+            )
             .await
             .unwrap();
         assert!(
@@ -1634,6 +1655,7 @@ fn restore_args(id: &str, in_place: bool) -> Restore {
         abort: false,
         deploy: None,
         skip_file_bodies: false,
+        accept_provisional: false,
         force: false,
         secrets: Default::default(),
         from_secrets: Vec::new(),
@@ -2654,6 +2676,7 @@ fn node_lease_of(
         can_witness: false,
         can_wasi3: false,
         can_run_jobs: false,
+        can_history_by_record: false,
         can_load_moves: false,
         can_sealed_state: false,
         sealed_state: None,
@@ -5421,7 +5444,7 @@ async fn who_wrote_a_run_is_known_though_it_is_refused() {
         json_put(&f.dest, &at, complete, true).await.unwrap()
     };
     let mut later = run.complete.clone();
-    later["format"] = json!(4);
+    later["format"] = json!(5);
     let hash = write(&later).await;
     // Not yet what the root names.
     assert_eq!(writer_of(&f.dest, "", &id).await, None);

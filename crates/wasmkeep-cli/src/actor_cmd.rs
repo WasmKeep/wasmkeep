@@ -31,7 +31,8 @@ pub(super) enum ActorCommand {
     /// actor whose takeover waits because the node that may hold its last
     /// acknowledged writes is gone, write its ownership record one
     /// generation up, naming nobody, with no witness, no tail and no
-    /// recorded head. Its next event serves what the bucket holds. With
+    /// recorded head (one that the bucket has stays, in an app that goes by
+    /// its ownership records). Its next event serves what the bucket holds. With
     /// `--node`, every actor of the app whose record names that node's
     /// store. Cannot be undone: writes acknowledged on that node and not in
     /// the bucket are lost.
@@ -658,8 +659,9 @@ async fn accept_loss_recorded(
     operator: &mut Operator<'_>,
     history: &std::sync::Arc<dyn object_store::ObjectStore>,
 ) -> anyhow::Result<()> {
+    use wasmkeep_cluster::replication::Listing;
     use wasmkeep_cluster::state_root::{Family, StateRoot};
-    use wasmkeep_cluster::takeover::{Loss, accept_loss, pointer};
+    use wasmkeep_cluster::takeover::{Kept, Loss, accept_loss, accept_loss_by_record, pointer};
     let Operator { out, say, ask } = operator;
     let mut out = |line: String| {
         out(&line).map_err(|e| {
@@ -693,6 +695,9 @@ async fn accept_loss_recorded(
     wasmkeep_cluster::upgrade::this_minor()
         .and_then(|this| readers.writer(this))
         .map_err(|why| anyhow::anyhow!("{tenant}/{app}: {why}; nothing written"))?;
+    let by_record =
+        wasmkeep_cluster::upgrade::history_by_record(readers.floor().clone(), readers.live())
+            .is_ok();
     let bucket =
         wasmkeep_cluster::object_store::ObjectStoreBucket::new(store.clone(), prefix.to_owned());
     let root = StateRoot::new("", tenant.as_str(), app.as_str());
@@ -810,10 +815,27 @@ async fn accept_loss_recorded(
             let was = shown.get(&key).copied();
             let names =
                 |r: &wasmkeep_cluster::node_lease::OwnerRecord| was.is_some() && pointer(r) == was;
-            let outcome = accept_loss(&bucket, &key, names, async |holder, instance| {
+            let free = async |holder: &str, instance: &str| {
                 holder_free(&bucket, holder, instance, &lease, &still).await
-            })
-            .await
+            };
+            let listed = async || {
+                let folder = format!("{}/", root.key(Family::History, &actor));
+                let objects = wasmkeep_cluster::store::Store::list(&bucket, &folder).await?;
+                // One that is listed and cannot be told is not one that is not there.
+                let of = |o| {
+                    let wasmkeep_cluster::store::ObjectMeta { key, .. } = o;
+                    let name = key.strip_prefix(&folder).map(str::to_owned);
+                    name.ok_or_else(|| wasmkeep_cluster::lease::BucketError::Unavailable(format!("{key}: not in {folder}")))
+                };
+                let names = objects.into_iter().map(of);
+                let names = names.collect::<Result<Vec<_>, _>>()?;
+                Ok(Listing::from_keys(names.iter().map(String::as_str)))
+            };
+            let outcome = if by_record {
+                accept_loss_by_record(&bucket, &key, names, free, listed).await
+            } else {
+                accept_loss(&bucket, &key, names, free).await
+            }
             .map_err(|e| anyhow::anyhow!("{actor}: {e:?}; run the command again"))?;
             match outcome {
                 Loss::Accepted(given) => {
@@ -822,10 +844,16 @@ async fn accept_loss_recorded(
                     let store: String = given.store.0.iter().map(|b| format!("{b:02x}")).collect();
                     out(format!(
                         "{actor}: gave up the writes of generation {} that {} (store {store}) may hold; \
-                         its record is now at generation {}, naming nobody, with no recorded head.",
+                         its record is now at generation {}, naming nobody, {}.",
                         given.generation,
                         given.node.as_str(),
-                        given.written_at
+                        given.written_at,
+                        match given.head {
+                            Kept::Recorded => "with the recorded head it had, which the bucket has",
+                            Kept::InBucket =>
+                                "with the last head that the bucket had confirmed before those writes",
+                            Kept::Unknown => "with no recorded head",
+                        }
                     ))?;
                 }
                 Loss::Held { node } => {
@@ -853,6 +881,14 @@ async fn accept_loss_recorded(
                     named += 1;
                     out(format!(
                         "{actor}: its record changed while it was checked: left alone; run the command again."
+                    ))?;
+                }
+                Loss::NotWhole(why) => {
+                    named += 1;
+                    out(format!(
+                        "{actor}: left alone: the history in the bucket is not whole ({why}), and what would \
+                         be given up may be what it lacks. Run the command again; if it says so again, see \
+                         `wasmkeep verify`."
                     ))?;
                 }
                 Loss::Corrupt => out(format!("{actor}: its record cannot be read: left alone."))?,

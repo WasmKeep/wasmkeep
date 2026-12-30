@@ -19,7 +19,9 @@
 //!   error, another store's) has one stand-in: what this very process
 //!   kept of the tenure, if it was the owner ([`crate::owner_tail`]).
 //! - [`accept_loss`]: the operator's write that gives a pointer up, one
-//!   generation up, naming nobody, with neither field and no recorded head.
+//!   generation up, naming nobody, with neither field and no recorded head;
+//!   [`accept_loss_by_record`], the one that keeps the head and stamp if the
+//!   bucket has them, in an app that goes by its records (ADR 0068).
 //!
 //! [ADR 0046]: ../../../docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md
 
@@ -27,6 +29,7 @@ use std::future::Future;
 
 use crate::hold_cell::Late;
 use crate::lease::{Bucket, BucketError};
+use crate::local_heads::Requirement;
 use crate::node_lease::OwnerRecord;
 use crate::recorded_head::{NodeName, RecordedHead, StoreId as RecordStore, Tail, Witness};
 use crate::replication::{Listing, Segment, SegmentId, plan_restore};
@@ -546,13 +549,27 @@ pub struct GivenUp {
     pub generation: u64,
     /// The generation the operator's record is written at.
     pub written_at: u64,
+    /// What the record says of the history now.
+    pub head: Kept,
+}
+
+/// The recorded head after an accepted loss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// As it was, stamp included: the bucket has it.
+    Recorded,
+    /// The last one that the bucket confirmed to the hold whose writes were given up, by the
+    /// same stamp: the recorded one was on the witness only.
+    InBucket,
+    /// None.
+    Unknown,
 }
 
 /// What [`accept_loss`] did to one record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Loss {
     /// Written: the record names nobody, one generation up, with neither
-    /// field and its recorded head unknown.
+    /// field. Its recorded head is unknown, or one that the bucket has ([`GivenUp::head`]).
     Accepted(GivenUp),
     /// No record under the key.
     Absent,
@@ -569,6 +586,9 @@ pub enum Loss {
     Corrupt,
     /// The record changed between the read and the write: nothing written.
     Changed,
+    /// The history that is listed is not whole, so nobody can say what the bucket has of it
+    /// (why). Left alone: what would be given up may be what it lacks.
+    NotWhole(String),
 }
 
 /// The record an operator's acceptance of a loss writes over `record`
@@ -585,6 +605,56 @@ pub fn loss_accepted(record: &OwnerRecord) -> Option<OwnerRecord> {
         generation: record.generation.checked_add(1)?,
         recorded: Some(RecordedHead::UNKNOWN),
     })
+}
+
+/// [`loss_accepted`] in an app that goes by its records (ADR 0068, section 4): what the
+/// store alone had goes, and the record says of which generation. The stamp stays on a head
+/// that the bucket has, by `listing`: the recorded one, or else the last one that the bucket
+/// confirmed to the hold whose writes these were. Then what a hold of before left on its way
+/// is still not of the history. With neither the head is unknown, or no hold would ever
+/// reach it. `None` as [`loss_accepted`].
+///
+/// # Errors
+/// What is listed is no history that can be restored.
+pub fn loss_accepted_by_record(
+    record: &OwnerRecord,
+    listing: &Listing,
+) -> Result<Option<(OwnerRecord, Kept)>, crate::replication::PlanError> {
+    let (Some((_, _, given_up)), Some(written)) = (pointer(record), loss_accepted(record)) else {
+        return Ok(None);
+    };
+    let recorded = Requirement::of_record(record);
+    let in_bucket = recorded.and_then(|r| r.without_the_witness());
+    let (mut kept, mut broken) = ((None, Kept::Unknown), None);
+    for (head, which) in [(recorded, Kept::Recorded), (in_bucket, Kept::InBucket)] {
+        let Some(head) = head else { continue };
+        match crate::ancestry::has_head(listing.clone(), &head) {
+            Ok(true) => {
+                (kept, broken) = ((Some(head), which), None);
+                break;
+            }
+            Ok(false) => {}
+            // It may be what a hold of before left on its way that breaks off: the other
+            // head can still leave that out.
+            Err(why) => broken = Some(why),
+        }
+    }
+    if let Some(why) = broken {
+        return Err(why);
+    }
+    let recorded = RecordedHead {
+        loss_accepted: Some(given_up),
+        in_bucket: None,
+        ..Requirement::stored(kept.0, false, None)
+    };
+    let recorded = Some(recorded);
+    Ok(Some((
+        OwnerRecord {
+            recorded,
+            ..written
+        },
+        kept.1,
+    )))
 }
 
 /// The pointer `record` carries: its tail, or its witness at its own
@@ -662,8 +732,9 @@ pub enum Over {
     /// writes reached the bucket, or a loss was accepted that the record no
     /// longer shows.
     Record,
-    /// As [`Over::Record`], and the record still has the unknown head that
-    /// an accepted loss leaves ([`loss_accepted`]), kept until a hold's
+    /// As [`Over::Record`], and the record says that the tenure's writes were
+    /// given up ([`loss_accepted_by_record`]), or still has the unknown head
+    /// that an accepted loss leaves ([`loss_accepted`]), kept until a hold's
     /// restore is verified and released: the bucket may never have held
     /// what the store does.
     LossAccepted,
@@ -674,11 +745,10 @@ pub enum Over {
 /// [`tenure_over`], with why.
 pub fn over(record: &OwnerRecord, generation: u64) -> Option<Over> {
     tenure_over(record, generation).then(|| {
-        let unknown = record
-            .recorded
-            .as_ref()
-            .is_some_and(|r| r.head == crate::recorded_head::Position::Unknown);
-        if record.generation > generation && unknown {
+        let lost = record.recorded.as_ref().is_some_and(|r| {
+            r.loss_accepted == Some(generation) || r.head == crate::recorded_head::Position::Unknown
+        });
+        if record.generation > generation && lost {
             Over::LossAccepted
         } else {
             Over::Record
@@ -776,6 +846,37 @@ pub async fn accept_loss<B: Bucket>(
     names: impl FnOnce(&OwnerRecord) -> bool,
     holder_free: impl AsyncFnOnce(&str, &str) -> Result<bool, BucketError>,
 ) -> Result<Loss, BucketError> {
+    let nothing = async || Ok(Listing::default());
+    give_up(bucket, key, names, holder_free, false, nothing).await
+}
+
+/// [`accept_loss`] in an app that goes by its records, whose gate is open
+/// ([`crate::upgrade::history_by_record`]): it writes [`loss_accepted_by_record`].
+///
+/// `listed` lists the actor's whole history, after the record was read. The write is
+/// conditional on what was read before it: a hold that began meanwhile makes this
+/// [`Loss::Changed`].
+///
+/// # Errors
+/// The bucket did not answer, for the listing too: nothing known to be written.
+pub async fn accept_loss_by_record<B: Bucket>(
+    bucket: &B,
+    key: &str,
+    names: impl FnOnce(&OwnerRecord) -> bool,
+    holder_free: impl AsyncFnOnce(&str, &str) -> Result<bool, BucketError>,
+    listed: impl AsyncFnOnce() -> Result<Listing, BucketError>,
+) -> Result<Loss, BucketError> {
+    give_up(bucket, key, names, holder_free, true, listed).await
+}
+
+async fn give_up<B: Bucket>(
+    bucket: &B,
+    key: &str,
+    names: impl FnOnce(&OwnerRecord) -> bool,
+    holder_free: impl AsyncFnOnce(&str, &str) -> Result<bool, BucketError>,
+    by_record: bool,
+    listed: impl AsyncFnOnce() -> Result<Listing, BucketError>,
+) -> Result<Loss, BucketError> {
     let Some((body, version)) = bucket.get(key).await? else {
         return Ok(Loss::Absent);
     };
@@ -786,7 +887,7 @@ pub async fn accept_loss<B: Bucket>(
     let Some(record) = OwnerRecord::decode(&body) else {
         return Ok(Loss::Corrupt);
     };
-    let (Some(written), Some((node, store, generation))) =
+    let (Some(mut written), Some((node, store, generation))) =
         (loss_accepted(&record), pointer(&record))
     else {
         return Ok(Loss::NoPointer);
@@ -801,12 +902,21 @@ pub async fn accept_loss<B: Bucket>(
             node: holder.clone(),
         });
     }
+    let mut head = Kept::Unknown;
+    if by_record {
+        match loss_accepted_by_record(&record, &listed().await?) {
+            Ok(Some(kept)) => (written, head) = kept,
+            Ok(None) => return Ok(Loss::NoPointer),
+            Err(why) => return Ok(Loss::NotWhole(why.to_string())),
+        }
+    }
     match bucket.replace(key, written.encode(), &version).await {
         Ok(_) => Ok(Loss::Accepted(GivenUp {
             node,
             store,
             generation,
             written_at: written.generation,
+            head,
         })),
         Err(BucketError::Conflict) => Ok(Loss::Changed),
         Err(e) => Err(e),

@@ -680,6 +680,7 @@ impl World {
             },
             set_at: self.record.generation,
             completeness: Completeness::Complete,
+            in_bucket: None,
         });
         self.record.holder = None;
     }

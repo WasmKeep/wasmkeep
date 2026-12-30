@@ -266,6 +266,8 @@ fn a_reopened_level_ignores_answers_of_before() {
         witness: None,
         head: at(1),
         idle_since_ms: None,
+        loss_accepted: None,
+        anchors: false,
         sent: true,
     };
     c.lock().unwrap().as_mut().unwrap().head.peers.rewrite = Some(attempt);

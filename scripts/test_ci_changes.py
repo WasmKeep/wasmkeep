@@ -128,6 +128,10 @@ class Changes(Fixture):
         self.assertFalse(self.code(self.writes(
             'bench/results/2026-02-02-def.csv', 'bench/results/soak/run.json')))
 
+    def test_the_pages_of_the_kill_test(self):
+        self.assertFalse(self.code(self.writes('bench/kill/PLAN.md', 'bench/kill/README.md')))
+        self.assertTrue(self.code(self.writes('bench/kill/README.md', 'bench/kill/pause.py')))
+
     def test_a_doc_and_a_rust_file(self):
         self.assertTrue(self.code(self.writes('docs/overview.md', 'crates/wasmkeep-server/src/lib.rs')))
 

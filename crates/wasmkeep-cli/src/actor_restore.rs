@@ -9,7 +9,7 @@ use wasmkeep_cluster::{
     state_root::StateRoot,
 };
 use wasmkeep_server::apps::Writes;
-use wasmkeep_server::history::{self, Point};
+use wasmkeep_server::history::{self, Point, standing::Standing};
 
 #[derive(Debug, Args)]
 pub(crate) struct RestoreArgs {
@@ -44,6 +44,9 @@ pub(crate) struct RestoreArgs {
     /// Default: the latest.
     #[arg(long, requires = "from")]
     run: Option<String>,
+    /// With --from: restore an actor that the run marks as provisional: it may lack the last writes that a node had told, or hold a branch that the app left out.
+    #[arg(long, requires = "from")]
+    accept_provisional: bool,
     /// Refuse if the owner's flushed head changed (GEN:TXID).
     #[arg(long)]
     if_head: Option<String>,
@@ -272,17 +275,46 @@ async fn execute_in(
              (`wasmkeep backup restore`). Nothing was changed",
             from.run
         );
+        if let Some(why) = &from.provisional {
+            ensure!(
+                args.accept_provisional,
+                "{}/{} is provisional in backup {}: {why}. It may lack the last writes that a node \
+                 had told, or hold a branch that the app left out. Take another run with --run, or \
+                 restore it all the same with --accept-provisional. Nothing was changed",
+                address.class(),
+                address.name(),
+                from.run
+            );
+        }
+        // Whoever asks for an earlier moment does not miss them.
+        if let Some(node) = from.on_witness.filter(|_| matches!(point, Point::Head)) {
+            eprintln!(
+                "Warning: {}/{} in backup {} may lack its last writes: only its witness, {node}, \
+                 had them when the run was made",
+                address.class(),
+                address.name(),
+                from.run
+            );
+        }
         (
             from.export,
             format!("backup {}", from.run),
             Some(from.began_ms),
         )
     } else {
-        (
-            history::export_raw_with(&store, &opener, &address, point, &path, LARGEST).await?,
-            "live".to_owned(),
-            None,
-        )
+        let export =
+            history::export_raw_with(&store, &opener, &address, point, &path, LARGEST).await?;
+        if let Some(why) = export.standing.why() {
+            bail!(
+                "the history of {}/{} is provisional: {why}. It may lack the last writes that a \
+                 node had told, or hold a branch that the app leaves out, so nothing is restored \
+                 from it. The actor's next write settles it, or its next sleep after a wake: ask \
+                 again then. Nothing was changed",
+                address.class(),
+                address.name()
+            );
+        }
+        (export, "live".to_owned(), None)
     };
     if class == wasmkeep_server::apps::jobs::SCHEDULER_CLASS {
         let state = wasmkeep_cli::backup::scheduler_state(&path, &export.verification, &app)?;
@@ -506,6 +538,14 @@ async fn execute_in(
         checksum,
         if_head,
         app: Some(of_app),
+        // An archive's history is its own. An app that goes by the listing has none that a
+        // record says: its nodes would not read the line either.
+        origin: (archive.is_none() && export.standing == Standing::Certified).then_some(
+            wasmkeep_cluster::actor_restore::Origin {
+                end: export.position,
+                checksum: export.raw_checksum,
+            },
+        ),
         hold,
         moment: match point {
             Point::At(ms) if archive.is_none() => Some(wasmkeep_cluster::actor_restore::Moment {
@@ -532,6 +572,14 @@ async fn execute_in(
     };
     match look.await {
         Ok(None) => {}
+        // None starts in an app that goes by its records.
+        Ok(Some(old)) if request.origin.is_some() => {
+            let _ = keys.delete(&staged).await;
+            anyhow::bail!(
+                "these nodes do not read a request that says what was read of the history: {old}. \
+                 Stop them. Nothing was asked for"
+            );
+        }
         Ok(Some(old)) => {
             eprintln!(
                 "warning: this restore does not say which app it is for, since these nodes would \
@@ -990,21 +1038,23 @@ mod tests {
         found
     }
 
+    /// The requests that are filed.
+    async fn requests(live: &Store) -> Vec<Vec<u8>> {
+        let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(live.clone(), "");
+        let mut found = Vec::new();
+        for (key, _) in keys.list_keys("state/t/a/restores/").await.unwrap() {
+            if !key.ends_with(".ltx") {
+                found.push(keys.get_body(&key).await.unwrap().unwrap());
+            }
+        }
+        found
+    }
+
     /// The request says which app its actor was read of. Beside a live node that would
     /// refuse such a one, it is of the form that the node carries out, and does not.
     #[tokio::test]
     async fn a_request_says_which_app_it_is_for() {
         use object_store::{ObjectStoreExt as _, path::Path};
-        let requests = async |live: &Store| {
-            let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(live.clone(), "");
-            let mut found = Vec::new();
-            for (key, _) in keys.list_keys("state/t/a/restores/").await.unwrap() {
-                if !key.ends_with(".ltx") {
-                    found.push(keys.get_body(&key).await.unwrap().unwrap());
-                }
-            }
-            found
-        };
         let this = wasmkeep_cluster::VERSION;
         let this_reads = wasmkeep_cluster::actor_restore::reads_app(this);
         let before = wasmkeep_cluster::upgrade::this_minor().unwrap().previous();
@@ -1291,6 +1341,70 @@ mod tests {
         let refused = refused.to_string();
         assert!(refused.contains("from 0.19 on"), "{refused}");
         assert!(staged(&live).await.is_empty());
+    }
+
+    /// Whatever nothing certifies is not written back (ADR 0068): of a run without the
+    /// operator's word, of the live history not at all.
+    #[tokio::test]
+    async fn a_provisional_actor_is_not_restored_without_a_word() {
+        use object_store::{ObjectStoreExt as _, path::Path};
+        use wasmkeep_cluster::app_format::{ENABLED_BODY, floor};
+        let release = wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
+        // An app that goes by its records, with an actor that has none.
+        let source = small_app().await;
+        for (at, body) in [
+            ("formats/t/a/floor", floor::encode(release)),
+            ("formats/t/a/recorded-head", ENABLED_BODY.to_vec()),
+        ] {
+            source.put(&Path::from(at), body.into()).await.unwrap();
+        }
+        let archive: Store = std::sync::Arc::new(object_store::memory::InMemory::new());
+        back_up(&source, &archive, None).await;
+        let live = small_app().await;
+        let refused = restore_actor(&live, Some(&archive), &[]).await;
+        let refused = refused.unwrap_err().to_string();
+        for part in ["c/n is provisional in backup", "--accept-provisional"] {
+            assert!(refused.contains(part), "{part}: {refused}");
+        }
+        assert!(staged(&live).await.is_empty());
+        let accepted = restore_actor(&live, Some(&archive), &["--accept-provisional"]).await;
+        accepted.unwrap();
+        assert_eq!(staged(&live).await.len(), 1);
+        // An older `wasmkeep` does nothing in an app that is finalized above it.
+        if wasmkeep_cluster::upgrade::this_minor().unwrap() >= release {
+            let refused = restore_actor(&source, None, &[]).await.unwrap_err();
+            let refused = refused.to_string();
+            let because = "is provisional: the actor has no ownership record";
+            assert!(refused.contains(because), "{refused}");
+            assert!(staged(&source).await.is_empty());
+
+            // Its record says where its history ends: the request says what was read, for
+            // the node to find in the history that it has.
+            let x = wasmkeep_runtime::ActorAddress::new("t", "c", "n").unwrap();
+            let (root, dir) = (StateRoot::new("", "t", "a"), tempfile::tempdir().unwrap());
+            let out = dir.path().join("n.db");
+            let read = history::export_raw(&source, &root, &x, Point::Head, &out, 1 << 30);
+            let read = read.await.unwrap();
+            let own = wasmkeep_cluster::node_lease::OwnerRecord {
+                holder: None,
+                generation: read.position.generation,
+                recorded: Some(wasmkeep_cluster::recorded_head::RecordedHead::UNKNOWN),
+            };
+            let owner = Path::from("state/t/a/owners/c/n");
+            source.put(&owner, own.encode().into()).await.unwrap();
+            restore_actor(&source, None, &[]).await.unwrap();
+            let origin = async |of: &Store| {
+                let filed = requests(of).await.remove(0);
+                wasmkeep_cluster::actor_restore::Request::decode(&filed)
+                    .unwrap()
+                    .origin
+            };
+            let from = origin(&source).await.unwrap();
+            assert_eq!(from.end, read.position);
+            assert_eq!(from.checksum, read.raw_checksum);
+            // Of an archive it says none.
+            assert_eq!(origin(&live).await, None);
+        }
     }
 
     /// What is staged for an app that is encrypted is encrypted, under its
@@ -1942,6 +2056,7 @@ mod tests {
             .await
             .unwrap();
         let args = RestoreArgs {
+            accept_provisional: false,
             record: Default::default(),
             resume: None,
             actor: "c/n".into(),
@@ -2045,6 +2160,7 @@ mod tests {
         let second_file = "wal/0000000000000002-0000000000000001-0000000000000001";
         put(second_file, second.to_ltx(2, 2, 2).unwrap()).await;
         let mut args = RestoreArgs {
+            accept_provisional: false,
             record: Default::default(),
             resume: None,
             actor: "kv/users.1".into(),
@@ -2118,6 +2234,7 @@ mod tests {
             let file = "state/t/a/actors/notes/a/snapshot/0000000000000001-0000000000000001.ltx";
             store.put(&Path::from(file), bytes.into()).await.unwrap();
             let args = RestoreArgs {
+                accept_provisional: false,
                 record: Default::default(),
                 resume: None,
                 actor: "notes/a".into(),
@@ -2171,6 +2288,7 @@ mod tests {
             .await
             .unwrap();
         let args = RestoreArgs {
+            accept_provisional: false,
             record: Default::default(),
             resume: Some(id.into()),
             actor: "c/n".into(),
@@ -2288,6 +2406,7 @@ mod tests {
         };
         keys.put_body(&request, b"request".to_vec()).await.unwrap();
         let args = RestoreArgs {
+            accept_provisional: false,
             record: Default::default(),
             resume: Some("0123456789abcdef".into()),
             actor: "c/n".into(),
@@ -2318,6 +2437,7 @@ mod tests {
             std::sync::Arc::new(object_store::memory::InMemory::new());
         let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(store, String::new());
         let args = RestoreArgs {
+            accept_provisional: false,
             record: Default::default(),
             resume: Some("0123456789abcdef".into()),
             actor: "c/n".into(),
@@ -2357,6 +2477,7 @@ mod tests {
         let store: std::sync::Arc<dyn object_store::ObjectStore> =
             std::sync::Arc::new(object_store::memory::InMemory::new());
         let args = RestoreArgs {
+            accept_provisional: false,
             record: Default::default(),
             resume: Some("0123456789abcdef".into()),
             actor: "c/n".into(),

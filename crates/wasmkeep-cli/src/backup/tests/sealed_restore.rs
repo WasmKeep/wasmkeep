@@ -1678,7 +1678,8 @@ async fn an_older_version_restores_nothing_over_an_app_whose_files_are_on_their_
 /// A class that is `peer-held` needs the recorded-head format. A new place has it from the
 /// restore, for an app that is encrypted: it had it where the run was made. A setting that
 /// this version cannot read is left as it is, and nothing is restored over it. In place
-/// nothing is set: the app there has what its operator chose.
+/// nothing is set below the floor from which every restored app has it: the app there has what
+/// its operator chose.
 #[tokio::test]
 async fn a_new_place_gets_the_format_that_an_encrypted_app_needs() {
     let app = App::new(Use::Sealed).await;
@@ -1716,5 +1717,6 @@ async fn a_new_place_gets_the_format_that_an_encrypted_app_needs() {
     let live: Store = Arc::new(app.plain.fork());
     set_floor(&live, seals()).await;
     app.restore(&app.args(&app.run, true), &live).await.unwrap();
-    assert!(!records_heads(&live, "").await);
+    let every = seals() >= wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
+    assert_eq!(records_heads(&live, "").await, every);
 }

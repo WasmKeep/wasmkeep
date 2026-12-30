@@ -322,6 +322,95 @@ async fn restore_abort_and_resume_record_the_run_in_the_target() {
     }
 }
 
+/// The app of [`seed`] goes by its ownership records, and its actor's last hold let go of it
+/// while its last write was on `node-b` only.
+async fn left_on_a_witness(live: &S3) {
+    use wasmkeep_cluster::recorded_head::{
+        Completeness, NodeName, Position, RecordedHead, StoreId, Tail,
+    };
+    let record = wasmkeep_cluster::node_lease::OwnerRecord {
+        holder: None,
+        generation: 1,
+        recorded: Some(RecordedHead {
+            head: Position::Known {
+                generation: 1,
+                txid: 2,
+                checksum: 1 << 63,
+            },
+            set_at: 1,
+            completeness: Completeness::Complete,
+            tail: Some(Tail {
+                node: NodeName::new("node-b").unwrap(),
+                store: StoreId([7; 16]),
+                generation: 1,
+            }),
+            ..RecordedHead::UNKNOWN
+        }),
+    };
+    let release = wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
+    for (key, body) in [
+        (floor::relative_key("acme", "shop"), floor::encode(release)),
+        (
+            "formats/acme/shop/recorded-head".to_owned(),
+            wasmkeep_cluster::app_format::ENABLED_BODY.to_vec(),
+        ),
+        (
+            "state/acme/shop/owners/counter/alice".to_owned(),
+            record.encode(),
+        ),
+    ] {
+        let key = Key::parse(format!("prod/{key}")).unwrap();
+        live.store.put(&key, body.into()).await.unwrap();
+    }
+}
+
+/// A copy that lacks what only a witness has is whole and is restored, but each command that
+/// makes or reads it says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_that_only_a_witness_has_are_said_aloud() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = S3::start("live", "us-east-1").await;
+    let archive = S3::start("archive", "eu-west-3").await;
+    seed(&live, &dir.path().join("data")).await;
+    left_on_a_witness(&live).await;
+    let file = dir.path().join("archive.env");
+    std::fs::write(&file, archive.env_file()).unwrap();
+    let file = file.to_str().unwrap();
+    let says = |output: &Output, parts: &[&str]| {
+        succeeded(output);
+        let out = String::from_utf8_lossy(&output.stdout);
+        let said = format!("{out}{}", String::from_utf8_lossy(&output.stderr));
+        for part in parts {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        assert!(!said.contains("provisional:"), "{said}");
+    };
+    let create = ["create", "--bucket", "s3://live/prod", "--app", "acme/shop"];
+    let to = ["--to", "s3://archive/fleet", "--to-env", file];
+    let create = backup(&live, &[&create[..], &to].concat());
+    let named = "counter/alice (node-b)";
+    says(&create, &["1 of 1 actors", "only a witness", named]);
+    let from = ["--from", "s3://archive/fleet"];
+    let verify = backup(&archive, &[&["verify"], &from[..]].concat());
+    says(&verify, &["1 of the actors in", "only a witness"]);
+    let list = backup(&archive, &[&["list"], &from[..]].concat());
+    says(&list, &["1 behind their witness"]);
+
+    // An older `wasmkeep` restores nothing of an app that is finalized above it.
+    let own = wasmkeep_cluster::upgrade::this_minor().unwrap();
+    if own < wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE {
+        return;
+    }
+    let recovery = S3::start("recovery", "ap-south-1").await;
+    let to = ["--app", "acme/shop", "--bucket", "s3://recovery/prod"];
+    let restore = [&["restore"], &from[..], &["--from-env", file], &to].concat();
+    let restore = backup(&recovery, &restore);
+    says(&restore, &["1 of the 1 actors", "only a witness", named]);
+    let restore = [&ACTOR[..], &from, &["--from-env", file, "--no-wait"]].concat();
+    let restore = wasmkeep(&live.settings(), &restore);
+    says(&restore, &["counter/alice", "only its witness, node-b"]);
+}
+
 const ACTOR: [&str; 7] = [
     "actor",
     "restore",

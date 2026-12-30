@@ -201,6 +201,7 @@ Usage: `wasmkeep backup restore [OPTIONS] --from <FROM> --app <APP> --bucket <BU
 | `--abort` |  | Cancel an empty-root restore before opening; in-place restores only in prepare |
 | `--deploy <DEPLOY>` |  | Which code and secrets the app has afterwards: those in the backup, or the ones it has now. One of: backup, keep. |
 | `--skip-file-bodies` |  | With --in-place: do not read the content of the backup's files, nor of those the undo backup carries over, before the old state is removed. |
+| `--accept-provisional` |  | Restore a run in which actors of the app are provisional: these may lack the last writes that a node had told, or hold a branch that the app left out |
 | `--force` |  | Allow old nodes and a partial undo backup, with a warning; never live nodes |
 | `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
 | `--from-secrets-key <FILE>` |  | The secrets key file that the backup's app had, for an app that is encrypted, when it is not the target's: a backup of another cluster, or one from before the secrets key was changed. |
@@ -625,6 +626,7 @@ Usage: `wasmkeep actor restore [OPTIONS] --bucket <BUCKET> <ACTOR>`
 | `--from <FROM>` |  | Backup destination instead of live history |
 | `--from-env <FILE>` |  | The archive's AWS_* settings, for an archive under other credentials, region or endpoint than the live bucket, which keeps the environment's |
 | `--run <RUN>` |  | With --from: the run to take the actor from, by its id from `backup list`. |
+| `--accept-provisional` |  | With --from: restore an actor that the run marks as provisional: it may lack the last writes that a node had told, or hold a branch that the app left out |
 | `--if-head <IF_HEAD>` |  | Refuse if the owner's flushed head changed (GEN:TXID) |
 | `--wait <WAIT>` | `120` | Seconds to wait for an outcome (maximum 3000); requests expire after 50 minutes |
 | `--no-wait` |  | Return immediately; the request remains live for 50 minutes |
@@ -635,7 +637,7 @@ Usage: `wasmkeep actor restore [OPTIONS] --bucket <BUCKET> <ACTOR>`
 
 #### `wasmkeep actor accept-loss`
 
-Give up the writes a lost witness may still hold (ADR 0046): for an actor whose takeover waits because the node that may hold its last acknowledged writes is gone, write its ownership record one generation up, naming nobody, with no witness, no tail and no recorded head.
+Give up the writes a lost witness may still hold (ADR 0046): for an actor whose takeover waits because the node that may hold its last acknowledged writes is gone, write its ownership record one generation up, naming nobody, with no witness, no tail and no recorded head (one that the bucket has stays, in an app that goes by its ownership records).
 
 Usage: `wasmkeep actor accept-loss [OPTIONS] --bucket <BUCKET> [ACTOR]`
 
@@ -1081,7 +1083,7 @@ Usage: `wasmkeep app delete [OPTIONS] --app <APP> --bucket <BUCKET>`
 
 #### `wasmkeep app format`
 
-Show the app's ownership-format setting (ADR 0035): version 1 records, the recorded-head format enabled, or an unreadable setting; with --enable, switch the app to the recorded-head format, one way, once no node runs it
+Show the app's ownership-format setting (ADR 0035): version 1 records, the recorded-head format enabled, or an unreadable setting; with --enable, switch the app to the recorded-head format, one way, while it runs
 
 Usage: `wasmkeep app format [OPTIONS] --app <APP> --bucket <BUCKET>`
 
@@ -1090,4 +1092,4 @@ Usage: `wasmkeep app format [OPTIONS] --app <APP> --bucket <BUCKET>`
 | `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--app <APP>` |  | The app, TENANT/APP |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
-| `--enable` |  | Enable the recorded-head format (cannot be undone): refused while a node runs the app, and within the late-write window after the last stopped |
+| `--enable` |  | Enable the recorded-head format (cannot be undone). |

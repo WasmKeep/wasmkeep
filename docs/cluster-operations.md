@@ -39,7 +39,8 @@ warning: mixed plain and TLS nodes: b still plain while a use the cluster listen
   each runs, the capability words it announces of those that not every node
   does (`WORDS`, `words` in `--json`: `witness`, `place`, `load-moves`,
   `wasi3`, `traces`, `jobs`, `sealed-state`: a setting, a missing cluster listener or a
-  missing key withholds them), the app it serves, its advertised and cluster addresses, and
+  missing key withholds them; and `history-by-record`, which a node withholds until it has
+  [let go of what it took](cluster-upgrades.md#the-recorded-head-ownership-format) before the app recorded heads), the app it serves, its advertised and cluster addresses, and
   whether it publishes a TLS pin. **State** is whether it takes actors:
   `serving`, or, while it is drained ([ADR 0014](adr/0014-draining-a-node-and-moving-an-actor.md)),
   `draining`, `drained` (no actors or WebSockets left) or `stuck` (actors
@@ -184,6 +185,10 @@ What it checks:
   `actors/` that is no actor's history object (a directory marker from a
   sync tool, a stray file) is a problem too: `backup create` and `feed`
   stop at one.
+  In an app that [goes by its ownership
+  records](deploy/backup-and-restore.md#how-certain-a-backed-up-actor-is), objects that the
+  record leaves out are no part of the plan, and the actors that are provisional
+  are counted. That is no problem.
 - **Alarms.** Each entry of the alarm index names an actor that has
   history or an ownership record.
 - **Files.** The count of stored files and each sweep record of a deleted
@@ -903,7 +908,11 @@ the bucket's time for that lease, and does not change while the command
 watches it for that long, 15 s, once for each node), the command writes it one generation
 up, naming nobody, with no witness and no recorded head, and prints the
 actor, the node and store given up and the generation whose writes they
-may have held. A record held by a live node is left alone, and so is one
+may have held. In an app that [goes by its ownership records](protocols/hand-over.md#which-history-is-the-actors), a recorded head that the
+bucket has stays in the record, or else the last one that the bucket had
+confirmed before those writes. The record also says which generation's writes
+were given up. If the history in the bucket is not whole, the command says so
+and leaves that actor alone. A record held by a live node is left alone, and so is one
 that changed while it was read; run the command again. Each actor's line
 is printed as its record is written, so an error at a later actor (the
 bucket not answering, say) still shows every change already made; run
@@ -916,8 +925,9 @@ also if it reads a moment later: run the command again.
 
 A witness that comes back after its writes were given up logs a warning a few
 seconds after its start, `… whose loss was accepted while the node was away`, for
-each actor it still has writes of. It cannot tell any more once the actor was
-released since.
+each actor it still has writes of. In an app that goes by its ownership records the
+record keeps saying it, until another loss of the same actor is accepted. In
+any other, the node cannot tell any more once the actor was released since.
 
 **The writes given up may still be in a file.** The node that ran the actor wrote
 them to its own database first. If its disk turns up later, take them out before
@@ -1177,7 +1187,11 @@ rollback restores the limit the version had.
   is checked for an alarm in its own database before it is deleted, so
   an entry the pass did not read never lets an actor with an alarm go.
   A pass deletes at most 1,000 actors, four at a time;
-  another node takes over once that one stops heartbeating.
+  another node takes over once that one stops heartbeating. An actor that
+  WasmKeep itself took while it slept, to stamp its history for instance,
+  keeps its time of last use. The collecting node knows in memory which
+  those are: after its restart, or on the next node, such an actor may expire
+  up to one limit late, never early.
 - **The delete** runs none of the actor's code. The node acquires the
   actor only if its record still names nobody and is exactly the version
   listed, restores it, checks its database for an alarm, then deletes it

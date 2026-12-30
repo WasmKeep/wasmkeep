@@ -52,8 +52,8 @@ node has rebuilt the database from the bucket (unless its local copy is
 already current). Clients whose socket closed with 1012 open it again and
 reach the new holder.
 
-With the [recorded-head format](cluster-upgrades.md#the-recorded-head-ownership-format)
-enabled, each release also records the position the node acknowledged,
+In an app with the [recorded-head format](cluster-upgrades.md#the-recorded-head-ownership-format),
+each release also records the position the node acknowledged,
 and the next node does not start the actor until its bucket listing
 shows that position: on a bucket whose listings lag, a request may get a
 503 for a few seconds instead of an older state. A release that does not

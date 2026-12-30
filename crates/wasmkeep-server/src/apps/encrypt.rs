@@ -30,6 +30,7 @@
 
 use object_store::path::Path as StorePath;
 use wasmkeep_cluster::app_format::{self, floor};
+use wasmkeep_cluster::control;
 use wasmkeep_cluster::state_root::StateRoot;
 use wasmkeep_cluster::upgrade::{self, FILES_SEALING_RELEASE};
 
@@ -94,17 +95,40 @@ impl AppRef {
 
     /// Nothing of the app is there: no state and no file. Its secrets may be.
     async fn check_holds_nothing(&self) -> Result<(), DeployError> {
+        match self.holds().await? {
+            None => Ok(()),
+            Some(found) => Err(self.not_encrypted(format!(
+                "it has no version yet, and holds something already ({found}), which may be in the \
+                 clear: --encrypt is for an app that begins. Nothing more changed"
+            ))),
+        }
+    }
+
+    /// Something that the app holds under its state.
+    async fn holds(&self) -> Result<Option<StorePath>, DeployError> {
         use futures_util::TryStreamExt as _;
         let at = format!("{}state/{}/{}", self.prefix, self.tenant, self.app);
         let mut listed = self.store.list(Some(&StorePath::from(at)));
-        match listed.try_next().await.map_err(provider)? {
-            None => Ok(()),
-            Some(found) => Err(self.not_encrypted(format!(
-                "it has no version yet, and holds something already ({}), which may be in the \
-                 clear: --encrypt is for an app that begins. Nothing more changed",
-                found.location
-            ))),
+        let found = listed.try_next().await.map_err(provider)?;
+        Ok(found.map(|found| found.location))
+    }
+
+    /// The records of an app that begins carry a head from the first on, also of one that was
+    /// deleted and has its floor from before (ADR 0068, section 7). What gives an app its
+    /// floor has seen to the others ([`upgrade::born_finalized`]).
+    pub(super) async fn begin_recorded_heads(&self) -> Result<(), DeployError> {
+        if self.may_go_by_records().await? && self.holds().await?.is_none() {
+            let root = StateRoot::new(&self.prefix, &self.tenant, &self.app);
+            if enable_recorded_head(&self.store, &app_format::key_of(&root)).await? {
+                // A node that served the app before it was deleted has read that there is none.
+                let (store, at) = (Arc::clone(&self.store), self.prefix.clone());
+                let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(store, at);
+                let token = control::new_request_id();
+                let told = control::announce(&keys, &token).await;
+                told.map_err(bucket)?;
+            }
         }
+        Ok(())
     }
 
     /// No version is published, and the app holds nothing.

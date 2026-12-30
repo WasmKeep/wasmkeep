@@ -1595,10 +1595,10 @@ async fn a_poll_after_an_idle_pass_reads_nothing_but_the_markers() {
     let read = std::mem::take(&mut *counting.gets.lock().unwrap());
     assert!(
         read.iter()
-            .all(|k| k.starts_with("apps/t/a/") || k == "formats/t/a/state-keys/current"),
+            .all(|k| k.starts_with("apps/t/a/") || k.starts_with("formats/t/a/")),
         "the second poll read history: {read:?}"
     );
-    assert_eq!(read.len(), 5, "{read:?}");
+    assert_eq!(read.len(), 6, "{read:?}");
     assert_eq!(files(out.path()), published, "a batch was committed");
 }
 
@@ -1671,3 +1671,69 @@ fn postgres_arguments_require_dsn_but_no_local_progress() {
 }
 
 pub(super) mod sealed;
+
+/// In an app that goes by its ownership records (ADR 0068) the feed writes what the app has:
+/// an upload that a record leaves out changes nothing, and an actor that was read before its
+/// hold had said what it took is looked at again.
+#[tokio::test]
+async fn an_actor_is_followed_by_its_ownership_record() {
+    use wasmkeep_cluster::app_format::{self, floor};
+    use wasmkeep_cluster::recorded_head::{Completeness, Position, RecordedHead};
+    let store = fixture().await;
+    let put = async |key: &str, body: Vec<u8>| {
+        store.put(&Key::from(key), body.into()).await.unwrap();
+    };
+    let release = wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
+    put("formats/t/a/floor", floor::encode(release)).await;
+    let enabled = app_format::ENABLED_BODY.to_vec();
+    put("formats/t/a/recorded-head", enabled).await;
+    let first = |generation| SegmentId {
+        generation,
+        txid: 1,
+    };
+    let own = async |name: &str, (end, set_at): (u64, u64)| {
+        let record = wasmkeep_cluster::node_lease::OwnerRecord {
+            holder: None,
+            generation: 5,
+            recorded: Some(RecordedHead {
+                head: Position::Known {
+                    generation: end,
+                    txid: 1,
+                    checksum: 1 << 63,
+                },
+                set_at,
+                completeness: Completeness::LowerBound,
+                ..RecordedHead::UNKNOWN
+            }),
+        };
+        put(&format!("state/t/a/owners/{name}"), record.encode()).await;
+    };
+    // Certified, but for c/a: its hold has said nothing yet.
+    own("c/b", (1, 5)).await;
+    own("d/z", (1, 5)).await;
+    own("c/a", (1, 1)).await;
+    let (out, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let args = args(out.path(), state.path());
+    assert_eq!(poll(&args, &store, "").await.unwrap(), 0);
+    projection(out.path());
+    let written = files(out.path());
+    // Provisional still, and then certified as it was written: nothing new.
+    assert_eq!(poll(&args, &store, "").await.unwrap(), 0);
+    own("c/a", (1, 5)).await;
+    assert_eq!(poll(&args, &store, "").await.unwrap(), 0);
+    assert_eq!(written, files(out.path()));
+
+    // The first snapshot of a later hold, with d/z's row, lands beside c/b's: left out.
+    let from = format!("state/t/a/actors/d/z/{}", snapshot_key(first(1)));
+    let other = store.get(&Key::from(from)).await.unwrap();
+    let other = other.bytes().await.unwrap().to_vec();
+    let late = |name: &str| format!("state/t/a/actors/{name}/{}", snapshot_key(first(4)));
+    put(&late("c/b"), other.clone()).await;
+    assert_eq!(poll(&args, &store, "").await.unwrap(), 0);
+    assert_eq!(written, files(out.path()));
+    // Beside c/a's, whose hold took that one: written, though its record names it only later.
+    put(&late("c/a"), other).await;
+    own("c/a", (4, 5)).await;
+    assert_eq!(poll(&args, &store, "").await.unwrap(), 0);
+    assert!(files(out.path()).len() > written.len());
+}
