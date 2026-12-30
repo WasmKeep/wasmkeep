@@ -195,6 +195,10 @@ lists the history where the record does not settle it. For each that it takes th
 a restore reads; a thousand of them take about an hour, once. While the bucket refuses history objects only, readers are
 still served.
 
+The gate of section 6 is read before a hold restores, if the node's last answer is more than 10 s old: the app's floor,
+one LIST of the nodes and a GET of each, three requests one after the other. On a node where actors wake seldom, most
+wakes wait for them. A node lists the nodes every 30 s anyway: taking the answer from there is still to be done.
+
 ## The order of the code
 
 Each step is one commit with its test. The model's `decide`, `is_settled` and `certified` are taken over as they are.
