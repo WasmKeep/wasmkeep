@@ -353,6 +353,14 @@ per process, plus 0.017 LIST/s on the collecting node and 0.067 LIST/s on
 the lease remover.** Both are the lowest-id node, so in a two-minute window
 that node lists `nodes/` 12 times (4 scheduled listings, 8 remover rounds)
 and the others 4 times.
+
+**With more nodes, only the reads of the heartbeats grow faster than the
+cluster**, since each process reads every node: 0.367 GET/s for each pair, so
+3.3 GET/s with three nodes, 13 with six and 30 with nine, all processes
+together. All else grows with the number of nodes. From about 15 nodes on,
+these reads are the largest part of an idle cluster's requests in price, where
+a write costs about twelve times a read.
+
 The deletion, restore and recreation reads are safety checks
 (`AppRef::still_ours`), not redundant probes: they stop an old runtime from
 serving a deleted or replaced app. `app_check` repeats them at startup and
