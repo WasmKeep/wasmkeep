@@ -841,6 +841,8 @@ pub(crate) struct Metrics {
     /// Connections to the HTTPS port, by `outcome`: `ok`, `failed`,
     /// `timed_out`, `address_full`.
     pub(crate) https_connections: Family<AtomicU64>,
+    /// Attempts to order a certificate, by `name` and `outcome`: `ordered`, `failed`.
+    pub(crate) certificate_orders: Family<AtomicU64>,
     /// Records kept for actors that hibernated with sockets open (a gauge,
     /// ADR 0024).
     pub(crate) parked_records: AtomicU64,
@@ -1756,6 +1758,11 @@ pub(crate) fn file_sealed_again(app: &str, outcome: &str) {
 /// closed before one.
 pub(crate) fn https_connection(outcome: &str) {
     inc(&METRICS.https_connections.get(&[("outcome", outcome)]));
+}
+/// An attempt to order a certificate for the hostname `name`: `ordered` or `failed`.
+pub(crate) fn certificate_order(name: &str, outcome: &str) {
+    let labels = [("name", name), ("outcome", outcome)];
+    inc(&METRICS.certificate_orders.get(&labels));
 }
 /// `outcome` of `wasmkeep_blob_node_link_requests_total`.
 pub(crate) const BLOB_NODE_LINK_OUTCOMES: [&str; 9] = [

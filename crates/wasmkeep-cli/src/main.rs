@@ -17,6 +17,7 @@ mod actor_cmd;
 mod app_operator;
 mod assets;
 mod build_cmd;
+mod certificate_cmd;
 mod cluster_cmd;
 mod delete_guard;
 mod deploy;
@@ -125,6 +126,10 @@ enum Command {
     /// app with `--secrets-key` read them within a few seconds.
     #[command(subcommand)]
     Secrets(secrets_cmd::SecretsCommand),
+    /// The certificates that an app's nodes order for its hostnames, through
+    /// its bucket. `cluster status` shows them.
+    #[command(subcommand)]
+    Certificate(certificate_cmd::CertificateCommand),
     /// An app's state and its files, encrypted in the bucket (ADR 0051 and 0063),
     /// and the keys for it.
     #[command(subcommand)]
@@ -966,6 +971,7 @@ fn run(cli: Cli, arena_configured: bool) -> anyhow::Result<()> {
         Command::Map(command) => map_cmd::run(&command),
         Command::App(AppCommand::Jobs(command)) => jobs_cmd::run(&command),
         Command::Secrets(command) => secrets_cmd::run(command),
+        Command::Certificate(command) => certificate_cmd::run(&command),
         Command::State(command) => state_cmd::run(command),
         Command::Dev(args) => dev(args),
         Command::New(args) => new_cmd::run(&args),

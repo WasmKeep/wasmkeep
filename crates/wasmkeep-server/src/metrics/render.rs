@@ -1100,6 +1100,12 @@ pub(super) fn render_page(
         &m.https_connections,
     );
     render_certificates(&mut out);
+    family(
+        &mut out,
+        "wasmkeep_certificate_orders_total",
+        "Attempts of this node to order a certificate, by hostname and how they ended.",
+        &m.certificate_orders,
+    );
     head(
         &mut out,
         "wasmkeep_parked_records",
@@ -1768,7 +1774,8 @@ pub(super) fn render_page(
 
 /// The certificates of the HTTPS port, by the first name each is for. None without one.
 fn render_certificates(out: &mut String) {
-    let states = crate::https::served().map(|c| c.states());
+    let served = crate::https::served();
+    let states = served.as_ref().map(|c| c.states());
     let states = states.unwrap_or_default();
     let head = |out: &mut String, name: &str, kind: &str, help: &str| {
         let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
@@ -1791,7 +1798,7 @@ fn render_certificates(out: &mut String) {
         out,
         "wasmkeep_https_certificate_refused",
         "gauge",
-        "1 while the files of a certificate of the HTTPS port hold another that is not taken: the log says why.",
+        "1 while the files of a certificate of the HTTPS port, or the bucket, hold another that is not taken: the log says why.",
     );
     for s in &states {
         let labels = render_labels(&[("name", &s.name)]);
@@ -1799,6 +1806,19 @@ fn render_certificates(out: &mut String) {
             out,
             "wasmkeep_https_certificate_refused{{{labels}}} {}",
             u8::from(s.refused)
+        );
+    }
+    head(
+        out,
+        "wasmkeep_certificate_order_failures",
+        "gauge",
+        "Attempts to order a certificate for this hostname that failed in a row, on any node, as this node read it last; at least 1 while nothing can be ordered.",
+    );
+    for (name, failures) in served.iter().flat_map(|c| c.orders()) {
+        let labels = render_labels(&[("name", name)]);
+        let _ = writeln!(
+            out,
+            "wasmkeep_certificate_order_failures{{{labels}}} {failures}"
         );
     }
 }

@@ -64,6 +64,12 @@ pub fn contact(contact: &str) -> Result<String, String> {
     }
 }
 
+/// The directory that is asked unless another is named.
+#[must_use]
+pub fn letsencrypt() -> String {
+    KNOWN[0].1.to_owned()
+}
+
 /// Whether what the authority at `directory` issues is for trials.
 pub(super) fn is_for_trials(directory: &str) -> bool {
     let uri = directory.parse::<http::Uri>().ok();

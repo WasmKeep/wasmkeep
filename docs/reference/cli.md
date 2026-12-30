@@ -235,6 +235,8 @@ Usage: `wasmkeep serve [OPTIONS] [COMPONENT]`
 | `--idle-memory-trim-secs <IDLE_MEMORY_TRIM_SECS>` | `60` | On Linux/glibc, sample actors + sockets every N seconds; trim at half the peak or zero, with a 60s minimum cooldown. |
 | `--listen <LISTEN>` | `127.0.0.1:8080` | Address to listen on. |
 | `--https-listen <ADDR>` |  | Serve HTTPS on this address too (e.g. `0.0.0.0:443`), for a server without a proxy in front. |
+| `--auto-certificates <NAME>` |  | Order a certificate for this hostname, and renew it in time, at Let's Encrypt: needs --http-listen, reached at port 80 of the name, and --app with a --secrets-key, which its private key is sealed with in the bucket. |
+| `--acme-terms-agreed` |  | You agree to the terms of service of the certificate authority, for --auto-certificates. |
 | `--tls-cert <FILE>` |  | The certificate of --https-listen and those that signed it, PEM (certbot's `fullchain.pem`). |
 | `--tls-key <FILE>` |  | The private key of the --tls-cert in the same place, PEM. |
 | `--http-listen <ADDR>` |  | Plain HTTP on this address too (e.g. `0.0.0.0:80`), which sends every client on to --https-listen, for the names its certificates are for |
@@ -813,6 +815,28 @@ Usage: `wasmkeep secrets reset [OPTIONS] --bucket <BUCKET> --app <APP> --new-key
 | `--from <FROM>` |  | The whole set, in the sealed format |
 | `--force` |  | Reset even while a live node of the app does not read secrets |
 | `--nodes-have-new-key` |  | Every node of the app already has the new key (`serve --secrets-key`, given twice during the change). |
+
+### `wasmkeep certificate`
+
+The certificates that an app's nodes order for its hostnames, through its bucket.
+
+Usage: `wasmkeep certificate [OPTIONS] <COMMAND>`
+
+#### `wasmkeep certificate retry`
+
+Have a hostname's certificate ordered again now, once you mended what `cluster status` says is wrong: a node waits longer after each failure, up to a day.
+
+Usage: `wasmkeep certificate retry [OPTIONS] --bucket <BUCKET> --app <APP> --host <NAME>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
+| `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
+| `--app <APP>` |  | The app that has the hostname, as TENANT/APP |
+| `--host <NAME>` |  | The hostname |
+| `--replace` |  | Order another certificate in place of the current one, good as it is: for the authority that every node is set to now, if that is another one than before, or if its private key is no secret any more. |
+| `--new-account` |  | The key that sealed the account at the certificate authority is lost: put a new account in its place, sealed with --key, and order a certificate that --key does not open anew too. |
+| `--key <FILE>` |  | The app's secrets key file, as its nodes have it: with --new-account. |
 
 ### `wasmkeep state`
 

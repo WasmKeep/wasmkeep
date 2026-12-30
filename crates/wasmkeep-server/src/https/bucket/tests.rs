@@ -55,6 +55,9 @@ fn order() -> Order {
             at_ms: Some(1_803_700_000_000),
         }),
         why: Some("the answer was not there".into()),
+        attempted_ms: Some(1_803_902_400_000),
+        serves: Some((4, 1_804_000_000_000)),
+        given_up: Some(3),
     }
 }
 
@@ -293,7 +296,10 @@ fn an_order_is_read_as_it_is_written_and_no_other_way() {
          asked 1803000000000 https://authority.test/directory\n\
          asked 1803500000000 https://authority.test/directory\n\
          renewal 4 1803600000000 1803700000000\n\
-         why the answer was not there\n"
+         why the answer was not there\n\
+         attempted 1803902400000\n\
+         serves 4 1804000000000\n\
+         given-up 3\n"
     );
     let changed = |from: &str, to: &str| {
         let changed = good.replacen(from, to, 1);
@@ -313,8 +319,9 @@ fn an_order_is_read_as_it_is_written_and_no_other_way() {
         changed("order/7 asked", "order/7 more"),
         changed("order/7 asked", "order/7 asked more"),
         changed(" 1803700000000", " soon"),
-        changed("not there\n", "not there"),
         changed("not there\n", "not there\n\n"),
+        changed("serves 4 ", "serves "),
+        changed("given-up 3\n", "given-up 3"),
     ] {
         assert_eq!(Order::parse(&bad), None, "{bad}");
     }

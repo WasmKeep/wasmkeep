@@ -21,7 +21,9 @@ pub mod authority;
 pub mod bucket;
 mod challenge;
 mod followed;
+pub mod keeper;
 pub mod ordering;
+pub mod retry;
 pub(crate) use challenge::Answer;
 use followed::Followed;
 
@@ -122,6 +124,8 @@ pub struct Certificates {
     /// Those in the bucket. For a name that one of `pairs` is for, that one is served.
     followed: Vec<Followed>,
     challenges: challenge::Challenges,
+    /// They are served: the ports listen.
+    listening: tokio::sync::watch::Sender<bool>,
     /// The hostnames of the process's apps, where it has a table of them.
     hostnames: Vec<String>,
     look_every: Duration,
@@ -188,6 +192,7 @@ impl Certificates {
             pairs,
             followed,
             challenges: challenge::Challenges::default(),
+            listening: tokio::sync::watch::Sender::new(false),
             hostnames,
             look_every: LOOK_EVERY,
         };
@@ -227,7 +232,9 @@ impl Certificates {
         self.a_file_covers(host) || self.in_bucket(host).is_some_and(|f| f.now().is_some())
     }
 
-    fn a_file_covers(&self, host: &str) -> bool {
+    /// Whether one from a file is.
+    #[must_use]
+    pub fn a_file_covers(&self, host: &str) -> bool {
         self.pairs.iter().any(|p| p.now().covers(host))
     }
 
@@ -331,7 +338,37 @@ impl Certificates {
     /// Looks at the files and in the bucket again and again.
     pub(crate) async fn follow(self: Arc<Self>) {
         *SERVED.lock().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(&self);
+        self.listening.send_replace(true);
         tokio::join!(self.follow_files(), self.follow_bucket());
+    }
+
+    /// Returns once these are served.
+    async fn listening(&self) {
+        // Its sender is this.
+        let _ = self.listening.subscribe().wait_for(|yes| *yes).await;
+    }
+
+    /// Looks in the bucket for the certificate of `host` now.
+    async fn look_for(&self, host: &str) {
+        if let Some(followed) = self.in_bucket(host) {
+            followed.look().await;
+        }
+    }
+
+    /// The order for `host` failed so often in a row.
+    fn orders_failed(&self, host: &str, failures: u32) {
+        if let Some(followed) = self.in_bucket(host) {
+            followed.orders_failed(failures);
+        }
+    }
+
+    /// The hostnames whose certificates this node looks after, each with the number of
+    /// attempts that failed in a row.
+    pub(crate) fn orders(&self) -> Vec<(&str, u32)> {
+        let looked_at = |f: &'_ Followed| f.failures();
+        let all = self.followed.iter();
+        all.filter_map(|f| Some((f.host.as_str(), looked_at(f)?)))
+            .collect()
     }
 
     /// Looks in the bucket before the port opens: a process that takes over from another

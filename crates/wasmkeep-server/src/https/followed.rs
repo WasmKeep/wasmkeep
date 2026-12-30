@@ -17,6 +17,8 @@ pub(super) struct Followed {
     pub(super) host: String,
     served: RwLock<Option<Arc<Loaded>>>,
     looked: Mutex<Looked>,
+    /// Attempts to order it that failed in a row, once this node looked.
+    failures: Mutex<Option<u32>>,
 }
 
 #[derive(Debug, Default)]
@@ -54,7 +56,16 @@ impl Followed {
             host,
             served: RwLock::default(),
             looked: Mutex::default(),
+            failures: Mutex::default(),
         })
+    }
+
+    pub(super) fn failures(&self) -> Option<u32> {
+        *self.failures.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(super) fn orders_failed(&self, failures: u32) {
+        *self.failures.lock().unwrap_or_else(|p| p.into_inner()) = Some(failures);
     }
 
     /// The one that is served, if there is one yet.

@@ -18,6 +18,7 @@ use wasmkeep_cluster::node_lease::NodeState;
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
 use wasmkeep_cluster::sealed_state::{self, Pass, SealedState, Use};
 use wasmkeep_server::apps::Current;
+use wasmkeep_server::https::bucket::{CertificateStore, Order};
 
 /// Concurrent reads for CLI status views.
 pub(crate) const STATUS_READS_AT_ONCE: usize = 32;
@@ -366,10 +367,77 @@ pub(crate) struct App {
     /// several classes share it (a part is then at least 2) and whether it
     /// lists `_front` (a drained node then counts).
     pub(crate) pool_totals: Vec<PoolTotal>,
+    /// The certificates that its nodes order, by hostname.
+    pub(crate) certificates: Result<Vec<Ordered>, String>,
     /// Inspector only. Keep the stamp from LIST and the job definitions
     /// from the same manifest used for this report.
     pub(crate) listed_ms: Option<i64>,
     pub(crate) jobs: Option<Arc<wasmkeep_server::apps::Manifest>>,
+}
+
+/// A hostname whose certificate the nodes order, and how that stands.
+#[derive(Debug)]
+pub(crate) struct Ordered {
+    pub(crate) host: String,
+    pub(crate) order: Result<Order, String>,
+}
+
+impl Ordered {
+    /// Why there is no new one, if there should be. An app may have lost the hostname since:
+    /// a node tries again within a day, or a week after three certificates.
+    fn failing(&self, now_ms: u64) -> Option<&str> {
+        let order = self.order.as_ref().ok()?;
+        let lately = |at: u64| now_ms.saturating_sub(at) < 8 * 86_400_000;
+        let why = order.why.as_deref()?;
+        (order.failures == 0 || order.attempted_ms.is_some_and(lately)).then_some(why)
+    }
+
+    /// Until when it waits before the next try, after one that failed.
+    fn next_ms(&self) -> Option<u64> {
+        let order = self.order.as_ref().ok()?;
+        (order.failures > 0 && order.claim.is_none()).then_some(order.not_before_ms)
+    }
+
+    fn ends_ms(&self) -> Option<u64> {
+        Some(self.order.as_ref().ok()?.serves?.1)
+    }
+
+    fn to_json(&self) -> Value {
+        let order = self.order.as_ref().ok();
+        json!({
+            "hostname": self.host,
+            // Null until the first one is there.
+            "ends_at_ms": self.ends_ms(),
+            "last_try_ms": order.and_then(|o| o.attempted_ms),
+            "failures": order.map(|o| o.failures),
+            "next_try_ms": self.next_ms(),
+            // The node that orders right now.
+            "ordered_by": order.and_then(|o| Some(o.claim.as_ref()?.node.as_str())),
+            "why": order.and_then(|o| o.why.as_deref()),
+            "error": self.order.as_ref().err(),
+        })
+    }
+}
+
+/// Those of `app`, `TENANT/APP`.
+async fn ordered(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+    app: &str,
+) -> Result<Vec<Ordered>, String> {
+    let (tenant, name) = app.split_once('/').unwrap_or((app, ""));
+    // No key: what is asked for is not sealed.
+    let of = CertificateStore::new(Arc::clone(store), prefix, tenant, name, Vec::new());
+    let mut all = Vec::new();
+    for host in of.hosts().await.map_err(|e| e.to_string())? {
+        let order = match of.order(&host).await {
+            Ok(None) => continue,
+            Ok(Some((order, _))) => Ok(order),
+            Err(e) => Err(e.to_string()),
+        };
+        all.push(Ordered { host, order });
+    }
+    Ok(all)
 }
 
 /// A binding with a pool total, as the deployed manifest states it.
@@ -617,6 +685,10 @@ async fn read_apps(
             .fold(root.clone(), |path, part| path.join(part));
         async move {
             let current = current(store, &app).await.map_err(|e| e.to_string());
+            let certificates = match max {
+                None => ordered(store, prefix, &name).await,
+                Some(_) => Ok(Vec::new()),
+            };
             let manifest = match &current {
                 Ok(Some(c)) => manifest(store, &app, &c.version).await.ok(),
                 _ => None,
@@ -645,6 +717,7 @@ async fn read_apps(
                 front,
                 manifest_format,
                 pool_totals,
+                certificates,
                 listed_ms,
                 jobs: manifest
                     .filter(|m| max.is_some() && !m.jobs.is_empty())
@@ -945,6 +1018,15 @@ impl Report {
             out.extend(wasmkeep_cli::waiting::older_stores(&n.info));
         }
         out.extend(self.nodes.iter().filter_map(certificate_ends));
+        for app in &self.apps {
+            match &app.certificates {
+                Ok(all) => out.extend(
+                    all.iter()
+                        .filter_map(|of| self.certificate_fails(&app.name, of)),
+                ),
+                Err(e) => out.push(format!("{}: its certificates were not read: {e}", app.name)),
+            }
+        }
         for id in &self.unfinished_forgets {
             out.push(format!(
                 "{id}: forget did not finish; run `wasmkeep cluster forget {id}` (no node \
@@ -1090,6 +1172,51 @@ impl Report {
             .collect()
     }
 
+    fn certificate_row(&self, app: &str, of: &Ordered) -> [String; 5] {
+        let day = |at: Option<u64>| at.map_or_else(|| "-".to_owned(), date);
+        let order = of.order.as_ref().ok();
+        let now = match order.map(|o| (o.claim.as_ref(), o.why.as_ref())) {
+            None => "not read".to_owned(),
+            Some((Some(claim), _)) => format!("{} orders it", claim.node),
+            Some((None, None)) => "well".to_owned(),
+            Some((None, Some(_))) => match of.next_ms() {
+                Some(at) => format!("failed, tried again after {}", date(at)),
+                None => "cannot be ordered".to_owned(),
+            },
+        };
+        [
+            of.host.clone(),
+            app.to_owned(),
+            day(of.ends_ms()),
+            day(order.and_then(|o| o.attempted_ms)),
+            now,
+        ]
+    }
+
+    /// What to say of a hostname whose certificate is not ordered.
+    fn certificate_fails(&self, app: &str, of: &Ordered) -> Option<String> {
+        let host = &of.host;
+        if let Err(e) = &of.order {
+            return Some(format!(
+                "{app}: how the certificate of {host} stands was not read: {e}"
+            ));
+        }
+        let why = of.failing(self.read_at_ms)?;
+        let has = match of.ends_ms() {
+            None => "has none yet".to_owned(),
+            Some(ends) if ends <= self.read_at_ms => "has ended: clients refuse it".to_owned(),
+            Some(ends) => format!("is good until {}", date(ends)),
+        };
+        let next = match of.next_ms().filter(|at| *at > self.read_at_ms) {
+            Some(at) => format!("The nodes try again after {}", date(at)),
+            None => "The nodes try again".to_owned(),
+        };
+        Some(format!(
+            "{app}: no new certificate for {host}, which {has}: {why}. {next}; once it is mended, \
+             `wasmkeep certificate retry --app {app} --host {host}` has them try at once"
+        ))
+    }
+
     pub(crate) fn to_json(&self) -> Value {
         let (tls, plain) = self.tls_split();
         let nodes: Vec<Value> = self
@@ -1199,6 +1326,10 @@ impl Report {
                         })
                         .collect::<Vec<_>>()
                 );
+                // Only of an app that has some ordered.
+                if let Some(all) = a.certificates.as_ref().ok().filter(|all| !all.is_empty()) {
+                    app["certificates"] = all.iter().map(Ordered::to_json).collect();
+                }
                 // ADR 0051: only of an app that is encrypted.
                 if let Some(encrypted) = encrypted.iter().find(|e| e.name == a.name) {
                     app["encrypted"] = encrypted.to_json();
@@ -1408,6 +1539,19 @@ impl Report {
                 })
                 .collect();
             let head = ["ENCRYPTED APP", "NOW", "DATA KEY", "AGE", "OLD HISTORY"];
+            table(&mut out, head, &rows);
+        }
+        let rows: Vec<[String; 5]> = self
+            .apps
+            .iter()
+            .flat_map(|app| {
+                let all = app.certificates.as_deref().unwrap_or_default();
+                all.iter().map(|of| self.certificate_row(&app.name, of))
+            })
+            .collect();
+        if !rows.is_empty() {
+            out.push('\n');
+            let head = ["AUTOMATIC CERTIFICATE", "APP", "ENDS", "LAST TRY", "NOW"];
             table(&mut out, head, &rows);
         }
         out.push('\n');
@@ -1632,6 +1776,16 @@ pub(crate) fn age(ms: u64) -> String {
     }
 }
 
+/// A moment, to the minute: `2027-03-01 12:00 UTC`.
+pub(crate) fn date(ms: u64) -> String {
+    let at = i64::try_from(ms).ok();
+    let at = at.and_then(chrono::DateTime::from_timestamp_millis);
+    at.map_or_else(
+        || "a time that is no date".to_owned(),
+        |at| at.format("%Y-%m-%d %H:%M UTC").to_string(),
+    )
+}
+
 /// Left-aligned columns, two spaces apart.
 pub(crate) fn table<const N: usize>(out: &mut String, header: [&str; N], rows: &[[String; N]]) {
     let mut width = header.map(str::len);
@@ -1671,8 +1825,9 @@ fn certificate_ends(n: &Node) -> Option<String> {
         format!("ends in {} days", left / 86_400)
     };
     Some(format!(
-        "{}: a certificate of its HTTPS port {when}; renew it (the node takes the new files \
-         within 15 seconds, and its log says why if it does not)",
+        "{}: a certificate of its HTTPS port {when}. One from a file: renew it, and the node \
+         takes it within 15 seconds, or its log says why not. One that the nodes order: what \
+         is said of its hostname here tells why it is not renewed",
         n.info.id
     ))
 }
@@ -1858,6 +2013,126 @@ mod tests {
         }
     }
 
+    /// Each hostname whose certificate the nodes order: when it ends, the last try, and why
+    /// that failed, with what to do. Not a word for an app without any.
+    #[test]
+    fn certificates_that_nodes_order_are_shown() {
+        use wasmkeep_server::https::bucket::Claim;
+        let day = 86_400_000;
+        let now = NOW + 100 * day;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let of = |app: &str| CertificateStore::new(Arc::clone(&store), "demo", "acme", app, vec![]);
+        let failed = Order {
+            failures: 4,
+            not_before_ms: now + day / 2,
+            why: Some("port 80 answered 404".into()),
+            attempted_ms: Some(now - day / 2),
+            ..Order::default()
+        };
+        let good = Order {
+            attempted_ms: Some(now - 60 * day),
+            serves: Some((3, now + 30 * day)),
+            ..Order::default()
+        };
+        let all = [
+            ("shop", "good.test", good.clone()),
+            ("shop", "new.test", failed.clone()),
+            // Of a hostname that the app has no more: nobody tries.
+            (
+                "shop",
+                "gone.test",
+                Order {
+                    attempted_ms: Some(now - 9 * day),
+                    ..failed.clone()
+                },
+            ),
+            (
+                "shop",
+                "busy.test",
+                Order {
+                    claim: Some(Claim {
+                        node: "node-2".into(),
+                        id: "1".into(),
+                        at_ms: now,
+                    }),
+                    attempted_ms: Some(now),
+                    ..Order::default()
+                },
+            ),
+            // Not one attempt: what is there does not open.
+            (
+                "other",
+                "lost.test",
+                Order {
+                    why: Some("sealed with key 1".into()),
+                    serves: Some((1, now - day)),
+                    ..Order::default()
+                },
+            ),
+        ];
+        block_on(async {
+            put(&store, "demo/apps/acme/plain/current", "junk").await;
+            for (app, host, order) in &all {
+                of(app)
+                    .write_order(host, order, None)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            put(
+                &store,
+                "demo/apps/acme/other/tls/odd.test/order",
+                "of later\n",
+            )
+            .await;
+        });
+        let mut r = report(Arc::clone(&store));
+        r.read_at_ms = now;
+        let said = r.warnings();
+        let about = |host: &str| -> Vec<_> { said.iter().filter(|w| w.contains(host)).collect() };
+        for quiet in ["good.test", "gone.test", "busy.test"] {
+            assert_eq!(about(quiet), Vec::<&String>::new());
+        }
+        for (host, parts) in [
+            (
+                "new.test",
+                vec![
+                    "has none yet",
+                    "port 80 answered 404",
+                    "try again after",
+                    "certificate retry --app acme/shop --host new.test",
+                ],
+            ),
+            ("lost.test", vec!["has ended", "sealed with key 1"]),
+            ("odd.test", vec!["was not read"]),
+        ] {
+            let said = about(host);
+            assert_eq!(said.len(), 1, "{host}");
+            for part in parts {
+                assert!(said[0].contains(part), "{part}: {}", said[0]);
+            }
+        }
+        let text = r.to_text();
+        for line in [
+            "good.test".to_owned(),
+            date(now + 30 * day),
+            "node-2 orders it".to_owned(),
+            format!("failed, tried again after {}", date(now + day / 2)),
+            "cannot be ordered".to_owned(),
+        ] {
+            assert!(text.contains(&line), "{line}: {text}");
+        }
+        let json = r.to_json();
+        let apps = json["apps"].as_array().unwrap();
+        let app = |name: &str| apps.iter().find(|a| a["app"] == name).unwrap();
+        assert!(app("acme/plain").get("certificates").is_none());
+        let of_new = &app("acme/shop")["certificates"][3];
+        assert_eq!(of_new["hostname"], "new.test");
+        assert_eq!(of_new["ends_at_ms"], Value::Null);
+        assert_eq!(of_new["next_try_ms"], now + day / 2);
+        assert_eq!(of_new["why"], "port 80 answered 404");
+    }
+
     /// ADR 0046: a node that set its witness store aside as an older copy says so
     /// until the folder is gone, and an actor that waits for that store is told
     /// why the node does not answer for it.
@@ -1940,6 +2215,7 @@ mod tests {
             manifest_format: None,
             jobs: None,
             listed_ms: None,
+            certificates: Ok(Vec::new()),
             pool_totals: vec![PoolTotal {
                 binding: "main".into(),
                 total: 2,
@@ -3690,7 +3966,8 @@ mod discovery_requests {
                     apps.iter().map(|app| app.name.as_str()).collect::<Vec<_>>(),
                     ["a/blog", "a/shop", "z/shop"]
                 );
-                assert_eq!(counting.lists.load(Ordering::Relaxed), 3);
+                // For the names, and one for each app's certificates.
+                assert_eq!(counting.lists.load(Ordering::Relaxed), 3 + 3);
                 assert_eq!(counting.entries.load(Ordering::Relaxed), 5);
                 assert_eq!(counting.gets.load(Ordering::Relaxed), 3);
             }

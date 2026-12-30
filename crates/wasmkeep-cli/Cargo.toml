@@ -82,6 +82,9 @@ thiserror.workspace = true
 wat.workspace = true
 # A certificate for the test of the HTTPS port; already in the tree through wasmkeep-server.
 rcgen.workspace = true
+# The made-up authority of the test that orders one; already in the tree through wasmkeep-server.
+instant-acme.workspace = true
+http.workspace = true
 # io-util: the fake S3 server of the link proof's tests reads and writes its sockets.
 tokio = { workspace = true, features = ["test-util", "io-util"] }
 tempfile.workspace = true

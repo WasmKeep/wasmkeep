@@ -166,7 +166,9 @@ See [Monitoring](../monitoring.md#live-app-usage) for the counting points and ex
 | `wasmkeep_websocket_sweep_unreadable_total` | counter | `read` (`owner`, `parked`) | Ownership records the sweep could not decode and passed over. |
 | `wasmkeep_https_connections_total` | counter | `outcome` (`ok`, `failed`, `timed_out`, `address_full`) | Connections to the HTTPS port, by how their handshake ended. |
 | `wasmkeep_https_certificate_end_seconds` | gauge | `name` | When a certificate of the HTTPS port ends, in seconds since 1970, by the first name it is for. |
-| `wasmkeep_https_certificate_refused` | gauge | `name` | 1 while the files of a certificate of the HTTPS port hold another that is not taken. |
+| `wasmkeep_https_certificate_refused` | gauge | `name` | 1 while the files of a certificate of the HTTPS port hold another that is not taken, or while the bucket has one that is not good. |
+| `wasmkeep_certificate_orders_total` | counter | `name`, `outcome` (`ordered`, `failed`) | Certificates that this node ordered for the hostname, and attempts that failed. |
+| `wasmkeep_certificate_order_failures` | gauge | `name` | Attempts to order the certificate of the hostname that failed in a row, on whatever node; at least 1 while none can be made. 0: all is well. |
 | `wasmkeep_write_idle_cuts_total` | counter | none | Connections closed because the client took nothing of a waiting answer for the write-idle limit. |
 | `wasmkeep_parked_records` | gauge | none | Ownership records kept for actors that hibernated with sockets open on this node. |
 | `wasmkeep_parked_wakes_total` | counter | none | Wakes of an actor whose record was parked on this node. |

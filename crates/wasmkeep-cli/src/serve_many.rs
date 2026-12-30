@@ -44,6 +44,8 @@ struct Shared {
     presigner: Option<wasmkeep_server::blobs::links::Presigner>,
     /// The node's outbound budgets, shared by every app's policy.
     egress_limits: wasmkeep_server::egress::NodeLimits,
+    /// Keeps the certificates of the apps' hostnames, each by its place in the file.
+    edge: crate::edge::Bound,
     /// The connectors' budgets (calls in flight, lookups), one for the
     /// process, shared by every app's policy.
     connect_budget: wasmkeep_server::connect::ConnectPolicy,
@@ -161,7 +163,31 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
             let (tenant, name) = args.app.as_ref()?;
             Some((args.data_dir.clone(), format!("{tenant}/{name}")))
         }));
+    let hostnames = file.apps.iter().flat_map(|a| a.hostnames.clone());
+    let mut ordering = Vec::new();
+    for (args, hosts) in entries.iter().filter(|_| file.edge.auto) {
+        let (tenant, name) = args.app.as_ref().context("an [[app]] names its app")?;
+        let keys = args.secrets_keys.iter();
+        let keys: Vec<_> = keys
+            .map(|p| wasmkeep_server::secrets::SecretsKey::load(p))
+            .collect::<Result<_, _>>()?;
+        ordering.push(crate::edge::Ordering {
+            key: keys.first().cloned(),
+            store: wasmkeep_server::https::bucket::CertificateStore::new(
+                Arc::clone(&store),
+                &prefix,
+                tenant,
+                name,
+                keys,
+            ),
+            hosts: hosts.clone(),
+            app: format!("{tenant}/{name}"),
+        });
+    }
+    let mut bound = rt.block_on(crate::edge::bind(&file.edge, hostnames.collect(), ordering))?;
+    let edge = std::mem::take(&mut bound.edge);
     let shared = Arc::new(Shared {
+        edge: bound,
         presigner,
         assets_cache: wasmkeep_server::assets::Cache::new(base.assets_cache_bytes),
         runtime,
@@ -199,7 +225,7 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         let build: wasmkeep_server::BuildRuntime = Arc::new(move || {
             let (shared, args) = (Arc::clone(&shared), Arc::clone(&args));
             Box::pin(async move {
-                Box::pin(start_runtime(&shared, &args, floors))
+                Box::pin(start_runtime(&shared, i, &args, floors))
                     .await
                     .map_err(|e| format!("{e:#}"))
             })
@@ -219,8 +245,6 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
     };
     let public = file.listen.public.unwrap_or(base.listen);
     let cluster = file.listen.cluster.context("a cluster listener")?;
-    let hostnames = file.apps.iter().flat_map(|a| a.hostnames.clone());
-    let edge = crate::edge::bind(&file.edge, hostnames.collect())?;
     rt.block_on(async move {
         // Bound now, so a port in use stops the start at once; listened on
         // later, so a starting process refuses connections instead of holding
@@ -269,6 +293,8 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
 /// deploy (an app not deployed yet is tried again, after the backoff).
 async fn start_runtime(
     shared: &Shared,
+    // Its place in the file.
+    i: usize,
     args: &ServeArgs,
     (min_resident, max_resident): (Option<usize>, Option<usize>),
 ) -> anyhow::Result<wasmkeep_server::Runtime> {
@@ -537,6 +563,10 @@ async fn start_runtime(
     tasks.push(tokio::spawn(
         app_ref.follow(service.clone(), DEPLOY_CHECK_EVERY),
     ));
+    let of = service.clone();
+    if let Some(keeping) = shared.edge.keep(i, &node_id, move || of.has_the_turn()) {
+        tasks.push(tokio::spawn(keeping));
+    }
     let front = HttpComponent::deployed(&service)
         .with_egress(egress)
         .with_guest_log(shared.guest_log.clone())

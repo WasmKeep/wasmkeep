@@ -76,6 +76,8 @@ pub enum Operation {
     Reset(usize),
     RotateKey,
     FinishRotation,
+    CertificateRetry,
+    CertificateNewAccount,
     StateSeal,
     StateSealFinish,
     StateSealFilesLinks,
@@ -157,6 +159,8 @@ impl Operation {
             Self::Reset(_) => "secrets-reset",
             Self::RotateKey => "secrets-rotate-key",
             Self::FinishRotation => "secrets-rotate-finish",
+            Self::CertificateRetry => "certificate-retry",
+            Self::CertificateNewAccount => "certificate-new-account",
         }
     }
 

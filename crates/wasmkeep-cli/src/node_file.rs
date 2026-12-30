@@ -14,7 +14,7 @@ pub(crate) struct NodeFile {
     pub(crate) process: Process,
     pub(crate) listen: Listen,
     pub(crate) limits: Limits,
-    /// `[listen] https`, `http` and `acme-webroot`, `[[certificate]]` and `[limits] max-connections-per-address`.
+    /// `[listen] https`, `http` and `acme-webroot`, `[certificates]`, `[[certificate]]` and `[limits] max-connections-per-address`.
     pub(crate) edge: crate::edge::EdgeArgs,
     pub(crate) apps: Vec<AppEntry>,
 }
@@ -147,7 +147,15 @@ pub(crate) fn parse(text: &str, path: &Path) -> Result<NodeFile, String> {
 }
 
 /// The top-level tables, and the keys of each.
-const TOP: &[&str] = &["process", "listen", "limits", "certificate", "app"];
+const TOP: &[&str] = &[
+    "process",
+    "listen",
+    "limits",
+    "certificates",
+    "certificate",
+    "app",
+];
+const CERTIFICATES: &[&str] = &["auto", "terms-agreed", "authority", "contact"];
 const PROCESS: &[&str] = &[
     "id",
     "data-dir",
@@ -400,6 +408,40 @@ pub(crate) fn parse_any(text: &str, path: &Path) -> Result<NodeFile, String> {
 
     file.edge.max_connections_per_address =
         wasmkeep_server::ServeLimits::default().connections_per_address;
+    let auto_at = get(root, "certificates").map_or(0..0, |(k, _)| k.span());
+    if let Some(t) = table(&src, root, "certificates")? {
+        let what = "[certificates]";
+        known_keys(&src, t, what, CERTIFICATES)?;
+        file.edge.auto = boolean(&src, t, "auto", what)?;
+        file.edge.acme_terms_agreed = boolean(&src, t, "terms-agreed", what)?;
+        if let Some((name, span)) = string_at(&src, t, "authority", what)? {
+            match wasmkeep_server::https::authority::directory(&name) {
+                Ok(directory) => file.edge.authority = Some(directory),
+                Err(e) => return src.err(span, format!("{what} authority: {e}")),
+            }
+        }
+        if let Some((whom, span)) = string_at(&src, t, "contact", what)? {
+            match wasmkeep_server::https::authority::contact(&whom) {
+                Ok(contact) => file.edge.contact = Some(contact),
+                Err(e) => return src.err(span, format!("{what} contact: {e}")),
+            }
+        }
+        for (there, needs) in [
+            (
+                file.edge.https_listen.is_some(),
+                "[listen] https, e.g. \"0.0.0.0:443\": what the certificates are for",
+            ),
+            (
+                file.edge.http_listen.is_some(),
+                "[listen] http, e.g. \"0.0.0.0:80\": the certificate authority asks there \
+                 whether a name is yours",
+            ),
+        ] {
+            if file.edge.auto && !there {
+                return src.err(auto_at, format!("{what} auto = true needs {needs}"));
+            }
+        }
+    }
     if let Some((key, all)) = get(root, "certificate") {
         let expected = "certificate: expected [[certificate]] entries, each with cert and key";
         let DeValue::Array(all) = all.get_ref() else {
@@ -430,8 +472,12 @@ pub(crate) fn parse_any(text: &str, path: &Path) -> Result<NodeFile, String> {
                 "[[certificate]] is for [listen] https, which the file does not have",
             );
         }
-    } else if file.edge.https_listen.is_some() {
-        return src.err(listen_at.clone(), "[listen] https needs a [[certificate]]");
+    } else if file.edge.https_listen.is_some() && !file.edge.auto {
+        return src.err(
+            listen_at.clone(),
+            "[listen] https needs a [[certificate]], or [certificates] with auto = true to have \
+             the node order one for each hostname",
+        );
     }
 
     if let Some(t) = table(&src, root, "limits")? {
@@ -756,6 +802,13 @@ pub(crate) fn parse_any(text: &str, path: &Path) -> Result<NodeFile, String> {
         return src.err(
             app_key.span(),
             "no [[app]]: the file lists at least one app",
+        );
+    }
+    if file.edge.auto && file.apps.iter().all(|a| a.hostnames.is_empty()) {
+        return src.err(
+            auto_at,
+            "[certificates] auto = true needs the names to order certificates for: give an [[app]] \
+             its hostnames, e.g. hostnames = [\"shop.example.com\"]",
         );
     }
     // Node hops use the cluster port only with several apps (ADR 0038,

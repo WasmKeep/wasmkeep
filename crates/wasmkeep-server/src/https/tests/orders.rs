@@ -19,6 +19,9 @@ use super::ordering::{Ask, Authority, Look, Orders, Outcome};
 use super::*;
 use crate::secrets::SecretsKey;
 
+mod by_hand;
+mod keeping;
+
 const HOST: &str = "shop.test";
 /// That of Let's Encrypt for trials.
 const STAGING: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
@@ -184,6 +187,10 @@ impl World {
     }
 
     fn gated(&self, name: &str, gate: &Arc<Gate>) -> Orders {
+        self.gated_for(HOST, name, gate)
+    }
+
+    fn gated_for(&self, host: &'static str, name: &str, gate: &Arc<Gate>) -> Orders {
         let of = Arc::clone(gate);
         let bucket = self.bucket.hooked(move |_, _, _| {
             let gate = Arc::clone(&of);
@@ -193,7 +200,7 @@ impl World {
             }
             .boxed()
         });
-        self.asking_by(name, &bucket, gate, self.ask(HOST))
+        self.asking_by_for(host, name, &bucket, gate, self.ask(host))
     }
 
     /// As a node asks port 80 of `host`.
@@ -219,6 +226,17 @@ impl World {
         gate: &Arc<Gate>,
         ask: Ask,
     ) -> Orders {
+        self.asking_by_for(HOST, name, bucket, gate, ask)
+    }
+
+    fn asking_by_for(
+        &self,
+        host: &str,
+        name: &str,
+        bucket: &Arc<dyn ObjectStore>,
+        gate: &Arc<Gate>,
+        ask: Ask,
+    ) -> Orders {
         let client = Arc::new(Client {
             at: self.at.clone(),
             gate: Arc::clone(gate),
@@ -229,7 +247,7 @@ impl World {
             terms_agreed: true,
         };
         let store = store_of(bucket, &self.key);
-        Orders::new(store, HOST, name, self.key.clone(), authority, client, ask).unwrap()
+        Orders::new(store, host, name, self.key.clone(), authority, client, ask).unwrap()
     }
 
     async fn order(&self) -> Order {
@@ -1266,8 +1284,23 @@ async fn what_this_node_cannot_read_is_left_alone() {
                 .iter()
                 .all(|l| matches!(l.outcome, Outcome::Unknown(_)))
         );
-        assert_eq!(world.names().await, before);
         assert_eq!(world.at.asked(Step::Directory), 0);
+        let mut after = world.names().await;
+        if what == "current" {
+            // Why is there to be read without a key; and nothing else.
+            let order = world.order().await;
+            let why = order.why.clone().unwrap();
+            assert!(why.contains("/current") || why.contains("/cert/"), "{why}");
+            assert!(why.contains("--new-account"), "{why}");
+            let only = Order {
+                why: order.why.clone(),
+                ..Order::default()
+            };
+            assert_eq!(order, only);
+            after.retain(|n| n != "order");
+        }
+        assert_eq!(after, before);
+        assert!(node.failures() > 0, "{what}");
     }
     let said = logs.text();
     assert_eq!(said.matches("nothing is ordered").count(), 2, "{said}");

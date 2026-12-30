@@ -251,6 +251,69 @@ impl Authority {
         self
     }
 
+    /// The same, on a port of this machine: the address of its directory. A nonce is asked
+    /// for with HEAD, whose answer has no body.
+    pub(crate) async fn listens(self) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", listener.local_addr().unwrap());
+        let here = self.found_at(&at);
+        let base = at.clone();
+        let one = move |mut tcp: tokio::net::TcpStream| {
+            let (here, base) = (here.clone(), base.clone());
+            async move {
+                let mut said = Vec::new();
+                let (head, body) = loop {
+                    tcp.read_buf(&mut said).await.ok().filter(|n| *n > 0)?;
+                    let end = said.windows(4).position(|w| w == b"\r\n\r\n");
+                    let Some(end) = end else { continue };
+                    let head = String::from_utf8(said[..end].to_vec()).unwrap();
+                    let length = head.lines().find_map(|line| {
+                        let (name, value) = line.split_once(": ")?;
+                        let is = name.eq_ignore_ascii_case("content-length");
+                        is.then(|| value.parse::<usize>().unwrap())
+                    });
+                    let length = length.unwrap_or(0);
+                    if said.len() >= end + 4 + length {
+                        break (head, said.split_off(end + 4));
+                    }
+                };
+                let mut first = head.split(' ');
+                let (method, path) = (first.next()?, first.next()?);
+                let request = http::Request::builder()
+                    .method(method)
+                    .uri(format!("{base}{path}"))
+                    .body(BodyWrapper::from(body))
+                    .unwrap();
+                let mut answer = here.request(request).await.ok()?;
+                let body = answer.body.into_bytes().await.unwrap();
+                let status = answer.parts.status.as_u16();
+                let length = body.len();
+                let mut said = format!("HTTP/1.1 {status} x\r\nContent-Length: {length}\r\n");
+                for (name, value) in &answer.parts.headers {
+                    said += &format!("{name}: {}\r\n", value.to_str().unwrap());
+                }
+                said += "Connection: close\r\n\r\n";
+                tcp.write_all(said.as_bytes()).await.ok()?;
+                if method != "HEAD" {
+                    tcp.write_all(&body).await.ok()?;
+                }
+                Some(())
+            }
+        };
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                tokio::spawn(one(tcp));
+            }
+        });
+        format!("{at}/directory")
+    }
+
+    /// What a client trusts that takes its certificates.
+    pub(crate) fn root(&self) -> String {
+        self.state().issuer.pem()
+    }
+
     /// The client's way to it.
     pub(crate) fn http(&self) -> Box<dyn HttpClient> {
         Box::new(self.clone())

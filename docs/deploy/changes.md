@@ -114,6 +114,8 @@ A failed command can have changed some of them.
 | `secrets reset` | `secrets-reset` | Same as set |
 | `secrets rotate-key` | `secrets-rotate-key` | Sequences for one app, `apps` for `--all` |
 | `secrets rotate-key --finish` | `secrets-rotate-finish` | `apps` for `--all` |
+| `certificate retry` | `certificate-retry` | None |
+| `certificate retry --new-account` | `certificate-new-account` | None |
 | `state seal --yes` | `state-seal` | None |
 | `state seal --finish` | `state-seal-finish` | None |
 | `state seal --files --links-only` | `state-seal-files-links` | None |

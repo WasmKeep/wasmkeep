@@ -30,9 +30,10 @@
 //! that is good stays until it is due, whoever issued it, so they do not take turns; but
 //! one that is for trials gives way at once to a real one, and never the other way.
 //!
-//! Nothing starts this yet.
+//! Who looks, and how often, is [`super::keeper`].
 
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -176,6 +177,13 @@ enum Stop {
     Stalled(String),
 }
 
+/// No key could be drawn.
+impl From<()> for Stop {
+    fn from((): ()) -> Self {
+        Self::Stalled("no key could be drawn".into())
+    }
+}
+
 impl From<TlsError> for Stop {
     fn from(e: TlsError) -> Self {
         match e {
@@ -250,6 +258,8 @@ pub struct Orders {
     told: Mutex<Option<String>>,
     /// What was logged of one that waits.
     noted: Mutex<Option<String>>,
+    /// See [`Self::failures`].
+    failures: AtomicU32,
 }
 
 impl std::fmt::Debug for Orders {
@@ -295,6 +305,7 @@ impl Orders {
             limits: LIMITS,
             told: Mutex::default(),
             noted: Mutex::default(),
+            failures: AtomicU32::new(0),
         })
     }
 
@@ -307,6 +318,12 @@ impl Orders {
             each: never,
         };
         self
+    }
+
+    /// Attempts that failed in a row, by the last look; at least one while nothing can be
+    /// ordered.
+    pub(super) fn failures(&self) -> u32 {
+        self.failures.load(Relaxed)
     }
 
     /// Looks whether a certificate is due, and orders one if it is, nobody else does, and it
@@ -342,6 +359,7 @@ impl Orders {
                     );
                     *told = Some(why.clone());
                 }
+                self.failures.fetch_max(1, Relaxed);
                 Look::new(Outcome::Unknown(why), 5 * MINUTE)
             }
         }
@@ -353,8 +371,21 @@ impl Orders {
             Some((order, version)) => (order, Some(version)),
             None => (Order::default(), None),
         };
-        let current = self.current().await?;
+        self.failures.store(order.failures, Relaxed);
         let now = self.store.now_ms().await?;
+        let current = match self.current(&order).await {
+            // Also for who looks from outside, without a key.
+            Err(e @ TlsError::Sealed(..)) => {
+                let why = plain(&format!("{e}. {LOST_KEY}"));
+                let known = order.why.as_ref() == Some(&why);
+                if !known && self.waits_for_another(&order, now).is_none() {
+                    order.why = Some(why);
+                    self.store.write_order(&self.host, &order, version).await?;
+                }
+                return Err(e);
+            }
+            current => current?,
+        };
         if let Some(look) = self.waits_for_another(&order, now) {
             return Ok(Err(look));
         }
@@ -372,10 +403,21 @@ impl Orders {
         }
         if let Some(of) = current.as_ref().filter(|_| now < due_at) {
             let changed = || Ok(Err(Look::new(Outcome::Held, MINUTE)));
+            let before = order.clone();
+            let ends = of
+                .good
+                .as_ref()
+                .map_or(0, |(loaded, _)| ms(loaded.not_after));
             if order.claim.is_some() || order.attempt.is_some() {
                 // Its holder did not come to its last write, or did not hear that `current`
                 // was written. What it ordered is served.
                 succeeded(&mut order, now);
+            }
+            // Whatever was wrong, nothing is now.
+            (order.failures, order.why, order.given_up) = (0, None, None);
+            order.serves = Some((of.seq, ends));
+            self.failures.store(0, Relaxed);
+            if order != before {
                 version = self.store.write_order(&self.host, &order, version).await?;
                 if version.is_none() {
                     return changed();
@@ -422,7 +464,7 @@ impl Orders {
         }))
     }
 
-    async fn current(&self) -> Result<Option<Current>, TlsError> {
+    async fn current(&self, order: &Order) -> Result<Option<Current>, TlsError> {
         let Some((seq, version)) = self.store.current(&self.host).await? else {
             return Ok(None);
         };
@@ -430,6 +472,7 @@ impl Orders {
             Ok(certificate) => super::followed::whole(&certificate, &self.host)
                 .ok()
                 .map(|loaded| (loaded, certificate.directory)),
+            Err(TlsError::Sealed(..)) if order.given_up == Some(seq) => None,
             // Another node may well open it, and could not open what this one stores.
             Err(e @ (TlsError::Bucket(_) | TlsError::Sealed(_, SecretsError::UnknownKey(_)))) => {
                 return Err(e);
@@ -444,14 +487,15 @@ impl Orders {
 
     /// When the certificate is to be renewed, in milliseconds since 1970: at the moment that
     /// the authority names, or when a third of its life is left (a half of a short one),
-    /// whichever is first. 0: there is none that is valid, or one for trials alone. Whoever
+    /// whichever is first. 0: there is none that is valid, or one for trials alone, or an
+    /// operator would have another. Whoever
     /// issued it: see the head of this file.
     fn due_at(&self, order: &Order, current: Option<&Current>, now: u64) -> u64 {
         let of = current.and_then(|of| Some((of.seq, of.good.as_ref()?)));
         let Some((seq, (loaded, directory))) = of else {
             return 0;
         };
-        let (begins, ends) = (ms(loaded.not_before), ms(loaded.not_after));
+        let ends = ms(loaded.not_after);
         if now >= ends {
             return 0;
         }
@@ -461,13 +505,12 @@ impl Orders {
         ) {
             (true, false) => return 0,
             (false, true) => return NEVER,
+            _ if order.given_up == Some(seq) => return 0,
             _ => {}
         }
-        let life = ends.saturating_sub(begins);
-        let left = life / if life < 10 * DAY { 2 } else { 3 };
         let named = order.renewal.as_ref().filter(|r| r.seq == seq);
         let named = named.and_then(|r| r.at_ms).unwrap_or(u64::MAX);
-        named.min(ends - left)
+        named.min(ends - left_when_renewed(loaded))
     }
 
     /// The directory that the current certificate is of, if it is not this node's.
@@ -486,7 +529,7 @@ impl Orders {
     }
 
     fn waits_for_another(&self, order: &Order, now: u64) -> Option<Look> {
-        let ends = order.claim.as_ref()?.at_ms.saturating_add(TAKEN_AFTER);
+        let ends = taken_at(order.claim.as_ref()?);
         (now < ends).then(|| Look::new(Outcome::Held, ends - now))
     }
 
@@ -498,10 +541,8 @@ impl Orders {
         let hold = if moves { 0 } else { order.not_before_ms };
         let went_on = self.resumes(order).is_some_and(|attempt| attempt.asked);
         let asked = self.asked(order, now);
-        let full = match asked.len().checked_sub(MOST) {
-            Some(more) if !went_on => asked[more].saturating_add(WITHIN),
-            _ => 0,
-        };
+        let full = (!went_on).then_some(asked);
+        let full = full.and_then(|asked| full_of(&asked)).unwrap_or(0);
         let until = hold.max(full);
         if now < full {
             self.note(format!(
@@ -514,11 +555,7 @@ impl Orders {
 
     /// When this authority was asked for certificates lately.
     fn asked(&self, order: &Order, now: u64) -> Vec<u64> {
-        let ours = order.asked.iter();
-        ours.filter(|a| a.directory == self.authority.directory)
-            .map(|a| a.at_ms)
-            .filter(|at| now < at.saturating_add(WITHIN))
-            .collect()
+        asked_of(order, &self.authority.directory, now)
     }
 
     /// The attempt under way, if it is at this authority.
@@ -549,6 +586,7 @@ impl Orders {
             id: id.clone(),
             at_ms: now,
         });
+        order.attempted_ms = Some(now);
         if self.resumes(&order).is_none() {
             order.attempt = Some(Attempt {
                 id,
@@ -608,10 +646,18 @@ impl Orders {
                 let now = self.store.read_clock().await?;
                 // Refused, whoever has the claim now finds the certificate current, and
                 // writes the same.
-                self.write(held, |order| succeeded(order, now)).await.ok();
-                new.tell(
-                    &format!("{}, certificate {seq} in the bucket", self.host),
-                    "a certificate was ordered, and every node takes it within a minute",
+                let ends = ms(new.not_after);
+                let written = self.write(held, |order| {
+                    succeeded(order, now);
+                    order.serves = Some((seq, ends));
+                });
+                written.await.ok();
+                self.failures.store(0, Relaxed);
+                tracing::info!(
+                    "certificate {}: new, ends {}, next look for renewal about {}",
+                    self.host,
+                    super::utc(new.not_after),
+                    utc_ms(ends - left_when_renewed(&new)),
                 );
                 return Ok(Look::new(Outcome::Ordered(seq), MINUTE));
             }
@@ -642,7 +688,7 @@ impl Orders {
                 .take_if(|a| !goes_on || a.address.is_none() || (often && !a.asked));
         });
         match written.await {
-            Ok(()) => {}
+            Ok(()) => self.failures.store(failures, Relaxed),
             Err(Stop::Unknown(e)) => return Err(e),
             Err(_) => return Ok(Look::new(Outcome::Lost, TAKEN_AFTER)),
         }
@@ -736,7 +782,11 @@ impl Orders {
     async fn account(&self, held: &Holding) -> Result<Registered, Stop> {
         // The second time it finds that of the node which was first.
         for _ in 0..2 {
-            let from = match self.store.account().await? {
+            let there = self.store.account().await.map_err(|e| match e {
+                TlsError::Sealed(..) => Stop::Over(format!("{e}. {LOST_KEY}")),
+                e => e.into(),
+            })?;
+            let from = match there {
                 Some((account, _)) if account.directory == self.authority.directory => {
                     return self.register(held, &account).await;
                 }
@@ -1031,7 +1081,44 @@ impl Orders {
 }
 
 /// What to do about what no key at hand opens.
-const LOST_KEY: &str = "Give the node the secrets key that it was sealed with too";
+const LOST_KEY: &str = "Give the node the secrets key that it was sealed with; if that is \
+                        lost, `wasmkeep certificate retry --new-account`";
+
+/// When another node may take the claim.
+pub(super) fn taken_at(claim: &Claim) -> u64 {
+    claim.at_ms.saturating_add(TAKEN_AFTER)
+}
+
+/// When the authority `directory` was asked for certificates lately, the oldest first.
+fn asked_of(order: &Order, directory: &str, now: u64) -> Vec<u64> {
+    let of_it = order.asked.iter().filter(|a| a.directory == directory);
+    of_it
+        .map(|a| a.at_ms)
+        .filter(|at| now < at.saturating_add(WITHIN))
+        .collect()
+}
+
+/// Until when nothing more is asked for, if that is enough.
+fn full_of(asked: &[u64]) -> Option<u64> {
+    let more = asked.len().checked_sub(MOST)?;
+    Some(asked[more].saturating_add(WITHIN))
+}
+
+/// Until when nothing more is asked of the authority that was asked last, if so.
+pub(super) fn full_until(order: &Order, now: u64) -> Option<u64> {
+    let last = order.asked.last()?;
+    full_of(&asked_of(order, &last.directory, now))
+}
+
+/// How much of its life a certificate has left when it is renewed.
+fn left_when_renewed(of: &Loaded) -> u64 {
+    let life = ms(of.not_after).saturating_sub(ms(of.not_before));
+    life / if life < 10 * DAY { 2 } else { 3 }
+}
+
+fn utc_ms(at: u64) -> String {
+    super::utc(i64::try_from(at / 1000).unwrap_or(i64::MAX))
+}
 
 fn unopened(e: &TlsError) -> String {
     match e {
@@ -1040,17 +1127,13 @@ fn unopened(e: &TlsError) -> String {
     }
 }
 
-fn utc_ms(at: u64) -> String {
-    super::utc(i64::try_from(at / 1000).unwrap_or(i64::MAX))
-}
-
 /// How an order is after a certificate came.
 fn succeeded(order: &mut Order, now: u64) {
     order.claim = None;
     order.attempt = None;
     order.failures = 0;
     order.not_before_ms = now + AFTER_SUCCESS;
-    order.why = None;
+    (order.why, order.given_up) = (None, None);
 }
 
 fn no_key() -> Stop {
@@ -1073,13 +1156,13 @@ async fn reason(order: &mut AtAuthority) -> String {
     of_order.unwrap_or_else(|| "it did not say why".into())
 }
 
-/// A new P-256 key.
-fn new_key() -> Result<PrivateKey, Stop> {
+/// A new P-256 key. `Err`: the system has no randomness.
+pub(super) fn new_key() -> Result<PrivateKey, ()> {
     let made = ring::signature::EcdsaKeyPair::generate_pkcs8(
         &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
         &ring::rand::SystemRandom::new(),
     );
-    let made = made.map_err(|_| Stop::Stalled("no key could be drawn".into()))?;
+    let made = made.map_err(drop)?;
     Ok(PrivateKey::new(Zeroizing::new(made.as_ref().to_vec())))
 }
 

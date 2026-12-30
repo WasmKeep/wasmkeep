@@ -81,7 +81,7 @@ pub(super) struct ServeArgs {
         "data_dir", "secrets_keys", "no_secrets", "env", "front_env", "connection", "access",
         "allow_connection", "allow_outbound", "allow_outbound_port", "outbound_ca", "max_front_requests",
         "front_cpu_budget_ms", "no_alarms", "blob_link_base", "max_app_blob_bytes",
-        "https_listen", "tls_cert", "tls_key", "http_listen", "acme_webroot", "https_public_port", "max_connections_per_address",
+        "https_listen", "auto_certificates", "acme_terms_agreed", "tls_cert", "tls_key", "http_listen", "acme_webroot", "https_public_port", "max_connections_per_address",
     ])]
     pub(super) node_file: Option<PathBuf>,
 
@@ -641,6 +641,7 @@ fn serve_on(
         )
         .map_err(anyhow::Error::msg)?,
     };
+    args.edge.check().map_err(anyhow::Error::msg)?;
     // Without a bucket, the project file is the app (docs/deploy/single-node.md).
     let project = match args.project.as_deref() {
         Some(path) => Some(serve_project::read(path)?),
@@ -840,6 +841,8 @@ fn serve_on(
     }
     let mut follow = None;
     let mut follow_secrets = None;
+    // What `--auto-certificates` orders for.
+    let mut ordering = Vec::new();
     // The same keys open the app's encrypted state (ADR 0051).
     let mut state_secrets = Vec::new();
     if serves_actors {
@@ -1026,6 +1029,18 @@ fn serve_on(
                     config.secrets = set.clone();
                 }
                 state_secrets.clone_from(&keys);
+                ordering.push(crate::edge::Ordering {
+                    store: wasmkeep_server::https::bucket::CertificateStore::new(
+                        std::sync::Arc::clone(&app_store),
+                        &prefix,
+                        tenant,
+                        name,
+                        keys.clone(),
+                    ),
+                    hosts: args.edge.auto_certificates.clone(),
+                    key: keys.first().cloned(),
+                    app: format!("{tenant}/{name}"),
+                });
                 follow_secrets = Some((secrets, keys, opened.map(|(seq, _)| seq)));
             }
             for (class, wasm) in deployed.classes {
@@ -1254,7 +1269,13 @@ fn serve_on(
     rt.block_on(async move {
         let listener = wasmkeep_server::bind_port(args.listen)
             .map_err(|e| bind_error(e, args.listen, "--listen"))?;
-        let edge = crate::edge::bind(&args.edge, Vec::new())?;
+        let mut edge = crate::edge::bind(&args.edge, Vec::new(), ordering).await?;
+        let node = args.node_id.as_deref().unwrap_or("standalone");
+        let of = app.actors.clone();
+        let turn = move || of.as_ref().is_none_or(ActorService::has_the_turn);
+        if let Some(keeping) = edge.keep(0, node, turn) {
+            tokio::spawn(keeping);
+        }
         if let Some(http) = &app.front {
             // Not while its required values are not set (it answers 503
             // without running then): it would run without them.
@@ -1318,7 +1339,7 @@ fn serve_on(
             cluster,
             metrics,
             metrics_hosts: args.metrics_hosts.clone(),
-            edge,
+            edge: std::mem::take(&mut edge.edge),
         };
         let (tenant, name) = match (args.app, project) {
             (Some(names), _) => names,

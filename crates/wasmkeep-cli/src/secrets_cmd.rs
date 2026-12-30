@@ -732,8 +732,9 @@ async fn certificates_kept(
     anyhow::ensure!(
         left.is_empty(),
         "KEEP THE OLD KEY: {} object(s) of the app's certificates do not open with key {}: {}. \
-         Pass the old key too, with --key, and run this again. One that no key opens can be \
-         deleted by hand: the nodes order another certificate",
+         Pass the old key too, with --key, and run this again. If that is lost, `wasmkeep \
+         certificate retry --new-account` with the new key, for each hostname, has the nodes \
+         order others",
         left.len(),
         key.id(),
         left.join("; ")

@@ -149,8 +149,17 @@ pub struct Order {
     pub asked: Vec<Asked>,
     /// What the authority said of the renewal of a certificate.
     pub renewal: Option<Renewal>,
-    /// Why the last attempt failed. Line breaks become spaces, and a long text is cut.
+    /// Why the last attempt failed, or why none can be made. Line breaks become spaces, and
+    /// a long text is cut.
     pub why: Option<String>,
+    /// When the last attempt began.
+    pub attempted_ms: Option<u64>,
+    /// The number of the certificate that was current when a node looked last, and when that
+    /// one ends. For who has no key to open it.
+    pub serves: Option<(u64, u64)>,
+    /// The number of a current certificate that an operator said to order another in place
+    /// of ([`super::retry`]), whether it opens or not.
+    pub given_up: Option<u64>,
 }
 
 /// Who orders.
@@ -224,6 +233,15 @@ impl Order {
         if let Some(why) = &self.why {
             let _ = writeln!(out, "why {}", plain(why));
         }
+        if let Some(at) = self.attempted_ms {
+            let _ = writeln!(out, "attempted {at}");
+        }
+        if let Some((seq, ends)) = self.serves {
+            let _ = writeln!(out, "serves {seq} {ends}");
+        }
+        if let Some(seq) = self.given_up {
+            let _ = writeln!(out, "given-up {seq}");
+        }
         out
     }
 
@@ -270,6 +288,11 @@ impl Order {
                     });
                 }
                 ("why", _) => order.why = Some(rest.to_owned()),
+                ("attempted", &[at]) => order.attempted_ms = Some(at.parse().ok()?),
+                ("serves", &[seq, ends]) => {
+                    order.serves = Some((seq.parse().ok()?, ends.parse().ok()?));
+                }
+                ("given-up", &[seq]) => order.given_up = Some(seq.parse().ok()?),
                 _ => return None,
             }
         }
@@ -410,6 +433,33 @@ impl CertificateStore {
     ) -> Result<Option<UpdateVersion>, TlsError> {
         let plain = joined([account.directory.as_bytes(), &account.key.0]);
         self.seal("tls/account", key, &plain, from).await
+    }
+
+    /// The version of the account, if there is one that no key at hand opens.
+    ///
+    /// # Errors
+    /// The bucket's.
+    pub(super) async fn unopened_account(&self) -> Result<Option<UpdateVersion>, TlsError> {
+        let name = "tls/account";
+        let Some((sealed, version)) = self.get(name, SEALED.largest()).await? else {
+            return Ok(None);
+        };
+        let opened = SEALED.open(&self.keys, &self.place(), name, &sealed);
+        Ok(opened.is_err().then_some(version))
+    }
+
+    /// The hostnames that a node of the app ever ordered a certificate for, sorted.
+    ///
+    /// # Errors
+    /// The bucket's.
+    pub async fn hosts(&self) -> Result<Vec<String>, TlsError> {
+        let folder = self.path("tls");
+        let listed = self.store.list_with_delimiter(Some(&folder)).await;
+        let listed = listed.map_err(bucket)?;
+        let names = listed.common_prefixes.iter().filter_map(|p| p.filename());
+        let mut names: Vec<_> = names.map(str::to_owned).collect();
+        names.sort_unstable();
+        Ok(names)
     }
 
     /// How the order for `host` stands; `None`: none was ever begun.
@@ -831,7 +881,10 @@ fn bucket(e: object_store::Error) -> TlsError {
 }
 
 /// Refuses a hostname that no object is named by.
-pub(super) fn check_host(host: &str) -> Result<(), TlsError> {
+///
+/// # Errors
+/// It is one label, an address or no name.
+pub fn check_host(host: &str) -> Result<(), TlsError> {
     of_host(host, "current").map(drop)
 }
 
