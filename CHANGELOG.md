@@ -6,6 +6,11 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+- **Stability and speed, no new features.** The simulation now runs the server's own code for who owns an actor and for its uploads. The test that kills nodes also pauses one, moves its clock, and kills both nodes of a machine at once.
+- **Upgrade in one step from 0.19 or later,** with every node stopped. A rolling upgrade still goes one minor version at a time.
+- **Shorter waits:** the first call to an actor after a quiet time needs up to three fewer requests to the bucket, and after a node dies some requests are answered up to 3 seconds sooner.
+- **Commands that say what is so:** a new app with `writes = "peer-held"` deploys at once, `cluster upgrade status` no longer leaves out an app that it cannot read, and `app format --enable` says which nodes it waits for.
+
 [Full notes](docs/changelog/unreleased.md)
 
 ## 0.28.0 (2026-12-30)

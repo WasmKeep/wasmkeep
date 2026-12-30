@@ -2,9 +2,9 @@
 
 [All versions](../../CHANGELOG.md)
 
-### Breaking changes
-
 ### Added
+
+- Two guides: [a static site](../build/static-site.md) served by a node, and [WasmKeep beside a Node app](../build/beside-node.md).
 
 ### Changed
 
