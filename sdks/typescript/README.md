@@ -619,8 +619,8 @@ and ships no `npm-shrinkwrap.json`: what those two depend on is resolved
 when the package is installed, within the ranges they declare.
 
 The build dependencies currently override `@bytecodealliance/jco-std`'s
-`minimatch` to 11.0.10 for
-[GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249), while
+`minimatch` to 11.0.25 for
+[GHSA-p9q2-3w37-w9wr](https://github.com/advisories/GHSA-p9q2-3w37-w9wr), while
 keeping jco 1.43.0. Remove the override when jco's dependency tree includes a
 patched minimatch. Do not apply the suggested jco downgrade from `npm audit fix`.
 
@@ -646,7 +646,7 @@ override in your root `package.json`:
 {
   "overrides": {
     "@bytecodealliance/jco-std": {
-      "minimatch": "11.0.10"
+      "minimatch": "11.0.25"
     }
   }
 }
