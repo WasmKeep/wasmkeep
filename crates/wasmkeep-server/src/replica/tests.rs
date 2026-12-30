@@ -4,6 +4,7 @@ mod batched;
 mod left_out;
 mod one_reader;
 mod peer;
+mod restored;
 mod sealed;
 
 use std::collections::BTreeMap;

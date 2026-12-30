@@ -12,7 +12,7 @@ use crate::cluster::sealing::NotOpened;
 
 mod on_this_node;
 #[cfg(test)]
-mod trace_tests;
+mod order_tests;
 use on_this_node::OnThisNode;
 #[cfg(test)]
 pub(super) use wasmkeep_cluster::tenure::Listings;

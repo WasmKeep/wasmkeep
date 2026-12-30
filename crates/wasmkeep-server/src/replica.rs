@@ -104,19 +104,11 @@ pub(crate) enum ReplicaError {
     Keys(String),
 }
 
-#[cfg(test)]
-thread_local! {
-    /// What [`jittered`] takes for the clock, in a test that compares times.
-    static JITTER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
-}
-
 /// `d` plus a uniform 0 to 20 percent (ADR 0035, section 3).
 pub(crate) fn jittered(d: std::time::Duration) -> std::time::Duration {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |t| t.subsec_nanos());
-    #[cfg(test)]
-    let nanos = JITTER.get().unwrap_or(nanos);
     d + d.mul_f64(f64::from(nanos % 1_000) / 5_000.0)
 }
 
