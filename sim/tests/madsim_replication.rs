@@ -240,7 +240,8 @@ fn acknowledged_writes_survive_lease_write_cuts() {
 /// The server's own upload, broken: caught, and for `why`.
 fn broken_upload_is_caught(upload: UploadFault, why: &str) {
     let rules = Rules { upload, ..SAFE_CUT };
-    let caught = (0..seeds()).find_map(|seed| {
+    // The rarest is caught once in some 100 seeds.
+    let caught = (0..seeds().max(1_000)).find_map(|seed| {
         let outcome = simulate(seed, rules, Duration::from_secs(30));
         let wrong = outcome.problems.into_iter().find(|p| p.contains(why))?;
         Some((seed, wrong))
@@ -424,8 +425,8 @@ fn a_delete_acked_after_its_hold_ended_can_bring_data_back() {
         ack_on_lease_only: true,
         ..SAFE_DELETING
     };
-    // Once in some 1,500 seeds: one that showed it first.
-    let seed = std::iter::once(2_001)
+    // Once in some thousands of seeds: one that showed it first.
+    let seed = std::iter::once(3_689)
         .chain(0..seeds())
         .find(|&s| {
             check(&simulate(s, rules, Duration::from_secs(30)))
@@ -528,9 +529,10 @@ fn actor_restore_racing_a_move_is_exercised() {
 /// seed passes every check, per pass and final. Returns the counts.
 fn idle_holds(rules: Rules, what: &str) -> IdleCounts {
     let (mut acked, mut generations, mut t) = (0, 0, IdleCounts::default());
-    // The rarest of what is counted shows once in some 50 seeds.
+    // The rarest of what is counted shows once in some 50 seeds, but for a snapshot above the
+    // head: once in some 500, so one that showed it first.
     let seeds = seeds().max(400);
-    for seed in 0..seeds {
+    for seed in (0..seeds).chain(rules.stands_still.then_some(479)) {
         let outcome = simulate(seed, rules, Duration::from_secs(30));
         match check(&outcome) {
             Ok(n) => acked += u64::try_from(n).unwrap(),

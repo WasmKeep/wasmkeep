@@ -11208,7 +11208,7 @@ async fn shaped_hold_released_over_in(
     (a, key.into(), generation)
 }
 
-/// #718: the drop's release (`send_release`) of an ended-shaped hold
+/// #718: the drop's release (`release_or_keep`) of an ended-shaped hold
 /// conflicts with a release of the same record at its generation (the
 /// resolver of an unresolved acquire of this instance at that generation,
 /// or its own earlier try landed with its answer lost): the record read

@@ -14,7 +14,7 @@ use wasmkeep_cluster::tenure::{self, Alone, Anchors, NodeValidity};
 use super::tenure_traces::{Held, Numbers, held};
 use super::*;
 
-type View = tenure::LeaseView<Held, RuntimeTimer>;
+pub(super) type View = tenure::LeaseView<Held, RuntimeTimer>;
 
 /// `Cluster::anchor_hold` as it was, under the actor's lock.
 async fn before<B: Bucket>(
@@ -58,7 +58,7 @@ async fn before<B: Bucket>(
 
 /// What becomes of a request.
 #[derive(Debug, Clone, Copy)]
-enum Fate {
+pub(super) enum Fate {
     Answered,
     /// It did what it asks for, and its answer is lost.
     AnswerLost,
@@ -71,7 +71,7 @@ enum Fate {
 }
 
 /// One record, and a script of what each request takes and comes to.
-struct Scripted {
+pub(super) struct Scripted {
     clock: Held,
     fates: Vec<(u64, Fate)>,
     record: Mutex<(Vec<u8>, u64)>,
@@ -79,6 +79,24 @@ struct Scripted {
 }
 
 impl Scripted {
+    pub(super) fn new(clock: Held, fates: &[(u64, Fate)]) -> Self {
+        Self {
+            clock,
+            fates: fates.to_vec(),
+            record: Mutex::new((record_at("n", GENERATION).encode(), 1)),
+            log: Mutex::default(),
+        }
+    }
+
+    pub(super) fn log(&self) -> Vec<(u64, String)> {
+        self.log.lock().unwrap().clone()
+    }
+
+    /// The record's bytes and version, as text.
+    pub(super) fn record(&self) -> String {
+        format!("{:?}", self.record.lock().unwrap())
+    }
+
     async fn request(&self, what: String) -> Fate {
         let (takes, fate) = {
             let mut log = self.log.lock().unwrap();
@@ -172,41 +190,31 @@ fn record_at(node: &str, generation: u64) -> OwnerRecord {
     }
 }
 
-/// What a hold went through before its anchor, and what happens to it meanwhile.
-#[derive(Debug, Clone, Copy)]
-struct Script {
-    /// The node may write such a record.
-    format: bool,
-    /// Which write of a call cut before this one there is, or second write of the record
-    /// that names a witness, sent or not (7: and may not be sent again).
-    earlier: u64,
-    lease_for: u64,
-    /// The hold ends then.
-    ends_at: u64,
-    cut_at: u64,
+/// What becomes of `requests`, each within `most` ms.
+pub(super) fn fates(n: &Numbers, requests: u64, most: u64) -> Vec<(u64, Fate)> {
+    let fate = |_| {
+        let fate = match n.below(12) {
+            0..=4 => Fate::Answered,
+            5..=7 => Fate::AnswerLost,
+            8..=9 => Fate::Lost,
+            10 => Fate::Rival,
+            _ => Fate::NoRecord,
+        };
+        (n.below(most), fate)
+    };
+    (0..requests).map(fate).collect()
 }
 
-type Trace = (String, Vec<(u64, String)>, String, String, u64);
-
-async fn run(clock: Held, script: Script, fates: &[(u64, Fate)], old: bool) -> Trace {
-    let store = Scripted {
-        clock,
-        fates: fates.to_vec(),
-        record: Mutex::new((record_at("n", GENERATION).encode(), 1)),
-        log: Mutex::default(),
-    };
-    let owners = Owners::new(
-        &store,
-        clock,
-        "n",
-        "i",
-        "nodes/",
-        LeaseConfig::default_safe(),
-    );
+/// A hold of an app that goes by its records, which verified what it found. `earlier`: which
+/// write of a call cut before this one there is, or second write of the record that names a
+/// witness, sent or not (5: it did not even verify).
+pub(super) fn view_on(
+    owners: &Owners<&Scripted, Held>,
+    validity: &Arc<NodeValidity<Held, RuntimeTimer>>,
+    earlier: u64,
+) -> View {
     owners.set_recorded_head(true);
     owners.set_witness_format(true);
-    let validity = Arc::new(NodeValidity::with(clock, RuntimeTimer));
-    let _ = validity.publish(Some(clock.now().plus(script.lease_for)));
     let view = View {
         cell: Arc::new(Mutex::new(Some(Hold {
             key: "owners/t/c/a".into(),
@@ -221,14 +229,14 @@ async fn run(clock: Held, script: Script, fates: &[(u64, Fate)], old: bool) -> T
             },
         }))),
         epoch: validity.epoch(),
-        validity: Arc::clone(&validity),
+        validity: Arc::clone(validity),
     };
     view.goes_by_record();
-    if script.earlier != 5 {
+    if earlier != 5 {
         let _ = view.verify(found().head);
     }
     let valid = || validity.valid_in(view.epoch);
-    match script.earlier {
+    match earlier {
         1 => drop(owners.anchoring(&view.cell, valid)),
         2 => {
             let _ = owners.anchoring(&view.cell, valid);
@@ -240,7 +248,7 @@ async fn run(clock: Held, script: Script, fates: &[(u64, Fate)], old: bool) -> T
                 store: StoreId([7; 16]),
             };
             let _ = owners.rewriting(&view.cell, valid, Some(witness));
-            if script.earlier > 3 {
+            if earlier > 3 {
                 let _ = hold_cell::rewrite_sending(&view.cell, valid);
             }
         }
@@ -250,6 +258,37 @@ async fn run(clock: Held, script: Script, fates: &[(u64, Fate)], old: bool) -> T
         }
         _ => {}
     }
+    view
+}
+
+/// What a hold went through before its anchor, and what happens to it meanwhile.
+#[derive(Debug, Clone, Copy)]
+struct Script {
+    /// The node may write such a record.
+    format: bool,
+    /// As [`view_on`] has it (7: and it may not be sent again).
+    earlier: u64,
+    lease_for: u64,
+    /// The hold ends then.
+    ends_at: u64,
+    cut_at: u64,
+}
+
+type Trace = (String, Vec<(u64, String)>, String, String, u64);
+
+async fn run(clock: Held, script: Script, fates: &[(u64, Fate)], old: bool) -> Trace {
+    let store = Scripted::new(clock, fates);
+    let owners = Owners::new(
+        &store,
+        clock,
+        "n",
+        "i",
+        "nodes/",
+        LeaseConfig::default_safe(),
+    );
+    let validity = Arc::new(NodeValidity::with(clock, RuntimeTimer));
+    let _ = validity.publish(Some(clock.now().plus(script.lease_for)));
+    let view = view_on(&owners, &validity, script.earlier);
     owners.set_recorded_head(script.format);
     owners.set_witness_format(script.earlier != 7);
     let ends = async {
@@ -272,9 +311,7 @@ async fn run(clock: Held, script: Script, fates: &[(u64, Fate)], old: bool) -> T
         end = anchoring => format!("{end:?}"),
     };
     let cell = format!("{:?}", view.cell.lock().unwrap());
-    let record = format!("{:?}", store.record.lock().unwrap());
-    let log = store.log.lock().unwrap().clone();
-    (end, log, cell, record, clock.now_ms())
+    (end, store.log(), cell, store.record(), clock.now_ms())
 }
 
 /// An anchor whose requests are answered late, twice or not at all, in a hold that ends or
@@ -294,18 +331,7 @@ fn an_anchor_is_written_as_it_was() {
             ends_at: rare(10_000),
             cut_at: rare(10_000),
         };
-        let fates: Vec<_> = (0..8)
-            .map(|_| {
-                let fate = match n.below(12) {
-                    0..=4 => Fate::Answered,
-                    5..=7 => Fate::AnswerLost,
-                    8..=9 => Fate::Lost,
-                    10 => Fate::Rival,
-                    _ => Fate::NoRecord,
-                };
-                (n.below(70), fate)
-            })
-            .collect();
+        let fates = fates(&n, 8, 70);
         let old = held(async |clock| run(clock, script, &fates, true).await);
         let new = held(async |clock| run(clock, script, &fates, false).await);
         assert_eq!(old, new, "seed {seed}: {script:?} {fates:?}");

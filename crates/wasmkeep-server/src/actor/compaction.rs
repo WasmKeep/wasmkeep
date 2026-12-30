@@ -80,7 +80,7 @@
 //! the pass or in the background, reads the record back once: naming
 //! nobody at the hold's generation, it is that release, landed with its
 //! answer lost, handled as a release that landed, and the chain continues
-//! on the version read ([`Cluster::superseded_release`]). Any other
+//! on the version read (`tenure::Releases::read_back`). Any other
 //! record, a read with no answer, a lapse of this node's lease, or any
 //! acquisition of the actor here clears it (`stopped`), so no armed entry
 //! outlives the record its release would have written.
@@ -780,7 +780,7 @@ impl Cluster {
     ///
     /// `read_back`: the release came back `Superseded` and the record read
     /// back afterwards proved it landed, its answer lost (#718,
-    /// [`Cluster::superseded_release`]). Then the actor's entry is
+    /// `tenure::Releases::read_back`). Then the actor's entry is
     /// forgotten only while this hold's continuation is still armed, under
     /// the same lock: an acquisition here since (a writer's entry queued
     /// after it) cleared it, and that entry stays.
@@ -1196,7 +1196,7 @@ impl ActorState {
         // landed, its answer lost, and a later try conflicted with it. The
         // release read the record back: landed, it came back `Released`
         // with the continuation queued on the version read; otherwise the
-        // continuation is already cleared (`Cluster::superseded_release`).
+        // continuation is already cleared (`tenure::Releases::read_back`).
         // Left to the background: the continuation stays armed for that
         // release to queue when it lands with its version, which counts
         // the pass then (unless it already landed, or was cleared).

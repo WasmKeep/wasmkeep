@@ -3777,6 +3777,8 @@ mod hop_check_tests;
 #[cfg(test)]
 mod placing_tests;
 #[cfg(test)]
+mod release_traces;
+#[cfg(test)]
 mod sender_tests;
 #[cfg(test)]
 mod tenure_traces;

@@ -623,7 +623,7 @@ impl Cluster {
             self.node_key()
         ));
         // Why first: whoever sees the lease end counts what it gives up by this, and a
-        // stop that begins in between releases nothing ([`Self::send_release`]).
+        // stop that begins in between releases nothing (`tenure::Releases::once`).
         self.identity.send_replace(verdict.clone());
         self.invalidate_node_lease(false);
         if let Identity::Taken(_, why) = &verdict {

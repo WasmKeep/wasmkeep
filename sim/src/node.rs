@@ -8,7 +8,8 @@
 //! retried with [`holds::retry`]. The actor workload runs on the node's
 //! main task with a [`LeaseNode`]: [`LeaseNode::acquire`],
 //! [`LeaseNode::release`], and [`LeaseNode::may_act`] or the hold's own
-//! view ([`LeaseNode::view`]) wherever the server asks `LeaseView::is_valid`. A renewal can time out, a lease lapse, a
+//! view ([`LeaseNode::view`]) wherever the server asks `LeaseView::is_valid`. A release is
+//! sent once, by the server's own code ([`Releases`]). A renewal can time out, a lease lapse, a
 //! release land and another node take the actor while the workload's own
 //! upload is still in flight, as in production. A hold may also be parked
 //! ([`LeaseNode::park`], ADR 0024: an actor hibernating with sockets open)
@@ -19,6 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use wasmkeep_cluster::hold_cell;
 use wasmkeep_cluster::holds::{self, Parked, PendingEntry, Retried};
@@ -31,7 +33,7 @@ use wasmkeep_cluster::node_lease::{
 
 use wasmkeep_cluster::membership::{Next, ReaderFault, SharedReads};
 
-use wasmkeep_cluster::tenure::{self, Cell};
+use wasmkeep_cluster::tenure::{self, Cell, Landed, LeaseReturn, Releases, Releasing};
 
 use crate::driver::{Env, SimTimer};
 
@@ -427,7 +429,7 @@ pub fn take_unpins() -> Vec<ReadEvent> {
     UNPINS.with(|u| u.take())
 }
 
-fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
+fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
     shared
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1024,12 +1026,8 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
             s.in_flight += 1;
             hold
         };
-        let released = self.owners.release(&hold).await;
-        let mut s = lock(&self.shared);
-        s.in_flight -= 1;
-        if released == Released::Pending {
-            s.pending.push(PendingEntry::Release(hold));
-        }
+        self.sent_once(hold).await;
+        lock(&self.shared).in_flight -= 1;
         true
     }
 
@@ -1052,7 +1050,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
     }
 
     /// [`Self::release_outcome`], with the version the release wrote when
-    /// its own answer said it landed (`Owners::release_written`): what an
+    /// its own answer said it landed, or that was read back: what an
     /// idle pass remembers (ADR 0042, section 3).
     pub async fn release_written(&self, held: &Held) -> Option<(Released, Option<Version>)> {
         let hold = {
@@ -1068,20 +1066,34 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
             s.in_flight += 1;
             hold
         };
-        let (released, written) = self.owners.release_written(&hold).await;
+        let known = hold.clone();
+        let sent = self.sent_once(hold).await;
         let mut s = lock(&self.shared);
         if self.setup.breaks.release_before_stop
             && s.holds
                 .get(&held.key)
-                .is_some_and(|cell| lock_cell(cell).as_ref() == Some(&hold))
+                .is_some_and(|cell| lock_cell(cell).as_ref() == Some(&known))
         {
             take(&mut s, &held.key);
         }
         s.in_flight -= 1;
-        if matches!(released, Released::Pending | Released::Unchanged) {
-            s.pending.push(PendingEntry::Release(hold));
-        }
-        Some((released, written))
+        Some(sent)
+    }
+
+    /// The server's release of a hold, sent once, by its own code: what it did, and the
+    /// version that it wrote. One that did not land waits in the pending set.
+    async fn sent_once(&self, hold: Hold) -> (Released, Option<Version>) {
+        let giving = Giving {
+            node: self,
+            written: Mutex::default(),
+        };
+        let releases = Releases::new(&giving, &self.owners, &*self.validity);
+        let released = match releases.once_or_keep(hold).await {
+            LeaseReturn::Released => Released::Released,
+            LeaseReturn::Superseded => Released::Superseded,
+            LeaseReturn::Pending => Released::Pending,
+        };
+        (released, lock(&giving.written).take())
     }
 
     /// [`Self::release`] whose answer is lost: the release is sent and may
@@ -1123,9 +1135,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
             held
         };
         for hold in held {
-            if self.owners.release(&hold).await == Released::Pending {
-                lock(&self.shared).pending.push(PendingEntry::Release(hold));
-            }
+            self.sent_once(hold).await;
         }
         lock(&self.shared).stop = true;
         while !lock(&self.shared).stopped {
@@ -1156,6 +1166,37 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
     pub fn nothing_pending(&self) -> bool {
         let s = lock(&self.shared);
         s.pending.is_empty() && s.in_flight == 0 && s.parked.is_empty()
+    }
+}
+
+/// What a release asks and tells of its node.
+struct Giving<'a, B, C> {
+    node: &'a LeaseNode<B, C>,
+    /// The version of the one that landed.
+    written: Mutex<Option<Version>>,
+}
+
+impl<B: Bucket, C: Clock + Copy> Releasing for Giving<'_, B, C> {
+    fn identity_taken(&self) -> bool {
+        self.node.lost()
+    }
+
+    fn attempt(&self) -> Duration {
+        Duration::from_millis(self.node.setup.attempt_ms.min(1_000))
+    }
+
+    /// No node here has a gate that closes.
+    async fn gate(&self, _hold: &Hold) {}
+
+    fn landed(&self, _hold: &Hold, landed: Landed) {
+        *lock(&self.written) = landed.version;
+    }
+
+    fn superseded(&self, _hold: &Hold) {}
+
+    fn pending(&self, hold: Hold, _gave_up: bool) {
+        let mut s = lock(&self.node.shared);
+        s.pending.push(PendingEntry::Release(hold));
     }
 }
 

@@ -28,7 +28,8 @@ use wasmkeep_cluster::node_lease::{
     AcquireError, Hold, Naming, ReleaseAnswer, Released, Rewritten, WITNESS_FORMAT_TTL_MS,
 };
 use wasmkeep_cluster::recorded_head::Position;
-use wasmkeep_cluster::tenure::{self, Cell};
+pub(crate) use wasmkeep_cluster::tenure::LeaseReturn;
+use wasmkeep_cluster::tenure::{self, Cell, Landed, ReadBack, Releases, Releasing};
 
 use super::*;
 
@@ -1206,19 +1207,6 @@ pub(crate) enum Recheck {
     Unanswered,
 }
 
-/// What handing an actor back did (ADR 0014, 0020).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LeaseReturn {
-    /// Released: another node may take it at once.
-    Released,
-    /// Not ours any more (lost, taken over or already released).
-    Superseded,
-    /// The release did not land: it is pending, retried in the background;
-    /// the actor is free once it lands, or when this node stops or is
-    /// fenced.
-    Pending,
-}
-
 /// How long the gate of `wasmkeep-owner 3` is trusted as last read
 /// ([`Cluster::witness_gate`]): as long as `Owners` lets a record that
 /// carries a pointer be written on that read ([`WITNESS_FORMAT_TTL_MS`]).
@@ -1229,26 +1217,10 @@ const WITNESS_GATE_TTL: Duration = Duration::from_millis(WITNESS_FORMAT_TTL_MS);
 /// client that was told to retry does.
 const RELEASED_HEAD_KEPT: Duration = Duration::from_secs(30);
 
-/// How long a release is tried before it is left to the background.
-const RELEASE_TRIES: Duration = Duration::from_secs(1);
-
 /// Passes in a row whose read back of a superseded release finds the
 /// record unreadable before it is given up as superseded (#718). A read
 /// with no answer leaves the release pending, sent again as any other.
 const READ_BACK_TRIES: u32 = 10;
-
-/// What reading back a release that came back `Superseded` found
-/// ([`Cluster::superseded_release`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReadBack {
-    /// The record names nobody at the hold's generation: this release,
-    /// landed with its answer lost; handled as landed.
-    Landed,
-    /// Any other record, a removal's mark or none: superseded.
-    Superseded,
-    /// An unreadable record: nothing done; read again.
-    Unread,
-}
 
 /// Pending entries a pass tries at once.
 const PENDING_CONCURRENCY: usize = 32;
@@ -1280,10 +1252,10 @@ impl LeaseHold {
     /// lease attempt waiting for a rewrite of the record under way
     /// (`Cluster::after_rewrite`), up to two for the witness gate's reads
     /// when the hold must keep a pointer ([`Cluster::witness_gate`]), then
-    /// 1 s of tries ([`RELEASE_TRIES`], the last one ending about then).
+    /// 1 s of tries ([`Releases::tried`], the last one ending about then).
     ///
     /// `Pending`, and nothing written, once this node's lease was replaced
-    /// (as [`Cluster::send_release`]), also if that ended the hold first.
+    /// (as [`Releases::once`]), also if that ended the hold first.
     pub(crate) async fn release(self) -> LeaseReturn {
         // In flight from before it leaves the live set, as in `park`.
         let _in_flight = InFlight::start(&self.cluster.pending.in_flight);
@@ -1297,60 +1269,55 @@ impl LeaseHold {
         let cluster = Arc::clone(&self.cluster);
         drop(self); // finds no hold: sends nothing
         cluster.after_rewrite(&hold).await;
-        cluster.gate_for_release(&hold).await;
-        let deadline = tokio::time::Instant::now() + RELEASE_TRIES;
-        loop {
-            if cluster.identity_taken() {
-                cluster.pending.push(PendingEntry::Release(hold));
-                return LeaseReturn::Pending;
+        cluster.releases().tried(hold).await
+    }
+}
+
+impl Releasing for Cluster {
+    fn identity_taken(&self) -> bool {
+        self.identity_taken()
+    }
+
+    fn attempt(&self) -> Duration {
+        self.release_attempt()
+    }
+
+    async fn gate(&self, hold: &Hold) {
+        self.gate_for_release(hold).await;
+    }
+
+    /// One that was read back: an ended-shaped
+    /// actor's entry is queued, a delete's second erase is owed, and an
+    /// idle pass's continuation armed for the hold is queued; only the
+    /// frozen head's local entry stays ([`Cluster::landed`]).
+    fn landed(&self, hold: &Hold, landed: Landed) {
+        let after_lapse = || {
+            if landed.after_lapse {
+                self.released_after_lapse(&hold.key);
             }
-            // The last try ends by the deadline too.
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let bound = cluster
-                .release_attempt()
-                .min(left.max(Duration::from_millis(50)));
-            let invalid = !cluster.node_lease_valid();
-            let answer = tokio::time::timeout(bound, cluster.release_now(&hold))
-                .await
-                .unwrap_or(ReleaseAnswer::PENDING);
-            let (sent, written) = (answer.released, answer.written);
-            if invalid && sent == Released::Released {
-                cluster.released_after_lapse(&hold.key);
-            }
-            match sent {
-                Released::Released => {
-                    cluster.release_landed(&hold, written);
-                    return LeaseReturn::Released;
-                }
-                // A try cut off at its bound may have landed, its answer
-                // lost, and this one conflicted with it (#718), judged on
-                // the conflict's own read (#724). An unreadable record:
-                // left to the background, which reads again.
-                Released::Superseded => match cluster.superseded_release(&hold, answer.read_back) {
-                    ReadBack::Landed => {
-                        if invalid {
-                            cluster.released_after_lapse(&hold.key);
-                        }
-                        return LeaseReturn::Released;
-                    }
-                    ReadBack::Superseded => return LeaseReturn::Superseded,
-                    ReadBack::Unread => {
-                        cluster.pending.push(PendingEntry::Release(hold));
-                        return LeaseReturn::Pending;
-                    }
-                },
-                Released::Pending | Released::Unchanged
-                    if tokio::time::Instant::now() >= deadline =>
-                {
-                    tracing::warn!(key = %crate::logging::text(&hold.key), "releasing an actor failed; retried in the background");
-                    cluster.pending.push(PendingEntry::Release(hold));
-                    return LeaseReturn::Pending;
-                }
-                Released::Pending | Released::Unchanged => {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-            }
+        };
+        if landed.read_back {
+            self.read_back_done(&hold.key);
+            tracing::info!(key = %crate::logging::text(&hold.key), generation = hold.generation, "a release came back superseded, and the record read back shows it landed with its answer lost: handled as released");
+            self.landed(hold, landed.version, true);
+            after_lapse();
+        } else {
+            after_lapse();
+            self.landed(hold, landed.version, false);
         }
+    }
+
+    /// The hold's kept name goes (#702), and a continuation armed for it is cleared.
+    fn superseded(&self, hold: &Hold) {
+        self.read_back_done(&hold.key);
+        self.release_superseded(hold);
+    }
+
+    fn pending(&self, hold: Hold, gave_up: bool) {
+        if gave_up {
+            tracing::warn!(key = %crate::logging::text(&hold.key), "releasing an actor failed; retried in the background");
+        }
+        self.pending.push(PendingEntry::Release(hold));
     }
 }
 
@@ -2028,107 +1995,11 @@ impl Cluster {
         self.lease_attempt.min(Duration::from_secs(1))
     }
 
-    /// One try at the release of `hold`. What a hold that ran nothing may say of the history
-    /// is asked last, right before the write: this node's lease must be the one it was
-    /// acquired in, without a lapse since (ADR 0068, section 4).
-    async fn release_now(&self, hold: &Hold) -> ReleaseAnswer {
-        let since = hold.head.by_record.since;
-        let stands = || since.is_none_or(|epoch| self.validity.valid_in(epoch));
-        self.owners.release_answer_if(hold, stands).await
-    }
-
-    /// One release, bounded by [`Self::release_attempt`]. One sent while
-    /// this node's lease is not valid, with a hold in hand, is counted if
-    /// it lands (ADR 0020, section 1, amendment of 2026-11-14): sent
-    /// before the lease task saw a lapse (it ends every hold into the
-    /// pending releases, which wait for a valid lease, only at the end of
-    /// its next attempt), between its publishing the lapse and its ending
-    /// the holds (the lapse hook closing sockets runs in between), or for
-    /// a hold registered after that (an acquisition asked before the
-    /// lapse, its write landing after).
-    ///
-    /// Not sent once this node's lease was replaced by another writer: a
-    /// lost lease releases nothing (section 1), and the fence, or the next
-    /// process of this id, frees the record. Its reason is published before
-    /// anything ends by it, so whatever follows from the loss finds it here.
-    /// The release stays pending, for good: this process stops.
-    async fn send_release(&self, hold: &Hold) -> Released {
-        self.gate_for_release(hold).await;
-        if self.identity_taken() {
-            return Released::Pending;
-        }
-        let invalid = !self.node_lease_valid();
-        let answer = tokio::time::timeout(self.release_attempt(), self.release_now(hold))
-            .await
-            .unwrap_or(ReleaseAnswer::PENDING);
-        let (sent, written) = (answer.released, answer.written);
-        if invalid && sent == Released::Released {
-            self.released_after_lapse(&hold.key);
-        }
-        if sent == Released::Released {
-            self.release_landed(hold, written);
-        }
-        // Read back by the conflict's own read (#724): this release,
-        // landed with its answer lost (#718), or another hold's record
-        // now, and this one's long name goes (#702); an unreadable record,
-        // pending, read again in the background.
-        if sent == Released::Superseded {
-            return match self.superseded_release(hold, answer.read_back) {
-                ReadBack::Landed => {
-                    if invalid {
-                        self.released_after_lapse(&hold.key);
-                    }
-                    Released::Released
-                }
-                ReadBack::Superseded => Released::Superseded,
-                ReadBack::Unread => Released::Pending,
-            };
-        }
-        sent
-    }
-
-    /// A release of `hold` came back `Superseded`: the record no longer
-    /// is the version the hold knew. It is judged on the read the release
-    /// made after its conflict (`read`, #724: no second read is sent).
-    /// Naming nobody at the hold's generation, it is this release, landed
-    /// with its answer lost: a try cut off at its bound that landed, then
-    /// a try sent again that conflicted with it (ADR 0054, amendment 24;
-    /// #718). Within one incarnation of the app only this instance writes
-    /// that state ([`wasmkeep_cluster::node_lease::Owners::released_at`]):
-    /// another node's acquisition writes a higher generation, and a
-    /// removal its mark. (An app deleted and recreated while the release
-    /// is pending, which may be long on a slow bucket, starts again at low
-    /// generations: what this handling queues is then a hint, an entry the
-    /// removal judges again under its own hold, and a pass that checks the
-    /// app's incarnation before it deletes anything.) It is then handled
-    /// as a release that landed, on the version read: an ended-shaped
-    /// actor's entry is queued, a delete's second erase is owed, and an
-    /// idle pass's continuation armed for the hold is queued; only the
-    /// frozen head's local entry stays ([`Self::landed`]). Any other
-    /// record, a mark or none is superseded, as before: the hold's kept
-    /// name goes (#702), and a continuation armed for it is cleared. An
-    /// unreadable record (or no read) does nothing: the caller keeps the
-    /// release pending, read again.
-    fn superseded_release(
+    /// This node's releases, sent and judged by the shared code.
+    fn releases(
         &self,
-        hold: &Hold,
-        read: Option<wasmkeep_cluster::node_lease::ReadBack>,
-    ) -> ReadBack {
-        use wasmkeep_cluster::node_lease::ReadBack as Read;
-        match read {
-            Some(Read::ReleasedAt(version)) => {
-                self.read_back_done(&hold.key);
-                tracing::info!(key = %crate::logging::text(&hold.key), generation = hold.generation, "a release came back superseded, and the record read back shows it landed with its answer lost: handled as released");
-                self.landed(hold, Some(version), true);
-                ReadBack::Landed
-            }
-            Some(Read::Other) => {
-                self.read_back_done(&hold.key);
-                self.release_superseded(hold);
-                ReadBack::Superseded
-            }
-            Some(Read::Unreadable) | None => ReadBack::Unread,
-        }
+    ) -> Releases<'_, Self, ObjectStoreBucket, SystemClock, SystemClock, RuntimeTimer> {
+        Releases::new(self, &self.owners, &self.validity)
     }
 
     /// A release of `hold` that did not land, as far as this node can
@@ -2142,13 +2013,10 @@ impl Cluster {
     /// A release of `hold` landed, `written` the version its answer gave:
     /// its frozen head's entry ends, and a hold that wrote is remembered
     /// for its idle pass (ADR 0042, section 3).
-    fn release_landed(&self, hold: &Hold, written: Option<wasmkeep_cluster::lease::Version>) {
-        self.landed(hold, written, false);
-    }
-
-    /// [`Self::release_landed`]; `read_back`: its version was read back
+    ///
+    /// `read_back`: its version was read back
     /// after the release came back `Superseded`
-    /// ([`Self::superseded_release`]). Then the frozen head's local entry
+    /// ([`Releases::read_back`]). Then the frozen head's local entry
     /// stays, as for a superseded release (ADR 0035, section 2): the
     /// record read back names nobody at the hold's generation, but the
     /// resolver of an unresolved acquire of this instance at that
@@ -2246,14 +2114,7 @@ impl Cluster {
     /// (a parked record's release): no rewrite of the hold is being sent,
     /// so there is none to wait for.
     async fn release_or_keep(&self, hold: Hold) -> LeaseReturn {
-        match self.send_release(&hold).await {
-            Released::Released => LeaseReturn::Released,
-            Released::Superseded => LeaseReturn::Superseded,
-            Released::Pending | Released::Unchanged => {
-                self.pending.push(PendingEntry::Release(hold));
-                LeaseReturn::Pending
-            }
-        }
+        self.releases().once_or_keep(hold).await
     }
 
     /// Where to send a request for `address`: the node its record names,
@@ -2530,7 +2391,7 @@ impl Cluster {
                     // superseded one is read back first (#718).
                     PendingEntry::Release(hold) => {
                         self.after_rewrite(&hold).await;
-                        // As in `send_release`.
+                        // As in `Releases::once`.
                         if self.identity_taken() {
                             self.pending.push(PendingEntry::Release(hold));
                             return Tried::Refused;
@@ -2544,7 +2405,7 @@ impl Cluster {
                         let (sent, written) = (answer.released, answer.written);
                         match sent {
                             Released::Released => {
-                                self.release_landed(&hold, written);
+                                self.landed(&hold, written, false);
                                 Retried::Ended
                             }
                             // Not this hold's record any more, unless it
@@ -2558,7 +2419,7 @@ impl Cluster {
                             // release pending, read again on the next
                             // passes, up to READ_BACK_TRIES in a row.
                             Released::Superseded => {
-                                match self.superseded_release(&hold, answer.read_back) {
+                                match self.releases().read_back(&hold, answer.read_back, false) {
                                     ReadBack::Landed | ReadBack::Superseded => Retried::Ended,
                                     ReadBack::Unread
                                         if self.read_back_unanswered(&hold.key, hold.generation)
@@ -2583,7 +2444,7 @@ impl Cluster {
                     entry @ PendingEntry::Unresolved { .. } => {
                         let lock = self.pending.lock_of(entry.key());
                         let _locked = lock.lock().await;
-                        // As in `send_release`.
+                        // As in `Releases::once`.
                         if self.identity_taken() {
                             self.pending.push(entry);
                             return Tried::Refused;

@@ -22,6 +22,14 @@
 //! - a hold that ran nothing, and whose anchor never landed, says no more of the history in
 //!   its release than its record did, and no stamp is ever taken back.
 //!
+//! A hold that is given up (`Releases`), sent once or until that is known, with the same rival:
+//!
+//! - nothing is sent any more once another writer replaced the node's lease;
+//! - the node is told of each release that was not given up what became of it, once: that it
+//!   landed only if the record names nobody at the hold's generation by then, that it was
+//!   superseded only if somebody took it;
+//! - one that landed is counted as after a lapse if the lease was not valid when it was sent.
+//!
 //! Each broken variant of the shared code itself has to be caught.
 #![cfg(madsim)]
 #![allow(clippy::unwrap_used)] // test code
@@ -37,8 +45,8 @@ use wasmkeep_cluster::lease::{Clock, Version};
 use wasmkeep_cluster::node_lease::Hold;
 use wasmkeep_cluster::recorded_head::Position;
 use wasmkeep_cluster::tenure::{
-    ActivateFault, LeaseView, NodeValidity, NotUploaded, UploadFault, Uploads, ValidityFault,
-    budget_for,
+    ActivateFault, LeaseView, NodeValidity, NotUploaded, ReleaseFault, UploadFault, Uploads,
+    ValidityFault, budget_for,
 };
 use wasmkeep_sim::driver::{SimTimer, stall_by};
 
@@ -49,6 +57,8 @@ use uploads::History;
 mod activations;
 #[path = "support/bucket.rs"]
 mod bucket;
+#[path = "support/releases.rs"]
+mod releases;
 #[path = "support/runtime.rs"]
 mod runtime;
 #[path = "support/uploads.rs"]
@@ -556,4 +566,51 @@ fn a_hold_that_says_that_it_ran_before_its_anchor_is_answered_is_caught() {
 #[test]
 fn a_hold_that_is_not_asked_after_its_anchor_is_caught() {
     start_is_caught(ActivateFault::OpensUnasked, "may not act");
+}
+
+#[test]
+fn a_release_is_sent_and_told_as_it_landed() {
+    let mut did = releases::Counts::new();
+    for seed in 0..seeds() {
+        let ran = releases::run(seed, ReleaseFault::None, &mut did);
+        ran.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
+    eprintln!("{} seeds: {did:?}", seeds());
+    assert_eq!(did.len(), 7, "{did:?}");
+    assert!(did.values().all(|n| *n > seeds() / 10), "{did:?}");
+}
+
+/// That `fault` is caught, on many seeds and for `why`.
+fn release_is_caught(fault: ReleaseFault, why: &str) {
+    let failed = (0..seeds())
+        .filter_map(|seed| releases::run(seed, fault, &mut releases::Counts::new()).err());
+    let caught = failed.filter(|e| e.contains(why)).count();
+    eprintln!("{} seeds: {fault:?} caught on {caught}", seeds());
+    assert!(caught as u64 > seeds() / 20, "{fault:?}: {caught}");
+}
+
+#[test]
+fn a_release_by_a_node_that_lost_its_lease_is_caught() {
+    release_is_caught(
+        ReleaseFault::IdentityUnasked,
+        "after the node's lease was replaced",
+    );
+}
+
+#[test]
+fn a_node_that_asks_for_its_lease_before_the_gate_is_caught() {
+    release_is_caught(
+        ReleaseFault::IdentityAskedEarly,
+        "after the node's lease was replaced",
+    );
+}
+
+#[test]
+fn a_superseded_release_that_is_taken_for_one_that_landed_is_caught() {
+    release_is_caught(ReleaseFault::SupersededLanded, "and it is not there");
+}
+
+#[test]
+fn a_lapse_that_is_looked_for_after_the_answer_is_caught() {
+    release_is_caught(ReleaseFault::LapseAskedLate, "and it was sent otherwise");
 }

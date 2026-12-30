@@ -68,4 +68,8 @@ pub enum Stall {
     BeforeAnchor,
     /// Its answer is there: before the hold is asked whether it still lives.
     Anchored,
+    /// A release: before the node is asked whether it may still send one.
+    BeforeRelease,
+    /// Its answer is there, or was not in time.
+    ReleaseAnswered,
 }
