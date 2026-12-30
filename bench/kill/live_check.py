@@ -79,8 +79,16 @@ def pause_errors(r):
     lease = next(n for n in r["stopped_status"]["nodes"] if n["id"] == "a")
     if lease["lease"] != ("fenced" if duration > 15 else "live"):
         errors.append("wrong lease state before resume")
-    if duration == 32 and not all(r[k]["held"] > 0 and r[k]["how"] == "late" for k in ("upload", "stopped_upload")):
-        errors.append("no segment held across stop")
+    if duration == 32:
+        before, stopped = r["upload"], r["stopped_upload"]
+        if not all(u["held"] > 0 and u["how"] == "late" for u in (before, stopped)):
+            errors.append("no segment held across stop")
+        # The relay numbers held PUTs in order. A later one cannot stand in
+        # for one already waiting when the process was paused.
+        first = max(u["total"] - u["held"] for u in (before, stopped))
+        if not any(first < a["id"] <= before["total"] and a["status"] == 200
+                   and r["paused_wall"] < a["at"] < r["resume_wall"] for a in r.get("answered", [])):
+            errors.append("no held upload landed during pause")
     if fault == "rewind" and not any(c["ms"] == -3600000 and c["pid"] == r["pid"]
                                     and r["paused"] < c["at"] < r["resume"] for c in r["changes"]):
         errors.append("no rewind")

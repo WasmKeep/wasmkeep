@@ -99,7 +99,7 @@ def parse(stream):
         for key in keys:
             require(math.isfinite(float(row[key])) and float(row[key]) > 0, "invalid timing")
             expected[key] = row[key]
-        if measured and case != "room":
+        if enabled(mode) and case != "room":
             require(row["setup_refused"].isdecimal(), "refused writes not counted")
             expected["setup_refused"] = row["setup_refused"]
         expected["status"] = status

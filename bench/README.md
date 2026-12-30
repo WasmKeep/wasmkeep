@@ -18,6 +18,20 @@ from a file there.
 | [`fronts.py`](fronts.py) | What a front costs for each request, in each language |
 | [`channelsload/`](channelsload/README.md), [`aggload/`](aggload/README.md), [`shardload/`](shardload/README.md) | Channels, aggregation trees, sharded maps |
 
+## Node counts
+
+`nodes.py` schedules up to 100 writes per second. Latency starts when each
+write is due, including any wait for a worker. The summary divides completed
+writes by the longer of the scheduled duration and the time to the last
+reply. A star marks a rate below target. Idle request rates use the time
+between the midpoints of each node's two metrics requests.
+
+In earlier runs, queueing could make the reported median and p99 too low
+and hide a missed rate. Omitting scrape time could inflate idle requests
+per second, both per node and in total. A late sample could also report an
+even split outside the restart window. These calculations do not change
+the measured CPU time, memory, forwarding share, takeover or readiness times.
+
 ## Release comparison
 
 Run from the repository root on a quiet Linux x86-64 machine. Use Python
@@ -77,6 +91,9 @@ python3 -I bench/measure.py table bench/results/*-"$(git rev-parse --short=12 HE
 Pass only one CSV per workload to the table command. It prints Markdown.
 Each raw row records a run, including failures. The table checks all five
 rounds and their order. It rejects mixed inputs and repeated suites.
+The six single-node modes rotate one place each round. Over five rounds
+each mode occupies five different positions and misses one. An effect
+of running first or last can therefore affect the comparison.
 One failed run replaces that row's median and range with a failure.
 An interrupted run leaves a partial file. Never use it as evidence.
 
@@ -100,7 +117,7 @@ An interrupted run leaves a partial file. Never use it as evidence.
 
 The first write to an actor is setup, not part of a time. A refused one is
 sent again with the same ID, up to five times in all. The table counts the
-refusals. A refusal in the measured part fails the run.
+refusals even in failed rounds. A refusal in the measured part fails the run.
 
 [ledgerload](ledgerload/src/measure.rs) opens one HTTP connection per client.
 Each client waits for its answer before sending the next request. Counters

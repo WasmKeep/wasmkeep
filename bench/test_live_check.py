@@ -25,7 +25,7 @@ class Controls(unittest.TestCase):
 
     def test_paused(self):
         data = copy.deepcopy(self.paused)
-        self.assertEqual(live_check.judge(data), [])
+        self.assertEqual(live_check.judge(data), self.pause_errors)
         r = data["rounds"][-1]
         # An old request, its answer delayed past the succession. The rows
         # and numbers still agree throughout, only the owner gate can see it.
@@ -51,6 +51,17 @@ class Controls(unittest.TestCase):
         for sample in data["rounds"][0]["samples"]:
             sample["warnings"] = []
         self.fails(data, "missing clock warning")
+
+    def test_bucket_must_answer_the_held_upload_during_the_pause(self):
+        r = copy.deepcopy(self.paused["rounds"][-1])
+        r["paused_wall"] = r["resume_wall"] - 32
+        good = {"id": r["upload"]["total"], "status": 200, "at": r["resume_wall"] - 1}
+        for answers in ([], [{**good, "status": 503}], [{**good, "id": 0}],
+                        [{**good, "at": r["paused_wall"]}], [{**good, "at": r["resume_wall"]}]):
+            r["answered"] = answers
+            self.assertIn("no held upload landed during pause", live_check.pause_errors(r))
+        r["answered"] = [good]
+        self.assertEqual(live_check.pause_errors(r), [])
 
     def test_no_upload(self):
         data = copy.deepcopy(self.paused)
@@ -79,7 +90,7 @@ class Controls(unittest.TestCase):
     def test_peer_tail_only_in_first_read(self):
         data = copy.deepcopy(self.paused)
         data["reads"]["bucket1"]["ledgerh/r0"].pop()
-        self.assertEqual(live_check.judge(data), [])
+        self.assertEqual(live_check.judge(data), self.pause_errors)
         data["reads"]["bucket2"]["ledgerh/r0"].pop()
         self.fails(data, "is missing")
 
@@ -112,4 +123,6 @@ if __name__ == "__main__":
         sys.exit(__doc__)
     kept = [HERE / "kill/recorded" / f"{cell}.json.xz" for cell in ("paused", "clock")]
     Controls.paused, Controls.clock = map(recorded, sys.argv[1:] or kept)
+    # The retained trial predates relay answers. New trials must pass every gate.
+    Controls.pause_errors = [] if sys.argv[1:] else ["32: no held upload landed during pause"]
     unittest.main(argv=sys.argv[:1])

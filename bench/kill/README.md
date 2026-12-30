@@ -24,8 +24,9 @@ and [results for 0.28.0 on 2026-12-30](../results/2026-12-30-v0.28.0-kill-test/R
   requests, signs them again and holds only the uploads of segments
   ([gates](PLAN.md#uploads-that-hang-the-gates)). So do its rounds `told`, in which an upload of a
   dead node lands after another node answered a read ([gates](PLAN.md#what-a-read-said-stands-the-gates)).
-- `rule.py` notes all through a cell whether the apps go by their ownership records, and what
-  the nodes count of it.
+- `rule.py` records app status and metrics in `rule.jsonl`. It takes a final
+  sample before shutdown. Both apps must have three live nodes advertising
+  `history-by-record`, and each node must return readable metrics for the check.
 - `tenures.sh` runs the cells in which nodes hold their actors for long, and the one
   about starts: `tenures.py` makes the load, the deaths, the clean stops and the
   starts, and `tenures_check.py` judges. `pairs.sh` runs the rounds of `pairs.py` as
@@ -88,8 +89,9 @@ python3 -IB bench/test_live_check.py target/paused/trial.json target/clock/trial
 Each run invokes `live_check.py` and exits nonzero on failure. To replay, use
 `python3 -IB bench/kill/live_check.py target/clock/trial.json`. The controls
 in `test_live_check.py` require passing inputs and break copies in memory.
-Without arguments they take the runs in `recorded/`, one of each cell, made
-with the commands above. Make them again when what `live.py` writes changes.
+Without arguments they use the two runs in `recorded/`. The saved pause
+lacks the bucket answer. The controls check that the judge rejects it.
+A new trial must show a successful answer to a held upload between pause and resume.
 Keep the run directory, including the node logs, events, data directories,
 relay log, status samples, operations and exports in `trial.json`, and
 `verify.log`. Moto itself is in memory. The [gates](PLAN.md#a-live-owner-the-gates)

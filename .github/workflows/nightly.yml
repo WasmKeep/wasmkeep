@@ -159,9 +159,19 @@ jobs:
           echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
       - name: Network namespaces without privileges (tests/support/namespace.rs)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Record missing test requirements
+        run: ./scripts/skips-here.sh after-next-${{ matrix.shard }}
       - run: ./scripts/next-release-suites.sh --no-fail-fast --partition hash:${{ matrix.shard }}/10
         env:
           NEXT_RELEASE_VERSION: after-next
+      - name: Show skipped tests in this shard
+        if: ${{ !cancelled() }}
+        run: |
+          awk -F '\t' '$4 == "missing" { print $2, $3 }' "$WASMKEEP_SKIPS" | sort -u > skipped.txt
+          {
+            echo "### Skipped tests in shard ${{ matrix.shard }} ($(wc -l < skipped.txt))"
+            sed 's/^/- /' skipped.txt
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # The tutorials run as written (scripts/test-tutorials.sh): three nodes
   # against moto, a kill -9, a drain; the first hour and one server too, from

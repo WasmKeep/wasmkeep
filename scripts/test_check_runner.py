@@ -521,10 +521,19 @@ exit 0
         result, _ = self.run_check()
         self.assertEqual(result.returncode, 2)
 
+    def test_benchmark_tests(self):
+        for name, source in (('nodes', 'nodes.py'), ('measure', 'measure_load.py'), ('clock', 'kill/clock.c')):
+            (self.root / 'calls').write_text('')
+            self.write('bench/' + source, '')
+            result, calls = self.run_check()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('python3 -I bench/test_' + name + '.py', calls)
+
     def test_full_has_all_local_gates(self):
         result, calls = self.run_check('--full')
         self.assertEqual(result.returncode, 0, result.stderr)
         for expected in ('test_check_runner.py', 'test_check_benchmark_paths.py',
+                         'python3 -I bench/test_measure.py', 'python3 -I bench/test_nodes.py', 'python3 -I bench/test_clock.py',
                          'check-benchmark-paths.py --range ', 'flags=--cfg madsim seeds=200',
                          'cargo +1.97 check --workspace --all-targets --locked',
                          'cargo deny check', 'licenses.sh', 'cli-reference.sh', 'docs-site.sh',

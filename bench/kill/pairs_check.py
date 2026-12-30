@@ -107,8 +107,11 @@ def judge_told(out):
     problems, third = [], out["third"]
     ops = collections.defaultdict(dict)
     for op in out["ops"]:
-        # An id sent again is one write: its first sending, and the answer it got.
-        ops[op["actor"]][op["id"]] = {**ops[op["actor"]].get(op["id"], op), **{k: op[k] for k in ("acked", "seq")}}
+        # A retry cannot move the first acknowledgement past a read.
+        by_id = ops[op["actor"]]
+        first = by_id.get(op["id"])
+        if not first or not first["acked"] or (op["acked"] and op["acked"] < first["acked"]):
+            by_id[op["id"]] = op
     landed = {}
     for late in out["late"].get(out["pair"][1], []):
         actor = "/".join(late["path"].partition("/actors/")[2].split("/")[:2])
@@ -116,44 +119,57 @@ def judge_told(out):
             landed[actor] = late["at"]
     # The actors that this is about: the third node told the first upload, and then the
     # second landed, which was built without it.
-    about = {a for a, said in out["told"].items() if said and said[2] == third and any(i.endswith("-first") for _, i in said[3])
+    about = {a for a, said in out.get("told", {}).items() if said and said[2] == third and any(i.endswith("-first") for _, i in said[3])
              and landed.get(a, 0) > said[1]}
 
-    # 4. The third node opens each of them.
+    def acknowledged(label, actor, at, held):
+        due = {i for i, o in ops[actor].items() if o["acked"] and o["acked"] < at}
+        if missing := due - {i for _, i in held}:
+            problems.append((2, f"{label}, {actor}: {len(missing)} acknowledged and missing: {sorted(missing)[:5]}"))
+        if wrong := [i for n, i in held if ops[actor].get(i, {}).get("acked") and ops[actor][i]["seq"] != n]:
+            problems.append((3, f"{label}, {actor}: another number than was acknowledged: {wrong[:5]}"))
+
     for actor in out["actors"]:
         for word in ("between", "told"):
-            if not out[word].get(actor):
+            if answer := out.get(word, {}).get(actor):
+                acknowledged(word, actor, answer[0], answer[3])
+            else:
                 problems.append((4, f"{actor}: no answer from the node that was asked ({word})"))
-    for label, reading in out["readings"].items():
+    expected = {"bucket after the late upload", "bucket at the end"}
+    expected.update(f"after the late upload, node {n}" for n in out["pair"])
+    expected.update(f"back, node {n}" for n in "abc")
+    readings = out.get("readings", {})
+    for label in sorted(expected - readings.keys()):
+        problems.append((4, f"{label}: no reading"))
+    for label, reading in readings.items():
         for error in reading["errors"]:
             problems.append((4, f"{label}: {error.strip()}"))
         for actor in out["actors"]:
             held = reading["rows"].get(actor)
             if held is None:
+                problems.append((4, f"{label}, {actor}: no reading"))
                 continue
             ids, seqs = [i for _, i in held], [s for s, _ in held]
             # 1. What a reader was told stands, and only later writes come after it.
-            told = (out["told"].get(actor) or [0, 0, "", []])[3]
+            told = (out.get("told", {}).get(actor) or [0, 0, "", []])[3]
             if held[:len(told)] != told:
                 problems.append((1, f"{label}, {actor}: a read had said {[i for _, i in told][-2:]}, and now it is {ids[max(0, len(told) - 2):][:3]}"))
             elif told and (more := [i for i in ids[len(told):] if "-more-" not in i]):
                 problems.append((1, f"{label}, {actor}: written before the read, and not in its answer: {more[:3]}"))
-            # 2. Every acknowledged write.
-            if missing := {i for i, o in ops[actor].items() if o["acked"] and o["acked"] < reading["at"]} - set(ids):
-                problems.append((2, f"{label}, {actor}: {len(missing)} acknowledged and missing: {sorted(missing)[:5]}"))
+            acknowledged(label, actor, reading["at"], held)
             # 3. Once, and nothing else.
             if len(set(ids)) != len(ids) or seqs != list(range(1, len(seqs) + 1)):
                 problems.append((3, f"{label}, {actor}: an id or a number twice, or a hole"))
             if strange := [i for i in ids if i not in ops[actor]]:
                 problems.append((3, f"{label}, {actor}: never sent: {strange[:5]}"))
-            if wrong := [i for s, i in held if ops[actor].get(i, {}).get("acked") and ops[actor][i]["seq"] != s]:
-                problems.append((3, f"{label}, {actor}: another number than was acknowledged: {wrong[:5]}"))
     # 5. Every actor takes writes again, before the third node is back.
     for actor in out["actors"]:
         if not any(o["acked"] and o["acked"] < out["started"] for i, o in ops[actor].items() if "-more-" in i):
             problems.append((5, f"{actor}: no write accepted while the third node was gone"))
     # 6. `verify` with everything stopped.
-    if not out["operator"] or any(o["exit"] for o in out["operator"]):
+    commands = out.get("operator", [])
+    verified = [o.get("words") for o in commands if o.get("exit") == 0]
+    if len(verified) != len(commands) or any(["cluster", "verify", "--app", app] not in verified for app in rule.APPS):
         problems.append((6, "cluster verify at the end"))
     # 7. By the ownership record, and not by luck.
     counts = out["rule"]
@@ -321,11 +337,10 @@ def main():
     print("totals:", ", ".join(f"{k} {v}" for k, v in total.items()))
     # Rounds run by pairs.sh have the end that every cell has.
     ended = judge_end(args.dir) if (args.dir / "read").is_dir() else []
-    if (args.dir / "rule.jsonl").exists():
-        for name, good, detail in rule.judge(args.dir):
-            print(f"{name}: {'yes' if good else 'NO'}: {detail}")
-            if not good:
-                ended.append(f"{name}: {detail}")
+    for name, good, detail in rule.judge(args.dir):
+        print(f"{name}: {'yes' if good else 'NO'}: {detail}")
+        if not good:
+            ended.append(f"{name}: {detail}")
     for problem in ended[:12]:
         print(f"  end: {problem}")
     if failed or ended:

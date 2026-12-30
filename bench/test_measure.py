@@ -2,12 +2,16 @@
 from contextlib import redirect_stderr
 import csv
 import io
+import re
+import sqlite3
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import measure_load
 from measure import collect, release
 from measure_nodes import placed
 from measure_load import audit, cold, deliveries, drive, first_write
@@ -18,15 +22,16 @@ PINS = {p: "1.0.0" for p in ("wasmkeep", "workerd", "celld", "rivet")}
 
 def fake(workload="room", failure=None, speed=300):
     counts = {}
-    def run(mode, case):
+    def run(mode, case, refused):
         n = counts[mode] = counts.get(mode, 0) + 1
         if failure and mode == "celld-bucket" and n == 3:
             raise failure
         ns = [5, 2, 1, 4, 3][(n - 1) % 5] * 1_000_000
         if case in ("hot", "many", "wake"):
+            refused.append("a0")
             return dict(rps=100 if mode == "celld-bucket" and case == "hot" else 50,
-                        p50_ns=ns, p99_ns=2 * ns, setup_refused=1)
-        return dict(ns=ns, **({} if case == "room" else dict(setup_refused=0)))
+                        p50_ns=ns, p99_ns=2 * ns)
+        return dict(ns=ns)
     stream = io.StringIO()
     with redirect_stderr(io.StringIO()), patch("measure.measure_load.capacity", return_value=speed):
         failed = collect(stream, workload, PINS, "a" * 40, "dedicated-disk", run)
@@ -170,14 +175,45 @@ class Answers(unittest.TestCase):
         replicas["disks"][1] = replicas["disks"][0]
         self.assertFalse(placed(manifest, 3))
 
+    def test_rivet_uses_the_same_counter_sql(self):
+        def statements(path):
+            text = (Path(__file__).parent / path).read_text()
+            return [' '.join(sql.split()) for sql in re.findall(
+                r'["`](CREATE TABLE IF NOT EXISTS ops .*?|INSERT INTO ops .*?|SELECT seq FROM ops .*?)["`]', text, re.S)]
+        sql = statements("rivet/server.mjs")
+        self.assertEqual(sql, statements("measure/objects.mjs"))
+        with sqlite3.connect(":memory:") as db:
+            db.execute(sql[0])
+            for token, n in (("a", 1), ("a", 1), ("b", 2)):
+                db.execute(sql[1], (token,))
+                self.assertEqual(db.execute(sql[2], (token,)).fetchone(), (n,))
+
+    def test_failed_rounds_keep_all_setup_refusals(self):
+        def run(mode, case, refused):
+            nodes = SimpleNamespace(start=lambda: (1, None), bin=Path("."))
+            return measure_load.run(case, dict(clients=2, actors=2), nodes, refused)
+        stream = io.StringIO()
+        with (patch("measure_load.request", return_value=(503, "")) as sent, patch("measure_load.time.sleep"),
+              patch("measure_load.capacity", return_value=1000), redirect_stderr(io.StringIO())):
+            self.assertTrue(collect(stream, "wake", PINS, "a" * 40, "dedicated-disk", run))
+        stream.seek(0)
+        text, failed = table([stream])
+        self.assertTrue(failed)
+        totals = [int(line.split("|")[-3]) for line in text.splitlines() if "request failed" in line]
+        self.assertEqual(sum(totals), sent.call_count)
+        self.assertGreaterEqual(min(totals), 5 * SETTINGS["rounds"])
+
     def test_a_refused_first_write_is_sent_again_and_counted(self):
+        refused = []
         answers = [(500, ""), (503, ""), (200, "1")]
         with patch("measure_load.request", side_effect=answers) as sent, patch("measure_load.time.sleep"):
-            self.assertEqual(first_write(1, "a7"), (("a7", "a7", 1), 2))
+            self.assertEqual(first_write(1, "a7", refused), ("a7", "a7", 1))
+            self.assertEqual(len(refused), 2)
         self.assertEqual({c.args for c in sent.call_args_list}, {(1, "ledger/a7/op?id=a7", "POST")})
         with patch("measure_load.request", return_value=(500, "")), patch("measure_load.time.sleep"):
             with self.assertRaisesRegex(ValueError, "request failed"):
-                first_write(1, "a7")
+                first_write(1, "a7", refused)
+        self.assertEqual(len(refused), 7)
 
     def test_the_table_says_how_many_first_writes_were_refused(self):
         text, _ = table([fake("counter"), fake()])

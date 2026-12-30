@@ -3,6 +3,7 @@ verdict tells a lost write from a doubled one, and an alarm that ran twice or ne
 from pathlib import Path
 import runpy
 import unittest
+from unittest.mock import Mock, patch
 
 PAIR = runpy.run_path(str(Path(__file__).with_name('mixed-version') / 'stopped-pair.py'))
 
@@ -31,7 +32,25 @@ class Verdict(unittest.TestCase):
         self.assertNotIn('lost', said)
 
 
+class Race(unittest.TestCase):
+    def test_overlap_in_the_wait_is_fatal_even_if_one_then_withdraws(self):
+        app = Mock(nodes='ef', app='mv/race')
+        says = Mock(side_effect=['serves', 'serves', 'serves', 'older than the floor'])
+        with self.assertRaises(PAIR['Stop']):
+            PAIR['race_state'](app, says)
+
+
 class Alarms(unittest.TestCase):
+    def test_only_an_alarm_due_after_the_last_stop_counts(self):
+        for due, count in ((999, 0), (1000, 0), (1001, 1)):
+            app = Mock(nodes='a', child={'a': Mock()}, alarms={}, down=[])
+            app.must.return_value = str(due)
+            app.check.side_effect = lambda what, good: good
+            app.alarm.side_effect = lambda name, ms: app.alarms.update({name: 10000})
+            with patch('time.time', return_value=1), patch('time.sleep'):
+                PAIR['App'].stop_all(app, 'old')
+            self.assertEqual(len(app.down), count)
+
     def test_only_once_is_right(self):
         read = {'once': ('1', '1'), 'never': ('0', '0'), 'twice': ('2', '2'), 'again': ('1', '2')}
         self.assertEqual(sorted(PAIR['alarms_wrong'](read)), ['again', 'never', 'twice'])

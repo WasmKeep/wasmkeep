@@ -211,6 +211,7 @@ class Trial:
             r["pause_pid"] = int(await self.ctl("pause"))
             r["paused"] = now()
             if hold:
+                r["paused_wall"] = time.time()
                 r["stopped_upload"] = json.loads(await self.ctl("", method="GET", relay=True))
                 await self.ctl("pass", relay=True)
             await asyncio.sleep(max(0, r["paused"] + duration - 1 - now()))
@@ -221,6 +222,8 @@ class Trial:
                     while not all(live_check.taken(r, a, now()) for a in r["actors"]):
                         await asyncio.sleep(0.2)
             r["stopped_status"] = await self.status()
+            if hold:
+                r["answered"] = json.loads(await self.ctl("", method="GET", relay=True))["answered"]
             if rewind:
                 await self.offset(r, -3600000)
             await asyncio.sleep(max(0, r["paused"] + duration - now()))

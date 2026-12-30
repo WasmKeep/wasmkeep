@@ -218,13 +218,23 @@ def judge_restores(verdict, run):
     verdict.valid("restores in every mode", {"strict", "batched", "peer-held"} <= set(by_mode), str({m: len(r) for m, r in by_mode.items()}))
 
 
-def judge_rule(verdict, run, anchors=False):
+def upgraded(lines):
+    """A retry must settle the switch for the very app that timed out."""
+    waiting = set(rule.APPS)
+    for line in lines:
+        for app in rule.APPS:
+            if f"{app}:" in line:
+                if "not every node has followed" in line or "not switched yet:" in line:
+                    waiting.add(app)
+                elif "every node goes by the ownership records" in line or "format is already enabled" in line:
+                    waiting.discard(app)
+    return lines[-1:] == ["upgraded"] and not waiting
+
+
+def judge_rule(verdict, run, anchors=False, apps=rule.APPS):
     """Whether the apps went by their ownership records (rule.py)."""
-    if (run / "rule.jsonl").exists():
-        for name, good, detail in rule.judge(run, anchors):
-            verdict.gate(name, good, detail)
-    else:
-        verdict.gate("the ownership records", False, "nothing was noted of them")
+    for name, good, detail in rule.judge(run, anchors, apps):
+        verdict.gate(name, good, detail)
 
 
 def judge_reads(verdict, run, class_, folders):
@@ -245,7 +255,8 @@ def judge_reads(verdict, run, class_, folders):
                 bad.append(f"{actor}, {name}: {'not readable' if lines is None else f'{len(lines)} rows'}")
     answers = sum(map(len, said.values()))
     verdict.gate(f"{class_}, no answer to a read taken back", not bad, "; ".join(bad[:5]) or f"{answers} answers of {len(acked)} actors, each the same")
-    verdict.valid(f"{class_}, actors that are only read", len(acked) >= 6 and all(len(v) == 5 for v in acked.values()) and answers > 0, f"{len(acked)} actors, {answers} answers")
+    covered = len(acked) >= 6 and all(len(writes) == 5 and said[a] for a, writes in acked.items())
+    verdict.valid(f"{class_}, actors that are only read", covered, f"{len(acked)} actors, {answers} answers")
     mode = MODE[class_]
     metric(f"kill/{mode}/read_answers", answers)
 
@@ -362,7 +373,8 @@ def judge(run, wanted_kills):
         told = (run / "upgrade.log").read_text(encoding="utf-8").splitlines()
         ran = {n: [e.get("binary") for e in es if e["event"] == "start"] for n, es in events.items()}
         rolled = all(len(b) > 1 and b[0] != b[1] and len(set(b[1:])) == 1 for b in ran.values())
-        verdict.gate("upgraded and finalized under load", told[-1:] == ["upgraded"], told[-1] if told else "nothing said")
+        done = upgraded(told)
+        verdict.gate("upgraded and finalized under load", done, "upgraded" if done else "no confirmed switch for both apps")
         verdict.valid("each node began with the version before", rolled, "yes" if rolled else str(ran))
 
     judge_restores(verdict, run)

@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -70,6 +70,58 @@ wasmkeep_app_bucket_requests_total{operation="get",family="apps",status="ok"} 1
                 self.assertFalse(output.exists())
                 self.assertEqual(out.getvalue(), '')
 
+    def test_rest_includes_the_scrapes(self):
+        clock = 0
+
+        def advance(seconds):
+            nonlocal clock
+            clock += seconds
+
+        def sample():
+            advance(1)
+            return 1, Counter({('get', 'nodes'): clock})
+
+        cluster = [Mock(sample=sample) for _ in 'abc']
+        for node, name in zip(cluster, 'abc'):
+            node.name = name
+        rows = {}
+        with (patch.object(nodes, 'usage', return_value=(0, 0)), patch.object(nodes, 'sleep', advance),
+              patch.object(nodes, 'monotonic', lambda: clock)):
+            nodes.rest(rows, cluster, 'abc', 60)
+        self.assertEqual(rows['rest', 'all', 'requests_s'], 3)
+
+    def test_queue_time_and_missed_rate(self):
+        rows = {}
+        pool, node = Mock(), Mock()
+        node.name = 'a'
+        node.request.return_value = ('a', '')
+        # The one scheduled write waits two seconds before a worker takes it.
+        clock = 0
+
+        def submit(fn, *args):
+            nonlocal clock
+            clock = 2
+            future = Mock()
+            future.result.return_value = fn(*args)
+            return future
+
+        pool.submit.side_effect = submit
+        with patch.object(nodes, 'monotonic', lambda: clock):
+            nodes.load(rows, [node], ['a'], [[]], pool, 1)
+        self.assertEqual(rows['load', 'all', 'p50_ms'], 2000)
+        self.assertEqual(rows['load', 'all', 'writes_s'], .5)
+        self.assertEqual(rows['load', 'all', 'target_met'], 0)
+
+    def test_even_after_watch_is_too_late(self):
+        rows = {}
+        node = Mock()
+        node.name = 'a'
+        node.sample.return_value = (1, {})
+        with patch.object(nodes, 'monotonic', side_effect=[0, 1, 4]):
+            nodes.restart(rows, [node], [[]], Mock(**{'map.return_value': []}), 1)
+        self.assertEqual(rows['restart', 'all', 'even'], 0)
+        self.assertNotIn(('restart', 'all', 'spread_s'), rows)
+
     def test_table(self):
         rows = {
             ('rest', 'all', 'actors'): 90,
@@ -77,6 +129,8 @@ wasmkeep_app_bucket_requests_total{operation="get",family="apps",status="ok"} 1
             ('rest', 'all', 'rss_bytes'): 36 * 2**20,
             ('rest', 'all', 'cpu_s'): 1.5,
             ('load', 'all', 'forward_share'): .625,
+            ('load', 'all', 'writes_s'): 80,
+            ('load', 'all', 'target_met'): 0,
             ('load', 'all', 'p50_ms'): 3,
             ('load', 'all', 'p99_ms'): 7,
             ('takeover', 'all', 'median_s'): 14,
@@ -88,7 +142,7 @@ wasmkeep_app_bucket_requests_total{operation="get",family="apps",status="ok"} 1
         header, three, six = nodes.table({6: other, 3: rows}).splitlines()
         self.assertIn('node/all', header)
         self.assertEqual(three.split(), ['3', '90', '4.00/12.00', '12.00/36.00', '0.50/1.50',
-                                        '62.5', '3.00/7.00', '14.00/15.00/16.00', '1.00/-'])
+                                        '62.5', '80.00*', '3.00/7.00', '14.00/15.00/16.00', '1.00/-'])
         self.assertEqual(six.split()[2], '2.00/12.00')
         self.assertEqual(six.split()[-1], '1.00/4.00')
 

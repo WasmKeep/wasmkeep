@@ -5,6 +5,11 @@ Three nodes on three servers and a real S3-compatible bucket, on 2026-12-30, wit
 [plan](../../kill/PLAN.md) says what each cell is for. The [gates](gates.md) were committed before the
 first cell and did not change.
 
+**Judged again on 2026-12-30** from the same records, with stricter checks: no acknowledged write is missing that was not
+before, and all 64 answers of the rounds `told` stand. The new checks do not accept three things that the first ones did: the
+upgrade that ended before node b had followed, a last look at the new apps that came after their nodes had stopped, and
+"none at the end" for sleeping actors where no node had looked. The verdicts here are the first ones.
+
 | Cell | What ran | Result |
 | --- | --- | --- |
 | Many deaths | Two hours, 39 SIGKILLs, upgrade from 0.27.0 under load | PASS ([verdict](verdict-many.txt)) |

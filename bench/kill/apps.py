@@ -39,6 +39,7 @@ import time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import collect  # noqa: E402
 import pages  # noqa: E402
+import rule  # noqa: E402
 from extra import Log  # noqa: E402
 from pairs import Client  # noqa: E402
 
@@ -340,12 +341,21 @@ class Cell:
 
     async def run(self):
         scan = threading.Thread(target=self.scan, daemon=True)
+        stop = threading.Event()
+        args = argparse.Namespace(**vars(self.args))
+        args.out = args.out / "rule.jsonl"
+        args.target = [f"{args.nodes[n]}:{args.metrics}" for n in "abc"]
+        watcher = asyncio.create_task(asyncio.to_thread(rule.watch, args, stop))
         scan.start()
         self.note("kills", what="begun")
         writers = [self.writer(c, i) for c in self.logs for i in range(ACTORS)]
-        await asyncio.gather(self.deaths(), *(self.hand(app) for app in APPS), *writers)
-        await self.settle()
-        await self.from_nodes()
+        try:
+            await asyncio.gather(self.deaths(), *(self.hand(app) for app in APPS), *writers)
+            await self.settle()
+            await self.from_nodes()
+        finally:
+            stop.set()
+            await watcher
         for node in "abc":
             await self.control(node, "stop")
         await asyncio.to_thread(self.from_bucket)

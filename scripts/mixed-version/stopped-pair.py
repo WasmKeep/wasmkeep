@@ -385,7 +385,11 @@ class App(HELD.Cluster):
     def stop_all(self, phase, how=signal.SIGTERM):
         actor = f'al-{phase}-down'
         self.alarm(actor, AWAY)
-        self.down.append(actor)
+        # The flush reply can lag the time at which the actor set its alarm.
+        due = self.must('GET', self.nodes[-1], f'/actor/t/{actor}/alarm')
+        if not due.isdecimal():
+            raise Stop(f'{actor} is no longer armed')
+        self.alarms[actor] = int(due)
         begun = time.time()
         if how == signal.SIGTERM:
             for node in self.nodes:
@@ -396,8 +400,8 @@ class App(HELD.Cluster):
             self.kill_all(phase)
         took = time.time() - begun
         left = self.alarms[actor] / 1000 - time.time()
-        if left < 0:
-            say('NOTE', f'{actor} was due before the last node had stopped')
+        if self.check(f'{actor} was still pending when the last node stopped', left > 0):
+            self.down.append(actor)
         say('NOTE', f'{self.app}: every node gone {took:.0f} s after it was asked')
         time.sleep(max(0, left) + 1)
 
@@ -540,6 +544,13 @@ BESIDE, RAISED = 'runs only beside', 'older than the floor'
 RUNS, GAVE_WAY = 'nodes of another version run', 'upgrade floor is now'
 
 
+def race_state(app, says):
+    state = {n: says(app, n) for n in app.nodes}
+    if all(answer == 'serves' for answer in state.values()):
+        raise Stop(f'{app.app}: both nodes serve')
+    return state
+
+
 def race(args):
     """An old node (e) and one of this checkout (f) that start together, each time in an app of
     its own. The old one lists the nodes, writes its lease, then reads the floor: the orders
@@ -635,10 +646,15 @@ def race(args):
             app.start(node, side)
             if i == 0:
                 time.sleep(abs(wait))
-        met('both nodes serve or stop', lambda app=app: all(says(app, n) for n in app.nodes), 90)
-        time.sleep(3)
-        served = [n for n in app.nodes if ready(app, n)]
-        check(f'{app.app}: not both serve ({", ".join(map(app.label, served)) or "none"})', len(served) < 2, served)
+        met('both nodes serve or stop', lambda app=app: all(race_state(app, says).values()), 90)
+        end = time.monotonic() + 3
+        while True:
+            state = race_state(app, says)
+            if time.monotonic() >= end:
+                break
+            time.sleep(0.05)
+        served = [n for n in app.nodes if state[n] == 'serves']
+        say('PASS', f'{app.app}: not both serve ({", ".join(map(app.label, served)) or "none"})')
         for node, reasons in (('e', (BESIDE, RAISED)), ('f', (BESIDE, RUNS, GAVE_WAY))):
             if node not in served:
                 stops(app, node, *reasons)
