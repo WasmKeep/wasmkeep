@@ -2198,6 +2198,8 @@ mod batched_state_tests;
 mod idle_state_tests;
 #[cfg(test)]
 mod peer_state_tests;
+#[cfg(test)]
+mod start_traces;
 
 #[cfg(test)]
 mod scheduler_tests;
