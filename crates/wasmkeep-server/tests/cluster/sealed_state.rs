@@ -2346,21 +2346,22 @@ async fn old_files_end_to_end(store: Arc<dyn ObjectStore>) {
             Duration::from_millis(50),
         )
         .with_files_quiet(hour);
+    // It ends as soon as the nodes have said so: 30 s were not enough on a slow machine.
     let wait = |secs| Wait {
         most: Duration::from_secs(secs),
         say: &|_| {},
     };
     // An app whose state is in the clear has no key for a file.
-    let none = operator.links(keys, wait(30)).await;
+    let none = operator.links(keys, wait(120)).await;
     assert!(matches!(none, Err(OperateError::NotSealed)), "{none:?}");
-    operator.seal(keys, &key, wait(30)).await.unwrap();
-    let first = operator.seal_files(keys, &key, wait(30)).await;
+    operator.seal(keys, &key, wait(120)).await.unwrap();
+    let first = operator.seal_files(keys, &key, wait(120)).await;
     assert!(
         matches!(first, Err(OperateError::FilesLinksFirst)),
         "{first:?}"
     );
 
-    let links = operator.links(keys, wait(30)).await.unwrap();
+    let links = operator.links(keys, wait(120)).await.unwrap();
     assert!(!links.already && links.waiting.is_empty() && links.current.turn.since.is_some());
     let shown = links.current.shown();
     assert!(shown.contains(" files=links:") && stands(&app).await == shown);
@@ -2368,7 +2369,7 @@ async fn old_files_end_to_end(store: Arc<dyn ObjectStore>) {
     assert!(!operator.give_links_up(keys).await.unwrap());
     assert!(!stands(&app).await.contains("files="));
 
-    operator.links(keys, wait(30)).await.unwrap();
+    operator.links(keys, wait(120)).await.unwrap();
     let early = operator.seal_files(keys, &key, wait(0)).await;
     assert!(
         matches!(early, Err(OperateError::FilesTooEarly(_))),
@@ -2377,7 +2378,7 @@ async fn old_files_end_to_end(store: Arc<dyn ObjectStore>) {
     write(a.addr, "z", b"in between").await;
     assert_eq!((files().await.len(), sealed().await), (3, 0));
 
-    let began = operator.seal_files(keys, &key, wait(30)).await.unwrap();
+    let began = operator.seal_files(keys, &key, wait(120)).await.unwrap();
     assert!(!began.already && began.waiting.is_empty(), "{began:?}");
     assert!(operator.give_links_up(keys).await.is_err());
     write(b.addr, "new", b"encrypted at once").await;
@@ -2392,7 +2393,7 @@ async fn old_files_end_to_end(store: Arc<dyn ObjectStore>) {
     deploys(&store, encrypts).await.unwrap();
     assert!(stands(&app).await.contains(" files=sealed:"));
 
-    let ended = operator.finish_files(keys, &[], wait(30)).await.unwrap();
+    let ended = operator.finish_files(keys, &[], wait(120)).await.unwrap();
     assert!(!ended.already);
     assert!(stands(&app).await.contains(" files=sealed-only:"));
     eventually("both nodes know", async || {

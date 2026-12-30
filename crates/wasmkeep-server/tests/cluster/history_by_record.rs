@@ -22,6 +22,13 @@ pub(crate) fn new_minor() -> Minor {
     this.max(wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE)
 }
 
+/// The floor of an app that does not go by its ownership records yet, as a node of this version
+/// may find it. `None` from the release after on: its nodes start on no floor that low.
+fn gate_shut() -> Option<Minor> {
+    let since = wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
+    since.previous().filter(|_| new_minor() == since)
+}
+
 /// The app's upgrade floor, raised to `floor`.
 async fn finalize_at(store: &Arc<dyn ObjectStore>, floor: Minor) {
     let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(store), "");
@@ -243,9 +250,10 @@ pub(crate) async fn anchors() -> (u64, u64) {
 async fn a_read_of_a_restored_history_is_not_taken_back_by_a_late_upload() {
     for open in [false, true] {
         let floor = match open {
-            true => new_minor(),
-            false => new_minor().previous().unwrap(),
+            true => Some(new_minor()),
+            false => gate_shut(),
         };
+        let Some(floor) = floor else { continue };
         let mut order = Order::new(floor).await;
         order.two_lost().await;
         let first = order.lands(0).await;
@@ -411,7 +419,8 @@ async fn a_landed_anchor_with_its_answer_lost_is_not_taken_back() {
 /// hold's reader was told. So does the next one, and the one after a write.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_head_is_not_hidden_for_good_by_a_late_upload() {
-    let mut order = Order::new(new_minor().previous().unwrap()).await;
+    let Some(floor) = gate_shut() else { return };
+    let mut order = Order::new(floor).await;
     order.two_lost().await;
     let first = order.lands(0).await;
     let c = order.node("c").await;
