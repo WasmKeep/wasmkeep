@@ -1,5 +1,7 @@
 """Exercise publication checks against Git blobs and the complete PR history."""
 
+import lzma
+import os
 import pathlib
 import subprocess
 import sys
@@ -444,6 +446,29 @@ class PublicationPaths(unittest.TestCase):
         result = self.check()
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("bench/results/example.log:1:", result.stderr)
+
+    def stage_bytes(self, name, data):
+        self.stage(name, "")
+        (self.root / name).write_bytes(data)
+        self.git("add", "--", name)
+
+    def test_a_compressed_file_is_judged_by_what_is_in_it(self):
+        name = "bench/results/example.json.xz"
+        self.stage_bytes(name, lzma.compress(b"fine\n/home/example/private\n"))
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(name + ":2:", result.stderr)
+        self.assertNotIn("/home/example/private", result.stderr)
+        # Its own bytes look like paths here and there, and say nothing.
+        self.stage_bytes(name, lzma.compress(os.urandom(200_000).hex().encode()))
+        self.assertEqual(self.check().returncode, 0)
+
+    def test_a_compressed_file_that_cannot_be_read_is_refused(self):
+        name = "bench/results/example.json.xz"
+        self.stage_bytes(name, lzma.compress(b"/home/example/private\n")[:-20])
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(name + ":1: cannot be decompressed", result.stderr)
 
     def test_revision_reads_that_tree_instead_of_the_index(self):
         self.stage("bench/results/example.log", "/home/example/private\n")

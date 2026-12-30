@@ -23,10 +23,8 @@ for path in sorted(changed):
     source = root / path
     if path.parts[0] not in scanner['SCOPES'] or not source.is_file():
         continue
-    for n, line in enumerate(source.read_bytes().decode(errors='replace').splitlines(), 1):
-        category = scanner['problem'](str(path), line, str(root))
-        if category:
-            errors.append(f'{path}:{n}: {category}; redact before publishing')
+    for n, category in scanner['problems_in'](str(path), source.read_bytes(), str(root)):
+        errors.append(f'{path}:{n}: {category}; redact before publishing')
 anchor_cache = {}
 
 
