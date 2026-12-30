@@ -291,9 +291,9 @@ release's upgrade guide may say (below):
 
 ```bash
 # Before the version bump
-MIXED_VERSION_NEW_VERSION=0.29.0 ./scripts/mixed-version.sh v0.28.0
-# Once the checkout reports 0.29.0
-./scripts/mixed-version.sh v0.28.0
+MIXED_VERSION_NEW_VERSION=0.30.0 ./scripts/mixed-version.sh v0.29.0
+# Once the checkout reports 0.30.0
+./scripts/mixed-version.sh v0.29.0
 ```
 
 The checkout must report a different version from the old release. Each
@@ -327,13 +327,13 @@ A cluster whose nodes are all stopped may skip minor versions. That is a check o
 twenty-five minutes for each run. All three run before the tag of a minor version:
 
 ```bash
-MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.29.0 ./scripts/mixed-version.sh v0.27.0
-MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.29.0 ./scripts/mixed-version.sh v0.19.1
-MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.29.0 MIXED_VERSION_THROUGH=v0.28.0 \
-  ./scripts/mixed-version.sh v0.27.0
+MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.30.0 ./scripts/mixed-version.sh v0.28.0
+MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.30.0 ./scripts/mixed-version.sh v0.19.1
+MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.30.0 MIXED_VERSION_THROUGH=v0.29.0 \
+  ./scripts/mixed-version.sh v0.28.0
 ```
 
-Once the checkout reports 0.29.0, omit `MIXED_VERSION_NEW_VERSION`.
+Once the checkout reports 0.30.0, omit `MIXED_VERSION_NEW_VERSION`.
 The third run uses a pinned intermediate release without finalizing it.
 It must be newer than the starting release and older than the destination.
 
@@ -422,12 +422,12 @@ uses the release build and overrides nothing.
 Before the bump, the next-minor phases can still be run:
 
 ```bash
-MIXED_VERSION_NEW_VERSION=0.29.0 ./scripts/mixed-version.sh v0.28.0
+MIXED_VERSION_NEW_VERSION=0.30.0 ./scripts/mixed-version.sh v0.29.0
 ```
 
 That builds the new side with the cargo feature `test-version` of
 `wasmkeep-cluster` and `WASMKEEP_TEST_VERSION` in the build's environment,
-read by its `build.rs` alone. The binary reports `0.29.0+test.<commit>`,
+read by its `build.rs` alone. The binary reports `0.30.0+test.<commit>`,
 warns at every `serve`, and is built into `target/mixed-version/build`,
 never `target/release`. No release build sets the feature, without it the
 variable is ignored, and nothing changes the version of a built binary;
