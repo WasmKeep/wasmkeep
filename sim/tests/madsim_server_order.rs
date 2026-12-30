@@ -54,13 +54,19 @@
 //! proof without `linked_back`, listing again for a hold that ended, and opening
 //! the actor though the hold did not take what was found. In the simulation: a
 //! snapshot at the head labelled over another database (caught on the
-//! `linked_back` route, where the base is trusted on its label alone). And the
+//! `linked_back` route, where the base is trusted on its label alone). In an app
+//! whose nodes go by the ownership record alone, which each seed runs too: a restore that
+//! takes what the record says is not of the history, and an actor that is opened
+//! though its hold has to anchor. And the
 //! upload itself, broken: one that is acknowledged without a look at the hold
 //! loses a write here, for the record of a hold that was let go meanwhile does
 //! not ask for it.
 //!
-//! Not here: an app whose nodes go by the ownership record alone, and a tail to
-//! resolve. The rest of a hold, its acquisition and its end, is transcribed.
+//! In such an app what a hold restored is told once it runs, so every later
+//! activation must descend from that too, not from the last write alone.
+//!
+//! Not here: a tail to resolve, and a database on the node where the bucket has
+//! none. The rest of a hold, its acquisition and its end, is transcribed.
 //!
 //! `RUSTFLAGS="--cfg madsim" cargo test -p wasmkeep-sim --target-dir target/madsim`
 
@@ -86,8 +92,9 @@ use wasmkeep_cluster::replication::{
     EMPTY, Listing, Plan, Segment, SegmentId, collectable, segment_key, snapshot_key,
 };
 use wasmkeep_cluster::tenure::{
-    Cell, Chain, Discovery, Failure, HistoryStore, LeaseView, NodeValidity, NotRestored, Note,
-    RestoreFault, RestoreNote, Restored, Restores, Restoring, UploadFault, Uploads, Without,
+    Alone, Anchors, Cell, Chain, Discovery, Failure, HistoryStore, LeaseView, NodeValidity,
+    NotRestored, Note, RestoreFault, RestoreNote, Restored, Restores, Restoring, Stall,
+    UploadFault, Uploads, Without,
 };
 use wasmkeep_sim::driver::{SimTimer, stall_by};
 use wasmkeep_sim::rng::Rng;
@@ -202,10 +209,17 @@ impl HistoryStore for MemHistory<'_> {
             if !self.view.validity.get().valid_in(0, SimClock.now()) {
                 self.ctx.fail(format!("{key} was sent after the lease"));
             }
-            let (takes, meets) = {
+            let (takes, meets, under_way) = {
                 let mut rng = self.rng.lock().unwrap();
-                (rng.below(30), rng.below(20))
+                let (takes, meets) = (rng.below(30), rng.below(20));
+                if self.ctx.by_record {
+                    (40 + takes, meets, rng.below(400))
+                } else {
+                    (takes, meets, 0)
+                }
             };
+            // By the record, a write of a hold that is over may land once a later one runs.
+            let late = self.ctx.by_record.then(|| self.view.clone());
             let (mem, landed) = (self.ctx.mem.clone(), Arc::clone(&self.landed));
             let (key, body, lag) = (key.clone(), Body::decode(object), self.lag);
             let request = madsim::task::spawn(async move {
@@ -216,6 +230,8 @@ impl HistoryStore for MemHistory<'_> {
                     2 => return Err(Failure::Definite("403".into())),
                     _ => {}
                 }
+                let late = late.is_some_and(|hold| !hold.is_valid());
+                let lag = lag + Duration::from_millis(if late { under_way } else { 0 });
                 if !mem.create(key, body, lag) {
                     return Err(Failure::Exists);
                 }
@@ -471,6 +487,10 @@ enum Breaks {
     PausesUnasked,
     /// The actor is opened whether the hold takes what was found or not.
     OpensUnverified,
+    /// What the record says is not of the history is restored too.
+    LeavesNothingOut,
+    /// The actor is opened though its hold has to anchor it first.
+    NeverAnchors,
 }
 
 impl Breaks {
@@ -487,7 +507,10 @@ impl Breaks {
             Self::SnapshotProves => RestoreFault::SnapshotProves,
             Self::PausesUnasked => RestoreFault::PausesUnasked,
             Self::OpensUnverified => RestoreFault::OpensUnverified,
-            Self::None | Self::Mislabel | Self::Unchecked => RestoreFault::None,
+            Self::LeavesNothingOut => RestoreFault::LeavesNothingOut,
+            Self::None | Self::Mislabel | Self::Unchecked | Self::NeverAnchors => {
+                RestoreFault::None
+            }
         }
     }
 }
@@ -514,6 +537,11 @@ enum Counter {
     TookAMislabel,
     LocalFile,
     Replays,
+    /// Restores that left some of what is listed out, by the record.
+    LeftOut,
+    Anchored,
+    /// The hold ended before its anchor was answered.
+    NotAnchored,
     Lapses,
     Crashes,
     Collections,
@@ -534,10 +562,13 @@ struct Ctx {
     mem: Mem,
     lineage: Lineage,
     breaks: Breaks,
+    /// The app's nodes go by the ownership record alone (ADR 0068).
+    by_record: bool,
     out: Mutex<Outcome>,
     /// Whether the last gate took the `linked_back` route.
     linked: AtomicBool,
-    /// The last acknowledged write of any hold: (position, checksum).
+    /// The last acknowledged write of any hold, or what a later one told of the actor by the
+    /// record: (position, checksum).
     acked: Mutex<(SegmentId, u64)>,
 }
 
@@ -586,7 +617,7 @@ impl Restoring for NodeRestore<'_> {
     type Error = Infallible;
 
     async fn by_record(&mut self, _now: bool) -> Result<bool, Fail> {
-        Ok(false)
+        Ok(self.ctx.by_record)
     }
 
     async fn resolve_tail(
@@ -719,7 +750,7 @@ async fn restore(
     rng: &Mutex<Rng>,
     view: &View,
     cut: Option<Duration>,
-) -> Option<Result<Opened, Fail>> {
+) -> Option<Result<Restored<Opened>, Fail>> {
     let mut on = NodeRestore {
         ctx,
         node,
@@ -755,7 +786,10 @@ async fn restore(
             on.after_the_end
         ));
     }
-    restored.map(|restored| restored.map(|restored| restored.actor))
+    if let Some(Ok(Restored { left_out: 1.., .. })) = restored {
+        ctx.count(Counter::LeftOut);
+    }
+    restored
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -852,6 +886,9 @@ struct Shape {
     m1: bool,
     /// Its first restore is given up after this long.
     cut: Option<Duration>,
+    /// It crashes with its first write under way, which lands all the same (an app that
+    /// goes by its records).
+    dies: bool,
 }
 
 /// A pending release retried (`Pending` in lease_hold.rs); a stale one
@@ -969,19 +1006,32 @@ async fn hand_over(
             validity: Arc::clone(&valid),
         };
         let cut = shape.cut.filter(|_| cycles == 1);
-        let Some(restored) = restore(ctx, node, rng, &view, cut).await else {
+        let Some(mut restored) = restore(ctx, node, rng, &view, cut).await else {
             // Its event was given up: the hold is released as it was acquired.
             ctx.count(Counter::Cuts);
             end_hold(ctx, node, &proc, &cell, &valid, Ending::Release, 0).await;
             late_cycle = true;
             continue;
         };
+        if let Ok(opened) = &restored {
+            let anchors = Anchors::new(&proc.owners, Duration::from_millis(200));
+            if !opened.must_anchor || ctx.breaks == Breaks::NeverAnchors {
+                view.activated();
+            } else if anchors.anchor(&view, Alone::by(&())).await.is_ok() {
+                ctx.count(Counter::Anchored);
+                view.activated();
+            } else {
+                ctx.count(Counter::NotAnchored);
+                late_cycle = true;
+                restored = Err(NotRestored::Late);
+            }
+        }
         if restored.is_err()
             && let Some(ender) = early.take()
         {
             // Ended during discovery: late (or refused) with nothing
             // uploaded; a new cycle, its end drawn after activation.
-            if restored == Err(NotRestored::Late) {
+            if matches!(restored, Err(NotRestored::Late)) {
                 ctx.count(Counter::Late);
             }
             ender.await.unwrap();
@@ -991,7 +1041,8 @@ async fn hand_over(
             continue;
         }
         match restored {
-            Ok(Opened { head, sum, via }) => {
+            Ok(Restored { actor, .. }) => {
+                let Opened { head, sum, via } = actor;
                 let (last, last_sum) = *ctx.acked.lock().unwrap();
                 if !descends(&ctx.lineage, sum, last_sum) {
                     if ctx.out.lock().unwrap().violation.is_none() {
@@ -1001,6 +1052,9 @@ async fn hand_over(
                         "generation {generation} activated at {head:?} ({via:?}), \
                          not descending from the acknowledged {last:?}"
                     ));
+                }
+                if ctx.by_record {
+                    *ctx.acked.lock().unwrap() = (head, sum);
                 }
                 ctx.count(Counter::Activations);
                 match via {
@@ -1042,6 +1096,8 @@ async fn hand_over(
     // (after a read-only holder's snapshot in the M1 shape).
     let end_at = if shape.m1 {
         100 + rng.lock().unwrap().below(200)
+    } else if shape.dies {
+        rng.lock().unwrap().below(40)
     } else {
         rng.lock().unwrap().below(300)
     };
@@ -1056,8 +1112,11 @@ async fn hand_over(
     // A periodic snapshot due right after restore (review M1: labelled at
     // an earlier generation's head, never collected by this owner).
     // Zero writes: an activation for a read-only event.
-    let snapshot_first = shape.m1 || rng.lock().unwrap().chance(30);
-    let writes = if shape.m1 {
+    let snapshot_first = shape.m1 || !shape.dies && rng.lock().unwrap().chance(30);
+    let reads_only = ctx.by_record && rng.lock().unwrap().chance(40);
+    let writes = if shape.dies {
+        1
+    } else if shape.m1 || reads_only {
         0
     } else {
         rng.lock().unwrap().below(8)
@@ -1206,10 +1265,12 @@ async fn ship_snapshot(
     !doomed.is_empty()
 }
 
-fn simulate(seed: u64, breaks: Breaks) -> Outcome {
+/// `by_record`: in an app whose nodes go by the ownership record alone.
+fn simulate(seed: u64, by_record: bool, breaks: Breaks) -> Outcome {
     let mut pauses = Rng::new(seed ^ 0x57A1_1ED0);
-    let _stalls = stall_by(move |_| {
-        if pauses.chance(2) {
+    let _stalls = stall_by(move |at| {
+        let anchors = matches!(at, Stall::BeforeAnchor | Stall::Anchored);
+        if pauses.chance(if anchors { 20 } else { 2 }) {
             pauses.below(300)
         } else {
             0
@@ -1223,6 +1284,7 @@ fn simulate(seed: u64, breaks: Breaks) -> Outcome {
             mem: mem.clone(),
             lineage: Arc::default(),
             breaks,
+            by_record,
             out: Mutex::new(Outcome::default()),
             linked: AtomicBool::new(false),
             acked: Mutex::new((EMPTY, 0)),
@@ -1246,6 +1308,10 @@ fn simulate(seed: u64, breaks: Breaks) -> Outcome {
             let (ending, lag, shape) = {
                 let mut r = rng.lock().unwrap();
                 let shape = match r.below(10) {
+                    _ if ctx.by_record && r.chance(50) => Shape {
+                        dies: true,
+                        ..Shape::default()
+                    },
                     0 => Shape {
                         early: true,
                         ..Shape::default()
@@ -1261,7 +1327,7 @@ fn simulate(seed: u64, breaks: Breaks) -> Outcome {
                     _ => Shape::default(),
                 };
                 let ending = match r.below(10) {
-                    _ if shape.m1 => Ending::Crash,
+                    _ if shape.m1 || shape.dies => Ending::Crash,
                     n if shape.early => {
                         if n < 5 {
                             Ending::Lapse
@@ -1304,10 +1370,10 @@ fn simulate(seed: u64, breaks: Breaks) -> Outcome {
 #[test]
 fn hand_overs_in_the_server_order_keep_every_acknowledged_write() {
     let mut totals: BTreeMap<Counter, u64> = BTreeMap::new();
-    for seed in 0..seeds() {
-        let o = simulate(seed, Breaks::None);
+    for (seed, by_record) in (0..seeds()).flat_map(|seed| [(seed, false), (seed, true)]) {
+        let o = simulate(seed, by_record, Breaks::None);
         if let Some(v) = o.violation {
-            panic!("seed {seed}: {v}");
+            panic!("seed {seed}, by the record: {by_record}: {v}");
         }
         for (c, n) in o.counts {
             *totals.entry(c).or_default() += n;
@@ -1325,6 +1391,9 @@ fn hand_overs_in_the_server_order_keep_every_acknowledged_write() {
         Counter::LinkedBack,
         Counter::LocalFile,
         Counter::Replays,
+        Counter::LeftOut,
+        Counter::Anchored,
+        Counter::NotAnchored,
         Counter::Lapses,
         Counter::Crashes,
         Counter::Collections,
@@ -1348,11 +1417,14 @@ fn broken_orderings_are_caught() {
         Breaks::Unchecked,
         Breaks::PausesUnasked,
         Breaks::OpensUnverified,
+        Breaks::LeavesNothingOut,
+        Breaks::NeverAnchors,
     ] {
         let mut mislabelled = 0;
+        let by_record = matches!(breaks, Breaks::LeavesNothingOut | Breaks::NeverAnchors);
         let caught = (0..seeds())
             .filter(|&seed| {
-                let o = simulate(seed, breaks);
+                let o = simulate(seed, by_record, breaks);
                 mislabelled += u64::from(o.counts.contains_key(&Counter::TookAMislabel));
                 // A mislabelled snapshot must be caught where only its
                 // label is trusted: after `linked_back`.

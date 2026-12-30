@@ -11,6 +11,7 @@ use std::time::Duration;
 use futures_util::stream::{BoxStream, StreamExt as _};
 use object_store::memory::InMemory;
 use tokio::time::Instant;
+use wasmkeep_cluster::hold_cell::HoldHead;
 use wasmkeep_cluster::recorded_head::{Completeness, NodeName, StoreId, Tail};
 use wasmkeep_cluster::state_root::StateRoot;
 use wasmkeep_storage::{Storage, StorageConfig};
@@ -44,6 +45,8 @@ fn of_text(text: &str) -> u64 {
 struct Scripted {
     inner: Arc<InMemory>,
     seed: u64,
+    /// It takes long to list.
+    slow: bool,
     began: Instant,
     /// Nothing is slow or fails, and nothing is written down, until it is.
     on: AtomicBool,
@@ -145,12 +148,7 @@ impl ObjectStore for Scripted {
             return self.inner.list(prefix);
         }
         let of = self.asks(format!("LIST {}", prefix.map_or("", |p| p.as_ref())));
-        // Some buckets list slowly.
-        let least = if mix([self.seed, 1, 2]).is_multiple_of(9) {
-            2_500
-        } else {
-            1
-        };
+        let least = if self.slow { 2_500 } else { 1 };
         let (inner, began) = (Arc::clone(&self.inner), self.began);
         let (prefix, listed_from) = (prefix.cloned(), self.listed_from.clone());
         let listed = async move {
@@ -399,6 +397,69 @@ struct Trace {
     waits: String,
     /// Objects counted as left out: taken no more, and not of the record's history.
     left_out: [u64; 2],
+    /// What it went through ([`went_through`]).
+    seen: Vec<&'static str>,
+}
+
+/// What no other field says by itself, for the floors of the test. `there`: where the local
+/// file was, if there was one.
+fn went_through(
+    trace: &Trace,
+    restored: Option<&Replica>,
+    there: Option<Position>,
+    head: &HoldHead,
+    last: Position,
+) -> Vec<&'static str> {
+    let (at, end) = &trace.ended;
+    let asked = |kind: &str| {
+        let requests = trace.requests.iter();
+        requests.filter(|(_, r)| r.starts_with(kind)).count()
+    };
+    let lists = asked("LIST ");
+    // Whole objects of the history: a look at one reads a part.
+    let read = trace
+        .requests
+        .iter()
+        .any(|(_, r)| r.starts_with("GET ") && r.contains(".ltx None"));
+    let not_listed = end.starts_with("Visibility");
+    let known = |at: Option<Position>| at.filter(|at| matches!(at, Position::Known { .. }));
+    let floor = head.inherited.map(|found| found.head);
+    let damaged = end.contains("still after the discovery bound");
+    let set_aside = trace.files.keys().any(|name| name.contains(".replaced"));
+    let came_to = restored.map(Replica::verified_head);
+    [
+        ("damaged in all ten listings", damaged && lists >= 10),
+        ("not in ten listings", not_listed && lists >= 10),
+        // The last pause would have ended after it.
+        ("deadline spent", not_listed && lists < 10 && *at >= 13_000),
+        ("tail resolved", head.peers.tail_resolved),
+        ("must anchor", restored.is_some_and(|r| r.must_anchor)),
+        ("local file taken", known(came_to).is_some() && !read),
+        ("replayed", known(came_to).is_some() && read),
+        ("local file set aside", set_aside),
+        (
+            "local file over nothing",
+            came_to == Some(Position::Empty) && there.is_some(),
+        ),
+        (
+            "local file differs",
+            end.contains("another checksum") && there == Some(last) && differs(there, floor),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(what, so)| so.then_some(what))
+    .collect()
+}
+
+/// Whether both are at one place, with another checksum.
+fn differs(a: Option<Position>, b: Option<Position>) -> bool {
+    let place = |at| match at {
+        Some(Position::Known {
+            generation, txid, ..
+        }) => Some((generation, txid)),
+        _ => None,
+    };
+    a != b && place(a).is_some() && place(a) == place(b)
 }
 
 fn counted(cluster: &Cluster) -> [u64; 2] {
@@ -419,6 +480,17 @@ fn trace(world: &World, seed: u64, old: bool) -> Trace {
 #[allow(clippy::too_many_lines)]
 async fn traced(world: &World, seed: u64, old: bool) -> Trace {
     let of = |n: u64, what: u64| mix([seed, 1_000, what]) % n;
+    // Two that little else comes to: a link of the history is never there, or a bucket
+    // that lists slowly never shows its end. Nothing else happens to these.
+    let (damaged, behind) = (of(12, 30) == 0, of(12, 30) == 1);
+    let quiet = damaged || behind;
+    let link = segment_key(&Segment {
+        id: SegmentId {
+            generation: 2,
+            txid: 5,
+        },
+        parent_generation: 2,
+    });
     let inner = Arc::new(InMemory::new());
     for (at, bytes) in &world.beside {
         inner.put(at, bytes.clone().into()).await.unwrap();
@@ -427,11 +499,19 @@ async fn traced(world: &World, seed: u64, old: bool) -> Trace {
     let mut listed_from = HashMap::new();
     let (none, whole, late) = (of(12, 1) == 0, of(3, 2) == 0, of(2, 3) == 0);
     for (n, (at, bytes)) in (100..).step_by(3).zip(&world.history) {
-        if none || (!whole && of(9, n) == 0) {
+        let key = at.as_ref();
+        let there = match (damaged, behind) {
+            (true, _) => {
+                !key.ends_with(&link) && (key.contains("/wal/") || key.contains("0001.ltx"))
+            }
+            (_, true) => key.contains("0001.ltx"),
+            _ => !none && (whole || of(9, n) > 0),
+        };
+        if !there {
             continue;
         }
         inner.put(at, bytes.clone().into()).await.unwrap();
-        if late && of(3, n + 1) == 0 {
+        if late && !quiet && of(3, n + 1) == 0 {
             let most = if of(4, n + 2) == 0 { 25_000 } else { 3_000 };
             let from = Duration::from_millis(of(most, n + 2));
             listed_from.insert(at.clone(), from);
@@ -440,6 +520,7 @@ async fn traced(world: &World, seed: u64, old: bool) -> Trace {
     let store = Arc::new(Scripted {
         inner,
         seed,
+        slow: behind || of(9, 31) == 0,
         began: Instant::now(),
         on: AtomicBool::new(false),
         asked: Mutex::default(),
@@ -459,8 +540,9 @@ async fn traced(world: &World, seed: u64, old: bool) -> Trace {
     let dir = tempfile::tempdir().unwrap();
     let path = storage_in(dir.path()).db_path("c", "x");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    if of(3, 6) > 0 {
-        for (name, bytes) in &state(7).1 {
+    let there = (of(3, 6) > 0).then(|| state(7));
+    if let Some((_, files)) = there {
+        for (name, bytes) in files {
             // Without what says where it is, now and then.
             if of(10, 8) > 0 || path.ends_with(name) {
                 std::fs::write(path.with_file_name(name), bytes).unwrap();
@@ -475,15 +557,19 @@ async fn traced(world: &World, seed: u64, old: bool) -> Trace {
         head.acknowledged = None;
         head.recorded = of(8, 9) > 0;
         head.first_record = of(8, 10) == 0;
-        if of(5, 11) > 0 {
-            let mut position = state(12).0;
+        if quiet || of(5, 11) > 0 {
+            let mut position = if quiet {
+                world.states.last().unwrap().0
+            } else {
+                state(12).0
+            };
             if let Position::Known {
                 generation,
                 checksum,
                 ..
             } = &mut position
             {
-                if of(12, 13) == 0 {
+                if !quiet && of(12, 13) == 0 {
                     *checksum ^= 1;
                 }
                 let above = GENERATION - *generation;
@@ -498,7 +584,7 @@ async fn traced(world: &World, seed: u64, old: bool) -> Trace {
                 });
             }
         }
-        if of(6, 16) == 0 {
+        if !quiet && of(6, 16) == 0 {
             head.peers.tail = Some(Tail {
                 node: NodeName::new("w").unwrap(),
                 store: StoreId([7; 16]),
@@ -506,7 +592,7 @@ async fn traced(world: &World, seed: u64, old: bool) -> Trace {
             });
         }
     }
-    let cut = Duration::from_millis(if of(8, 18) == 0 {
+    let cut = Duration::from_millis(if !quiet && of(8, 18) == 0 {
         of(1_500, 19)
     } else {
         1 << 30
@@ -514,7 +600,7 @@ async fn traced(world: &World, seed: u64, old: bool) -> Trace {
     let ends = tokio::spawn({
         let lease = lease.clone();
         let after = Duration::from_millis(of(if of(2, 20) == 0 { 150 } else { 4_000 }, 21));
-        let how = of(8, 22);
+        let how = if quiet { 3 } else { of(8, 22) };
         async move {
             tokio::time::sleep(after).await;
             match how {
@@ -538,7 +624,8 @@ async fn traced(world: &World, seed: u64, old: bool) -> Trace {
             Replica::restore_activation(&cluster, &address, view, generation, path, 1 << 30).await
         }
     };
-    let ended = match tokio::time::timeout(cut, restored).await {
+    let restored = tokio::time::timeout(cut, restored).await;
+    let ended = match &restored {
         Ok(Ok(replica)) => format!(
             "Ok {:?} {} {} {} {} {}",
             replica.verified_head(),
@@ -560,10 +647,11 @@ async fn traced(world: &World, seed: u64, old: bool) -> Trace {
     let files = files(dir.path()).into_iter();
     let number = |bytes: Vec<u8>| bytes.iter().fold(7, |n, b| mix([n, u64::from(*b), 0]));
     let waits = cluster.pending.cooldown("owners/test");
-    Trace {
+    let hold = lease.cell.lock().unwrap().clone();
+    let mut trace = Trace {
         requests,
         ended: (at, ended),
-        hold: format!("{:?}", lease.cell.lock().unwrap()),
+        hold: format!("{hold:?}"),
         // One that was set aside has the time of that in its name.
         files: files
             .map(|(name, bytes)| {
@@ -573,7 +661,14 @@ async fn traced(world: &World, seed: u64, old: bool) -> Trace {
             .collect(),
         waits: format!("{:?}", waits.map(|(_, why)| why)),
         left_out: [after[0] - before[0], after[1] - before[1]],
+        seen: Vec::new(),
+    };
+    let opened = restored.as_ref().ok().and_then(|r| r.as_ref().ok());
+    if let Some(hold) = &hold {
+        let last = world.states.last().unwrap().0;
+        trace.seen = went_through(&trace, opened, there.map(|(at, _)| *at), &hold.head, last);
     }
+    trace
 }
 
 #[test]
@@ -608,6 +703,9 @@ fn a_restore_goes_as_it_did() {
         {
             *ends.entry(kind).or_default() += u32::from(n > 0);
         }
+        for what in new.seen {
+            *ends.entry(what).or_default() += 1;
+        }
     }
     eprintln!("{ends:?}");
     // Each way that a restore ends, and what is left out of one, was compared.
@@ -623,6 +721,16 @@ fn a_restore_goes_as_it_did() {
         "not listed",
         "nothing else",
         "taken no more",
+        "damaged in all ten listings",
+        "not in ten listings",
+        "deadline spent",
+        "tail resolved",
+        "must anchor",
+        "local file taken",
+        "replayed",
+        "local file set aside",
+        "local file over nothing",
+        "local file differs",
     ] {
         assert!(seen(kind) >= 10, "{kind}: {ends:?}");
     }

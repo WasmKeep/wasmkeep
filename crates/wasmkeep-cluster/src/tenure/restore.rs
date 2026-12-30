@@ -1,8 +1,12 @@
 //! What a hold does before it opens its actor: which history the bucket has, whether that is
 //! the one it must have, and only then the hold is told where it stands.
 //!
-//! The simulations run all of it but what an app whose state is encrypted adds
-//! ([`Restoring::looks_first`], [`Without`]): that has the server's tests alone.
+//! Of this the simulations never run what an app whose state is encrypted adds
+//! ([`Restoring::looks_first`], [`Without`]), a tail that was resolved
+//! ([`Restoring::resolve_tail`]) and the reach that the history must then have, a database on
+//! the node where the bucket has none ([`Restoring::adopt_empty`]), and one with another
+//! checksum than the recorded head's ([`RestoreNote::LocalDiffers`]). These have the server's
+//! tests alone.
 
 use std::time::Duration;
 
@@ -26,9 +30,12 @@ const RELIST_MS: [u64; 9] = [100, 200, 400, 800, 1_600, 1_600, 1_600, 1_600, 1_6
 /// The objects of a chain in order, each with the database checksum after it once known.
 pub type Chain = Vec<(SegmentId, Option<u64>)>;
 
-/// What a restore needs of its node. None of it asks whether the hold may still act, and none
-/// decides that what it found is the actor's history. Any of its futures may be dropped where
-/// it waits: what is there of the actor on disk is then as it was, or whole and proven.
+/// What a restore needs of its node. None of it decides that what it found is the actor's
+/// history, and only [`Self::resolve_tail`] asks whether the hold may still act.
+///
+/// Any of its futures may be dropped where it waits. [`Self::install`] and
+/// [`Self::adopt_empty`] may go on after that with what they began: the actor's file is then
+/// as it was, gone or set aside with nothing in its place, or the new one, whole and proven.
 pub trait Restoring {
     /// The actor, once restored. Dropped if it is not.
     type Actor;
@@ -45,7 +52,7 @@ pub trait Restoring {
     ) -> impl Future<Output = Result<bool, NotRestored<Self::Error>>>;
 
     /// Resolves the tail of the hold, if any (ADR 0046, rule 2): how far the history must
-    /// then be listed.
+    /// then be listed. [`NotRestored::Late`] if the hold ended meanwhile.
     fn resolve_tail(
         &mut self,
         recorded: Option<Requirement>,
@@ -290,6 +297,8 @@ pub enum RestoreFault {
     NotVisibleIsDamage,
     /// The actor is opened whether the hold takes what was found or not.
     OpensUnverified,
+    /// What the ownership record says is not of the history is taken for it.
+    LeavesNothingOut,
 }
 
 /// What a listing says of an actor's history before anything of it is read ([`judge`]).
@@ -502,7 +511,9 @@ impl<'a, C: Clock, T: Timer> Restores<'a, C, T> {
     /// and told, in one step with the return.
     ///
     /// # Errors
-    /// It is not restored. The hold then knows nothing of what was found.
+    /// It is not restored. The hold then knows nothing of what was found, unless it ended
+    /// between the two that it is told, the head and that its tail is resolved: it is over
+    /// then, and its release keeps the tail.
     pub async fn restore<R: Restoring>(
         &self,
         on: &mut R,
@@ -646,7 +657,10 @@ impl<'a, C: Clock, T: Timer> Restores<'a, C, T> {
     ) -> Result<(R::Actor, SegmentId, Position), NotRestored<R::Error>> {
         let mut listing = on.list().await?;
         // Before the look of an encrypted app: what is not of the history needs no key.
-        looking.left_out = ancestry::leave_out(&mut listing, looking.recorded.as_ref());
+        let recorded = looking.recorded.as_ref();
+        #[cfg(madsim)]
+        let recorded = recorded.filter(|_| self.fault != RestoreFault::LeavesNothingOut);
+        looking.left_out = ancestry::leave_out(&mut listing, recorded);
         if looking.left_out > 0 {
             on.leave_out(&listing);
         }
