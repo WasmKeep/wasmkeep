@@ -1892,9 +1892,17 @@ impl Clock for SetClock {
     }
 }
 
-/// n1 holds the actor and loses the bucket; then somebody sets its clock back, or nobody
-/// does. n2 takes the actor. When n1 could act last, and when n2 could first.
-fn acts_for(seed: u64, wall_clock_alone: bool) -> (u64, u64) {
+#[derive(Clone, Copy)]
+enum Interruption {
+    Bucket,
+    BucketWallClockOnly,
+    Pause,
+    PauseWallClockOnly,
+}
+
+/// n1 holds the actor and loses the bucket or pauses. n2 takes the actor.
+/// When n1 could act last, and when n2 could first.
+fn acts_for(seed: u64, fault: Interruption) -> (u64, u64) {
     let rt = Runtime::with_seed_and_config(seed, madsim::Config::default());
     rt.block_on(async move {
         let handle = Handle::current();
@@ -1908,8 +1916,8 @@ fn acts_for(seed: u64, wall_clock_alone: bool) -> (u64, u64) {
             .init(move || bucket_node_with(Arc::clone(&store), bucket::Faults::default()))
             .build();
         let back_ms: &'static std::sync::atomic::AtomicU64 = Box::leak(Box::default());
-        // When n1 acquired, when it acted last, and when n2 acquired.
-        let seen = Arc::new(Mutex::new((None, 0, None)));
+        // When n1 acquired, acted last, n2 acquired, and n1 checked last.
+        let seen = Arc::new(Mutex::new((None, 0, None, 0)));
         let max_skew = config().max_skew_ms();
         let mut nodes = Vec::new();
         for i in 1..=2u64 {
@@ -1935,7 +1943,11 @@ fn acts_for(seed: u64, wall_clock_alone: bool) -> (u64, u64) {
                         config: config(),
                         attempt_ms: ATTEMPT_MS,
                         breaks: Breaks {
-                            wall_clock_alone,
+                            wall_clock_alone: matches!(
+                                fault,
+                                Interruption::BucketWallClockOnly
+                                    | Interruption::PauseWallClockOnly
+                            ),
                             ..Breaks::default()
                         },
                     };
@@ -1968,6 +1980,7 @@ fn acts_for(seed: u64, wall_clock_alone: bool) -> (u64, u64) {
                     }
                     seen.lock().unwrap().0 = Some(env.now());
                     loop {
+                        seen.lock().unwrap().3 = env.now();
                         if node.may_act(&hold) {
                             seen.lock().unwrap().1 = env.now();
                         }
@@ -1983,16 +1996,35 @@ fn acts_for(seed: u64, wall_clock_alone: bool) -> (u64, u64) {
             sleep(Duration::from_millis(5)).await;
         }
         sleep(Duration::from_millis(500 + rng.below(1_000))).await;
-        let net = NetSim::current();
-        net.clog_link(nodes[0].id(), bucket.id());
-        net.clog_link(bucket.id(), nodes[0].id());
-        sleep(Duration::from_millis(rng.below(800))).await;
-        if rng.chance(80) {
-            let back = 1 + rng.below(5_000);
-            back_ms.store(back, std::sync::atomic::Ordering::SeqCst);
+        if matches!(
+            fault,
+            Interruption::Pause | Interruption::PauseWallClockOnly
+        ) {
+            // Stop the entire owner, including renewals. Set the wall clock back by
+            // the pause so that, by that clock alone, the old hold still looks good.
+            handle.pause(nodes[0].id());
+            sleep(Duration::from_secs(5)).await;
+            assert!(
+                seen.lock().unwrap().2.is_some(),
+                "no takeover before resume"
+            );
+            back_ms.store(5_000, std::sync::atomic::Ordering::SeqCst);
+            let resumed = env.now();
+            handle.resume(nodes[0].id());
+            sleep(Duration::from_secs(1)).await;
+            assert!(seen.lock().unwrap().3 >= resumed, "old owner never checked");
+        } else {
+            let net = NetSim::current();
+            net.clog_link(nodes[0].id(), bucket.id());
+            net.clog_link(bucket.id(), nodes[0].id());
+            sleep(Duration::from_millis(rng.below(800))).await;
+            if rng.chance(80) {
+                let back = 1 + rng.below(5_000);
+                back_ms.store(back, std::sync::atomic::Ordering::SeqCst);
+            }
+            sleep(Duration::from_secs(10)).await;
         }
-        sleep(Duration::from_secs(10)).await;
-        let (_, last, taken) = *seen.lock().unwrap();
+        let (_, last, taken, _) = *seen.lock().unwrap();
         (last, taken.expect("n2 never took it"))
     })
 }
@@ -2002,17 +2034,33 @@ fn acts_for(seed: u64, wall_clock_alone: bool) -> (u64, u64) {
 #[test]
 fn a_clock_set_back_gives_no_second_owner() {
     for seed in 0..seeds() {
-        let (last, taken) = acts_for(seed, false);
+        let (last, taken) = acts_for(seed, Interruption::Bucket);
         assert!(
             last < taken,
             "seed {seed}: acted at {last}, taken at {taken}"
         );
     }
     let caught = (0..seeds()).find(|&seed| {
-        let (last, taken) = acts_for(seed, true);
+        let (last, taken) = acts_for(seed, Interruption::BucketWallClockOnly);
         last >= taken
     });
     eprintln!("the wall clock alone: two owners at seed {caught:?}");
+    assert!(caught.is_some(), "the wall clock alone was never caught");
+}
+
+#[test]
+fn a_paused_owner_checks_its_hold_again_after_takeover() {
+    for seed in 0..seeds() {
+        let (last, taken) = acts_for(seed, Interruption::Pause);
+        assert!(
+            last < taken,
+            "seed {seed}: acted at {last}, taken at {taken}"
+        );
+    }
+    let caught = (0..seeds()).find(|&seed| {
+        let (last, taken) = acts_for(seed, Interruption::PauseWallClockOnly);
+        last >= taken
+    });
     assert!(caught.is_some(), "the wall clock alone was never caught");
 }
 

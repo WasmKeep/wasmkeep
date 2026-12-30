@@ -164,6 +164,8 @@ pub(crate) struct Pending {
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Releases sent and not answered yet.
     in_flight: Arc<AtomicUsize>,
+    /// Acquisitions that may write a record without a head, until their hold is registered.
+    taken_without_head: Arc<AtomicUsize>,
     /// Holds parked by hibernations with sockets open (ADR 0024), each
     /// with its actor's address. Locked after `holds` and `entries`, never
     /// before.
@@ -628,8 +630,12 @@ impl Pending {
     }
 
     /// Whether a record that this process wrote and that carries no head is still its own:
-    /// of a live hold, a parked one, or one whose release has not landed.
+    /// of a live hold or one about to be, a parked one, or one whose release has not landed.
     fn any_without_head(&self) -> bool {
+        // Before the live ones: it is among them by the time that it is not counted here.
+        if self.taken_without_head.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
         let live = {
             let holds = self.holds.lock().unwrap_or_else(|p| p.into_inner());
             holds.values().any(without_head)
@@ -652,6 +658,11 @@ impl Pending {
                 .parked()
                 .iter()
                 .any(|(hold, _)| hold.key == key && !hold.head.recorded)
+    }
+
+    fn is_live_without_head(&self, key: &str) -> bool {
+        let holds = self.holds.lock().unwrap_or_else(|p| p.into_inner());
+        holds.get(key).is_some_and(without_head)
     }
 
     /// Whether this node holds the actor whose record is `key`.
@@ -878,7 +889,12 @@ impl LeaseHold {
             return Err(OwnershipError::Refused(why.into()));
         }
         // Side by side: neither waits for the other's answer.
-        tokio::try_join!(cluster.format_gate(epoch), cluster.sealing_gate(epoch))?;
+        let (format, ()) =
+            tokio::try_join!(cluster.format_gate(epoch), cluster.sealing_gate(epoch))?;
+        // The setting may be read again before the record is written, or after that and before
+        // the hold is registered.
+        let _without_head = (format == AppFormat::Version1)
+            .then(|| InFlight::start(&cluster.pending.taken_without_head));
         if let Some((left, why)) = cluster.pending.cooldown(&key) {
             let what = match why {
                 Cooldown::Visibility => "the actor's recorded head was not visible in the bucket",
@@ -892,6 +908,8 @@ impl LeaseHold {
                 left.as_secs().max(1)
             )));
         }
+        // The restore needs it: asked beside the record's read and its write, not after them.
+        cluster.history_gate_ahead();
         // ADR 0046: for a class that acknowledges on a witness, the gate of
         // version 3 is read here (a strict one reads nothing more). No witness
         // is named yet: the view may still list a node that stopped, and a
@@ -1522,6 +1540,18 @@ impl Cluster {
     /// Whether a record that this process wrote without a head is still its own.
     pub(crate) fn holds_without_head(&self) -> bool {
         self.pending.any_without_head()
+    }
+
+    /// The same of one actor's live hold.
+    pub(crate) fn holds_live_without_head(&self, address: &ActorAddress) -> bool {
+        self.pending.is_live_without_head(&self.owner_key(address))
+    }
+
+    /// The actors whose parked record carries no head.
+    pub(crate) fn parked_without_head(&self) -> Vec<ActorAddress> {
+        let parked = self.pending.parked();
+        let without = parked.iter().filter(|(hold, _)| !hold.head.recorded);
+        without.map(|(_, address)| address.clone()).collect()
     }
 
     /// The same of one actor, live or parked.

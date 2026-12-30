@@ -2129,6 +2129,214 @@ mod changes_recorded {
         records
     }
 
+    async fn snapshot(
+        bucket: &Arc<dyn ObjectStore>,
+    ) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut all = std::collections::BTreeMap::new();
+        let mut listed = bucket.list(None);
+        while let Some(key) = listed.try_next().await.unwrap() {
+            let bytes = bucket
+                .get(&key.location)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            all.insert(key.location.to_string(), bytes.to_vec());
+        }
+        all
+    }
+
+    fn peer_held() -> wasmkeep_server::apps::Changes {
+        let mut next = changes(vec![("counter".into(), counter_wasm().to_vec())]);
+        next.writes = vec![("counter".into(), wasmkeep_server::apps::Writes::PeerHeld)];
+        next
+    }
+
+    const HEADS: &str = "formats/default/shop/recorded-head";
+
+    /// The first deploy of an app judges a `peer-held` class by the records that the app gets
+    /// from it, which carry a head at a floor from which nodes go by them (ADR 0068, section
+    /// 7). An app that is there is judged by what it has. A refusal, as a plan that is
+    /// declined, writes nothing.
+    #[tokio::test]
+    async fn a_first_deploy_is_judged_by_the_records_that_it_gives_the_app() {
+        use wasmkeep_cluster::app_format::floor;
+        use wasmkeep_server::apps::DeployError;
+        let since = wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
+        let below = since.previous().unwrap();
+        let node = |served: &str, version: String, words: &str| {
+            let now = super::super::now_ms();
+            format!(
+                "wasmkeep-node 3\nlive test\n{now}\nn\nhttp://10.0.0.9:8080\n{version}\n{served}\n\n\n\
+                 serving\nsecrets\ntake front handoff ends flush rate_limits assets blobs apart \
+                 recorded-head{words}\n"
+            )
+        };
+        let own = |words| node("default/shop", format!("{since}.0"), words);
+        let enable = Some("app format --enable");
+        // The writer, the floor that is there, what else is, and why it is refused.
+        for (case, writer, at, there, why) in [
+            ("nothing there", since, None, None, None),
+            ("a floor", since, Some(since), None, None),
+            ("a lower floor", since, Some(below), None, enable),
+            ("an older writer", below, None, None, enable),
+            (
+                "an older node beside it",
+                since,
+                None,
+                Some((
+                    "nodes/n",
+                    node("default/other", format!("{below}.0"), " witness"),
+                )),
+                enable,
+            ),
+            (
+                "actors",
+                since,
+                Some(since),
+                Some(("state/default/shop/owners/c/x", "x".into())),
+                enable,
+            ),
+            (
+                "a node",
+                since,
+                Some(since),
+                Some(("nodes/n", own(" witness"))),
+                None,
+            ),
+            (
+                "a node without a witness",
+                since,
+                Some(since),
+                Some(("nodes/n", own(""))),
+                Some("announce `witness`"),
+            ),
+        ] {
+            let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            if let Some(at) = at {
+                let key = "formats/default/shop/floor".into();
+                bucket.put(&key, floor::encode(at).into()).await.unwrap();
+            }
+            if let Some((key, body)) = there {
+                bucket.put(&key.into(), body.into()).await.unwrap();
+            }
+            let before = snapshot(&bucket).await;
+            let app = AppRef::new(bucket.clone(), "", "default", "shop").as_version(writer);
+            let Some(why) = why else {
+                let rt = deploy_runtime();
+                let declined = app.deploy_changes_with(&rt, peer_held(), |_| false).await;
+                assert!(
+                    matches!(declined, Err(DeployError::Stopped)),
+                    "{case}: {declined:?}"
+                );
+                assert_eq!(snapshot(&bucket).await, before, "{case}");
+                let done = app.deploy_changes(&rt, peer_held()).await;
+                let done = done.unwrap_or_else(|e| panic!("{case}: {e}"));
+                let manifest = app.manifest(&done.current.version).await.unwrap();
+                assert_eq!(manifest.format_number(), 9, "{case}");
+                assert!(snapshot(&bucket).await.contains_key(HEADS), "{case}");
+                continue;
+            };
+            let refused = app.deploy_changes(&deploy_runtime(), peer_held()).await;
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains(why), "{case}: {refused}");
+            assert_eq!(snapshot(&bucket).await, before, "{case}");
+        }
+    }
+
+    /// An older node that comes while the plan is read makes the floor of the new app lower, so
+    /// its records get no head: no version of it is published.
+    #[tokio::test]
+    async fn a_first_deploy_is_judged_again_by_what_the_app_got() {
+        use futures_util::FutureExt as _;
+        let since = wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
+        let below = since.previous().unwrap();
+        let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let app = AppRef::new(bucket.clone(), "", "default", "shop").as_version(since);
+        let rt = deploy_runtime();
+        let refused = app.deploy_changes_with(&rt, peer_held(), |_| {
+            let now = super::super::now_ms();
+            let node = format!(
+                "wasmkeep-node 3\nlive test\n{now}\nn\nhttp://10.0.0.9:8080\n{below}.0\ndefault/other\n"
+            );
+            let at = "nodes/n".into();
+            let put = bucket.put_opts(&at, node.into(), Default::default());
+            put.now_or_never().unwrap().unwrap();
+            true
+        });
+        let refused = refused.await.unwrap_err().to_string();
+        assert!(refused.contains("app format --enable"), "{refused}");
+        assert!(app.current().await.unwrap().is_none());
+        let there: Vec<_> = snapshot(&bucket).await.into_keys().collect();
+        assert_eq!(there, ["formats/default/shop/floor", "nodes/n"]);
+    }
+
+    /// An app that is there and writes version 1 has to be switched first, also one that no
+    /// node ever ran.
+    #[tokio::test]
+    async fn an_app_that_is_there_is_judged_by_the_records_that_it_has() {
+        use wasmkeep_cluster::app_format::floor;
+        let since = wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
+        let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let app = AppRef::new(bucket.clone(), "", "default", "shop");
+        let first = changes(vec![("counter".into(), counter_wasm().to_vec())]);
+        let older = app.clone().as_version(since.previous().unwrap());
+        older
+            .deploy_changes(&deploy_runtime(), first)
+            .await
+            .unwrap();
+        let key = "formats/default/shop/floor".into();
+        bucket.put(&key, floor::encode(since).into()).await.unwrap();
+        let before = snapshot(&bucket).await;
+        assert!(!before.contains_key(HEADS));
+        let refused = app.deploy_changes(&deploy_runtime(), peer_held()).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("app format --enable"), "{refused}");
+        assert_eq!(snapshot(&bucket).await, before);
+        let enabled = wasmkeep_cluster::app_format::ENABLED_BODY.to_vec();
+        bucket.put(&HEADS.into(), enabled.into()).await.unwrap();
+        app.deploy_changes(&deploy_runtime(), peer_held())
+            .await
+            .unwrap();
+    }
+
+    /// A deleted app that is created again begins too. One whose floor is too low for that is
+    /// refused while it is still deleted.
+    #[tokio::test]
+    async fn a_recreated_app_is_judged_before_its_tombstone_goes() {
+        use wasmkeep_cluster::app_format::floor;
+        let since = wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
+        for (at, begins) in [(since, true), (since.previous().unwrap(), false)] {
+            let bucket: Arc<dyn ObjectStore> = Arc::new(AtSwap {
+                old_tombstone: true,
+                ..Default::default()
+            });
+            let app = AppRef::new(bucket.clone(), "", "default", "shop").as_version(since);
+            app.write_tombstone("again").await.unwrap();
+            let key = "formats/default/shop/floor".into();
+            bucket.put(&key, floor::encode(at).into()).await.unwrap();
+            let before = snapshot(&bucket).await;
+            let scope = Some(("default", "shop"));
+            let change = Change::new(&bucket, "", scope, Operation::Recreate, None);
+            let app = app.for_operator(change, true);
+            let done = app.deploy_changes(&deploy_runtime(), peer_held()).await;
+            if begins {
+                done.unwrap();
+                assert!(snapshot(&bucket).await.contains_key(HEADS));
+                continue;
+            }
+            // Later releases raise such a floor before the app begins.
+            if wasmkeep_cluster::upgrade::lowest_floor().unwrap() >= since {
+                done.unwrap();
+                continue;
+            }
+            let refused = done.unwrap_err().to_string();
+            assert!(refused.contains("app format --enable"), "{refused}");
+            assert_eq!(snapshot(&bucket).await, before);
+        }
+    }
+
     #[tokio::test]
     async fn a_resent_intent_is_already_saved() {
         let bucket: Arc<dyn ObjectStore> = Arc::new(AtSwap {
@@ -2230,23 +2438,6 @@ mod changes_recorded {
             )
             .await
             .unwrap();
-        async fn snapshot(
-            bucket: &Arc<dyn ObjectStore>,
-        ) -> std::collections::BTreeMap<String, Vec<u8>> {
-            let mut all = std::collections::BTreeMap::new();
-            let mut listed = bucket.list(None);
-            while let Some(key) = listed.try_next().await.unwrap() {
-                let bytes = bucket
-                    .get(&key.location)
-                    .await
-                    .unwrap()
-                    .bytes()
-                    .await
-                    .unwrap();
-                all.insert(key.location.to_string(), bytes.to_vec());
-            }
-            all
-        }
         let before = snapshot(&bucket).await;
         let tombstone = app.tombstone().await.unwrap();
         assert!(tombstone.is_some());

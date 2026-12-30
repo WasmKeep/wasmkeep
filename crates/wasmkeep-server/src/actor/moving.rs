@@ -1428,7 +1428,7 @@ pub(super) async fn move_resident(
 mod close_wait_tests;
 
 #[cfg(test)]
-mod closing_slot_tests;
+pub(super) mod closing_slot_tests;
 
 #[cfg(test)]
 mod claim_tests;

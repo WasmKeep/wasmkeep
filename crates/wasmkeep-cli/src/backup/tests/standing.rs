@@ -758,6 +758,34 @@ async fn a_restore_writes_no_record_while_the_gate_is_shut() {
     assert_eq!(setting.unwrap(), None);
 }
 
+/// So a class that is `peer-held`, which needs that, comes back where the app is new.
+#[tokio::test]
+async fn a_restored_app_has_the_records_that_a_peer_held_class_needs() {
+    let f = Fixture::new().await;
+    set_floor(&f.source, TWENTY_EIGHT).await;
+    let wasm = b"not read by a backup".to_vec();
+    let manifest = format!(
+        "wasmkeep-manifest 9\nclass counter {}\nprevious v1\nwrites counter peer-held\n",
+        digest(&wasm)
+    );
+    for (at, bytes) in [
+        ("apps/acme/shop/v9/counter.wasm", wasm),
+        ("apps/acme/shop/v9/manifest", manifest.into_bytes()),
+        ("apps/acme/shop/current", b"v9 2 3\n".to_vec()),
+    ] {
+        put(&f.source, at, bytes, true).await.unwrap();
+    }
+    let id = f.create().await;
+    let mut complete = load(&f.dest, "", &id).await.unwrap().complete;
+    complete["written_by"] = json!("0.28.0");
+    rewrite(&f, &id, &complete).await;
+    let target = empty();
+    restore(&f, &restoring(&id, false), &target).await.unwrap();
+    let setting = optional(&target, "formats/acme/shop/recorded-head").await;
+    let enabled = wasmkeep_cluster::app_format::ENABLED_BODY;
+    assert_eq!(setting.unwrap().as_deref(), Some(enabled));
+}
+
 /// An app whose records carried no head has them where it is restored, at a floor from which
 /// nodes go by them: before the restore's fence goes, so no hold is ever without.
 #[tokio::test]

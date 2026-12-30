@@ -8,4 +8,18 @@
 
 ### Changed
 
+- The first wake of an actor after a quiet time is faster by up to three requests to the bucket. A node asks
+  whether the app goes by its ownership records while it acquires the actor, no longer after that
+  ([ADR 0068](../adr/0068-which-history-is-an-actors.md)).
+- Apps in one process share scheduled discovery, control reads and old
+  lease listings. At rest the number of heartbeat reads now grows
+  linearly with the number of apps.
+
 ### Fixed
+
+- The first deploy of a new app may bring a class with `writes = "peer-held"`. It was refused with the advice to run
+  `wasmkeep app format --enable`, though a new app records heads from the start. So were `deploy --recreate`, which also
+  removed the app's tombstone before it refused, and a `backup restore` of such an app into a new place.
+- `wasmkeep app format --enable` no longer waits for a moment at which nobody asks for an actor. One that was written
+  several times a second could keep its node from following for minutes, or for good. The command now says which nodes it
+  waits for, and a node names in its log an actor that takes longer than 10 s.

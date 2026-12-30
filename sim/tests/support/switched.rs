@@ -7,6 +7,10 @@
 //! writes records without a head, with one but as the released server does, or it goes by the
 //! record. A hold keeps its kind to its end.
 //!
+//! The question about the gate is sent while a hold still acquires, or by another hold, and
+//! its answer comes later ([`Move::Ask`], [`Move::Look`]): it says what was so when it was
+//! sent, whatever happened since.
+//!
 //! What the page promises is asked only of what goes by the record: that what such a hold
 //! told, and what a tool said is certain, stays. Of every hold: that what it wrote and was
 //! acknowledged stays, and at the end the actor opens.
@@ -24,7 +28,9 @@ pub(crate) enum Move {
     Publish,
     /// The node reads the setting, ends the hold that it took without it, and says so.
     Notice(usize),
-    /// The node reads the gate.
+    /// The node sends its question about the gate.
+    Ask(usize),
+    /// The answer reaches it: of what was so at the question, or now if it sent none.
     Look(usize),
     /// The node dies. Its lease is over, and it says nothing any more.
     Kill(usize),
@@ -68,6 +74,8 @@ struct Node {
     with_head: bool,
     /// The gate as it last read it.
     open: bool,
+    /// What the answer to its question will say, if one is under way.
+    asked: Option<bool>,
 }
 
 /// A pass that has proven a history and not stamped it.
@@ -307,9 +315,19 @@ impl Fleet {
                     self.nodes[n].with_head = true;
                 }
             }
-            Move::Look(n) => {
+            Move::Ask(n) => {
                 let open = self.gate();
-                self.nodes[n].open |= open && self.nodes[n].up && self.nodes[n].with_head;
+                let node = &mut self.nodes[n];
+                // Nobody asks beside a question under way, nor without heads.
+                if node.up && node.with_head {
+                    node.asked.get_or_insert(open);
+                }
+            }
+            Move::Look(n) => {
+                let now = self.gate();
+                let node = &mut self.nodes[n];
+                let open = node.asked.take().unwrap_or(now);
+                node.open |= open && node.up && node.with_head;
             }
             Move::Kill(n) => {
                 self.ends(n, false);
@@ -320,7 +338,7 @@ impl Fleet {
                     self.nodes[n] = Node {
                         up: true,
                         with_head: self.published,
-                        open: false,
+                        ..Node::default()
                     };
                 }
             }
@@ -349,7 +367,7 @@ pub(crate) fn run_switched(
     let node = Node {
         up: true,
         with_head,
-        open: false,
+        ..Node::default()
     };
     let mut fleet = Fleet {
         world: World::new(Rule::Released, setting),
@@ -380,7 +398,8 @@ pub(crate) fn drawn_switched(seed: u64) -> (Setting, bool, Vec<Move>) {
         match rng.below(16) {
             0 => moves.push(Move::Publish),
             1..=2 => moves.push(Move::Notice(n)),
-            3..=4 => moves.push(Move::Look(n)),
+            3 => moves.push(Move::Look(n)),
+            4 => moves.push(Move::Ask(n)),
             5 => moves.push(Move::Kill(n)),
             6 if rng.chance(30) => moves.push(Move::StartsLate(n)),
             6 => moves.push(Move::Start(n)),

@@ -1,0 +1,52 @@
+operation,turn,phase,node,request,key
+"create, the first actor of an app",1,waited,a,GET,state/default/default/owners/t/first
+"create, the first actor of an app",2,waited,a,GET,formats/default/default/recorded-head
+"create, the first actor of an app",2,waited,a,GET,formats/default/default/state-keys/current
+"create, the first actor of an app",3,waited,a,LIST,formats/default/default/state-keys
+"create, the first actor of an app",4,waited,a,GET,formats/default/default/floor
+"create, the first actor of an app",5,waited,a,GET,state/default/default/owners/t/first
+"create, the first actor of an app",6,waited,a,LIST,state/default/default/actors/t/first
+"create, the first actor of an app",7,waited,a,GET,state/default/default/generation-floor
+"create, the first actor of an app",8,waited,a,LIST,state/default/default
+"create, the first actor of an app",9,waited,a,GET,apps/default/default/deleted
+"create, the first actor of an app",10,waited,a,GET,apps/default/default/restoring
+"create, the first actor of an app",11,waited,a,PUT,state/default/default/generation-floor
+"create, the first actor of an app",12,waited,a,GET,apps/default/default/deleted
+"create, the first actor of an app",13,waited,a,GET,apps/default/default/restoring
+"create, the first actor of an app",14,waited,a,PUT,state/default/default/owners/t/first
+"create, the first actor of an app",15,waited,a,LIST,state/default/default/actors/t/first
+"create, the first actor of an app",16,waited,a,PUT,state/default/default/actors/t/first/snapshot/0000000000000001-0000000000000001.ltx
+"create, the first actor of an app",17,after,a,PUT,state/default/default/actors/t/first/wal/0000000000000002-0000000000000001-0000000000000001.ltx
+create,1,waited,a,GET,state/default/default/owners/t/x
+create,2,waited,a,GET,state/default/default/owners/t/x
+create,3,waited,a,LIST,state/default/default/actors/t/x
+create,4,waited,a,GET,state/default/default/generation-floor
+create,5,waited,a,PUT,state/default/default/owners/t/x
+create,6,waited,a,LIST,state/default/default/actors/t/x
+create,7,waited,a,PUT,state/default/default/actors/t/x/snapshot/0000000000000001-0000000000000001.ltx
+create,8,after,a,PUT,state/default/default/actors/t/x/wal/0000000000000002-0000000000000001-0000000000000001.ltx
+"read, resident",0,,,,
+"read, forwarded, 2 s after the last",1,waited,b,GET,state/default/default/owners/t/x
+"read, forwarded, under 1 s after the last",0,,,,
+"read, forwarded, one every 0.7 s",0,,,,
+"write, strict, plain",1,after,a,PUT,state/default/default/actors/t/x/wal/0000000000000003-0000000000000001-0000000000000001.ltx
+"write, strict, durable",1,waited,a,PUT,state/default/default/actors/t/x/wal/0000000000000004-0000000000000001-0000000000000001.ltx
+"read, forwarded, the first, bucket 400 ms away",1,waited,b,GET,state/default/default/owners/t/slow
+"sleep, after a write",1,waited,a,PUT,state/default/default/actors/t/x/snapshot/0000000000000002-0000000000000001.ltx
+"sleep, after a write",2,waited,a,LIST,state/default/default/actors/t/x
+"sleep, after a write",3,waited,a,PUT,state/default/default/owners/t/x
+"wake, released, same node",1,waited,a,GET,state/default/default/owners/t/x
+"wake, released, same node",2,waited,a,GET,state/default/default/owners/t/x
+"wake, released, same node",3,waited,a,PUT,state/default/default/owners/t/x
+"wake, released, same node",4,waited,a,LIST,state/default/default/actors/t/x
+"sleep, nothing written",1,waited,a,PUT,state/default/default/owners/t/x
+"wake, released, other node",1,waited,b,GET,state/default/default/owners/t/x
+"wake, released, other node",2,waited,b,GET,state/default/default/owners/t/x
+"wake, released, other node",3,waited,b,PUT,state/default/default/owners/t/x
+"wake, released, other node",4,waited,b,LIST,state/default/default/actors/t/x
+"wake, released, other node",5,waited,b,GET,state/default/default/actors/t/x/snapshot/0000000000000002-0000000000000001.ltx
+"sleep, a socket open (parked)",1,waited,a,PUT,state/default/default/actors/chat/x/snapshot/0000000000000002-0000000000000001.ltx
+"sleep, a socket open (parked)",2,waited,a,LIST,state/default/default/actors/chat/x
+"wake, parked",1,waited,a,GET,state/default/default/owners/chat/x
+"wake, parked",2,waited,a,PUT,state/default/default/owners/chat/x
+"wake, parked",3,waited,a,LIST,state/default/default/actors/chat/x

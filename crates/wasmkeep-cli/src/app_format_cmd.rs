@@ -22,6 +22,8 @@ use crate::AppFormatArgs;
 /// How long the command waits for the nodes to follow, and how often it looks.
 const FOLLOWS: std::time::Duration = std::time::Duration::from_secs(180);
 const LOOKS: std::time::Duration = std::time::Duration::from_secs(2);
+/// How often it says whom it waits for, if they are the same.
+const SAYS: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// `wasmkeep app format`.
 pub(crate) fn run(args: &AppFormatArgs) -> anyhow::Result<()> {
@@ -151,7 +153,8 @@ async fn followed(
         "{served}: its nodes let go of the actors that they took before, and close their open \
          sockets as for a move. Waiting for them."
     );
-    let until = tokio::time::Instant::now() + FOLLOWS;
+    let began = tokio::time::Instant::now();
+    let mut waiting = Waiting::default();
     loop {
         tokio::time::sleep(LOOKS).await;
         let nodes = membership::all_heartbeats(keys).await;
@@ -163,13 +166,44 @@ async fn followed(
             println!("{served}: every node goes by the ownership records from now on.");
             return;
         }
-        if tokio::time::Instant::now() >= until {
+        if began.elapsed() >= FOLLOWS {
             println!(
                 "{served}: not every node has followed yet ({left}). They go on by themselves; \
-                 run this again to look."
+                 run this again to look. {WHY}"
             );
             return;
         }
+        if let Some(says) = waiting.says(&left, began.elapsed()) {
+            println!("{served}: {says}");
+        }
+    }
+}
+
+/// What a node that takes long waits for: it knows, and says it.
+const WHY: &str = "A node follows once each actor that it had taken before has ended the event \
+                   that runs; its log names an actor that takes longer than 10 s.";
+
+/// What was said last of the nodes that are waited for, and when.
+#[derive(Default)]
+struct Waiting(Option<(String, std::time::Duration)>);
+
+impl Waiting {
+    /// What to say now, `after` this long: at once when it is about other nodes than before,
+    /// else every [`SAYS`].
+    fn says(&mut self, left: &str, after: std::time::Duration) -> Option<String> {
+        let same = |(said, at): &(String, std::time::Duration)| {
+            said == left && after < at.saturating_add(SAYS)
+        };
+        if self.0.as_ref().is_some_and(same) {
+            return None;
+        }
+        let first = self.0.replace((left.to_owned(), after)).is_none();
+        let why = if first {
+            String::new()
+        } else {
+            format!(" {WHY}")
+        };
+        Some(format!("waiting for {left} ({} s).{why}", after.as_secs()))
     }
 }
 
@@ -311,6 +345,28 @@ mod tests {
         let below = HISTORY_BY_RECORD_RELEASE.previous();
         let why = enable_check(&both, "t/a", now, horizon, late, below).unwrap_err();
         assert!(why.contains("finalize"), "{why}");
+    }
+
+    /// While it waits the command says for whom, again when that changes and now and then.
+    #[test]
+    fn the_command_says_which_nodes_it_waits_for() {
+        let mut waiting = Waiting::default();
+        let mut said = Vec::new();
+        for second in (2..40).step_by(2) {
+            let left = if second < 6 { "a, b" } else { "b" };
+            let now = std::time::Duration::from_secs(second);
+            said.extend(waiting.says(left, now));
+        }
+        let begins = [
+            "waiting for a, b (2 s).",
+            "waiting for b (6 s).",
+            "waiting for b (22 s).",
+        ];
+        assert_eq!(said.len(), begins.len() + 1, "{said:?}");
+        for (said, begins) in said.iter().zip(begins) {
+            assert!(said.starts_with(begins), "{said}");
+        }
+        assert!(!said[0].contains("log") && said[2].contains("its log names"));
     }
 
     /// The write is create-only: enabled once, then already enabled; an

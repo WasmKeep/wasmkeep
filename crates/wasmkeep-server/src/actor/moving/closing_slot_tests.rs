@@ -9,11 +9,11 @@ const IDLE: Duration = Duration::from_millis(300);
 /// The key of the moves here: a rebalance's, wanted without a request.
 const KEY: &str = "rebalance/k";
 
-pub(super) struct Fixture {
-    pub(super) mailboxes: Mailboxes<ActorState>,
-    pub(super) sockets: Arc<Sockets>,
-    pub(super) address: ActorAddress,
-    pub(super) cluster: Arc<Cluster>,
+pub(in crate::actor) struct Fixture {
+    pub(in crate::actor) mailboxes: Mailboxes<ActorState>,
+    pub(in crate::actor) sockets: Arc<Sockets>,
+    pub(in crate::actor) address: ActorAddress,
+    pub(in crate::actor) cluster: Arc<Cluster>,
     _dir: tempfile::TempDir,
 }
 
@@ -24,7 +24,14 @@ pub(super) async fn fixture() -> Fixture {
 
 /// [`fixture`], its actor's queue holding `queue` jobs.
 async fn fixture_queued(queue: usize) -> Fixture {
-    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    fixture_over(Arc::new(object_store::memory::InMemory::new()), queue).await
+}
+
+/// [`fixture_queued`], over a bucket that may hold something.
+pub(in crate::actor) async fn fixture_over(
+    store: Arc<dyn object_store::ObjectStore>,
+    queue: usize,
+) -> Fixture {
     let cluster = node(&store).await;
     let node_cluster = Arc::clone(&cluster);
     let dir = tempfile::tempdir().unwrap();

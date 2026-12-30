@@ -373,14 +373,19 @@ async fn an_announced_intent_is_listed_within_a_period_and_an_unannounced_one_by
     assert!(r.list_control >= 1, "not listed after the announce: {r:?}");
     wait_drain_line(&shared, "a", "drained").await;
 
+    // An announcement can land partway through the process's 20 ticks.
+    // Count a full interval from the next scheduled fallback.
+    let fallback = wasmkeep_cluster::control::LISTING_FALLBACK_EVERY as usize;
+    let from = log.len();
+    let to = log.looks(fallback).await;
+    assert!(rates("a", &log.since(from)).list_control >= 1);
+
     // Not announced: no listing until the fallback, then one: counted from
     // a's last listing of the intents in its looks at the marker, each of
     // which decides whether to list. Its rounds of heartbeat reads are
     // another task's: a machine that stands still lets one run ahead of
     // the other.
-    let to = log.looks(2).await;
     shared.delete(&marker).await.unwrap();
-    let fallback = wasmkeep_cluster::control::LISTING_FALLBACK_EVERY as usize;
     let is_control = |l: &Logged| l.op == Op::List && l.key.starts_with("control");
     let last = log.since(0)[..to]
         .iter()

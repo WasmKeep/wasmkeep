@@ -416,6 +416,7 @@ impl Cluster {
                         self.sealing.marked_in_floor();
                     }
                     let found = record.map(|record| record.floor);
+                    self.note_floor(found);
                     match floor::allows(found, this) {
                         Ok(()) => FloorRead::Allowed(found),
                         Err(why) => FloorRead::Refused(why),

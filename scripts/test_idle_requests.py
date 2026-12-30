@@ -65,21 +65,29 @@ class IdleAccounting(unittest.TestCase):
                              (226, 52, 60, lists))
             bench.check_model(counts, 1, node, 120)
 
-    def test_the_part_that_grows_with_the_square_of_the_apps(self):
-        # Each app's listing reads the bodies of every app's nodes.
-        for apps, per_second in [(1, 1.1), (2, 2.4), (5, 7.5), (10, 20)]:
+    def test_periodic_process_requests_are_shared(self):
+        for apps in (1, 2, 5, 10):
             self.assertAlmostEqual(bench.model_rates(apps, 'b')['get', 'nodes'],
-                                   per_second + 3 * apps / 86400)
-            bench.check_model(self.fixture(apps), apps, 'b', 120)
-        # Bodies read once a period by every app, as before 0.17, or never
-        # at a listing: neither is what the model says.
-        for each in (5 * 44, 40):
-            counts = self.fixture(5)
-            for op, key, status in counts:
-                if op == 'get' and key.startswith('nodes/'):
-                    counts[op, key, status] = each
-            with self.assertRaisesRegex(AssertionError, 'GET nodes/'):
-                bench.check_model(counts, 5, 'b', 120)
+                                   1.1 * apps + 3 * apps / 86400)
+            for node, lists in [('a', 12), ('b', 4)]:
+                counts = self.fixture(apps, node)
+                self.assertEqual(counts['list', 'nodes/', 200], lists)
+                self.assertEqual(counts['get', 'control/changed', 404], 40)
+                self.assertEqual(counts['list', 'control/drain/', 200], 2)
+                bench.check_model(counts, apps, node, 120)
+        # A return to one discovery per app.
+        counts = self.fixture(10)
+        counts['get', 'nodes/c-9', 200] = 80
+        with self.assertRaisesRegex(AssertionError, 'GET nodes/'):
+            bench.check_model(counts, 10, 'b', 120)
+
+    def test_only_the_usage_collector_checks_its_own_clock(self):
+        counts = self.fixture(10, 'a')
+        counts['head', 'nodes/a-0', 200] = 1
+        bench.check_model(counts, 10, 'a', 120)
+        counts['head', 'nodes/a-0', 200] = 2
+        with self.assertRaisesRegex(AssertionError, 'HEAD nodes/a-0'):
+            bench.check_model(counts, 10, 'a', 120)
 
     def test_one_more_request_a_period_fails(self):
         for op, key in bench.model(1, 'a'):
@@ -139,7 +147,7 @@ class IdleAccounting(unittest.TestCase):
         self.assertEqual(len(table), 6)
         self.assertTrue(table[2].startswith('| 1 | 1.10 | 0.78 | 0.50 |'), table[2])
         more = [float(line.split('|')[-2]) for line in table[3:]]
-        self.assertGreater(more[-1], more[0] + 1)
+        self.assertEqual(more, [2.12, 2.12, 2.12])
 
     def test_key_family_matches_the_servers(self):
         source = (Path(__file__).resolve().parents[1]

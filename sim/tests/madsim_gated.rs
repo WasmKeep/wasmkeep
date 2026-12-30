@@ -671,6 +671,36 @@ fn a_late_upload_that_was_built_on_before_the_gate_opened() {
     stays(true, &moves);
 }
 
+/// A node asks about the gate, and hears "open" once it is no longer so: a node that read the
+/// setting before it was written started meanwhile. What was told stays, and once that node
+/// has switched the actor opens on it.
+#[test]
+fn an_open_gate_heard_after_an_older_node_started_loses_nothing() {
+    let [a, _] = TWO_ON_THEIR_WAY;
+    let mut moves = vec![
+        Move::Kill(2),
+        Move::Ask(0),
+        Move::StartsLate(2),
+        Move::On(1, a),
+        // So that the next hold is not settled.
+        Move::On(1, Step::Hold(Events::Read, Ending::Dies)),
+        Move::Look(0),
+        Move::On(0, READ),
+        Move::On(2, Step::Land),
+        Move::On(2, READ),
+        Move::On(0, WRITES_AND_DIES),
+        Move::Notice(2),
+        Move::Look(2),
+        Move::On(2, READ),
+    ];
+    let (o, _) = stays(true, &moves);
+    assert_eq!(o.anchors, 1, "node 0 went by the record, and anchored");
+    // Asked once that node is there, the gate is shut: as released, nobody anchors.
+    moves.swap(1, 2);
+    let (o, _) = stays(true, &moves);
+    assert_eq!(o.anchors, 0);
+}
+
 /// How many of the drawn runs find something under `fault`, and what; how many histories the
 /// passes stamped, and how many copies tools kept.
 fn drawn_switches(fault: Fault) -> (std::collections::BTreeMap<Unsettled, u64>, u64, u64) {

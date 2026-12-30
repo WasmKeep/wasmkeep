@@ -332,21 +332,23 @@ expiry, for a [finalized app](cluster-upgrades.md). Startup, retries, changed de
 | What | Requests | Per process, one app |
 | --- | --- | --- |
 | Its node lease | 1 PUT every 2 s; no steady-state GET on a successful renewal | 0.500 PUT/s |
-| All node heartbeats, including its own | 1 GET per logical node a heartbeat period, once for the process, and 1 more at each app's own LIST of `nodes/` every ten periods (30 s), which reads every body it lists | 1.100 GET/s, 0.033 LIST/s |
-| The operator's intents (drains, moves, actor deletes and restores) | 1 GET of `control/changed` a heartbeat period; four intent LISTs when it changes, or every minute | 0.333 GET/s, 0.067 LIST/s |
+| All node heartbeats, including its own | One round per process each heartbeat period, one GET per logical node. Discovery lists `nodes/` and reads every body once more every ten periods (30 s) for the process | 1.100 GET/s, 0.033 LIST/s |
+| The operator's intents (drains, moves, actor deletes and restores) | One GET of `control/changed` per process per heartbeat period. On change or every minute, one drain LIST for the process and three intent LISTs per app | 0.333 GET/s, 0.067 LIST/s |
 | The alarm index | 1 LIST when an entry is due for the sweep, at most every 10 s and at least every minute; no GET with an empty index | 0.017 LIST/s with no alarms |
 | The app's change marker (`apps/<tenant>/<app>/changed`) | 1 GET every deploy check | 0.333 GET/s |
 | What the marker stands for: the deployed version (`current`), the deletion tombstone (`deleted`), the restore fence (`restoring`), the recreation and restoration markers (`recreated`, `restored`) and the secrets pointer (`secrets/current`, unless `--no-secrets`) | 1 GET each when the marker changes, or every minute. | 0.100 GET/s |
 | File usage (`state/<tenant>/<app>/blob-usage`) | 1 GET per minute on every node, even without files | 0.017 GET/s |
-| Released node lease removal, on the remover only (the lowest-id live node of each app) | 1 LIST of `nodes/` a round, every ttl plus grace (15 s), keys and dates only; no GET while no lease is old enough to judge | +0.067 LIST/s on that node, per app it removes for |
+| Released node lease removal, on the remover only (the lowest-id live node of each app) | 1 LIST of `nodes/` a round, every ttl plus grace (15 s), keys and dates only; no GET while no lease is old enough to judge | +0.067 LIST/s once on a process removing for any number of apps |
 | File sweep records (`blob-sweeps/`), on the collecting node only | 1 LIST per minute, even with no records. With a record due, the app's record format is also read, once per lease epoch (1 GET, and the nodes' heartbeats if it is enabled) | +0.017 LIST/s on that node |
 | Hourly file epoch cleanup and usage count, on the collecting node only | With no files: 4 GETs (two fresh reads each of `recreated` and `restored`), 2 LISTs and 1 PUT | +0.0011 GET/s, +0.0006 LIST/s, +0.0003 PUT/s on that node; code-derived, outside the short measurement |
 | [Saved usage](monitoring.md#saved-app-usage) per active app and node | 1 PUT every 5 minutes, 12 per hour. A clean stop and retries of earlier days can add PUTs | +0.0033 PUT/s per app with work, including its regular bucket calls |
-| Usage cleanup, daily per process | 1 LIST of `nodes/` and 1 GET per node. The lowest live writer also checks its heartbeat with HEAD, lists `usage/` and sends up to 1,000 DELETEs | Outside the short measurement. A restart or a full batch can repeat the pass |
-| Readiness and the node file | Readiness uses local state; the node file is read locally at start | 0 bucket GET/s |
+| Usage cleanup, daily per process | 1 LIST of `nodes/` and 1 GET per node. The lowest live writer also checks its heartbeat with HEAD, lists `usage/` and sends up to 1,000 DELETEs | Can fall in the short window on the first usage sample. A restart or a full batch can repeat the pass |
+| Readiness, the node file and the count of local copies | Readiness uses local state. The node file is read locally at start. The count samples local directories and file metadata. | 0 bucket GET/s |
+| [Sleeping actors](adr/0068-which-history-is-an-actors.md), on the app's collecting node | About every half hour, the node checks the app's format and live nodes before listing its ownership records. It checks histories as needed. | Per app, outside the short measurement |
 | Idle expiry, on one node, for an app whose classes expire | 2 LISTs (`owners/<class>/`, `alarms/`) every 10 minutes for a small app; at most 10 pages of `alarms/` and 10 pages of `owners/<class>/` per class per pass | 0.003 LIST/s on that node |
 
-**Before usage writes and hourly or daily passes: 1.883 GET/s, 0.500 PUT/s and 0.117 LIST/s
+**Excluding usage and the half-hourly, hourly and daily passes, the total is
+1.883 GET/s, 0.500 PUT/s and 0.117 LIST/s
 per process, plus 0.017 LIST/s on the collecting node and 0.067 LIST/s on
 the lease remover.** Both are the lowest-id node, so in a two-minute window
 that node lists `nodes/` 12 times (4 scheduled listings, 8 remover rounds)
@@ -358,27 +360,50 @@ after a lease lapse; that is outside steady state.
 The node's own heartbeat GET detects twins and supplies the live set;
 it must not be subtracted from the membership reads.
 
-With **A apps per process and N processes**, the process reads all
-**N × A logical node objects** once a period for all its apps
-([ADR 0056](adr/0056-storage-efficiency.md), option 2), but each app still
-lists `nodes/` on its own every ten periods and reads every object again.
-Thus at default periods the GET rate per process is
-**A × (N + 2) / 3 + N × A² / 30 + 7 × A / 60**: the heartbeats once a period
-with the two change markers, the listings' reads, then what is read once a
-minute. Before saved usage, PUTs are A / 2, LISTs 0.117 × A, plus 0.083 × A on the lowest-id
-node. For three processes, requests a second of each (the lowest-id node's
-0.083 LIST/s an app left out), the last column what each app more adds:
+With **A apps per process and N processes**, every process reads the
+**N × A logical nodes** once a period and again at discovery
+([ADR 0056](adr/0056-storage-efficiency.md), option 2). At the defaults,
+excluding the same passes and usage, each process sends the following requests per second.
 
-| Apps | GET, once a period or a minute | GET, at the listings | PUT | LIST | All | Each app more |
+- GET = N × A / 3 + N × A / 30 + (A + 1) / 3 + 7 × A / 60.
+  The two markers are one per app and one per process.
+- PUT = A / 2. Each node still renews its own lease.
+- LIST = 1 / 30 + 1 / 60 + 4 × A / 60. Add 1 / 15 on a process
+  removing old leases and 1 / 60 per app collecting file sweeps there.
+
+For three processes, the last column gives the increase per additional
+app. The table leaves out both collector extras. The
+[wire counts](benchmarks.md#bucket-requests-at-rest) include them.
+
+| Apps | GET, once a period or a minute | GET, at discovery | PUT | LIST | All | Each app more |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | 1.78 | 0.10 | 0.50 | 0.12 | 2.50 | |
-| 2 | 3.57 | 0.40 | 1.00 | 0.23 | 5.20 | +2.70 |
-| 5 | 8.92 | 2.50 | 2.50 | 0.58 | 14.50 | +3.10 |
-| 10 | 17.83 | 10.00 | 5.00 | 1.17 | 34.00 | +3.90 |
+| 2 | 3.23 | 0.20 | 1.00 | 0.18 | 4.62 | +2.12 |
+| 5 | 7.58 | 0.50 | 2.50 | 0.38 | 10.97 | +2.12 |
+| 10 | 14.83 | 1.00 | 5.00 | 0.72 | 21.55 | +2.12 |
 
 Add A / 300 PUT/s for saved usage when all apps do work.
 Hourly passes add the small collector-only costs above.
 Old node objects left under `nodes/` also cost reads until forgotten.
+
+**What may share an answer.** Apps on the same transport agree on
+scheduled polls. One starts up to a quarter period early (at most 1 s).
+A sibling uses a success from that poll only. When the first request
+fails, or has no answer at the scheduled deadline, the apps still waiting
+share one more. If that one fails too, or takes as long again after the
+deadline, they stagger their own requests over 32 ms.
+Different schedules, retries, starts and early asks can therefore cost
+extra. The bounds below use default settings.
+
+| Reader | What the answer can establish |
+| --- | --- |
+| Discovery and peer trust | Every 30 s, apart from the 3 s rounds and early reads. Apply once with the original issue time. A later read wins. Trust lasts 10 s from the earlier of the heartbeat date and first observation. Discovery has 30 s to finish. Each app retries after 1, 2, 4, 8 then 10 periods. |
+| Lease and [fence](protocols/leases.md#by-a-peer) | A listing never renews a lease or frees a record. The owner needs an acknowledged write and stops after at most 8 s. Each app keeps its watch. A fence still needs 6 s unchanged, a heartbeat over 15 s old and room on the local lease for a fresh read and conditional write within 2.67 s. |
+| [Removal](protocols/leases.md#removing-old-leases) | Every 15 s the elected removers share just keys, bucket dates and the original start of the round's budget. Each rechecks its own election and lease. It reads up to 64 changed candidates aged at least 16 s. The 24 h age rule, record scan, conditional mark and 10 s delete bound still apply. Discovery lacks the bucket dates. |
+| Readiness | Startup still checks for itself. Early TLS readiness needs a listing begun after this runtime published its identity and the required peer acknowledgements. A later publication or replacement cannot borrow that proof. Otherwise the identity wait is 4.5 s. A valid lease and the app checks are still required. |
+| Control | Poll every 3 s, with 2.67 s per bucket attempt. Only a drain listing following the same marker GET can be shared. Each app lists its own moves, deletes and restores, keeps its previous intents on failure and retries independently. The fallback is at most 20 polls apart. Command requests still use the app's own listing. |
+| Ownership format | Each app follows the marker independently. A node still writing records without a head reads its own app's setting on a change, even if the listing of intents failed. A failed setting read leaves the change pending. |
+| Usage cleanup | The daily writer election and clock check need their own fresh evidence. They already run once per process. |
 
 GET totals sum **all** `status` labels of
 `wasmkeep_bucket_requests_total{operation="get"}`, and all its `family`
@@ -386,13 +411,13 @@ labels: `family="nodes"` is the heartbeats, `control` the cluster's change
 marker, `apps` the app's, with the deploy, safety and secrets pointers,
 `blobs` the file usage. `status="not_found"`
 is a subset, not an additional operation. In this fixture it accounts for
-0.433 GET/s per app: `control/changed`, four safety markers, the secrets
-pointer, and the minute file-usage read (until the hourly pass publishes
+1 / 3 GET/s per process for `control/changed` plus 0.100 GET/s per app
+for four safety markers, the secrets pointer and the minute file-usage read (until the hourly pass publishes
 usage). These are bucket-client calls; retries and paginated LISTs can produce more
-wire requests. The [loopback measurement](benchmarks.md#bucket-requests-at-rest)
+wire requests. The [loopback measurement](../bench/results/2026-12-29-7213284c-dirty-idle-requests/README.md)
 counts both and checks every request, key by key, against this model.
 
-About 0.117 LIST/s per process makes about 907,000 LISTs a month
+For one app, about 0.117 LIST/s per process makes about 907,000 LISTs a month
 for the three processes, plus 43,200 on the collector, 172,800 on the
 lease remover and 1,440 hourly maintenance LISTs: about 1.125 million in
 total. The price: an alarm whose owner is alive but never fires it can

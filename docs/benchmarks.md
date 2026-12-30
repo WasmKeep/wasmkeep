@@ -808,28 +808,31 @@ From
 
 ### Bucket requests at rest
 
-**WasmKeep 0.18.0 (`d542bfc6`), 2026-12-23.** Three processes on one machine with the
-counter deployed, no actor traffic and the default periods, with 1, 2, 5 and 10
-apps in each process, 120 s for each. [`bench/idle-requests.py`](../bench/idle-requests.py)
-counts every request on the wire, by key and status, beside the server's own
-metrics. It fails on a request that its
-[model](cluster.md#what-an-idle-cluster-asks-of-the-bucket) does not have, and on a
-key more than 10% off its rate
-([how to run it](../bench/README.md#bucket-requests-at-rest))
-([raw counts](../bench/results/2026-12-23-d542bfc6-idle-bucket-requests-loopback-3nodes-2min.csv)).
-Requests a second of one process, the mean of the three; every key of every
-node was within the model:
+**2026-12-29, `7213284c3` with shared scheduled reads.** Three processes
+on one machine ran the counter with no actor traffic and the default
+periods, with 1, 2, 5 and 10 apps in each process, 120 s for each.
+[`bench/idle-requests.py`](../bench/idle-requests.py) counts every request
+on the wire by key and status, beside the server's own metrics. It rejects
+requests outside the [model](cluster.md#what-an-idle-cluster-asks-of-the-bucket).
+For each key it allows 10% of the expected count or one request per loop
+that uses the key, whichever is larger ([how to run it](../bench/README.md#bucket-requests-at-rest)).
 
-| Apps | GET of `nodes/*` | Other GET | PUT | LIST | All | Each app more |
+The [wire counts](../bench/results/2026-12-29-7213284c-dirty-idle-requests/after.csv)
+below are requests per second per process, averaged over the three.
+They include the collector and any usage work in the window.
+
+| Apps | GET of `nodes/*` | Other GET | PUT | LIST | HEAD | All |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | 1.10 | 0.78 | 0.50 | 0.14 | 2.53 |  |
-| 2 | 2.40 | 1.57 | 1.00 | 0.28 | 5.25 | +2.72 |
-| 5 | 7.49 | 3.92 | 2.50 | 0.72 | 14.63 | +3.13 |
-| 10 | 20.01 | 7.83 | 5.00 | 1.44 | 34.28 | +3.93 |
+| 1 | 1.125 | 0.783 | 0.508 | 0.156 | 0.003 | 2.575 |
+| 2 | 2.250 | 1.233 | 1.017 | 0.228 | 0.003 | 4.731 |
+| 5 | 5.583 | 2.583 | 2.528 | 0.442 | 0.003 | 11.139 |
+| 10 | 11.000 | 4.833 | 5.000 | 0.794 | 0 | 21.628 |
 
-In this run each app listed `nodes/` every 30 s and read every node of
-every app. The cost grew with the square of the app count, from 0.1 GET/s
-for one app to 10 GET/s for ten. Each app wrote its node lease every 2 s.
+With ten apps, each process reads 30 heartbeats every 3 s and reads
+the same 30 once more at discovery every 30 s. In the
+[paired runs](../bench/results/2026-12-29-7213284c-dirty-idle-requests/README.md),
+sharing discovery saved 9 GET/s per process and sharing `control/changed`
+saved another 3 GET/s. Each app still writes its node lease every 2 s.
 
 These are local counts. Retries and pagination add requests on a remote
 bucket. The raw file shows wire counts and metrics separately. Do not
@@ -837,12 +840,15 @@ add the two views.
 
 ### Single operations behind a delay
 
-**WasmKeep 0.18.0, 2026-12-23** (the bench's own commit, `5d1a9a01`, changes nothing
-in the server). What one operation costs when the bucket is far: each runs
-alone, with a fixed delay on every request to the bucket. The operations,
-and how many requests each waits for one after the other, are those of the
-[request ledger](../crates/wasmkeep-server/tests/request_ledger.md), which a
-test checks at every pull request.
+The [request trace](../bench/results/2026-12-29-7213284c-dirty-idle-requests/README.md#one-operation-at-a-time)
+counts 16 turns for the first actor of an app. The two format checks start
+together. The [request ledger](../crates/wasmkeep-server/tests/request_ledger.md)
+gives the requests each operation waits for in sequence. A test checks it
+at every pull request.
+
+**2026-12-23, `5d1a9a01`.** A separate run measured what one operation
+costs when the bucket is far. Each ran alone, with a fixed delay on
+every request to the bucket.
 
 From [`…-5d1a9a01-single-operations-delayed-bucket.csv`](../bench/results/2026-12-23-5d1a9a01-single-operations-delayed-bucket.csv):
 five repeats (three for the first actor of an app), median and range in

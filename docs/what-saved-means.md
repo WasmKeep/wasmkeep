@@ -307,7 +307,7 @@ A deploy of such a class is refused, saying what to do, until:
   cluster listener (TLS), and does not withhold the word
   (`serve --no-witness`);
 - the app writes ownership records with the recorded head, as a new app
-  does (for any other, see
+  does from its first deploy on, that of this class included (for any other, see
   [below](#enabling-the-recorded-head-format)).
 
 Each tenure names its witness right after it acquired and restored the actor: the node with

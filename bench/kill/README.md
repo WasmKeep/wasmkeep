@@ -62,3 +62,59 @@ and [results for 0.27.0 on 2026-12-29](../results/2026-12-29-v0.27.0-kill-test/R
 5. `run.sh`, then copy each node's events file beside its results as
    `events-a.jsonl`, `events-b.jsonl`, `events-c.jsonl` and its log as `node-a.log`
    and so on, and run `check.py`.
+
+## Paused owners and moving clocks
+
+Run from the repository root on 64-bit Linux, with Python 3.11 or later,
+`cc`, and `moto_server` on PATH (the version in `scripts/s3-suites.sh`).
+The local runner uses only loopback, picks ports, runs one Moto and three
+`wasmkeep serve` processes under `node.py`, and puts `uploads.py` in front of
+node a. It takes a **new directory** for each cell. These commands use
+cached build inputs.
+
+```sh
+cargo build --offline --locked -j8 -p wasmkeep-cli
+(cd bench/ledger && cargo build --offline --locked -j8 --release --target wasm32-wasip2)
+(cd crates/wasmkeep-server/tests/guests/test-actor && cargo build --offline --locked -j8 --release --target wasm32-wasip2)
+python3 -IB bench/test_clock.py
+python3 -IB bench/kill/live.py paused target/paused
+python3 -IB bench/kill/live.py clock target/clock
+python3 -IB bench/test_live_check.py target/paused/trial.json target/clock/trial.json
+```
+
+Each run invokes `live_check.py` and exits nonzero on failure. To replay, use
+`python3 -IB bench/kill/live_check.py target/clock/trial.json`. The controls
+in `test_live_check.py` require passing inputs and break copies in memory.
+Without arguments they take the runs in `recorded/`, one of each cell, made
+with the commands above. Make them again when what `live.py` writes changes.
+Keep the run directory, including the node logs, events, data directories,
+relay log, status samples, operations and exports in `trial.json`, and
+`verify.log`. Moto itself is in memory. The [gates](PLAN.md#a-live-owner-the-gates)
+apply to both sizes of installation.
+
+### On three machines
+
+Use the same driver with `--remote`, once per fresh prefix. Use the
+`KILL_A`, `KILL_B`, `KILL_C`, `KILL_CTL`, `KILL_HTTP`, `KILL_BIN`,
+`KILL_BUCKET` (include the prefix), `KILL_RELAY` and AWS settings of
+`pairs.sh`. The driver and the relay need the bucket's path-style
+`AWS_ENDPOINT`. Use a dedicated private test network and allow only the
+driver on the controls. Leave all machines' own clocks synchronized.
+
+1. Use **one** app, `kill/main`. Enable recorded heads with `app format
+   --enable` before first deploy. Deploy `ledger`, `ledgerb`, `ledgerh` from
+   the ledger guest and `t` from the test actor, all open, with
+   `--writes ledgerb=batched --writes ledgerh=peer-held`.
+2. On a, start `uploads.py` as for hung uploads. Use its listening address as
+   the endpoint of a alone. The relay signs again on its own clock, so this
+   measures leases and alarms without a provider rejecting old signatures.
+   For the clock cell build
+   `cc -O2 -fPIC -shared bench/kill/clock.c -o target/clock.so` there.
+3. On each machine run `node.py` with a fresh log and events file, and on a
+   alone in the clock cell add `--clock target/clock.so` before `--`.
+   Give it `wasmkeep serve --app kill/main --no-placement --blob-links node`
+   and the corresponding bucket, node id (a, b or c), fresh data and cache
+   directories, listener and advertise flags, including the TLS cluster
+   listener. Use the default text log with timestamps. Leave the children
+   down. The driver starts and stops them. Keep the logs and events on each
+   machine alongside the driver's results.

@@ -131,6 +131,16 @@ impl AppRef {
         Ok(())
     }
 
+    /// Whether the deploy under way, once it is accepted, gives the app's records a head: the
+    /// first of an app that holds nothing, at the floor that it then has (in `readers`), or one
+    /// that it encrypts ([`Self::begin_encrypted`]).
+    pub(super) async fn begins_with_heads(&self, readers: &Readers) -> Result<bool, DeployError> {
+        let encrypts = self.encrypts && self.copy.is_some();
+        Ok((encrypts || self.may_go_by_records_at(readers)?)
+            && self.read_current().await?.is_none()
+            && self.holds().await?.is_none())
+    }
+
     /// No version is published, and the app holds nothing.
     async fn check_begins(&self) -> Result<(), DeployError> {
         if self.read_current().await?.is_some() {

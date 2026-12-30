@@ -1342,3 +1342,111 @@ fn stale_bodies_between_absent_answers_never_free_a_held_record() {
         "no table was never caught"
     );
 }
+
+/// A listing shared by two removers must not give the second one a new
+/// time budget when it resumes. The mark is old enough to end.
+#[test]
+fn a_shared_listing_keeps_its_original_removal_deadline() {
+    use wasmkeep_cluster::lease_removal::NodeListing;
+    let rt = Runtime::with_seed_and_config(1, madsim::Config::default());
+    rt.block_on(async move {
+        let _modified = bucket::reset_modified();
+        bucket::clear_delays();
+        let store = Store::default();
+        let handle = Handle::current();
+        let env = SimEnv(Instant::now());
+        let _bucket = handle
+            .create_node()
+            .name("bucket")
+            .ip("10.0.0.1".parse().unwrap())
+            .init({
+                let store = store.clone();
+                move || bucket_node_with(store.clone(), bucket::Faults::default())
+            })
+            .build();
+        let finished = Arc::new(AtomicBool::new(false));
+        let done = finished.clone();
+        let _node = handle
+            .create_node()
+            .name("apps")
+            .ip("10.0.2.1".parse().unwrap())
+            .init(move || {
+                let done = done.clone();
+                async move {
+                    let clock = SkewedClock {
+                        global: move || env.now(),
+                        skew_ms: 0,
+                    };
+                    let bucket = Removal {
+                        ep: EpBucket::connect_with_timeout(Duration::from_secs(1)).await,
+                        die_one_in: 0,
+                        dies: Arc::new(AtomicBool::new(false)),
+                        stall_ms: 0,
+                    };
+                    bucket
+                        .create("nodes/a", encode_forgotten(EPOCH_MS - 60_000))
+                        .await
+                        .unwrap();
+                    sleep(Duration::from_secs(5)).await;
+                    let listed = NodeListing::read(&bucket, &clock).await;
+                    assert!(listed.is_ok());
+                    let give_up =
+                        || sleep(Duration::from_millis(forget_delete_bound_ms(&config())));
+                    let first = Remover::new()
+                        .round_from(
+                            listed.clone(),
+                            &bucket,
+                            &clock,
+                            APP,
+                            &settings(),
+                            give_up,
+                            || false,
+                            || Some(()),
+                        )
+                        .await
+                        .unwrap();
+                    assert!(first.ended.is_empty());
+                    // A sibling is ending marks. Leave this one to it.
+                    let busy = Remover::new()
+                        .round_from(
+                            listed.clone(),
+                            &bucket,
+                            &clock,
+                            APP,
+                            &settings(),
+                            give_up,
+                            || true,
+                            || None::<()>,
+                        )
+                        .await
+                        .unwrap();
+                    assert!(busy.ended.is_empty());
+                    sleep(Duration::from_secs(5)).await;
+                    let late = Remover::new()
+                        .round_from(
+                            listed,
+                            &bucket,
+                            &clock,
+                            "acme/blog",
+                            &settings(),
+                            give_up,
+                            || true,
+                            || Some(()),
+                        )
+                        .await
+                        .unwrap();
+                    assert!(late.ended.is_empty());
+                    assert!(bucket.get("nodes/a").await.unwrap().is_some());
+                    let fresh = Remover::new()
+                        .round(&bucket, &clock, APP, &settings(), give_up, || true)
+                        .await
+                        .unwrap();
+                    assert_eq!(fresh.ended, ["a"]);
+                    done.store(true, Ordering::SeqCst);
+                }
+            })
+            .build();
+        sleep(Duration::from_secs(15)).await;
+        assert!(finished.load(Ordering::SeqCst));
+    });
+}

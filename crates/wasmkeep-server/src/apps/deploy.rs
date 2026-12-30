@@ -863,6 +863,10 @@ impl AppRef {
         if !unchanged && !plan(&diff) {
             return Err(DeployError::Stopped);
         }
+        if recreate && !manifest.peer_held.is_empty() {
+            // While it is still deleted: such a class needs what the app may not get.
+            self.check_recreated_readers(&manifest).await?;
+        }
         let version = self
             .propose(read.as_ref().map(|r| &r.0), unchanged, None)
             .await?;
@@ -881,7 +885,13 @@ impl AppRef {
         let encrypted = match &read {
             None => {
                 self.begin_recorded_heads().await?;
-                self.begin_encrypted(&version).await?
+                let encrypted = self.begin_encrypted(&version).await?;
+                if !manifest.peer_held.is_empty() {
+                    // It was judged by what the app would get. An older node that came
+                    // meanwhile made that floor lower.
+                    self.check_readers(&manifest).await?;
+                }
+                encrypted
             }
             Some((current, _)) => {
                 match self.ends_encrypted(current).await {

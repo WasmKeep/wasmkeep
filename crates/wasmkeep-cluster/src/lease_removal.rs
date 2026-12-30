@@ -303,6 +303,30 @@ fn judge(body: &[u8], version: Version) -> Seen {
     }
 }
 
+/// One round's keys and bucket dates, with the start of its time
+/// budget. Only this input is shared by simultaneous removers on the
+/// same prefix and clock. Each keeps its own judgments and sweep.
+#[derive(Debug, Clone)]
+pub struct NodeListing {
+    started: u64,
+    keys: Result<Vec<(String, u64)>, BucketError>,
+}
+
+impl NodeListing {
+    /// Start the budget before sending the LIST, even if it fails.
+    pub async fn read(bucket: &impl Keys, clock: &impl Clock) -> Self {
+        Self {
+            started: clock.now_ms(),
+            keys: bucket.list_keys(NODES_PREFIX).await,
+        }
+    }
+
+    /// Only a complete listing may serve another remover.
+    pub fn is_ok(&self) -> bool {
+        self.keys.is_ok()
+    }
+}
+
 /// What one round did, by node id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Round {
@@ -864,9 +888,46 @@ impl Remover {
         C: Clock,
         F: std::future::Future<Output = ()>,
     {
+        let listing = NodeListing::read(bucket, clock).await;
+        self.round_from(
+            listing,
+            bucket,
+            clock,
+            app,
+            settings,
+            give_up,
+            go_on,
+            || Some(()),
+        )
+        .await
+    }
+
+    /// Continue [`Self::round`] from this round's listing, retaining its
+    /// original start even if delivery was late. Hold the guard from
+    /// `try_marks` only while ending stale marks. Without it, skip those marks.
+    ///
+    /// # Errors
+    /// As for [`Self::round`], including its backoff on listing failure.
+    #[allow(clippy::too_many_arguments, reason = "the round and its first request")]
+    pub async fn round_from<B, C, F, G>(
+        &mut self,
+        listing: NodeListing,
+        bucket: &B,
+        clock: &C,
+        app: &str,
+        settings: &Settings,
+        give_up: impl Fn() -> F,
+        go_on: impl Fn() -> bool,
+        try_marks: impl FnOnce() -> Option<G>,
+    ) -> Result<Round, BucketError>
+    where
+        B: Bucket + Keys + Directory + Store,
+        C: Clock,
+        F: std::future::Future<Output = ()>,
+    {
         let mut round = Round::default();
-        let started = clock.now_ms();
-        let listed = match Keys::list_keys(bucket, NODES_PREFIX).await {
+        let started = listing.started;
+        let listed = match listing.keys {
             Ok(listed) => listed,
             Err(e) => {
                 self.failed(
@@ -933,7 +994,9 @@ impl Remover {
 
         // Marks that stayed: a removal that did not finish. Each the very
         // mark read, by its version.
-        if self.fault != Fault::MarksKept {
+        if self.fault != Fault::MarksKept
+            && let Some(_guard) = try_marks()
+        {
             let mut stale: Vec<(u64, String, Version)> = self
                 .seen
                 .iter()

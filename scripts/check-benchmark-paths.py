@@ -10,6 +10,7 @@ Diagnostics omit matched text. Only Python's standard library is used.
 import argparse
 import ipaddress
 import json
+import lzma
 import os
 import re
 import subprocess
@@ -403,6 +404,26 @@ def problem(path, line, root):
     return None
 
 
+def lines(path, blob):
+    """The lines of a file as they are read: a compressed one by what is in it."""
+    if path.endswith(".xz"):
+        blob = lzma.decompress(blob)
+    return blob.decode(errors="replace").splitlines()
+
+
+def problems_in(path, blob, root):
+    """Each line of the file with a problem, and which."""
+    try:
+        read = lines(path, blob)
+    except (lzma.LZMAError, EOFError):
+        yield 1, "cannot be decompressed"
+        return
+    for number, line in enumerate(read, 1):
+        category = problem(path, line, root)
+        if category:
+            yield number, category
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -421,12 +442,10 @@ def main():
                 continue
             seen.add((path, oid))
             blob = git("cat-file", "blob", oid)
-            for line_number, line in enumerate(blob.decode(errors="replace").splitlines(), 1):
-                category = problem(path, line, root)
-                if category:
-                    where = f" in {revision[:12]}" if args.range is not None else ""
-                    print(f"{path}:{line_number}: {category}{where}; redact before publishing", file=sys.stderr)
-                    problems += 1
+            for line_number, category in problems_in(path, blob, root):
+                where = f" in {revision[:12]}" if args.range is not None else ""
+                print(f"{path}:{line_number}: {category}{where}; redact before publishing", file=sys.stderr)
+                problems += 1
     if problems:
         return 1
     print(f"Checked {len(seen)} documentation/benchmark blob versions: no local directory paths detected.")
