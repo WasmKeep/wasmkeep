@@ -34,8 +34,8 @@ Before it came [encrypted apps](docs/deploy/encrypting-an-app.md), [scheduled jo
 
 | Release | Theme | Planned work |
 | --- | --- | --- |
-| **0.29** | Stability, speed and measurements | No new features. The simulation runs the server's own code for ownership and uploads. The kill test also pauses a node and moves its clock. A shorter pause when a node dies and fewer requests at rest. Then new measurements beside `workerd`, celld and Rivet, with everything needed to repeat them. |
-| **0.30** | Comfortable to run | Certificates that a node orders and renews. One upload for several durable writes of a busy actor ([#816](https://github.com/WasmKeep/wasmkeep/issues/816), [designed](docs/adr/0067-answers-held-until-their-write-is-durable.md)). Drain a node or go back one deploy from the local web page, delete everything about one person, and try a copy of an app with its own data. Local copies that are not in use go by themselves ([#484](https://github.com/WasmKeep/wasmkeep/issues/484)). |
+| **0.29** | Stability and speed | No new features. The simulation runs the server's own code for ownership and uploads. The kill test also pauses a node and moves its clock. A shorter pause when a node dies and fewer requests at rest. |
+| **0.30** | Comfortable to run | Certificates that a node orders and renews. One upload for several durable writes of a busy actor ([#816](https://github.com/WasmKeep/wasmkeep/issues/816), [designed](docs/adr/0067-answers-held-until-their-write-is-durable.md)). Drain a node or go back one deploy from the local web page, delete everything about one person, and try a copy of an app with its own data. Local copies that are not in use go by themselves ([#484](https://github.com/WasmKeep/wasmkeep/issues/484)). With these features in: new measurements beside `workerd`, celld and Rivet, with everything needed to repeat them. |
 
 Then Beta and 1.0, below. The [release gates](docs/releasing.md) apply to each release commit, with the checks of a
 cluster that runs two versions. A new API, protocol or stored form belongs in a minor release. The changelog and the
