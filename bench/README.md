@@ -84,9 +84,9 @@ An interrupted run leaves a partial file. Never use it as evidence.
 - **Counters.** Warm each actor with a write. Then write for a fixed
   time to one actor or to many. Check every ID and sequence number against
   the final export. Include the warm writes in the audit only.
-- **Room.** Open 50 sockets a second. Then one of them sends at a fixed rate. Check every frame on every
-  socket, including the writer. Check the stored messages too. Report the
-  longest time from send to last receipt.
+- **Room.** Open 50 sockets a second. Then one of them sends at a fixed rate.
+  Check every frame on every socket, including the writer. Check the stored
+  messages too. Report the longest time from send to last receipt.
 - **Wake.** Save one ID per actor. Set a mark in memory and read it back.
   After the idle wait, the first read must find the saved ID and a cold
   mark on every actor. Never retry a warm result. Keep the wait outside
@@ -96,6 +96,10 @@ An interrupted run leaves a partial file. Never use it as evidence.
   Kill the owner after the replies. Poll through the survivors until every
   actor answers cold. Time ends at the last such read. Audit all IDs,
   write again and check both peers. This tests process loss between writes.
+
+The first write to an actor is setup, not part of a time. A refused one is
+sent again with the same ID, up to five times in all. The table counts the
+refusals. A refusal in the measured part fails the run.
 
 [ledgerload](ledgerload/src/measure.rs) opens one HTTP connection per client.
 Each client waits for its answer before sending the next request. Counters
@@ -125,8 +129,8 @@ Run that check once before each single-node suite, in separate storage.
   uses three nodes. Only the first skips the fleet readiness wait.
 - [RivetKit](rivet/server.mjs) uses SQLite. One engine uses file system
   storage for a single-machine trial. Ledger requests go straight to the
-  engine's HTTP actions. Wait until a new engine has split its storage
-  into partitions: it can refuse a write while it does. Only the room includes a WebSocket bridge.
+  engine's HTTP actions. Only the room includes a WebSocket bridge. A new
+  engine splits its storage into partitions first. Wait until that is done.
   The cluster test uses three engines and a shared bucket. Start the first
   application alone to seed its actors. Start one application beside each
   remaining engine before the kill. Kill the first application and engine

@@ -10,7 +10,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from measure import collect, release
 from measure_nodes import placed
-from measure_load import audit, cold, deliveries, drive
+from measure_load import audit, cold, deliveries, drive, first_write
 from measure_table import FIELDS, SETTINGS, parse, schedule, table
 
 PINS = {p: "1.0.0" for p in ("wasmkeep", "workerd", "celld", "rivet")}
@@ -25,8 +25,8 @@ def fake(workload="room", failure=None, speed=300):
         ns = [5, 2, 1, 4, 3][(n - 1) % 5] * 1_000_000
         if case in ("hot", "many", "wake"):
             return dict(rps=100 if mode == "celld-bucket" and case == "hot" else 50,
-                        p50_ns=ns, p99_ns=2 * ns)
-        return dict(ns=ns)
+                        p50_ns=ns, p99_ns=2 * ns, setup_refused=1)
+        return dict(ns=ns, **({} if case == "room" else dict(setup_refused=0)))
     stream = io.StringIO()
     with redirect_stderr(io.StringIO()), patch("measure.measure_load.capacity", return_value=speed):
         failed = collect(stream, workload, PINS, "a" * 40, "dedicated-disk", run)
@@ -169,6 +169,24 @@ class Answers(unittest.TestCase):
             self.assertFalse(placed(dict(manifest, partitions=[dict(part, **{key: value})]), 3))
         replicas["disks"][1] = replicas["disks"][0]
         self.assertFalse(placed(manifest, 3))
+
+    def test_a_refused_first_write_is_sent_again_and_counted(self):
+        answers = [(500, ""), (503, ""), (200, "1")]
+        with patch("measure_load.request", side_effect=answers) as sent, patch("measure_load.time.sleep"):
+            self.assertEqual(first_write(1, "a7"), (("a7", "a7", 1), 2))
+        self.assertEqual({c.args for c in sent.call_args_list}, {(1, "ledger/a7/op?id=a7", "POST")})
+        with patch("measure_load.request", return_value=(500, "")), patch("measure_load.time.sleep"):
+            with self.assertRaisesRegex(ValueError, "request failed"):
+                first_write(1, "a7")
+
+    def test_the_table_says_how_many_first_writes_were_refused(self):
+        text, _ = table([fake("counter"), fake()])
+        lines = text.splitlines()
+        self.assertTrue(all("| 5 | Passed |" in l for l in lines if "Hot counter" in l))
+        self.assertTrue(all("| — | Passed |" in l for l in lines if l.startswith("| Room")))
+        rows, _ = parse(fake("counter"))
+        with self.assertRaises(ValueError):
+            parse(encode([dict(rows[0], setup_refused=""), *rows[1:]]))
 
     def test_compiled_answers_are_counted_once(self):
         cfg = dict(actors=1, clients=2, seconds=1)

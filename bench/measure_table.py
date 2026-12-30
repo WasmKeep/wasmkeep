@@ -16,7 +16,7 @@ METRICS = {"hot": "Hot counter", "many": "Many counters",
            "room": "Room, worst time to last socket", "wake": "Wake, first read",
            "failover": "Kill to last recovered actor"}
 FIELDS = ("workload", "case", "round", "position", "mode", "version", "commit", "machine",
-          "settings", "saved", "status", "ns", "rps", "p50_ns", "p99_ns", "client_rps")
+          "settings", "saved", "status", "ns", "rps", "p50_ns", "p99_ns", "client_rps", "setup_refused")
 MACHINES = ("dedicated-disk", "dedicated-tmpfs", "vm-disk", "vm-tmpfs")
 FAILURES = ("failed", "restart failed", "server exited", "server unavailable", "application exited",
             "request failed", "storage unavailable", "applications unavailable", "wrong owner",
@@ -63,7 +63,8 @@ def record(workload, slot, versions, commit, machine):
     return dict(workload=workload, case=case, round=str(repeat), position=str(position),
                 mode=mode, version=versions[mode.split("-")[0]], commit=commit, machine=machine,
                 settings=json.dumps(settings, sort_keys=True, separators=(",", ":")),
-                saved=SETTINGS["modes"][mode], status="failed", ns="", rps="", p50_ns="", p99_ns="", client_rps="")
+                saved=SETTINGS["modes"][mode], status="failed", ns="", rps="", p50_ns="", p99_ns="", client_rps="",
+                setup_refused="")
 
 
 def parse(stream):
@@ -98,6 +99,9 @@ def parse(stream):
         for key in keys:
             require(math.isfinite(float(row[key])) and float(row[key]) > 0, "invalid timing")
             expected[key] = row[key]
+        if measured and case != "room":
+            require(row["setup_refused"].isdecimal(), "refused writes not counted")
+            expected["setup_refused"] = row["setup_refused"]
         expected["status"] = status
         require(row == expected, "mixed metadata or wrong order")
         if not enabled(mode):
@@ -128,8 +132,8 @@ def table(streams):
     require(metadata, "no runs")
     commit, machine, _ = metadata
     lines = [f"Commit `{commit}` on {machine}. Median [min, max] over {SETTINGS['rounds']} runs.", "",
-             "| Workload | Mode | Version | What is saved | Requests/s | p50 ms | p99 ms | Time ms | Check |",
-             "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+             "| Workload | Mode | Version | What is saved | Requests/s | p50 ms | p99 ms | Time ms | First writes refused | Check |",
+             "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     failed = False
     for (case, mode), group in groups.items():
         row = group[0]
@@ -146,5 +150,7 @@ def table(streams):
             scale = 1 if key == "rps" else 1e6
             values = [float(r[key]) / scale for r in group]
             cells.append(f"{median(values):.6g} [{min(values):.6g}, {max(values):.6g}]")
+        refused = [int(r["setup_refused"]) for r in group if r["setup_refused"]]
+        cells.append(str(sum(refused)) if refused else "—")
         lines.append("| " + " | ".join([*cells, check]) + " |")
     return "\n".join(lines), failed

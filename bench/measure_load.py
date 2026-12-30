@@ -119,10 +119,8 @@ def capacity(binary, cfg):
 def counter(pool, port, cfg, binary):
     names = [f"a{i}" for i in range(cfg["actors"])]
 
-    def warm(a):
-        return a, a, write(port, a, a)
-
-    acks = list(pool.map(warm, names))
+    acks, refused = zip(*pool.map(lambda a: first_write(port, a), names))
+    acks = list(acks)
     metrics, answers = drive(binary, cfg, port)
     # The numbers have no gap: one would be a write without an answer.
     for i in range(len(answers)):
@@ -132,18 +130,32 @@ def counter(pool, port, cfg, binary):
         require(actor == names[i % len(names)] and seq.isascii() and seq.isdecimal() and int(seq) > 0)
         acks.append((actor, token, int(seq)))
     audit(acks, {a: get(port, f"ledger/{a}/export") for a in names})
-    return metrics
+    return dict(metrics, setup_refused=sum(refused))
+
+
+def first_write(port, actor):
+    """Create an actor with one write, outside the measured part. A refused one
+    is sent again with the same ID, which no product stores twice. Return the
+    acknowledged write and how often it was refused: the row says so."""
+    for refused in range(5):
+        status, body = request(port, f"ledger/{actor}/op?id={actor}", "POST")
+        if status == 200:
+            require(body.isascii() and body.isdecimal() and int(body) > 0)
+            return (actor, actor, int(body)), refused
+        time.sleep(.5)
+    raise ValueError("request failed")
 
 
 def seed(pool, port, count):
     names = [f"a{i}" for i in range(count)]
 
     def prepare(a):
-        ack = a, a, write(port, a, a)
+        ack, refused = first_write(port, a)
         require(get(port, f"ledger/{a}/probe") == f"cold\n1 {a}")
         require(get(port, f"ledger/{a}/probe") == f"warm\n1 {a}")
-        return ack
-    return list(pool.map(prepare, names))
+        return ack, refused
+    acks, refused = zip(*pool.map(prepare, names))
+    return list(acks), sum(refused)
 
 
 def cold(body):
@@ -153,7 +165,7 @@ def cold(body):
 
 
 def wake(pool, port, cfg, binary):
-    acks = seed(pool, port, cfg["actors"])
+    acks, refused = seed(pool, port, cfg["actors"])
     time.sleep(cfg["idle"])
     metrics, answers = drive(binary, cfg, port)
     bodies = {}
@@ -162,7 +174,7 @@ def wake(pool, port, cfg, binary):
         require(name == actor)
         bodies[name] = cold(body)
     audit(acks, bodies)
-    return metrics
+    return dict(metrics, setup_refused=refused)
 
 
 def failover(pool, nodes, peers, acks):
@@ -265,6 +277,6 @@ def run(case, cfg, nodes):
         if case == "wake":
             return wake(pool, port, cfg, nodes.bin / "ledgerload")
         require(case == "failover")
-        acks = seed(pool, port, cfg["actors"])
+        acks, refused = seed(pool, port, cfg["actors"])
         peers = nodes.join_pair()
-        return dict(ns=failover(pool, nodes, peers, acks))
+        return dict(ns=failover(pool, nodes, peers, acks), setup_refused=refused)
