@@ -85,6 +85,8 @@ python3 -IB bench/test_live_check.py target/paused/trial.json target/clock/trial
 Each run invokes `live_check.py` and exits nonzero on failure. To replay, use
 `python3 -IB bench/kill/live_check.py target/clock/trial.json`. The controls
 in `test_live_check.py` require passing inputs and break copies in memory.
+Without arguments they take the runs in `recorded/`, one of each cell, made
+with the commands above. Make them again when what `live.py` writes changes.
 Keep the run directory, including the node logs, events, data directories,
 relay log, status samples, operations and exports in `trial.json`, and
 `verify.log`. Moto itself is in memory. The [gates](PLAN.md#a-live-owner-the-gates)

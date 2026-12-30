@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Break the evidence of the two live-owner cells, without changing it on disk.
 
-python3 -IB bench/test_live_check.py PAUSED/trial.json CLOCK/trial.json
+python3 -IB bench/test_live_check.py [PAUSED/trial.json CLOCK/trial.json]
+
+Without them it takes the two runs kept in bench/kill/recorded.
 """
 
 import copy
 import json
+import lzma
 import pathlib
 import sys
 import unittest
@@ -98,8 +101,15 @@ class Controls(unittest.TestCase):
         self.fails(data, "present 2 times")
 
 
+def recorded(path):
+    path = pathlib.Path(path)
+    with (lzma.open if path.suffix == ".xz" else open)(path, "rt", encoding="utf-8") as file:
+        return json.load(file)
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 3:
+    if len(sys.argv) not in (1, 3):
         sys.exit(__doc__)
-    Controls.paused, Controls.clock = [json.loads(pathlib.Path(p).read_text()) for p in sys.argv[1:3]]
-    unittest.main(argv=[sys.argv[0], *sys.argv[3:]])
+    kept = [HERE / "kill/recorded" / f"{cell}.json.xz" for cell in ("paused", "clock")]
+    Controls.paused, Controls.clock = map(recorded, sys.argv[1:] or kept)
+    unittest.main(argv=sys.argv[:1])
