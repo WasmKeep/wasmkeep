@@ -1720,10 +1720,13 @@ async fn an_app_switches_to_recorded_heads_while_it_runs() {
             })
         })
         .collect();
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // One that has taken nothing yet does not know the setting: its next heartbeat says it.
     let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(&shared), "");
-    let says = wasmkeep_cluster::membership::all_heartbeats(&keys).await;
-    assert!(says.unwrap().iter().all(|n| !n.can_history_by_record));
+    eventually("no node goes by the records", async || {
+        let says = wasmkeep_cluster::membership::all_heartbeats(&keys).await;
+        says.is_ok_and(|n| n.len() == 3 && n.iter().all(|n| !n.can_history_by_record))
+    })
+    .await;
 
     switched_on(&shared).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
