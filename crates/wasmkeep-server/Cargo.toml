@@ -61,6 +61,8 @@ hyper.workspace = true
 hyper-util.workspace = true
 tower-service.workspace = true
 rcgen.workspace = true
+# Orders and renews certificates at an ACME authority (docs/deploy/https.md).
+instant-acme.workspace = true
 http-body-util.workspace = true
 bytes.workspace = true
 # block_in_place for a batched capture off an instance (ADR 0034); no new crate.
