@@ -910,8 +910,9 @@ pub enum PeerHeldBlocked {
     /// a witness is version 3, which needs the recorded head.
     #[error(
         "a class with `writes = \"peer-held\"` needs the app to write ownership records with the \
-         recorded head, and it writes version 1: run `wasmkeep app format --enable`, which \
-         switches an app while it runs once its upgrade is finalized, then deploy again"
+         recorded head, and it writes version 1: run `wasmkeep app format --enable`, then try again. \
+         A live switch needs the floor and every live node at {HISTORY_BY_RECORD_RELEASE} or \
+         later. Run no backup during the switch"
     )]
     Version1,
     /// The app's ownership-format setting is unreadable.

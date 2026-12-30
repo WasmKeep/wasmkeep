@@ -2155,6 +2155,78 @@ mod changes_recorded {
 
     const HEADS: &str = "formats/default/shop/recorded-head";
 
+    #[tokio::test]
+    async fn a_deploy_checks_the_writer_again_after_confirmation() {
+        use futures_util::FutureExt as _;
+        use wasmkeep_cluster::app_format::floor;
+        let this = wasmkeep_cluster::upgrade::this_minor().unwrap();
+        let next = this.next();
+        for recreate in [true, false] {
+            let bucket: Arc<dyn ObjectStore> = Arc::new(AtSwap {
+                old_tombstone: true,
+                ..Default::default()
+            });
+            let app = AppRef::new(bucket.clone(), "", "default", "shop");
+            if recreate {
+                app.write_tombstone("again").await.unwrap();
+            } else {
+                publish(&bucket, b"first", false, true).await.unwrap();
+            }
+            let op = if recreate {
+                Operation::Recreate
+            } else {
+                Operation::Deploy
+            };
+            let change = Change::new(&bucket, "", Some(("default", "shop")), op, None);
+            let app = app.for_operator(change, recreate);
+            let mut expected = snapshot(&bucket).await;
+            let key = "formats/default/shop/floor";
+            expected.insert(key.into(), floor::encode(next));
+            let result = app
+                .deploy_changes_with(&deploy_runtime(), assets::changes(b"next"), |_| {
+                    bucket
+                        .put(&key.into(), floor::encode(next).into())
+                        .now_or_never()
+                        .unwrap()
+                        .unwrap();
+                    true
+                })
+                .await;
+            let why = app.check_writer().await.unwrap_err().to_string();
+            assert_eq!(result.unwrap_err().to_string(), why);
+            assert_eq!(snapshot(&bucket).await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_deploy_checks_only_the_writer_before_repair() {
+        let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let app = AppRef::new(bucket.clone(), "", "default", "shop");
+        let rt = deploy_runtime();
+        let first = app.deploy_changes(&rt, peer_held()).await.unwrap();
+        let this = wasmkeep_cluster::upgrade::this_minor().unwrap();
+        let now = super::super::now_ms();
+        // The running app already has a node without the witness word.
+        let node =
+            format!("wasmkeep-node 3\nlive test\n{now}\nn\nhttp://n\n{this}.0\ndefault/shop\n");
+        bucket.put(&"nodes/n".into(), node.into()).await.unwrap();
+        let key = format!("apps/default/shop/{}/counter.wasm", first.current.version);
+        bucket.delete(&key.clone().into()).await.unwrap();
+        let before = snapshot(&bucket).await;
+        let older = app.clone().as_version(this.previous().unwrap());
+        let why = older.check_writer().await.unwrap_err().to_string();
+        let result = older.deploy_changes(&rt, peer_held()).await;
+        assert_eq!(result.unwrap_err().to_string(), why);
+        assert_eq!(snapshot(&bucket).await, before);
+        assert!(
+            app.deploy_changes(&rt, peer_held())
+                .await
+                .unwrap()
+                .unchanged
+        );
+        assert!(snapshot(&bucket).await.contains_key(&key));
+    }
+
     /// The first deploy of an app judges a `peer-held` class by the records that the app gets
     /// from it, which carry a head at a floor from which nodes go by them (ADR 0068, section
     /// 7). An app that is there is judged by what it has. A refusal, as a plan that is
@@ -2246,9 +2318,9 @@ mod changes_recorded {
     }
 
     /// An older node that comes while the plan is read makes the floor of the new app lower, so
-    /// its records get no head: no version of it is published.
+    /// its records would get no head. Refuse before writing even the floor.
     #[tokio::test]
-    async fn a_first_deploy_is_judged_again_by_what_the_app_got() {
+    async fn a_first_deploy_is_judged_again_after_confirmation() {
         use futures_util::FutureExt as _;
         let since = wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
         let below = since.previous().unwrap();
@@ -2269,7 +2341,7 @@ mod changes_recorded {
         assert!(refused.contains("app format --enable"), "{refused}");
         assert!(app.current().await.unwrap().is_none());
         let there: Vec<_> = snapshot(&bucket).await.into_keys().collect();
-        assert_eq!(there, ["formats/default/shop/floor", "nodes/n"]);
+        assert_eq!(there, ["nodes/n"]);
     }
 
     /// An app that is there and writes version 1 has to be switched first, also one that no

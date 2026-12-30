@@ -72,8 +72,9 @@ pub enum OperateError {
     /// how long an actor was idle.
     #[error(
         "the app does not have the recorded-head format, which an encrypted app needs: run \
-         `wasmkeep app format --app {0} --enable`, which switches an app while it runs once its \
-         upgrade is finalized, and run this once more. Nothing written"
+         `wasmkeep app format --app {0} --enable`, then run this once more. A live switch needs \
+         the floor and every live node at {since} or later. Run no backup during the switch. Nothing written",
+        since = upgrade::HISTORY_BY_RECORD_RELEASE
     )]
     NoRecordedHead(String),
     /// Live nodes that could not serve the app then, each with why.

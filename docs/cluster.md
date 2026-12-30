@@ -993,9 +993,10 @@ page keep their anchors here:
 ## Upgrading WasmKeep
 
 Follow [Upgrading WasmKeep](cluster-upgrades.md) for the `wasmkeep` binary.
-In short: one node at a time from the last patch of the minor version before;
-from any older version (0.19 and newer), stop every node, upgrade them all and
-start them all, in one step. Then finalize.
+From the last patch of 0.28, upgrade one node at a time. From an older
+version, stop every node and retire every old command before the first new
+start. Each app with state or registered nodes needs a floor of at least
+0.19 for the jump. Then finalize.
 
 ## Several apps in one process
 

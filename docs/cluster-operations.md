@@ -368,13 +368,20 @@ must say `markers none`. The first acquisition sets it for an empty app.
 A node that refuses the floor logs the reason, stays unready and writes no
 live lease. It cannot clean up markers for you.
 
-An unsupported or missing upgrade floor on an app with actors or registered
-nodes can also prevent startup and writes. A process serving several apps
-continues serving the others and retries the refused app.
-`wasmkeep cluster upgrade status` lists affected apps, including dormant
-ones (`too_old` in `--json`, exit 1). Follow the
-[upgrade procedure](cluster-upgrades.md) for the bucket even if you serve
-the app with `--app` and no `--node-id`.
+An app with state or registered nodes needs an upgrade floor of at least 0.19.
+A node on 0.19.1 can still have floor 0.18. In that case run
+`wasmkeep cluster upgrade finalize` with 0.19.1, check the plan, then repeat
+with `--yes` before the stopped upgrade. For an older or missing floor follow
+the steps that `wasmkeep cluster upgrade status` gives for the app. An unreadable
+node lease can count against every app. A process serving several apps continues
+serving the others and retries the refused app.
+
+The check includes dormant apps. In `--json`, `too_old` lists unsupported floors.
+An unreadable floor appears in `apps` with state `refused` and a reason in `detail`.
+If the bucket fails to return a floor, `errors` names the app and the reason.
+Each case gives exit code 1. Check the other apps too. Follow the
+[upgrade procedure](cluster-upgrades.md) even if you serve the app with
+`--app` and no `--node-id`.
 
 An app with just a deploy gets its floor from the next deploy or first node.
 `app delete`, `deploy --recreate` after deletion, `cluster forget` and
@@ -423,7 +430,8 @@ release's upgrading page says what else applies.
 
 - **Finalize.** `wasmkeep cluster upgrade status` shows `finalize
   pending`; run `wasmkeep cluster upgrade finalize --yes` once you will not
-  go back: the next minor version needs it.
+  go back. Do this before the next rolling upgrade. Pause backups and wait
+  for any running backup to finish before finalizing or switching formats.
 - **Leases.** Released node leases are removed by the live nodes a day
   after their release. For an app with no live node, or with
   `--no-lease-removal`, run
@@ -448,7 +456,13 @@ release's upgrading page says what else applies.
   writes version 1 ownership records it is refused naming `wasmkeep app
   format --enable`, which switches the app while it runs
   ([enabling the recorded-head format](what-saved-means.md#enabling-the-recorded-head-format)).
-  A new app has the format from its first deploy, so that deploy may bring such a class.
+  A first deploy into an empty app, including a recreate, enables recorded
+  heads at floor 0.28 or higher. In 0.29 a recreate raises a lower floor
+  to 0.28. For a new name, a live 0.27 node of another app under the
+  prefix can give a new app floor 0.27. At that floor an unencrypted app
+  needs the setting enabled separately before a `peer-held` deploy.
+  A live switch needs a floor of at least 0.28 and every live node on 0.28 or later.
+  On exit code 3 repeat `--enable` and wait for exit code 0 before deploying.
   Every node with a cluster listener announces the word; check
   `cluster status` shows each live node with it before such a deploy.
 

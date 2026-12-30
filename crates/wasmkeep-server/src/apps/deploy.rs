@@ -863,9 +863,18 @@ impl AppRef {
         if !unchanged && !plan(&diff) {
             return Err(DeployError::Stopped);
         }
-        if recreate && !manifest.peer_held.is_empty() {
-            // While it is still deleted: such a class needs what the app may not get.
-            self.check_recreated_readers(&manifest).await?;
+        // The floor or the live nodes may have changed while the operator
+        // read the plan. Check again before recording intent or lifting a tombstone.
+        if unchanged {
+            // No plan and no new readers, but repairs and collection still write.
+            self.check_writer().await?;
+        } else {
+            if recreate {
+                self.check_recreated_readers(&manifest).await?;
+            } else {
+                self.check_readers(&manifest).await?;
+            }
+            self.check_imports(&imports, &kept).await?;
         }
         let version = self
             .propose(read.as_ref().map(|r| &r.0), unchanged, None)

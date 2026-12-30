@@ -31,9 +31,8 @@ pub(crate) enum UpgradeCommand {
     /// floor (the lowest version allowed to serve it), one state (`one
     /// version`, `mixed`, `finalize pending`, `no live node`, `node below
     /// the floor`, `refused`) and the nodes that block a finalize. Then
-    /// every app that this version does not take over, dormant ones included
-    /// (every app with state or a deploy under the prefix): its floor is below
-    /// 0.19, and it has actors in the bucket or registered nodes. Exits with 0
+    /// check every app with state or a deploy, dormant ones included, for
+    /// unreadable floors and floors below 0.19 with state or registered nodes. Exits with 0
     /// for `one version`, 3 while an upgrade is under way (`mixed`, `finalize
     /// pending`) or no node is live, 1 for a state that needs attention or an
     /// unreadable floor, and 1 when an app is too old: run it before upgrading
@@ -63,7 +62,7 @@ pub(crate) struct StatusArgs {
     bucket: String,
 
     /// One app, TENANT/APP, instead of every app with registered nodes
-    /// (and, for those too old, every app with state or a deploy).
+    /// (including checks for old or unreadable floors on dormant apps).
     #[arg(long, value_parser = crate::parse_app)]
     app: Option<(String, String)>,
 
@@ -118,18 +117,10 @@ pub(crate) fn run(command: UpgradeCommand) -> anyhow::Result<()> {
                         .expect("status concurrency is nonzero")
                 },
             );
-            let apps = rt
-                .block_on(upgrade::read_statuses(
-                    &bucket,
-                    named(&args.app).as_deref(),
-                    crate::status::now_ms(),
-                    horizon_ms(),
-                ))
+            let Status { apps, old, errors } = rt
+                .block_on(read_status(&bucket, named(&args.app).as_deref()))
                 .map_err(|e| anyhow::anyhow!("reading the cluster: {e}"))?;
-            let old = rt
-                .block_on(read_too_old(&bucket, named(&args.app).as_deref(), &apps))
-                .map_err(|e| anyhow::anyhow!("reading the apps' upgrade floors: {e}"))?;
-            let code = if old.is_empty() {
+            let code = if old.is_empty() && errors.is_empty() {
                 status_exit(&apps, this)
             } else {
                 1
@@ -140,10 +131,20 @@ pub(crate) fn run(command: UpgradeCommand) -> anyhow::Result<()> {
                     .iter()
                     .map(|(app, why)| json!({ "app": app, "detail": why }))
                     .collect();
+                if !errors.is_empty() {
+                    json["errors"] = errors
+                        .iter()
+                        .map(|(app, why)| json!({ "app": app, "detail": why }))
+                        .collect();
+                }
                 json["exit_code"] = json!(code);
                 format!("{json:#}\n")
             } else {
-                status_text(&args.bucket, &apps, this) + &too_old_text(&old)
+                let mut out = status_text(&args.bucket, &apps, this) + &too_old_text(&old);
+                for (app, why) in errors {
+                    let _ = writeln!(out, "error: {app}: {why}");
+                }
+                out
             };
             (out, code)
         }
@@ -209,52 +210,66 @@ pub(crate) fn status_exit(apps: &[AppUpgrade], this: Minor) -> u8 {
     }
 }
 
-/// The apps that this version does not take over ([`upgrade::too_old`]), each
-/// with why: `only`, or among every app with registered nodes (`apps`) and
-/// every app with state or a deploy folder under the prefix, dormant apps
-/// included. One whose floor cannot be read is named by its state.
-///
-/// # Errors
-/// The bucket did not answer.
-pub(crate) async fn read_too_old(
-    bucket: &ObjectStoreBucket,
-    only: Option<&str>,
-    apps: &[AppUpgrade],
-) -> anyhow::Result<Vec<(String, String)>> {
-    use futures_util::{StreamExt as _, TryStreamExt as _};
-    use wasmkeep_cluster::lease::Bucket as _;
-    let mut names: Vec<String> = match only {
+#[derive(Default)]
+struct Status {
+    apps: Vec<AppUpgrade>,
+    old: Vec<(String, String)>,
+    errors: Vec<(String, String)>,
+}
+
+/// Use the same floor read for status and the age check, including dormant
+/// apps in the check for old or unreadable floors. A failed read of one app must not hide the others.
+async fn read_status(bucket: &ObjectStoreBucket, only: Option<&str>) -> anyhow::Result<Status> {
+    use futures_util::StreamExt as _;
+    let now = crate::status::now_ms();
+    let nodes = wasmkeep_cluster::membership::all_heartbeats(bucket).await?;
+    let mut names = match only {
         Some(app) => vec![app.to_owned()],
         None => {
             let mut names = gf::apps_in_bucket(bucket).await?;
-            names.extend(apps.iter().map(|a| a.app.clone()));
+            names.extend(upgrade::apps_of(&nodes));
             names
         }
     };
     names.sort();
     names.dedup();
-    let mut old: Vec<(String, String)> = futures_util::stream::iter(names)
-        .map(|app| async move {
+    let read = async |app: String| {
+        let status = upgrade::status_of(bucket, &app, &nodes, now, horizon_ms()).await;
+        let status = match status {
+            Ok(status) => status,
+            Err(e) => return Err((app, format!("cannot read the upgrade floor: {e}"))),
+        };
+        let mut old = None;
+        if let Ok(found) = status.floor {
             let (tenant, name) = app.split_once('/').unwrap_or((&app, ""));
-            let read = bucket.get(&floor::relative_key(tenant, name)).await?;
-            let why = match floor::decode(read.as_ref().map(|(body, _)| body.as_slice())) {
-                Ok(found) => {
-                    let age = upgrade::too_old(bucket, tenant, name, found).await?;
-                    age.too_old
+            match upgrade::too_old(bucket, tenant, name, found).await {
+                Ok(age) => old = age.too_old,
+                Err(e) => return Err((app, format!("cannot check the upgrade floor: {e}"))),
+            }
+        }
+        Ok((status, old))
+    };
+    let mut results = futures_util::stream::iter(names)
+        .map(read)
+        .buffered(crate::status::STATUS_READS_AT_ONCE);
+    let mut out = Status::default();
+    while let Some(result) = results.next().await {
+        match result {
+            Ok((status, old)) => {
+                if let Some(why) = old {
+                    out.old.push((status.app.clone(), why));
                 }
-                Err(_) => None,
-            };
-            anyhow::Ok(why.map(|why| (app, why)))
-        })
-        .buffer_unordered(crate::status::STATUS_READS_AT_ONCE)
-        .try_filter_map(async |old| Ok(old))
-        .try_collect()
-        .await?;
-    old.sort();
-    Ok(old)
+                if only.is_some() || !status.nodes.is_empty() || status.floor.is_err() {
+                    out.apps.push(status);
+                }
+            }
+            Err(error) => out.errors.push(error),
+        }
+    }
+    Ok(out)
 }
 
-/// What [`read_too_old`] found, as text: nothing without one.
+/// The apps below the oldest floor, as text: nothing without one.
 pub(crate) fn too_old_text(old: &[(String, String)]) -> String {
     let mut out = String::new();
     if !old.is_empty() {
@@ -274,20 +289,29 @@ pub(crate) fn too_old_text(old: &[(String, String)]) -> String {
 /// An app from before the oldest floor is named by [`too_old_text`].
 pub(crate) fn start_warning(app: &AppUpgrade, this: Minor) -> Option<String> {
     let found = app.floor.ok()?;
+    if let Err(why) = floor::allows(found, this) {
+        return Some(format!("no node of {this} starts for {}: {why}", app.app));
+    }
     let serves = app.nodes.iter().any(|n| n.live && n.minor == Some(this));
     if floor::in_force(found) < floor::OLDEST || serves || in_its_place(app, this).is_some() {
         return None;
     }
-    let why = upgrade::starts_over(found, this, !app.nodes.is_empty(), &app.nodes).err()?;
+    let why = upgrade::starts_over(found, this, !app.nodes.is_empty(), &app.nodes)
+        .err()
+        .or_else(|| {
+            reader_warning(app, this)
+                .map(|_| "stop the live nodes outside its version range first".to_owned())
+        })?;
     Some(format!("no node of {this} starts for {}: {why}", app.app))
 }
 
-/// With no live node: the one node whose lease does not say that it stopped, and that starts on
+/// The one node whose lease does not say that it stopped, and that starts on
 /// this version under its own id. A start leaves its own lease out: that one is judged by the
 /// check of the node id.
 fn in_its_place(app: &AppUpgrade, this: Minor) -> Option<&upgrade::NodeVersion> {
     let found = app.floor.ok()?;
-    if app.nodes.iter().any(|n| n.live) {
+    // Leaving out a stale lease cannot change the floor or the live versions.
+    if reader_warning(app, this).is_some() {
         return None;
     }
     let starts =
@@ -295,15 +319,18 @@ fn in_its_place(app: &AppUpgrade, this: Minor) -> Option<&upgrade::NodeVersion> 
     if starts(&app.nodes) {
         return None;
     }
-    app.nodes.iter().find(|own| {
-        let others: Vec<_> = app
-            .nodes
-            .iter()
-            .filter(|n| n.id != own.id)
-            .cloned()
-            .collect();
-        starts(&others)
-    })
+    app.nodes
+        .iter()
+        .filter(|n| !n.live && !n.stopped())
+        .find(|own| {
+            let others: Vec<_> = app
+                .nodes
+                .iter()
+                .filter(|n| n.id != own.id)
+                .cloned()
+                .collect();
+            starts(&others)
+        })
 }
 
 /// That a node of this version starts over the app's floor although it is more than one minor
@@ -312,7 +339,7 @@ fn in_its_place(app: &AppUpgrade, this: Minor) -> Option<&upgrade::NodeVersion> 
 fn start_note(app: &AppUpgrade, this: Minor) -> Option<String> {
     let found = app.floor.ok()?;
     let floor = floor::in_force(found);
-    if floor < floor::OLDEST || app.nodes.iter().any(|n| n.live) {
+    if floor < floor::OLDEST || app.nodes.iter().any(|n| n.live && n.minor == Some(this)) {
         return None;
     }
     if let Some(own) = in_its_place(app, this) {
@@ -322,6 +349,9 @@ fn start_note(app: &AppUpgrade, this: Minor) -> Option<String> {
              that it has ended, run `wasmkeep cluster fence {0}` and wait 15 s",
             own.id, own.version, app.app
         ));
+    }
+    if app.nodes.iter().any(|n| n.live) {
+        return None;
     }
     (upgrade::far_below(found, this) && start_warning(app, this).is_none()).then(|| {
         format!(
