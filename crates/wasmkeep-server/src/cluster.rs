@@ -626,7 +626,9 @@ pub(crate) struct Cluster {
     /// [`Owners::witness_format_read`] follows it.
     witness_gate: Mutex<Option<(tokio::time::Instant, bool)>>,
     /// The gate of ADR 0068 as last read ([`Self::history_by_record`]).
-    history_gate: tokio::sync::Mutex<history_gate::HistoryGate>,
+    history_gate: Arc<tokio::sync::Mutex<history_gate::HistoryGate>>,
+    /// Whether the upgrade floor, as last read, lets that gate be open.
+    floor_opens_history: std::sync::atomic::AtomicBool,
     /// This node's own witness store, once open.
     local_witness: std::sync::OnceLock<std::sync::Weak<witness::Witness>>,
     /// Whether the node's witness store is open, or it opens none; `Some(false)` if
@@ -1375,7 +1377,8 @@ impl Cluster {
             .with_reads(Arc::clone(&transport.lease_reads))
             .with_report(report_owners_event),
             witness_gate: Mutex::new(None),
-            history_gate: tokio::sync::Mutex::default(),
+            history_gate: Arc::default(),
+            floor_opens_history: std::sync::atomic::AtomicBool::new(false),
             local_witness: std::sync::OnceLock::new(),
             witness_known: tokio::sync::watch::Sender::new((!opens_witness).then_some(true)),
             witness_said: std::sync::Mutex::default(),
