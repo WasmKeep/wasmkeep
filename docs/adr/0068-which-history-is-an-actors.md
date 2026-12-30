@@ -157,7 +157,7 @@ The floor and the nodes are read at different times, and one order is safe: the 
 showed the floor at this release. A node below the floor that serves wrote its lease, read the floor once more, and found
 it lower. So its lease was there before the floor was written, and a listing sent after the floor was seen shows it. In the
 other order it can come between the two and be missed. Once the floor was seen it is read again beside the listing: that
-costs no order, and finds an app that was deleted and begun again under a lower one. A node at this release that does not
+costs no order, and shuts the gate should the floor be lower again. No command lowers it under a node that serves the app. A node at this release that does not
 say the word yet can come at any time. It shuts the gate for the others once their answer is over, at most one horizon
 later.
 
