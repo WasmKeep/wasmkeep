@@ -78,6 +78,8 @@ fn component(lang: &str, role: &str) -> Option<Vec<u8>> {
 async fn start(data: &std::path::Path, db: &[u8], app: &[u8]) -> (SocketAddr, oneshot::Sender<()>) {
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 32,
+        // What an SDK answers, not how fast.
+        cpu_budget: std::time::Duration::from_secs(1),
         ..RuntimeConfig::default()
     })
     .unwrap();

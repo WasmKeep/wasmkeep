@@ -338,6 +338,8 @@ fn connection(kind: &str) -> Connection {
 async fn start(data: &Path, wasm: &[u8], kind: &str, url: &str, db: SocketAddr) -> SocketAddr {
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 8,
+        // What an SDK answers, not how fast.
+        cpu_budget: Duration::from_secs(1),
         ..RuntimeConfig::default()
     })
     .unwrap();
