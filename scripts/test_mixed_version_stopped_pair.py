@@ -49,6 +49,12 @@ class Both(unittest.TestCase):
             self.assertIn('mv/x', str(said.exception))
 
 
+class Counters(unittest.TestCase):
+    def test_each_node_counts(self):
+        read = {('c0', 'a'): '3', ('c0', 'b'): '2', ('c1', 'a'): '5', ('c1', 'b'): '5'}
+        self.assertEqual(PAIR['counters_wrong']({'c0': 3, 'c1': 5}, read), {('c0', 'b'): '2'})
+
+
 class Files(unittest.TestCase):
     def test_the_sum_is_that_of_the_bytes(self):
         for size in (0, 1, 250, 251, 252, 9 << 20):

@@ -133,9 +133,10 @@
 #   minutes. It is no pass of the check.
 #   MIXED_VERSION_ONLY=stopped: the check of a pair whose nodes are all stopped in between
 #   (scripts/mixed-version/stopped-pair.py), about fifteen minutes. OLD_VERSION is 0.19 or later,
-#   and may be several minor versions below the new side. From one or two below, the app also goes
-#   back to the old release before the finalize, and an old and a new node are started at once;
-#   from an older one the old nodes are killed, and the way is forward.
+#   and may be several minor versions below the new side. The old release is then shut out once the
+#   new side has served. From one or two below, the app also goes back to the minor version before
+#   the new side, and an old and a new node are started at once; from an older one the old nodes
+#   are killed.
 #   MIXED_VERSION_THROUGH (unset, with `stopped`): a pinned release that serves the app
 #   in between and is never finalized.
 set -euo pipefail
@@ -1739,12 +1740,22 @@ if [ "$only" = restore-counts ]; then restore_counts_step; only_ends; fi
 # ---------------------------------------------------------------- every node stopped
 # Its lines are counted here; one that ends without `END` was cut short.
 stopped_pair() {
-  local args=() through=${MIXED_VERSION_THROUGH:-} rc
-  # Back to the old release before the finalize is promised from the minor version
-  # before the last one; from an older one the way is forward, here after a crash.
-  if [ "$new_minor" = "${old_minor%.*}.$(( ${old_minor#*.} + 1 ))" ] || [ "$new_minor" = "${old_minor%.*}.$(( ${old_minor#*.} + 2 ))" ]; then
-    args+=(--back --race)
-  else args+=(--kill); fi
+  local args=() through=${MIXED_VERSION_THROUGH:-} rc previous before
+  before=${new_minor%.*}.$(( ${new_minor#*.} - 1 ))
+  # Before the finalize the way back is the minor version before the new side: the old
+  # release itself, or the last pinned one of that minor version. An older one is shut out.
+  if [ "$old_minor" = "$before" ]; then args+=(--previous "$old_bin" --previous-label "$old_short")
+  else
+    args+=(--shut-out)
+    if minor_ge "$old_minor" "${before%.*}.$(( ${before#*.} - 1 ))"; then
+      previous=$(printf '%s\n' "${!PINNED_SHA256[@]}" | grep -F "v$before." | sort -V | tail -n 1) \
+        || { echo "no release of $before is pinned" >&2; exit 2; }
+      fetch_release "$previous" "${PINNED_SHA256[$previous]}"
+      args+=(--previous "$RELEASE_BIN" --previous-label "${previous#v}")
+      # The orders of a start are the same whatever ran in between.
+      [ -n "$through" ] || args+=(--race)
+    else args+=(--kill); fi
+  fi
   if minor_ge "$old_minor" 0.26; then args+=(--seal); fi
   if [ -n "$through" ]; then
     [ -n "${PINNED_SHA256[$through]:-}" ] || { echo "no SHA-256 pinned for MIXED_VERSION_THROUGH $through" >&2; exit 2; }

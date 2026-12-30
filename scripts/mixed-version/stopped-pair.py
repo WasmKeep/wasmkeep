@@ -13,13 +13,15 @@ first version on and are read for the first time by a later one.
 
 - by default, forward only: the old release, then this checkout, then `finalize`;
 - `--through BIN`: another release in between, whose upgrade nobody finalizes;
-- `--back`: before the finalize the old release serves once more what this checkout
-  wrote, then this checkout again;
+- `--shut-out`: once this checkout has served, the old release does not start and changes
+  nothing: this checkout raised the floor;
+- `--previous BIN`: before the finalize the release before this checkout serves what this
+  one wrote, then this checkout again;
 - `--kill`: the nodes of the old release are killed (SIGKILL) at one moment, with writes
   on a witness alone. This checkout does not start until each is fenced;
 - `--lose-disk`: node c starts with an empty data directory after the old release;
-- `--race`: before all that, on an app of its own, a node of the old release and one of this
-  checkout are started at one moment, again and again: one of them serves, never both;
+- `--race`: before all that, on apps of their own, a node of the old release and one of this
+  checkout start together, in each order of their writes that matters: never both serve;
 - `--refused TEXT`: this checkout must not start, says TEXT, and changes nothing; the
   old release then goes on.
 
@@ -81,6 +83,11 @@ def alarms_wrong(read):
     return {a: v for a, v in read.items() if v != ('1', '1')}
 
 
+def counters_wrong(want, read):
+    """Of {(actor, node): answer}, each that is not the count in `want`."""
+    return {k: v for k, v in read.items() if v != str(want[k[0]])}
+
+
 def summed(size):
     """What `GET /stream/KEY` of blob-routes.rs says of a file of `size` bytes."""
     whole, rest = divmod(size, 251)
@@ -91,12 +98,13 @@ def summed(size):
 class App(HELD.Cluster):
     """The nodes of one app, on the ports of scripts/mixed-version.sh."""
 
-    def __init__(self, args, app, nodes, held):
+    def __init__(self, args, app, nodes, held, place=None):
         self.app, self.nodes, self.held = app, nodes, held
-        args.dir.joinpath(nodes).mkdir()
-        HELD.Cluster.__init__(self, argparse.Namespace(**{**vars(args), 'dir': args.dir / nodes}))
-        self.binary = {'old': args.old, 'new': args.new, 'through': args.through}
-        self.labels = {'old': args.old_label, 'new': 'new', 'through': args.through_label}
+        place = args.dir / (place or nodes)
+        place.mkdir()
+        HELD.Cluster.__init__(self, argparse.Namespace(**{**vars(args), 'dir': place}))
+        self.binary = {'old': args.old, 'new': args.new, 'through': args.through, 'previous': args.previous}
+        self.labels = {'old': args.old_label, 'new': 'new', 'through': args.through_label, 'previous': args.previous_label}
         at = {n: args.port_base + i for i, n in enumerate('abcdef', 1)}
         self.port = {n: at[n] for n in nodes}
         self.cluster_port = {n: at[n] + 10 for n in nodes}
@@ -210,8 +218,11 @@ class App(HELD.Cluster):
                 self.asleep.append(actor)
         for i, node in enumerate(nodes):
             for n in range(3):
-                self.durable[f'c{i}'] = int(self.must('POST', node, f'/actor/t/c{i}/durable'))
-                self.plain[f'c{i}'] = int(self.must('POST', node, f'/actor/fast/c{i}/plain'))
+                for kept, path in ((self.durable, f't/c{i}/durable'), (self.plain, f'fast/c{i}/plain')):
+                    before = kept.get(f'c{i}', 0)
+                    kept[f'c{i}'] = int(self.must('POST', node, f'/actor/{path}'))
+                    if kept[f'c{i}'] != before + 1:
+                        self.check(f'{path}: the write after {before} is number {before + 1}', False, kept[f'c{i}'])
         actor = f'gone-{phase}'
         self.must('POST', nodes[-1], f'/actor/t/{actor}/durable')
         self.must('POST', nodes[-1], f'/actor/t/{actor}/delete-durable')
@@ -282,8 +293,9 @@ class App(HELD.Cluster):
         self.load_goes(True)
         self.reads += 1
         for kind, path, want in (('durable', 't/{}/durable', self.durable), ('batched plain', 'fast/{}/plain', self.plain)):
-            read = {a: self.ask('GET', n, '/actor/' + path.format(a))[1] for a in want for n in self.nodes}
-            self.check(f'{kind} counters: {want}', read == {a: str(v) for a, v in want.items()}, read)
+            read = {(a, n): self.ask('GET', n, '/actor/' + path.format(a))[1] for a in want for n in self.nodes}
+            wrong = counters_wrong(want, read)
+            self.check(f'{kind} counters through each of {who}: {want}', not wrong, wrong)
         read = {a: self.ask('GET', self.nodes[0], f'/actor/t/{a}/durable') for a in self.gone}
         self.check(f'{len(self.gone)} deleted actors hold nothing', all(v == (200, '0') for v in read.values()), read)
         for node in self.nodes:
@@ -401,13 +413,18 @@ class App(HELD.Cluster):
             self.child[node].kill()
         for node in self.nodes:
             self.child[node].wait()
-        until(lambda: not any(p.kept for p in self.proxy.values()), 20)
+        if not until(lambda: not any(p.kept for p in self.proxy.values()), 20):
+            raise Stop('an upload of a killed node is still kept back')
         for proxy in self.proxy.values():
             proxy.holding = False
         held = {a: n for a, n in tail.items() if a.startswith('held/')}
         if held:
             self.check(f'every node killed with writes that a witness alone holds: {held}', all(held.values()), tail)
         say('NOTE', f'{sum(p.passed for p in self.proxy.values()) - passed} uploads were sent on just before')
+
+    def stop_race(self):
+        for node in self.nodes:
+            self.end(node, signal.SIGTERM)
 
     def end_all(self):
         for _, _, child in self.clients:
@@ -490,13 +507,13 @@ def objects(apps):
     return found
 
 
-def refused(apps, text):
-    say('STEP', 'this version does not start')
+def refused(apps, text, side='new'):
+    say('STEP', f'{apps[0].labels[side]} does not start')
     before = objects(apps)
     for app in apps:
         marks = {n: app.log(n).stat().st_size for n in app.nodes}
         for node in app.nodes:
-            app.start(node, 'new')
+            app.start(node, side)
         for node in app.nodes:
             def said(node=node, app=app, marks=marks):
                 return re.sub(r'\x1b\[[0-9;]*m', '', app.log(node).read_bytes()[marks[node]:].decode(errors='replace'))
@@ -518,49 +535,116 @@ def refused(apps, text):
     check(f'none of {len(before)} objects changed', not changed, changed)
 
 
-def race(app):
-    """Node e of the old release and node f of this checkout, started together. The old one
-    looks for other nodes before it writes its lease and never after, so what is wrong shows
-    only where its write falls between the other's look and its own."""
-    make(app)
-    say('STEP', f'{app.app}: an old and a new node at once')
-    served = []
-    for turn, wait in enumerate((-1, -0.3, -0.1, -0.05, 0, 0.05, 0.1, 0.3, 1)):
-        # New ids: a node that finds its own released lease starts sooner than one without.
-        app.again = str(turn)
-        marks = {n: app.log(n).stat().st_size if app.log(n).exists() else 0 for n in app.nodes}
+# What a node says that finds the other one, or its floor. Another reason is another fault.
+BESIDE, RAISED = 'runs only beside', 'older than the floor'
+RUNS, GAVE_WAY = 'nodes of another version run', 'upgrade floor is now'
+
+
+def race(args):
+    """An old node (e) and one of this checkout (f) that start together, each time in an app of
+    its own. The old one lists the nodes, writes its lease, then reads the floor: the orders
+    that matter are made with the proxies, which hold a write back."""
+    def step(name, what):
+        app = App(args, f'mv/race-{name}', 'ef', False, f'race-{name}')
+        # Every app is under one prefix, and so are the leases: other ids.
+        app.again = f'-{name}'
+        args.apps.append(app)
+        make(app)
+        say('STEP', f'{app.app}: {what}')
+        return app
+
+    def ready(app, node):
+        try:
+            return app.get(app.port[node], '/_wasmkeep/ready')[0] == 200
+        except OSError:
+            return False
+
+    def says(app, node):
+        """`serves`, or why the node stopped, or nothing yet."""
+        if ready(app, node):
+            return 'serves'
+        text = re.sub(r'\x1b\[[0-9;]*m', '', app.log(node).read_text(errors='replace'))
+        return text.rsplit(' ERROR ', 1)[1].splitlines()[0] if ' ERROR ' in text else ''
+
+    def met(what, true, secs=60):
+        if not until(true, secs, 0.05):
+            raise Stop(f'{what}: not within {secs} s')
+
+    def serves(app, node):
+        check(f'{app.app}: {app.label(node)} serves', until(lambda: says(app, node) == 'serves', 60), says(app, node))
+
+    def stops(app, node, *reasons):
+        met(f'{app.app}: {app.label(node)} says why it stops', lambda: says(app, node) not in ('', 'serves'))
+        why = says(app, node)
+        check(f'{app.app}: {app.label(node)} stops, and says why: {why[:150]}', any(r in why for r in reasons), why)
+        check(f'{app.app}: {app.label(node)} is not ready', not ready(app, node))
+
+    def write(app, node, count):
+        got = app.must('POST', node, '/actor/t/race/durable')
+        check(f'{app.app}: write {count} is there once', got == str(count), got)
+
+    bucket, _, prefix = args.bucket.removeprefix('s3://').partition('/')
+
+    def lease(app, node):
+        return FILES.Store(args.endpoint, bucket).list(f'{prefix}/nodes/{node + app.again}')
+
+    app = step('late', "the old node's lease gets through long after the new one serves")
+    app.proxy['e'].shut = ('/nodes/',)
+    app.start('e', 'old')
+    app.start('f', 'new')
+    met('the old node has listed, and writes its lease', lambda: app.proxy['e'].kept)
+    serves(app, 'f')
+    write(app, 'f', 1)
+    time.sleep(20)
+    check(f'{app.app}: the old node still tries', app.proxy['e'].kept > 0 and not says(app, 'e'), says(app, 'e'))
+    app.proxy['e'].shut = ()
+    stops(app, 'e', RAISED)
+    write(app, 'f', 2)
+    app.stop_race()
+
+    app = step('first', 'the old node reads the floor right before the new one raises it')
+    app.proxy['e'].shut, app.proxy['f'].shut = ('/nodes/',), ('/floor',)
+    app.start('e', 'old')
+    met('the old node has listed, and writes its lease', lambda: app.proxy['e'].kept)
+    app.start('f', 'new')
+    met('the new node has listed, and raises the floor', lambda: app.proxy['f'].kept)
+    app.proxy['e'].shut = ()
+    serves(app, 'e')
+    app.proxy['f'].shut = ()
+    stops(app, 'f', GAVE_WAY)
+    write(app, 'e', 1)
+    app.stop_race()
+
+    app = step('unseen', 'the new node serves, and its lease is not renewed while the old one starts')
+    app.start('f', 'new')
+    serves(app, 'f')
+    write(app, 'f', 1)
+    app.proxy['f'].shut = ('/nodes/',)
+    time.sleep(12)
+    app.start('e', 'old')
+    stops(app, 'e', RAISED)
+    app.proxy['f'].shut = ()
+    check(f'{app.app}: the old node wrote no lease', not lease(app, 'e'), lease(app, 'e'))
+    write(app, 'f', 2)
+    app.stop_race()
+
+    for turn, wait in enumerate((-0.05, 0, 0.05)):
+        app = step(f'free-{turn}', f'nothing held back, the new node {wait:+} s after the old one')
         order = [('e', 'old'), ('f', 'new')]
         for i, (node, side) in enumerate(order if wait >= 0 else order[::-1]):
             app.start(node, side)
             if i == 0:
                 time.sleep(abs(wait))
-        says = {}
-
-        def settled(marks=marks, says=says):
-            for node in app.nodes:
-                try:
-                    if app.get(app.port[node], '/_wasmkeep/ready')[0] == 200:
-                        says[node] = 'serves'
-                except OSError:
-                    pass
-                text = app.log(node).read_bytes()[marks[node]:].decode(errors='replace')
-                if node not in says and ' ERROR ' in text:
-                    says[node] = text.split(' ERROR ', 1)[1].splitlines()[0]
-            return len(says) == 2
-        until(settled, 90)
-        # Both looked at once more: one that served beside the other would by now.
+        met('both nodes serve or stop', lambda app=app: all(says(app, n) for n in app.nodes), 90)
         time.sleep(3)
-        settled()
-        ready = [n for n, what in says.items() if what == 'serves']
-        check(f'{app.app}: with the new node {wait:+} s after the old one, one of them serves ({", ".join(map(app.label, ready))})',
-              len(ready) == 1 and len(says) == 2, says)
-        for node in ready[:1]:
-            served.append(app.side[node])
-            got = app.must('POST', node, '/actor/t/race/durable')
-            check(f'{app.app}: write {len(served)} is there once', got == str(len(served)), got)
-        for node in app.nodes:
-            app.end(node, signal.SIGTERM)
-    say('NOTE', f'{app.app}: served in turn by {", ".join(served)}')
+        served = [n for n in app.nodes if ready(app, n)]
+        check(f'{app.app}: not both serve ({", ".join(map(app.label, served)) or "none"})', len(served) < 2, served)
+        for node, reasons in (('e', (BESIDE, RAISED)), ('f', (BESIDE, RUNS, GAVE_WAY))):
+            if node not in served:
+                stops(app, node, *reasons)
+        for node in served:
+            write(app, node, 1)
+        app.stop_race()
 
 
 def each(apps, do):
@@ -585,9 +669,8 @@ def each(apps, do):
 
 def run(args, apps):
     kept = {}
-    apps, racing = apps[:2], apps[2]
     if args.race:
-        race(racing)
+        race(args)
     for app in apps:
         make(app)
 
@@ -624,8 +707,10 @@ def run(args, apps):
     if args.through:
         each(apps, turn('through', 'through'))
     each(apps, turn('new', 'new'))
-    if args.back:
-        each(apps, turn('back', 'old'))
+    if args.shut_out:
+        refused(apps, RAISED, 'old')
+    if args.previous:
+        each(apps, turn('back', 'previous'))
         each(apps, turn('new-again', 'new'))
     say('STEP', 'finalize, with every node stopped')
     for app in apps:
@@ -656,15 +741,18 @@ def main():
     p.add_argument('--dir', required=True, type=pathlib.Path)
     p.add_argument('--through')
     p.add_argument('--through-label', default='')
+    p.add_argument('--previous')
+    p.add_argument('--previous-label', default='')
     p.add_argument('--refused')
-    for name in ('back', 'kill', 'lose-disk', 'seal', 'race'):
+    for name in ('shut-out', 'kill', 'lose-disk', 'seal', 'race'):
         p.add_argument(f'--{name}', action='store_true')
     args = p.parse_args()
     args.env = {k: v for k, v in os.environ.items() if k != 'AWS_ENDPOINT'} | {'AWS_ENDPOINT': args.endpoint}
-    apps = [App(args, 'mv/stopped', 'abc', True), App(args, 'mv/alone', 'd', False), App(args, 'mv/race', 'ef', False)]
+    apps = [App(args, 'mv/stopped', 'abc', True), App(args, 'mv/alone', 'd', False)]
+    args.apps = every = [*apps]
 
     def leave(*_):
-        for app in apps:
+        for app in every:
             app.end_all()
         os._exit(143)
     signal.signal(signal.SIGTERM, leave)
@@ -674,7 +762,7 @@ def main():
     except Stop as why:
         say('FAIL', f'the phase stopped: {why}')
     finally:
-        for app in apps:
+        for app in every:
             app.end_all()
     say('END')
 

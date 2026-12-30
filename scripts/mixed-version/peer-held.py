@@ -120,11 +120,12 @@ def missing(sent, acked, exports):
 # ------------------------------------------------------------------ the bucket, through a proxy a node
 class Proxy(ThreadingHTTPServer):
     """What a node calls its S3 endpoint. While `holding`, a write of an actor's
-    history is kept back until its sender is gone, and then dropped."""
+    history is kept back until its sender is gone, and then dropped. So is one of a key
+    with a part of `shut` in it."""
     daemon_threads = True
 
     def __init__(self, upstream):
-        self.upstream, self.holding = upstream, False
+        self.upstream, self.holding, self.shut = upstream, False, ()
         self.lock, self.kept, self.dropped, self.passed = threading.Lock(), 0, 0, 0
         self.reads = []  # of actors' history: (when, path)
         super().__init__(('127.0.0.1', 0), Pass)
@@ -151,13 +152,13 @@ class Pass(BaseHTTPRequestHandler):
             pass
         return b''.join(parts)
 
-    def kept_back(self):
-        """Waits for the sender to go away. True if it did: nothing is sent on."""
+    def kept_back(self, held):
+        """Waits while `held()` for the sender to go away. True if it did: nothing is sent on."""
         proxy = self.server
         with proxy.lock:
             proxy.kept += 1
         try:
-            while proxy.holding:
+            while held():
                 if select.select([self.connection], [], [], 0.05)[0]:
                     try:
                         gone = not self.connection.recv(1, socket.MSG_PEEK)
@@ -176,8 +177,13 @@ class Pass(BaseHTTPRequestHandler):
     def forward(self):
         proxy = self.server
         body = self.body()
+        def shut():
+            return self.command == 'PUT' and any(part in urllib.parse.unquote(self.path) for part in proxy.shut)
+        if shut() and self.kept_back(shut):
+            self.close_connection = True
+            return
         if self.command == 'PUT' and '/actors/' in urllib.parse.unquote(self.path):
-            if proxy.holding and self.kept_back():
+            if proxy.holding and self.kept_back(lambda: proxy.holding):
                 self.close_connection = True
                 return
             with proxy.lock:

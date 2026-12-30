@@ -321,19 +321,28 @@ says which on its first line and in the report:
   phase, the old CLI on a finalized cluster and the side app are left
   out.
 
-A cluster whose nodes are all stopped may skip minor versions. That is a check of its own, about fifteen
-minutes for each pair, and it runs for these two before the tag of a minor version:
+A cluster whose nodes are all stopped may skip minor versions. That is a check of its own, fifteen to
+twenty-five minutes for each run. All three run before the tag of a minor version:
 
 ```bash
-MIXED_VERSION_ONLY=stopped ./scripts/mixed-version.sh v0.27.0   # two minor versions below: and back
-MIXED_VERSION_ONLY=stopped ./scripts/mixed-version.sh v0.19.1   # the oldest that is taken over: forward
+export MIXED_VERSION_ONLY=stopped
+./scripts/mixed-version.sh v0.27.0                                 # two minor versions below
+./scripts/mixed-version.sh v0.19.1                                 # the oldest that is taken over
+MIXED_VERSION_THROUGH=v0.28.0 ./scripts/mixed-version.sh v0.27.0   # the one between never finalized
 ```
 
 Each writes every kind of state with the old release, stops every node, starts this checkout over the floor as
-it was left, and compares each acknowledged write, alarm, file, room and secret, through each node and from the
-bucket. The first also goes back to the old release before the finalize, and starts an old and a new node at one
-moment. The second kills the old nodes instead of stopping them. `MIXED_VERSION_THROUGH=v0.28.0` adds a release in
-between that is never finalized.
+it was left, and reads everything back after each start:
+
+- the acknowledged writes of the ledger, each once: through each node, and from the bucket alone;
+- counters, files, secrets and the configuration: through each node;
+- the messages of a room: by a client on each node;
+- alarms, each run once, and deleted actors: through one node.
+
+The old release must then refuse to start and change nothing, since this checkout raised the floor. The first and
+the third run go back to the minor version before this checkout, then on to this checkout, before the finalize. The first also starts an old and a
+new node together, in each order of their writes that matters. The second kills the old nodes instead of
+stopping them.
 
 It starts three nodes of the old release (downloaded with `gh` and checked
 against its `SHA256SUMS` and a SHA-256 pinned in the script) on a local
