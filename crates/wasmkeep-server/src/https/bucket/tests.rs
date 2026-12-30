@@ -476,7 +476,36 @@ async fn a_certificate_takes_a_number_that_was_never_used() {
 /// A client that sends each write again, as one does that got no answer to the first, and
 /// tells what came of the second.
 #[derive(Debug)]
-struct SendsTwice(Arc<dyn ObjectStore>);
+struct SendsTwice {
+    store: Arc<dyn ObjectStore>,
+    /// Another writer, and what it writes between the two in place of what is there.
+    between: Option<(CertificateStore, SecretsKey, Order, Account)>,
+}
+
+impl SendsTwice {
+    async fn another_writes(&self, at: &StorePath) {
+        let Some((of, key, order, account)) = &self.between else {
+            return;
+        };
+        let name = at.as_ref().rsplit('/').next().unwrap();
+        let done = match name {
+            "order" => {
+                let from = of.order(HOST).await.unwrap().map(|(_, v)| v);
+                of.write_order(HOST, order, from).await
+            }
+            "account" => {
+                let from = of.account().await.unwrap().map(|(_, v)| v);
+                of.write_account(key, account, from).await
+            }
+            "current" => {
+                let from = of.current(HOST).await.unwrap().map(|(_, v)| v);
+                of.make_current(HOST, 7, from).await
+            }
+            _ => return,
+        };
+        assert!(done.unwrap().is_some());
+    }
+}
 
 impl std::fmt::Display for SendsTwice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -492,8 +521,9 @@ impl ObjectStore for SendsTwice {
         body: PutPayload,
         how: PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
-        let _ = self.0.put_opts(at, body.clone(), how.clone()).await;
-        self.0.put_opts(at, body, how).await
+        let _ = self.store.put_opts(at, body.clone(), how.clone()).await;
+        self.another_writes(at).await;
+        self.store.put_opts(at, body, how).await
     }
 
     async fn put_multipart_opts(
@@ -501,7 +531,7 @@ impl ObjectStore for SendsTwice {
         at: &StorePath,
         how: object_store::PutMultipartOptions,
     ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-        self.0.put_multipart_opts(at, how).await
+        self.store.put_multipart_opts(at, how).await
     }
 
     async fn get_opts(
@@ -509,14 +539,14 @@ impl ObjectStore for SendsTwice {
         at: &StorePath,
         how: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
-        self.0.get_opts(at, how).await
+        self.store.get_opts(at, how).await
     }
 
     fn delete_stream(
         &self,
         all: futures_util::stream::BoxStream<'static, object_store::Result<StorePath>>,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<StorePath>> {
-        self.0.delete_stream(all)
+        self.store.delete_stream(all)
     }
 
     fn list(
@@ -524,14 +554,14 @@ impl ObjectStore for SendsTwice {
         under: Option<&StorePath>,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
     {
-        self.0.list(under)
+        self.store.list(under)
     }
 
     async fn list_with_delimiter(
         &self,
         under: Option<&StorePath>,
     ) -> object_store::Result<object_store::ListResult> {
-        self.0.list_with_delimiter(under).await
+        self.store.list_with_delimiter(under).await
     }
 
     async fn copy_opts(
@@ -540,7 +570,7 @@ impl ObjectStore for SendsTwice {
         to: &StorePath,
         how: object_store::CopyOptions,
     ) -> object_store::Result<()> {
-        self.0.copy_opts(from, to, how).await
+        self.store.copy_opts(from, to, how).await
     }
 }
 
@@ -549,7 +579,10 @@ impl ObjectStore for SendsTwice {
 #[tokio::test]
 async fn a_write_that_was_sent_twice_is_known_as_ours() {
     let key = SecretsKey::generate().unwrap();
-    let store = Arc::new(SendsTwice(Arc::new(InMemory::new())));
+    let store = Arc::new(SendsTwice {
+        store: Arc::new(InMemory::new()),
+        between: None,
+    });
     let ours = CertificateStore::new(store, "", "acme", "shop", vec![key.clone()]);
     let first = ours
         .write_order(HOST, &Order::default(), None)
@@ -572,4 +605,39 @@ async fn a_write_that_was_sent_twice_is_known_as_ours() {
     );
     let now = ours.make_current(HOST, 1, None).await.unwrap();
     assert_eq!(ours.current(HOST).await.unwrap(), now.map(|v| (1, v)));
+}
+
+/// Somebody else writes between the two: what is there is not ours, though ours was there.
+#[tokio::test]
+async fn a_write_that_another_replaced_is_not_taken_for_ours() {
+    let key = SecretsKey::generate().unwrap();
+    let (store, theirs) = bucket_of(std::slice::from_ref(&key));
+    let by_other = Order {
+        failures: 9,
+        ..order()
+    };
+    let other = Account {
+        directory: "https://other.test/directory".into(),
+        ..account()
+    };
+    let twice = Arc::new(SendsTwice {
+        store,
+        between: Some((theirs.clone(), key.clone(), by_other.clone(), other.clone())),
+    });
+    let ours = CertificateStore::new(twice, "/prod/", "acme", "shop", vec![key.clone()]);
+    // Created, and in place of a version.
+    for _ in 0..2 {
+        let from = theirs.order(HOST).await.unwrap().map(|(_, v)| v);
+        let done = ours.write_order(HOST, &order(), from).await.unwrap();
+        assert_eq!(done, None);
+        assert_eq!(theirs.order(HOST).await.unwrap().unwrap().0, by_other);
+        let from = theirs.account().await.unwrap().map(|(_, v)| v);
+        let done = ours.write_account(&key, &account(), from).await.unwrap();
+        assert_eq!(done, None);
+        let (read, _) = theirs.account().await.unwrap().unwrap();
+        assert_eq!(read, other);
+        let from = theirs.current(HOST).await.unwrap().map(|(_, v)| v);
+        assert_eq!(ours.make_current(HOST, 1, from).await.unwrap(), None);
+        assert_eq!(theirs.current(HOST).await.unwrap().unwrap().0, 7);
+    }
 }

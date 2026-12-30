@@ -26,11 +26,17 @@
 //! between attempts, [`AFTER_SUCCESS`] after a certificate, and at most [`MOST`] asked for
 //! in [`WITHIN`]. "Now" is the bucket's clock.
 //!
+//! **Of one authority.** Nodes may be told of two, while a setting changes. A certificate
+//! that is good stays until it is due, whoever issued it, so they do not take turns; but
+//! one that is for trials gives way at once to a real one, and never the other way.
+//!
 //! Nothing starts this yet.
 
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::FutureExt as _;
 use futures_util::future::BoxFuture;
 use instant_acme::{
     Account as Registered, AuthorizationStatus, BodyWrapper, BytesResponse, CertificateIdentifier,
@@ -42,6 +48,7 @@ use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use super::Loaded;
+use super::authority::{check_directory, check_named, is_for_trials};
 use super::bucket::{
     Account, Asked, Attempt, Certificate, CertificateStore, Claim, Order, PrivateKey, Renewal,
     TlsError, check_host, plain,
@@ -49,6 +56,8 @@ use super::bucket::{
 use crate::cluster_tls::pinning::der_element;
 use crate::secrets::{SecretsError, SecretsKey, hex};
 
+/// A time that does not come.
+const NEVER: u64 = u64::MAX;
 const SECOND: u64 = 1_000;
 const MINUTE: u64 = 60 * SECOND;
 const HOUR: u64 = 60 * MINUTE;
@@ -80,7 +89,10 @@ const TRIES: usize = 3;
 /// The longest pause between two looks at an order under way.
 const PAUSE: Duration = Duration::from_secs(15);
 /// The largest answer of an authority.
-const MAX_ANSWER: usize = 1024 * 1024;
+pub(super) const MAX_ANSWER: usize = 1024 * 1024;
+/// The longest that an authority may have a client wait: the ACME client adds what it says
+/// to the time without a look at it.
+const MAX_WAIT: Duration = Duration::from_secs(30 * 86_400);
 /// The longest address of an order that is kept.
 const MAX_ADDRESS: usize = 1024;
 
@@ -168,7 +180,7 @@ impl From<TlsError> for Stop {
     fn from(e: TlsError) -> Self {
         match e {
             TlsError::Bucket(_) => Self::Unknown(e),
-            _ => Self::Over(e.to_string()),
+            _ => Self::Over(unopened(&e)),
         }
     }
 }
@@ -189,7 +201,10 @@ fn is_refusal(e: &Error) -> bool {
     let Error::Api(problem) = e else {
         return false;
     };
-    let kind = problem.r#type.as_deref().unwrap_or_default();
+    // Without a type it is of what stands before the authority.
+    let Some(kind) = problem.r#type.as_deref().filter(|k| *k != "about:blank") else {
+        return false;
+    };
     let kind = kind.rsplit(':').next().unwrap_or_default();
     !matches!(kind, "rateLimited" | "serverInternal" | "badNonce")
         && problem.status.is_none_or(|s| s < 500)
@@ -233,6 +248,8 @@ pub struct Orders {
     limits: Limits,
     /// What was logged of a hostname that is left alone.
     told: Mutex<Option<String>>,
+    /// What was logged of one that waits.
+    noted: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for Orders {
@@ -263,13 +280,7 @@ impl Orders {
         ask: Ask,
     ) -> Result<Self, String> {
         check_host(host).map_err(|e| e.to_string())?;
-        // Both are words of a line of `order`.
-        if !authority.directory.starts_with("https://") || !is_word(&authority.directory) {
-            return Err(format!(
-                "{:?} is not the https address of an authority's directory",
-                authority.directory
-            ));
-        }
+        check_directory(&authority.directory)?;
         if !is_word(node) {
             return Err(format!("{node:?} is not a node's id"));
         }
@@ -283,6 +294,7 @@ impl Orders {
             ask,
             limits: LIMITS,
             told: Mutex::default(),
+            noted: Mutex::default(),
         })
     }
 
@@ -300,13 +312,19 @@ impl Orders {
     /// Looks whether a certificate is due, and orders one if it is, nobody else does, and it
     /// is not too early. Not to be called again before it returned.
     pub async fn look(&self) -> Look {
+        // What a fault leaves half done is in the bucket, as after a crash.
+        let look = AssertUnwindSafe(self.look_once()).catch_unwind().await;
+        look.unwrap_or_else(|panic| Look::new(Outcome::Unknown(fault(&*panic)), HOUR))
+    }
+
+    async fn look_once(&self) -> Look {
         if !self.authority.terms_agreed {
             return Look::new(Outcome::NotAgreed, HOUR);
         }
         let look = match tokio::time::timeout(self.limits.all, self.due()).await {
-            Ok(Ok(Ok(due))) => self.order(due).await.map_err(|e| e.to_string()),
+            Ok(Ok(Ok(due))) => self.order(due).await.map_err(|e| unopened(&e)),
             Ok(Ok(Err(look))) => Ok(look),
-            Ok(Err(e)) => Err(e.to_string()),
+            Ok(Err(e)) => Err(unopened(&e)),
             Err(_) => Err("the bucket did not answer in time".to_owned()),
         };
         let mut told = self.told.lock().unwrap_or_else(|p| p.into_inner());
@@ -353,7 +371,9 @@ impl Orders {
                 }
             }
             let known = order.renewal.take().filter(|r| r.seq == of.seq);
-            let ask = known.as_ref().is_none_or(|r| r.again_ms <= now);
+            // The authority that issued it is the one to say.
+            let ask = self.elsewhere(Some(of)).is_none()
+                && known.as_ref().is_none_or(|r| r.again_ms <= now);
             order.renewal = known;
             if ask {
                 // Before it is asked, so that of all nodes one does.
@@ -378,6 +398,15 @@ impl Orders {
             }
         }
         if now < due_at {
+            if let Some(theirs) = self.elsewhere(current.as_ref())
+                && due_at == NEVER
+            {
+                let ours = &self.authority.directory;
+                self.note(format!(
+                    "nothing is ordered: its certificate is of {theirs}, and {ours}, which this \
+                     node is set to, is for trials. Set this node to the real authority too"
+                ));
+            }
             self.tidy(now).await;
             return Ok(Err(Look::new(Outcome::NotDue, due_at - now)));
         }
@@ -413,24 +442,45 @@ impl Orders {
 
     /// When the certificate is to be renewed, in milliseconds since 1970: at the moment that
     /// the authority names, or when a third of its life is left (a half of a short one),
-    /// whichever is first. 0: there is none that is valid, and of this authority.
+    /// whichever is first. 0: there is none that is valid, or one for trials alone. Whoever
+    /// issued it: see the head of this file.
     fn due_at(&self, order: &Order, current: Option<&Current>, now: u64) -> u64 {
-        let ours = current.and_then(|of| {
-            let (loaded, directory) = of.good.as_ref()?;
-            (*directory == self.authority.directory).then_some((of.seq, loaded))
-        });
-        let Some((seq, loaded)) = ours else {
+        let of = current.and_then(|of| Some((of.seq, of.good.as_ref()?)));
+        let Some((seq, (loaded, directory))) = of else {
             return 0;
         };
         let (begins, ends) = (ms(loaded.not_before), ms(loaded.not_after));
         if now >= ends {
             return 0;
         }
+        match (
+            is_for_trials(directory),
+            is_for_trials(&self.authority.directory),
+        ) {
+            (true, false) => return 0,
+            (false, true) => return NEVER,
+            _ => {}
+        }
         let life = ends.saturating_sub(begins);
         let left = life / if life < 10 * DAY { 2 } else { 3 };
         let named = order.renewal.as_ref().filter(|r| r.seq == seq);
         let named = named.and_then(|r| r.at_ms).unwrap_or(u64::MAX);
         named.min(ends - left)
+    }
+
+    /// The directory that the current certificate is of, if it is not this node's.
+    fn elsewhere<'a>(&self, current: Option<&'a Current>) -> Option<&'a str> {
+        let (_, directory) = current?.good.as_ref()?;
+        (*directory != self.authority.directory).then_some(directory.as_str())
+    }
+
+    /// Logs `what`, once.
+    fn note(&self, what: String) {
+        let mut noted = self.noted.lock().unwrap_or_else(|p| p.into_inner());
+        if noted.as_ref() != Some(&what) {
+            tracing::warn!(host = %self.host, "{what}");
+            *noted = Some(what);
+        }
     }
 
     fn waits_for_another(&self, order: &Order, now: u64) -> Option<Look> {
@@ -440,13 +490,9 @@ impl Orders {
 
     /// Whether it is too early for another attempt.
     fn waits(&self, order: &Order, current: Option<&Current>, now: u64) -> Option<Look> {
-        // Another authority was asked for the current one, and is left for this one. What
-        // failed counts whoever was asked: the name is the same, and so is the reason.
-        let moves = order.failures == 0
-            && current.is_some_and(|c| {
-                let of = c.good.as_ref().map(|(_, directory)| directory);
-                of.is_some_and(|directory| *directory != self.authority.directory)
-            });
+        // From a trial to the real one. What failed counts whoever was asked: the name is
+        // the same, and so is the reason.
+        let moves = order.failures == 0 && self.elsewhere(current).is_some_and(is_for_trials);
         let hold = if moves { 0 } else { order.not_before_ms };
         let went_on = self.resumes(order).is_some_and(|attempt| attempt.asked);
         let asked = self.asked(order, now);
@@ -455,6 +501,12 @@ impl Orders {
             _ => 0,
         };
         let until = hold.max(full);
+        if now < full {
+            self.note(format!(
+                "nothing is ordered: {MOST} certificates in seven days, the next not before {}",
+                utc_ms(until)
+            ));
+        }
         (now < until).then(|| Look::new(Outcome::TooEarly, until - now))
     }
 
@@ -512,17 +564,31 @@ impl Orders {
             version: Some(version),
             seen: None,
         };
-        let attempt = self.attempt(&mut held, current.as_ref());
-        let ended = tokio::time::timeout_at(until, attempt).await;
-        let ended = ended.unwrap_or_else(|_| {
-            let why = format!("no certificate within {:?}", self.limits.all);
-            Err(Stop::Stalled(why))
-        });
+        let attempt = AssertUnwindSafe(self.attempt(&mut held, current.as_ref()));
+        let ended = match tokio::time::timeout_at(until, attempt.catch_unwind()).await {
+            Ok(Ok(ended)) => ended,
+            // What it was about to do is not known: the next one begins anew.
+            Ok(Err(panic)) => Err(Stop::Over(fault(&*panic))),
+            Err(_) => {
+                let why = format!("no certificate within {:?}", self.limits.all);
+                Err(Stop::Stalled(why))
+            }
+        };
         let ended = tokio::time::timeout(self.limits.each, self.end(&mut held, ended)).await;
         let look = ended.unwrap_or_else(|_| {
             let why = "the end of an attempt was not written in time".to_owned();
             Ok(Look::new(Outcome::Unknown(why), TAKEN_AFTER))
         })?;
+        if let (Outcome::Ordered(_), Some(theirs)) =
+            (&look.outcome, self.elsewhere(current.as_ref()))
+        {
+            tracing::warn!(
+                host = %self.host,
+                "its new certificate, of {}, took the place of one of {theirs}: this node is set \
+                 to that authority",
+                self.authority.directory
+            );
+        }
         if matches!(look.outcome, Outcome::Ordered(_) | Outcome::Failed(_)) {
             self.tidy(now).await;
         }
@@ -566,9 +632,12 @@ impl Orders {
             order.failures = failures;
             order.not_before_ms = now + wait;
             order.why = Some(why.clone());
-            // One whose address was never known, or that led nowhere so often, is left.
-            let goes_on = goes_on && nth + 1 < AFTER_FAILURES.len();
-            order.attempt.take_if(|a| !goes_on || a.address.is_none());
+            // One whose address was never known, or that led nowhere so often, is left. Not
+            // so once the certificate was asked for, which may be there.
+            let often = nth + 1 >= AFTER_FAILURES.len();
+            order
+                .attempt
+                .take_if(|a| !goes_on || a.address.is_none() || (often && !a.asked));
         });
         match written.await {
             Ok(()) => {}
@@ -578,7 +647,7 @@ impl Orders {
         tracing::warn!(
             host = %self.host,
             failures,
-            next = %super::utc(i64::try_from((now + wait) / 1000).unwrap_or(i64::MAX)),
+            next = %utc_ms(now + wait),
             "no certificate was ordered: {why}"
         );
         Ok(Look::new(Outcome::Failed(why), wait))
@@ -607,24 +676,21 @@ impl Orders {
         let mut order = self.at_authority(held, &account, current).await?;
         let mut unheard = 0;
         let mut pause = Duration::from_secs(1);
-        // What the last request was refused with. The order says whether it matters: who
-        // asks twice is refused for what was done the first time.
-        let mut refused: Option<Stop> = None;
+        // What the last request was refused with, and how the order stood before it. If it
+        // stands otherwise now, it was done: who asks twice is refused for that.
+        let mut refused: Option<(OrderStatus, Stop)> = None;
         let mut checked = false;
         loop {
-            let sent = match order.state().status {
+            let stood = order.state().status;
+            match refused.take() {
+                Some((at, why)) if at == stood => return Err(why),
+                _ => {}
+            }
+            let sent = match stood {
                 OrderStatus::Pending if !checked => {
-                    if let Some(why) = refused.take() {
-                        return Err(why);
-                    }
                     Some(self.have_checked(held, &mut order).await?)
                 }
-                OrderStatus::Ready => {
-                    if let Some(why) = refused.take() {
-                        return Err(why);
-                    }
-                    Some(self.ask_for_it(held, &mut order).await?)
-                }
+                OrderStatus::Ready => Some(self.ask_for_it(held, &mut order).await?),
                 OrderStatus::Pending | OrderStatus::Processing => None,
                 OrderStatus::Invalid => {
                     let why = reason(&mut order).await;
@@ -639,7 +705,9 @@ impl Orders {
                     OrderStatus::Processing | OrderStatus::Valid => continue,
                     _ => {}
                 },
-                Some(Err(e)) if is_refusal(&e) => refused = Some(Stop::of("to go on", &e)),
+                Some(Err(e)) if is_refusal(&e) => {
+                    refused = Some((stood, Stop::of("to go on", &e)));
+                }
                 Some(Err(e)) => {
                     unheard += 1;
                     if unheard >= TRIES {
@@ -714,6 +782,7 @@ impl Orders {
         Box::new(Bounded {
             client: Arc::clone(&self.client),
             limit: self.limits.each,
+            directory: self.authority.directory.clone(),
         })
     }
 
@@ -846,24 +915,27 @@ impl Orders {
             }
         };
         let request = request_for(&self.host, &key)?;
-        if !attempt.asked {
-            let now = self.store.read_clock().await?;
-            if self.asked(&held.order, now).len() >= MOST {
-                return Err(Stop::Over(format!("{MOST} certificates in seven days")));
-            }
-            // Before it is asked for: a crash in between counts one too many, not too few.
-            let directory = attempt.directory;
-            let count = |order: &mut Order| {
-                order.asked.push(Asked {
-                    at_ms: now,
-                    directory,
-                });
-                if let Some(attempt) = &mut order.attempt {
-                    attempt.asked = true;
-                }
-            };
-            self.write(held, count).await?;
+        let now = self.store.read_clock().await?;
+        if !attempt.asked && self.asked(&held.order, now).len() >= MOST {
+            return Err(Stop::Over(format!("{MOST} certificates in seven days")));
         }
+        // Before it is asked for: a crash in between counts one too many, not too few. Each
+        // time, in place of the time before: the authority counts from the one that it did.
+        let directory = attempt.directory;
+        let count = |order: &mut Order| {
+            if attempt.asked {
+                let before = order.asked.iter().rposition(|a| a.directory == directory);
+                before.map(|at| order.asked.remove(at));
+            }
+            order.asked.push(Asked {
+                at_ms: now,
+                directory,
+            });
+            if let Some(attempt) = &mut order.attempt {
+                attempt.asked = true;
+            }
+        };
+        self.write(held, count).await?;
         // Twice, or late: an order has one certificate. Whoever goes on with this order has
         // this key, so it is theirs too; and who asks again is told that it was done.
         Ok(order.finalize_csr(&request).await)
@@ -956,6 +1028,20 @@ impl Orders {
     }
 }
 
+/// What to do about what no key at hand opens.
+const LOST_KEY: &str = "Give the node the secrets key that it was sealed with too";
+
+fn unopened(e: &TlsError) -> String {
+    match e {
+        TlsError::Sealed(_, SecretsError::UnknownKey(_)) => format!("{e}. {LOST_KEY}"),
+        e => e.to_string(),
+    }
+}
+
+fn utc_ms(at: u64) -> String {
+    super::utc(i64::try_from(at / 1000).unwrap_or(i64::MAX))
+}
+
 /// How an order is after a certificate came.
 fn succeeded(order: &mut Order, now: u64) {
     order.claim = None;
@@ -1025,6 +1111,12 @@ fn is_word(text: &str) -> bool {
     !text.is_empty() && !text.contains(|c: char| c.is_whitespace() || c.is_control())
 }
 
+/// Logs what panicked, and says that it did.
+fn fault(panic: &(dyn std::any::Any + Send)) -> String {
+    crate::http::panicked::report(panic, "ordering a certificate");
+    "a fault in wasmkeep itself, which the log tells".into()
+}
+
 fn ms(seconds: i64) -> u64 {
     u64::try_from(seconds).unwrap_or(0).saturating_mul(1_000)
 }
@@ -1042,10 +1134,12 @@ fn within(most: u64) -> u64 {
     most.checked_add(1).map_or(drawn, |n| drawn % n)
 }
 
-/// A client whose every request ends in time, its answer included.
+/// A client whose every request ends in time, its answer included, and which passes on
+/// nothing that the ACME client does not come back from.
 struct Bounded {
     client: Arc<dyn HttpClient>,
     limit: Duration,
+    directory: String,
 }
 
 impl HttpClient for Bounded {
@@ -1053,6 +1147,10 @@ impl HttpClient for Bounded {
         &self,
         req: http::Request<BodyWrapper<bytes::Bytes>>,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<BytesResponse, Error>> + Send>> {
+        let of_itself = self
+            .directory
+            .parse()
+            .is_ok_and(|d: http::Uri| d == *req.uri());
         let (sent, limit) = (self.client.request(req), self.limit);
         Box::pin(async move {
             let whole = async {
@@ -1060,6 +1158,15 @@ impl HttpClient for Bounded {
                 let body = said.body.into_bytes().await.map_err(Error::Other)?;
                 if body.len() > MAX_ANSWER {
                     return Err(Error::Str("an answer of a size that it can have"));
+                }
+                if of_itself && said.parts.status == http::StatusCode::OK {
+                    check_named(&body).map_err(|why| Error::Other(why.into()))?;
+                }
+                let headers = &mut said.parts.headers;
+                let wait = headers.get(http::header::RETRY_AFTER);
+                let wait = wait.and_then(|w| w.to_str().ok()?.trim().parse::<u64>().ok());
+                if wait.is_some_and(|s| s > MAX_WAIT.as_secs()) {
+                    headers.remove(http::header::RETRY_AFTER);
                 }
                 Ok(BytesResponse {
                     parts: said.parts,

@@ -20,7 +20,8 @@ use super::*;
 use crate::secrets::SecretsKey;
 
 const HOST: &str = "shop.test";
-const STAGING: &str = "https://staging.test/directory";
+/// That of Let's Encrypt for trials.
+const STAGING: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
 const MINUTE: i64 = 60;
 const HOUR: i64 = 60 * MINUTE;
 const DAY: i64 = 24 * HOUR;
@@ -123,7 +124,17 @@ impl World {
         let bucket = Shared::new(ahead);
         let key = SecretsKey::generate().unwrap();
         let leads_here = Arc::new(AtomicBool::new(true));
-        let (web, leads) = (store_of(&bucket.plain(), &key), Arc::clone(&leads_here));
+        let at = Self::authority(&bucket, &key, &leads_here);
+        Self {
+            bucket,
+            at,
+            key,
+            leads_here,
+        }
+    }
+
+    fn authority(bucket: &Arc<Shared>, key: &SecretsKey, leads: &Arc<AtomicBool>) -> MadeUp {
+        let (web, leads) = (store_of(&bucket.plain(), key), Arc::clone(leads));
         // As a node on port 80 will: it has it from the bucket, whoever ordered.
         let at = MadeUp::new(move |name, token| {
             let (web, leads) = (web.clone(), leads.load(Ordering::SeqCst));
@@ -134,16 +145,34 @@ impl World {
                     .filter(|_| leads)
             })
         });
-        let clock = Arc::clone(&bucket);
+        let clock = Arc::clone(bucket);
         at.by_clock(move || clock.now());
         // It has nothing to say of renewals unless a test says so.
         at.behave(|b| b.retry_after = None);
-        Self {
-            bucket,
-            at,
-            key,
-            leads_here,
-        }
+        at
+    }
+
+    /// Another authority, in the same world.
+    fn another(&self, directory: &str) -> MadeUp {
+        let at = Self::authority(&self.bucket, &self.key, &self.leads_here);
+        at.found_at(directory.strip_suffix("/directory").unwrap())
+    }
+
+    /// A node whose settings name the authority `at`, at `directory`.
+    fn node_of(&self, name: &str, at: &MadeUp, directory: &str) -> Orders {
+        let gate = Arc::default();
+        let client = Client {
+            at: at.clone(),
+            gate: Arc::clone(&gate),
+        };
+        let authority = Authority {
+            directory: directory.to_owned(),
+            contact: None,
+            terms_agreed: true,
+        };
+        let ask: Ask = Arc::new(|_| Box::pin(async { Err("not reached".into()) }));
+        let (store, key) = (self.store(), self.key.clone());
+        Orders::new(store, HOST, name, key, authority, Arc::new(client), ask).unwrap()
     }
 
     fn store(&self) -> CertificateStore {
@@ -164,19 +193,23 @@ impl World {
             }
             .boxed()
         });
+        self.asking_by(name, &bucket, gate, self.ask(HOST))
+    }
+
+    /// As a node asks port 80 of `host`.
+    fn ask(&self, host: &'static str) -> Ask {
         let leads = Arc::clone(&self.leads_here);
         let web = self.store();
-        let ask: Ask = Arc::new(move |url| -> BoxFuture<'static, _> {
+        Arc::new(move |url| -> BoxFuture<'static, _> {
             let (web, leads) = (web.clone(), leads.load(Ordering::SeqCst));
             async move {
                 let (_, token) = url.rsplit_once('/').unwrap();
-                let said = web.challenge(HOST, token).await.unwrap();
+                let said = web.challenge(host, token).await.unwrap();
                 let said = said.filter(|_| leads);
                 Ok(said.map_or((404, "gone".into()), |text| (200, text)))
             }
             .boxed()
-        });
-        self.asking_by(name, &bucket, gate, ask)
+        })
     }
 
     fn asking_by(
@@ -337,7 +370,15 @@ async fn nothing_is_asked_before_the_terms_are_agreed_to() {
     assert!(world.names().await.is_empty());
     assert!(new("localhost", "a", &authority).is_err());
     assert!(new(HOST, "a node", &authority).is_err());
-    for directory in ["http://authority.test", "https://a b", ""] {
+    for directory in [
+        "http://authority.test",
+        "https://a b",
+        "",
+        "https://",
+        "https://[",
+        "https://:443/directory",
+        "https://a.test:port/directory",
+    ] {
         let directory = directory.to_owned();
         let other = Authority {
             directory,
@@ -351,7 +392,25 @@ async fn nothing_is_asked_before_the_terms_are_agreed_to() {
 #[tokio::test(start_paused = true)]
 async fn two_nodes_at_once_order_one() {
     let world = World::new();
-    let (a, b) = (world.node("a"), world.node("b"));
+    // Each has read that there is no order before either writes one.
+    let both = Arc::new(tokio::sync::Barrier::new(2));
+    let node = |name: &str| {
+        let (both, first) = (Arc::clone(&both), Arc::new(AtomicBool::new(true)));
+        let bucket = world.bucket.hooked(move |op, at, when| {
+            let begins = op == Op::Put && when == When::Before && at.ends_with("/order");
+            let waits = begins && first.swap(false, Ordering::SeqCst);
+            let both = Arc::clone(&both);
+            async move {
+                if waits {
+                    both.wait().await;
+                }
+                Ok(())
+            }
+            .boxed()
+        });
+        world.asking_by(name, &bucket, &Arc::default(), world.ask(HOST))
+    };
+    let (a, b) = (node("a"), node("b"));
     let (a, b) = tokio::join!(a.look(), b.look());
     let outcomes = [a.outcome, b.outcome];
     assert!(outcomes.contains(&Outcome::Ordered(1)), "{outcomes:?}");
@@ -439,8 +498,13 @@ async fn a_node_stops_before_its_claim_can_be_taken() {
     world.at.behave(|b| b.processing = 60);
     let node = world.node("a");
     let begun = tokio::time::Instant::now();
-    let look = node.look().await;
+    let other = world.node("b");
+    let (look, early) = tokio::join!(node.look(), async {
+        seconds(9 * MINUTE).await;
+        other.look().await
+    });
     assert!(begun.elapsed() < Duration::from_secs(11 * 60));
+    assert_eq!(early.outcome, Outcome::Held);
     assert!(matches!(&look.outcome, Outcome::Failed(why) if why.contains("within 600s")));
     let order = world.order().await;
     assert_eq!((order.claim, order.failures), (None, 1));
@@ -570,6 +634,49 @@ async fn failed_checks_stay_under_what_an_authority_allows() {
     assert_eq!(world.order().await.failures, 0);
 }
 
+/// The same while nodes die, each at the same request of its look, wherever that is: the
+/// check was asked for, and nobody wrote that it failed.
+#[tokio::test(start_paused = true)]
+async fn nodes_that_die_have_no_more_checks_fail_than_an_authority_allows() {
+    let mut most = 0;
+    for at in 0.. {
+        let mut died = 0;
+        // Each of them, or every second one.
+        for every in [1, 2] {
+            let world = World::new();
+            world.leads_here.store(false, Ordering::SeqCst);
+            let begun = world.bucket.now();
+            for n in 0.. {
+                if world.bucket.now() >= begun + 5 * HOUR {
+                    break;
+                }
+                let gate = if n % every == 0 {
+                    Gate::stop(at)
+                } else {
+                    Arc::default()
+                };
+                let node = world.gated(&format!("node-{n}"), &gate);
+                let again = tokio::select! {
+                    look = node.look() => look.again,
+                    () = gate.reached.notified() => {
+                        died += 1;
+                        Duration::from_secs(60)
+                    }
+                };
+                tokio::time::sleep(again).await;
+            }
+            let failed = world.at.failed_at();
+            assert!(most_within(&failed, HOUR) <= 5, "{at} {every}: {failed:?}");
+            most = most.max(most_within(&failed, HOUR));
+        }
+        if died == 0 {
+            assert!(at > 40, "{at}");
+            break;
+        }
+    }
+    assert!(most >= 3, "{most}");
+}
+
 /// What the authority issues is of no use, each time: a good pair is not replaced, none of
 /// these is kept, and not more than three are asked for in any seven days.
 #[tokio::test(start_paused = true)]
@@ -637,7 +744,7 @@ async fn another_authority_begins_anew_and_the_old_certificate_is_served_on() {
         attempt: Some(Attempt {
             id: "a1".into(),
             directory: STAGING.into(),
-            address: Some("https://staging.test/order/1".into()),
+            address: Some("https://acme-staging-v02.api.letsencrypt.org/order/1".into()),
             asked: true,
         }),
         not_before_ms: now + DAY_MS / 2,
@@ -679,6 +786,214 @@ async fn another_authority_begins_anew_and_the_old_certificate_is_served_on() {
 }
 
 const DAY_MS: u64 = 86_400_000;
+
+/// While a setting changes from node to node, two nodes are told of two authorities: they
+/// do not take turns. Each looks each minute, sooner than it says.
+#[tokio::test(start_paused = true)]
+async fn two_nodes_told_of_two_authorities_come_to_an_end() {
+    const OTHER: &str = "https://ca.other.test/directory";
+    let ours = directory();
+    for (first, second, most, ends) in [
+        (STAGING, ours.as_str(), 2, Some(ours.as_str())),
+        (ours.as_str(), STAGING, 1, Some(ours.as_str())),
+        // Two real ones: whoever was first, until it is due.
+        (OTHER, ours.as_str(), 1, None),
+        (ours.as_str(), OTHER, 1, None),
+    ] {
+        let what = format!("{first}, then {second}");
+        let world = World::new();
+        let authority = |directory: &str| world.another(directory);
+        let all = [first, second].map(|d| (authority(d), d));
+        let nodes =
+            [("a", &all[0]), ("b", &all[1])].map(|(name, (at, d))| world.node_of(name, at, d));
+        for _ in 0..8 * DAY / (2 * MINUTE) {
+            for node in &nodes {
+                node.look().await;
+                seconds(MINUTE).await;
+            }
+        }
+        let issued: usize = all.iter().map(|(at, _)| at.issued().len()).sum();
+        assert_eq!(issued, most, "{what}");
+        let (seq, _) = world.served().await.unwrap();
+        let of = world.store().certificate(HOST, seq).await.unwrap();
+        assert_eq!(of.directory, ends.unwrap_or(first), "{what}");
+        let accounts: usize = all.iter().map(|(at, _)| at.accounts()).sum();
+        assert_eq!(accounts, most, "{what}");
+    }
+}
+
+/// A node set to try things out leaves a real certificate as it is, also when that is due;
+/// and says so once, with what to do. Set to another real one, it renews there, in time.
+#[tokio::test(start_paused = true)]
+async fn a_real_certificate_is_not_replaced_by_one_of_a_trial() {
+    let logs = Logs::default();
+    let _guard = logs.catch();
+    let world = World::new();
+    looks_until_served(&world, &world.node("a"), "real").await;
+    let trial = world.another(STAGING);
+    let node = world.node_of("b", &trial, STAGING);
+    for look in looks_for(&node, 88 * DAY).await {
+        assert_eq!(look.outcome, Outcome::NotDue);
+    }
+    assert_eq!(trial.asked(Step::Directory), 0);
+    let said = logs.text();
+    assert_eq!(said.matches("is for trials").count(), 1, "{said}");
+    assert!(said.contains(STAGING) && said.contains(&directory()));
+
+    let world = World::new();
+    looks_until_served(&world, &world.node("a"), "real").await;
+    const OTHER: &str = "https://ca.other.test/directory";
+    let other = world.another(OTHER);
+    let node = world.node_of("b", &other, OTHER);
+    looks_for(&node, 58 * DAY).await;
+    assert_eq!(other.asked(Step::Directory), 0);
+    looks_for(&node, 3 * DAY).await;
+    assert_eq!((world.at.issued().len(), other.issued().len()), (1, 1));
+    let said = logs.text();
+    let replaced = format!("took the place of one of {}", directory());
+    assert_eq!(said.matches(&replaced).count(), 1, "{said}");
+}
+
+/// Three were asked for in seven days: the log says until when nothing more is, once.
+#[tokio::test(start_paused = true)]
+async fn a_full_week_is_told() {
+    let logs = Logs::default();
+    let _guard = logs.catch();
+    let world = World::new();
+    world.at.behave(|b| b.issues = Issues::OtherName);
+    looks_for(&world.node("a"), 6 * DAY).await;
+    let order = world.order().await;
+    assert_eq!(order.asked.len(), 3);
+    let until = order.asked[0].at_ms + 7 * DAY_MS + DAY_MS / 24;
+    let until = utc(i64::try_from(until / 1_000).unwrap());
+    let said = logs.text();
+    let full = format!("3 certificates in seven days, the next not before {until}");
+    assert_eq!(said.matches(&full).count(), 1, "{full} in {said}");
+}
+
+/// What an authority says cannot stop the loop that orders: nor what it says of itself, nor
+/// how long it would have a node wait, nor a fault that nobody thought of.
+#[tokio::test(start_paused = true)]
+async fn an_authority_cannot_bring_a_node_down() {
+    let logs = Logs::default();
+    let _guard = logs.catch();
+    let world = World::new();
+    world.at.behave(|b| {
+        b.order_after = Some(u64::MAX);
+        b.retry_after = Some(u64::MAX);
+        b.processing = 1;
+    });
+    looks_until_served(&world, &world.node("a"), "a long wait").await;
+    world.is_well("a long wait").await;
+    looks_for(&world.node("a"), 2 * DAY).await;
+    assert!(world.at.asked(Step::Renewal) > 0);
+
+    for (what, at) in [
+        ("newNonce", "https://["),
+        ("newAccount", "nowhere"),
+        ("newOrder", ""),
+        ("renewalInfo", "http://authority.test/renewal"),
+    ] {
+        let world = World::new();
+        world.at.behave(|b| b.misnames = Some((what, at)));
+        let look = world.node("a").look().await;
+        let Outcome::Failed(why) = look.outcome else {
+            panic!("{what}: {look:?}");
+        };
+        assert!(why.contains(what), "{what}: {why}");
+        assert_eq!(world.at.asked(Step::Nonce), 0, "{what}");
+    }
+
+    // In an attempt: it is counted, and the next one begins anew.
+    let world = World::new();
+    world.at.fail(Step::Authorization, Fault::Panic);
+    let look = world.node("a").look().await;
+    assert!(
+        matches!(&look.outcome, Outcome::Failed(why) if why.contains("a fault")),
+        "{look:?}"
+    );
+    let order = world.order().await;
+    assert_eq!(
+        (order.claim, order.attempt, order.failures),
+        (None, None, 1)
+    );
+    looks_until_served(&world, &world.node("a"), "after a fault").await;
+    world.is_well("after a fault").await;
+    // And before one: it looks again, in a while.
+    world.at.behave(|b| b.retry_after = Some(1));
+    seconds(DAY).await;
+    world.at.fail(Step::Renewal, Fault::Panic);
+    let look = world.node("a").look().await;
+    assert!(
+        matches!(&look.outcome, Outcome::Unknown(why) if why.contains("a fault")),
+        "{look:?}"
+    );
+    assert!(look.again >= Duration::from_secs(300));
+    assert_eq!(world.node("a").look().await.outcome, Outcome::NotDue);
+    assert!(logs.text().contains("made up"));
+}
+
+/// A request that is refused because it was done before: the order says how it stands.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_of_what_was_done_ends_nothing() {
+    for step in [Step::Challenge, Step::Finalize] {
+        let world = World::new();
+        world.at.fail(step, Fault::DoneAndRefused("malformed"));
+        let look = world.node("a").look().await;
+        assert_eq!(look.outcome, Outcome::Ordered(1), "{step:?}");
+        world.is_well("refused what was done").await;
+    }
+    // Refused, and not done.
+    for step in [Step::Challenge, Step::Finalize] {
+        let world = World::new();
+        world.at.fail(step, Fault::Refused("malformed"));
+        let look = world.node("a").look().await;
+        assert!(matches!(look.outcome, Outcome::Failed(_)), "{step:?}");
+        assert_eq!(world.order().await.attempt, None);
+    }
+}
+
+/// An answer of what stands before the authority, which says no type, is not its own: the
+/// attempt goes on.
+#[tokio::test(start_paused = true)]
+async fn an_error_without_a_type_is_not_a_refusal() {
+    for step in [Step::Order, Step::Certificate, Step::Finalize] {
+        let world = World::new();
+        world.at.behave(|b| b.processing = 1);
+        world.at.fail(step, Fault::Untyped(403));
+        let look = world.node("a").look().await;
+        assert_eq!(look.outcome, Outcome::Ordered(1), "{step:?}");
+    }
+}
+
+/// The certificate is asked for, and the authority has no time for days: the attempt is not
+/// left for another, however often, and what counts for the seven days is the last asking.
+#[tokio::test(start_paused = true)]
+async fn what_was_asked_for_is_not_left_for_a_passing_failure() {
+    let world = World::new();
+    // For less than a week: what was asked for before that does not count.
+    for _ in 0..24 {
+        world
+            .at
+            .fail(Step::Finalize, Fault::Refused("serverInternal"));
+    }
+    let node = world.node("a");
+    node.look().await;
+    let attempt = world.order().await.attempt.unwrap();
+    assert!(attempt.asked);
+    looks_for(&node, 5 * DAY).await;
+    let order = world.order().await;
+    assert_eq!(order.attempt.as_ref(), Some(&attempt));
+    assert!(order.failures > 4, "{order:?}");
+    looks_for(&node, 5 * DAY).await;
+    let issued = world.at.issued();
+    assert_eq!((issued.len(), world.at.orders()), (1, 1));
+    let order = world.order().await;
+    assert_eq!(order.asked.len(), 1);
+    let counted = i64::try_from(order.asked[0].at_ms / 1_000).unwrap();
+    let gap = issued[0].at - counted;
+    assert!((-1..60).contains(&gap), "{gap}");
+}
 
 /// An order that the authority does not know any more ends the attempt; one that is done
 /// and whose key is gone, or another, is given up too. The next has a key and an order of
@@ -922,6 +1237,7 @@ async fn what_this_node_cannot_read_is_left_alone() {
     }
     let said = logs.text();
     assert_eq!(said.matches("nothing is ordered").count(), 2, "{said}");
+    assert!(said.contains("Give the node the secrets key"), "{said}");
 }
 
 /// Its own port 80 cannot be reached from inside, as in many a network: the authority is

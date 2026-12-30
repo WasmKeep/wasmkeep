@@ -243,6 +243,53 @@ mod finish {
         assert!(ids(&store, "bare").await.is_empty());
     }
 
+    /// A node with the old key orders certificates while `--finish --all` runs, after both
+    /// looked: for an app that had none, and for one that nobody had listed. It is looked
+    /// for them again at the end.
+    #[tokio::test]
+    async fn certificates_that_came_while_it_ran_are_looked_for_at_the_end() {
+        use super::super::hooked_bucket::{Op, Shared, When};
+        for given in [false, true] {
+            let shared = Shared::new(0);
+            let store = shared.plain();
+            let [old, new] = [(); 2].map(|()| SecretsKey::generate().unwrap());
+            seal(&store, "shop", &[old.clone(), new.clone()]).await;
+            let came = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (node, with) = (Arc::clone(&store), old.clone());
+            let hooked = shared.hooked(move |op, at, when| {
+                let deletes = op == Op::Delete && when == When::After && at.contains("/secrets/");
+                let begins = deletes && !came.swap(true, std::sync::atomic::Ordering::SeqCst);
+                let (node, with) = (Arc::clone(&node), with.clone());
+                Box::pin(async move {
+                    if begins {
+                        certificates(&node, "shop", &with).await;
+                        certificates(&node, "late", &with).await;
+                    }
+                    Ok(())
+                })
+            });
+            let keys = Finish {
+                old: if given {
+                    std::slice::from_ref(&old)
+                } else {
+                    &[]
+                },
+                ..keeping(&new)
+            };
+            let done = finish(&hooked, "p", None, keys, now()).await;
+            if given {
+                done.unwrap();
+            } else {
+                let e = done.unwrap_err().to_string();
+                assert!(e.contains("2 of 2") && e.contains("the old one too"), "{e}");
+            }
+            for app in ["shop", "late"] {
+                assert_eq!(opens(&store, app, &new).await, given, "{app}");
+                assert_eq!(opens(&store, app, &old).await, !given, "{app}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn an_app_without_certificates_has_nothing_sealed_again() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

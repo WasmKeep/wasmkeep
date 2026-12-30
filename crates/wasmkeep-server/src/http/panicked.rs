@@ -38,7 +38,7 @@ pub fn note_panics() {
 
 /// Logs a caught panic as an error: what it said, and where it was if
 /// [`note_panics`] was called. `doing`: what it cut.
-pub(super) fn report(panic: &(dyn Any + Send), doing: &'static str) {
+pub(crate) fn report(panic: &(dyn Any + Send), doing: &'static str) {
     let said = panic
         .downcast_ref::<String>()
         .map(String::as_str)

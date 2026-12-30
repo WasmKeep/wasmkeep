@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::cluster_tls::pinning::der_element;
 
+pub mod authority;
 pub mod bucket;
 mod challenge;
 mod followed;

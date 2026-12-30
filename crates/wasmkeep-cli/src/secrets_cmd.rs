@@ -600,7 +600,7 @@ async fn finish(
     keys: Finish<'_>,
     ahead_ms: u64,
 ) -> anyhow::Result<()> {
-    let apps = visited(store, prefix, app.as_ref()).await?;
+    let mut apps = visited(store, prefix, app.as_ref()).await?;
     let scope = app.as_ref().map(|(t, a)| (t.as_str(), a.as_str()));
     let change = keys
         .recording
@@ -608,33 +608,49 @@ async fn finish(
     if scope.is_none() {
         change.begin_with_details(None, Some(apps.len())).await?;
     }
-    let mut unfinished = 0;
+    let mut unfinished = std::collections::BTreeSet::new();
+    let mut failed = |one: &Visited, e: anyhow::Error| {
+        eprintln!("error: {}/{}: {e:#}", one.tenant, one.app);
+        unfinished.insert((one.tenant.clone(), one.app.clone()));
+    };
+    let begun = scope.map(|_| change.as_ref());
     for one in &apps {
-        match finish_one(
-            store,
-            prefix,
-            one,
-            keys,
-            ahead_ms,
-            scope.map(|_| change.as_ref()),
-        )
-        .await
-        {
-            Ok(()) => {}
-            Err(e) => {
-                eprintln!("error: {}/{}: {e:#}", one.tenant, one.app);
-                unfinished += 1;
-            }
+        if let Err(e) = finish_one(store, prefix, one, keys, ahead_ms, begun).await {
+            failed(one, e);
         }
     }
-    let result = if unfinished == 0 {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!(
-            "{unfinished} of {} app(s) did not finish; see above. Keep every key file, the old one too",
+    // A node that still seals with the old key may have ordered a certificate meanwhile, for
+    // any app: looked at again when all else is done, as each app's data keys are.
+    let again = visited(store, prefix, app.as_ref()).await;
+    let looked = again.as_ref().map(|_| ()).map_err(|e| {
+        anyhow::anyhow!(
+            "which apps have certificates was not read again at the end: {e:#}. Keep every key \
+             file, the old one too, and run this again"
+        )
+    });
+    for one in again.unwrap_or_default() {
+        let known = |of: &Visited| (&of.tenant, &of.app) == (&one.tenant, &one.app);
+        let done = if apps.iter().any(known) {
+            certificates_kept(store, prefix, &one, keys).await.map(drop)
+        } else {
+            finish_one(store, prefix, &one, keys, ahead_ms, begun).await
+        };
+        if let Err(e) = done {
+            failed(&one, e);
+        }
+        if !apps.iter().any(known) {
+            apps.push(one);
+        }
+    }
+    let result = looked.and_then(|()| {
+        anyhow::ensure!(
+            unfinished.is_empty(),
+            "{} of {} app(s) did not finish; see above. Keep every key file, the old one too",
+            unfinished.len(),
             apps.len()
-        ))
-    };
+        );
+        Ok(())
+    });
     change.finish(&result).await;
     result?;
     let others = apps.iter().any(|one| !one.secrets && !one.data_keys);
@@ -699,38 +715,52 @@ async fn finish_one(
     retire(store, prefix, one, finish, ahead_ms, keys).await
 }
 
+/// Seals what `one`'s certificates have sealed with the key that stays, if that opens it or
+/// the old one that was given; else it says to keep the old key. Whether there is any.
+async fn certificates_kept(
+    store: &Arc<dyn object_store::ObjectStore>,
+    prefix: &str,
+    one: &Visited,
+    Finish { keep: key, old, .. }: Finish<'_>,
+) -> anyhow::Result<bool> {
+    let opens = [old, std::slice::from_ref(key)].concat();
+    let at = (one.tenant.as_str(), one.app.as_str());
+    let Some(done) = certificates_again(store, prefix, at, &opens, key, None).await? else {
+        return Ok(false);
+    };
+    let left: Vec<_> = done.left.iter().map(ToString::to_string).collect();
+    anyhow::ensure!(
+        left.is_empty(),
+        "KEEP THE OLD KEY: {} object(s) of the app's certificates do not open with key {}: {}. \
+         Pass the old key too, with --key, and run this again. One that no key opens can be \
+         deleted by hand: the nodes order another certificate",
+        left.len(),
+        key.id(),
+        left.join("; ")
+    );
+    Ok(true)
+}
+
 async fn retire(
     store: &Arc<dyn object_store::ObjectStore>,
     prefix: &str,
     one: &Visited,
-    Finish {
+    finish: Finish<'_>,
+    ahead_ms: u64,
+    keys: StateKeys,
+) -> anyhow::Result<()> {
+    let Finish {
         keep: key,
         file,
         old,
         ..
-    }: Finish<'_>,
-    ahead_ms: u64,
-    keys: StateKeys,
-) -> anyhow::Result<()> {
+    } = finish;
     let (tenant, app) = (&one.tenant, &one.app);
     // Before anything is deleted: a node that still sealed with the old key may have
     // written since the step before.
-    let opens = [old, std::slice::from_ref(key)].concat();
-    let at = (tenant.as_str(), app.as_str());
-    let certificates = certificates_again(store, prefix, at, &opens, key, None).await?;
-    if let Some(done) = certificates.as_ref().filter(|done| !done.left.is_empty()) {
-        let left: Vec<_> = done.left.iter().map(ToString::to_string).collect();
-        anyhow::bail!(
-            "KEEP THE OLD KEY: {} object(s) of the app's certificates do not open with key {}: {}. \
-             Pass the old key too, with --key, and run this again. One that no key opens can be \
-             deleted by hand: the nodes order another certificate",
-            left.len(),
-            key.id(),
-            left.join("; ")
-        );
-    }
+    let certificates = certificates_kept(store, prefix, one, finish).await?;
     let mut finished = true;
-    if one.secrets || !(one.data_keys || certificates.is_some()) {
+    if one.secrets || !(one.data_keys || certificates) {
         let secrets = SecretStore::new(Arc::clone(store), prefix, tenant, app);
         let now_ms = secrets.bucket_now().await?.saturating_add(ahead_ms);
         let retired = secrets
@@ -1158,6 +1188,9 @@ fn execute(command: SecretsCommand, recording: Recording<'_>) -> anyhow::Result<
     }
 }
 
+#[cfg(test)]
+#[path = "../../wasmkeep-server/tests/support/hooked_bucket.rs"]
+mod hooked_bucket;
 #[cfg(test)]
 mod tests;
 

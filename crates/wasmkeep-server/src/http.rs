@@ -259,7 +259,7 @@ mod edge;
 pub use edge::{Edge, HttpPort};
 #[cfg(test)]
 mod front_limits_tests;
-mod panicked;
+pub(crate) mod panicked;
 pub use panicked::note_panics;
 pub(crate) mod stall;
 

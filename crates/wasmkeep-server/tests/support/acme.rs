@@ -23,6 +23,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::certificates::pem;
 
+/// Where one is, unless it is told ([`Authority::found_at`]).
 const AT: &str = "https://authority.test";
 
 /// What is asked of an authority, each at an address of its own.
@@ -77,10 +78,16 @@ impl Step {
 pub(crate) enum Fault {
     /// It is answered with an error of this type (`rateLimited`), and nothing is done.
     Refused(&'static str),
+    /// The same, without its type: as what stands before an authority says it.
+    Untyped(u16),
+    /// It is done, and answered with an error of this type, as a request that comes twice.
+    DoneAndRefused(&'static str),
     /// It is done, and the reply is lost.
     ReplyLost,
     /// It is done, and no reply ever comes, nor an end of the connection.
     Silence,
+    /// The client comes on a fault of its own.
+    Panic,
 }
 
 /// What an authority issues.
@@ -114,6 +121,10 @@ pub(crate) struct Behaviour {
     pub(crate) window: (i64, i64),
     /// When to ask for that again, in seconds. A real one may leave it out.
     pub(crate) retry_after: Option<u64>,
+    /// When to ask for an order again, in seconds.
+    pub(crate) order_after: Option<u64>,
+    /// What its directory says instead of the address of one thing.
+    pub(crate) misnames: Option<(&'static str, &'static str)>,
 }
 
 /// A certificate that was issued.
@@ -143,6 +154,8 @@ pub(crate) struct Authority {
 }
 
 struct State {
+    /// Where it is.
+    at: String,
     behaviour: Behaviour,
     faults: Vec<(Step, Fault)>,
     asked: BTreeMap<Step, usize>,
@@ -197,6 +210,7 @@ impl Authority {
         params.distinguished_name.push(name, "Made-up authority");
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let state = State {
+            at: AT.into(),
             behaviour: Behaviour {
                 issues: Issues::Good,
                 now,
@@ -205,6 +219,8 @@ impl Authority {
                 remembers: true,
                 window: (now + 60 * 86_400, now + 62 * 86_400),
                 retry_after: Some(6 * 3_600),
+                order_after: None,
+                misnames: None,
             },
             faults: Vec::new(),
             asked: BTreeMap::new(),
@@ -224,9 +240,15 @@ impl Authority {
         }
     }
 
-    /// Where its directory is.
+    /// Where the directory is of one that was not told where it is.
     pub(crate) fn directory() -> String {
-        address(Step::Directory)
+        format!("{AT}/directory")
+    }
+
+    /// The same, at another address: `https://ca.test`.
+    pub(crate) fn found_at(self, at: &str) -> Self {
+        self.state().at = at.to_owned();
+        self
     }
 
     /// The client's way to it.
@@ -290,7 +312,8 @@ impl Authority {
         let (parts, body) = req.into_parts();
         let body = body.collect().await.unwrap().to_bytes();
         let url = parts.uri.to_string();
-        let path = url.strip_prefix(AT).unwrap().trim_start_matches('/');
+        let at = self.state().at.clone();
+        let path = url.strip_prefix(&at).unwrap().trim_start_matches('/');
         let (first, rest) = path.split_once('/').unwrap_or((path, ""));
         let step = Step::ALL.into_iter().find(|s| s.path() == first).unwrap();
         let fault = {
@@ -300,7 +323,9 @@ impl Authority {
             at.map(|at| state.faults.remove(at).1)
         };
         let reply = match fault {
+            Some(Fault::Panic) => panic!("made up"),
             Some(Fault::Refused(kind)) => Err((kind, 400)),
+            Some(Fault::Untyped(status)) => Err(("", status)),
             _ => self.act(step, rest, &url, &body).await,
         };
         match fault {
@@ -308,9 +333,15 @@ impl Authority {
             Some(Fault::Silence) => std::future::pending().await,
             _ => {}
         }
+        let reply = match fault {
+            Some(Fault::DoneAndRefused(kind)) => reply.and(Err((kind, 400))),
+            _ => reply,
+        };
         let (status, body, headers) = reply.unwrap_or_else(|(kind, status)| {
-            let kind = format!("urn:ietf:params:acme:error:{kind}");
-            let problem = json!({ "type": kind, "detail": "made up", "status": status });
+            let mut problem = json!({ "detail": "made up", "status": status });
+            if !kind.is_empty() {
+                problem["type"] = json!(format!("urn:ietf:params:acme:error:{kind}"));
+            }
             (status, problem.to_string(), vec![])
         });
         let mut response = http::Response::builder()
@@ -325,14 +356,18 @@ impl Authority {
     async fn act(&self, step: Step, rest: &str, url: &str, body: &[u8]) -> Reply {
         match step {
             Step::Directory => {
-                let of = |s: Step| address(s);
-                let all = json!({
+                let state = self.state();
+                let of = |s: Step| state.address(s);
+                let mut all = json!({
                     "newNonce": of(Step::Nonce),
                     "newAccount": of(Step::Account),
                     "newOrder": of(Step::NewOrder),
                     "renewalInfo": of(Step::Renewal),
-                    "meta": { "termsOfService": format!("{AT}/terms") },
+                    "meta": { "termsOfService": format!("{}/terms", state.at) },
                 });
+                if let Some((what, at)) = state.behaviour.misnames {
+                    all[what] = json!(at);
+                }
                 return Ok((200, all.to_string(), vec![]));
             }
             Step::Nonce => return Ok((200, String::new(), vec![])),
@@ -345,7 +380,8 @@ impl Authority {
         match (step, numbers.as_slice()) {
             (Step::Account, _) => {
                 let made = payload["new"].as_bool() == Some(true);
-                let headers = vec![("Location", format!("{}/{account}", address(step)))];
+                let at = self.state().address(step);
+                let headers = vec![("Location", format!("{at}/{account}"))];
                 let status = if made { 201 } else { 200 };
                 Ok((status, json!({ "status": "valid" }).to_string(), headers))
             }
@@ -383,11 +419,12 @@ impl Authority {
             let now = state.now();
             state.failed.push(now);
         }
+        let at = state.address(Step::Challenge);
         let of = &mut state.orders[n].names[i];
         of.status = if good { "valid" } else { "invalid" };
         // As a real one, whose check takes a while: the client learns the end of it from the
         // order.
-        let mut said = challenge(n, i, of);
+        let mut said = challenge(&at, n, i, of);
         said["status"] = json!("processing");
         Ok((200, said.to_string(), vec![]))
     }
@@ -403,6 +440,10 @@ impl HttpClient for Authority {
 }
 
 impl State {
+    fn address(&self, step: Step) -> String {
+        format!("{}/{}", self.at, step.path())
+    }
+
     fn now(&self) -> i64 {
         let clock = self.clock.as_ref();
         clock.map_or(self.behaviour.now, |clock| clock())
@@ -430,8 +471,9 @@ impl State {
         if header["url"] != url || header["alg"] != "ES256" {
             return Err(("unauthorized", 403));
         }
+        let accounts = format!("{}/", self.address(Step::Account));
         let known = header["kid"].as_str().map(|kid| {
-            let n = kid.strip_prefix(&format!("{}/", address(Step::Account)));
+            let n = kid.strip_prefix(&accounts);
             let n = n.and_then(|n| n.parse::<usize>().ok());
             n.filter(|n| *n < self.accounts.len())
                 .ok_or(("accountDoesNotExist", 400))
@@ -515,11 +557,14 @@ impl State {
         });
         let n = self.orders.len() - 1;
         let (_, body, _) = self.order(account, n, false)?;
-        let at = format!("{}/{n}", address(Step::Order));
+        let at = format!("{}/{n}", self.address(Step::Order));
         Ok((201, body, vec![("Location", at)]))
     }
 
     fn order(&mut self, account: usize, n: usize, asked: bool) -> Reply {
+        let [of, finalize, certificate] =
+            [Step::Authorization, Step::Finalize, Step::Certificate].map(|s| self.address(s));
+        let after = self.behaviour.order_after.map(|s| s.to_string());
         let order = self.of(account, n)?;
         let status = match order.certificate {
             Some(_) if order.processing > 0 => {
@@ -535,7 +580,6 @@ impl State {
         let identifiers: Vec<Value> = names
             .map(|n| json!({ "type": "dns", "value": n.name }))
             .collect();
-        let of = address(Step::Authorization);
         let authorizations: Vec<String> = (0..order.names.len())
             .map(|i| format!("{of}/{n}-{i}"))
             .collect();
@@ -543,30 +587,31 @@ impl State {
             "status": status,
             "identifiers": identifiers,
             "authorizations": authorizations,
-            "finalize": format!("{}/{n}", address(Step::Finalize)),
+            "finalize": format!("{finalize}/{n}"),
         });
         if let Some(id) = &order.replaces {
             said["replaces"] = json!(id);
         }
         if status == "valid" {
-            let at = address(Step::Certificate);
-            said["certificate"] = json!(format!("{at}/{}", order.certificate.unwrap()));
+            said["certificate"] = json!(format!("{certificate}/{}", order.certificate.unwrap()));
         }
         if status == "invalid" {
             let kind = "urn:ietf:params:acme:error:unauthorized";
             said["error"] = json!({ "type": kind, "detail": "the answer was not there" });
         }
-        Ok((200, said.to_string(), vec![]))
+        let headers = after.map(|s| ("Retry-After", s)).into_iter().collect();
+        Ok((200, said.to_string(), headers))
     }
 
     fn authorization(&mut self, account: usize, n: usize, i: usize) -> Reply {
+        let at = self.address(Step::Challenge);
         let of = self.of(account, n)?.names.get(i).ok_or(MALFORMED)?;
-        let mut dns = challenge(n, i, of);
+        let mut dns = challenge(&at, n, i, of);
         dns["type"] = json!("dns-01");
         let said = json!({
             "status": of.status,
             "identifier": { "type": "dns", "value": of.name },
-            "challenges": [dns, challenge(n, i, of)],
+            "challenges": [dns, challenge(&at, n, i, of)],
         });
         Ok((200, said.to_string(), vec![]))
     }
@@ -659,14 +704,10 @@ impl State {
     }
 }
 
-fn address(step: Step) -> String {
-    format!("{AT}/{}", step.path())
-}
-
-fn challenge(n: usize, i: usize, of: &Name) -> Value {
+fn challenge(at: &str, n: usize, i: usize, of: &Name) -> Value {
     json!({
         "type": "http-01",
-        "url": format!("{}/{n}-{i}", address(Step::Challenge)),
+        "url": format!("{at}/{n}-{i}"),
         "token": of.token,
         "status": of.status,
     })
