@@ -129,7 +129,7 @@ fn acknowledged_writes_survive_every_handover() {
         "ownership rarely changed ({generations})"
     );
     assert!(
-        only.is_some() || late > seeds_run / 10,
+        only.is_some() || late > seeds_run / 4,
         "uploads rarely landed after their hold ended ({late})"
     );
     // Takeovers by fence happened, not only releases and restarts.
@@ -217,8 +217,8 @@ fn acknowledged_writes_survive_lease_write_cuts() {
     }
     eprintln!(
         "replication with lease cuts: {} seeds x 30 s: {acked} acknowledged writes, all \
-         restored; {early} releases after a lapse landed; {late} uploads landed after their \
-         hold ended, or were given up as it did; {generations} generations; uploads sent \
+         restored; {early} releases after a lapse landed; {late} uploads landed whose hold was \
+         over; {generations} generations; uploads sent \
          again, read back and cut: {uploads:?}",
         seeds()
     );
@@ -231,7 +231,7 @@ fn acknowledged_writes_survive_lease_write_cuts() {
         "releases after a lapse rarely landed ({early})"
     );
     assert!(
-        late > seeds() / 10,
+        late > seeds() / 2,
         "uploads rarely landed after their hold ended ({late})"
     );
     assert!(uploads.iter().all(|n| *n > seeds() / 10), "{uploads:?}");
@@ -395,14 +395,13 @@ fn deletes_hold(rules: Rules, what: &str) {
         "ownership rarely changed ({generations})"
     );
     assert!(
-        lapsed >= 4,
+        lapsed >= seeds / 250,
         "{lapsed} deletes whose hold was over by the end of their upload"
     );
     eprintln!(
         "replication {what}: {} seeds x 30 s: {acked} acknowledged writes and {deletes} \
          acknowledged deletes ({read_acks} found carried out by a restore), none lost, \
-         nothing deleted back; {wakes} wakes; {lapsed} deletes ended after their hold, the \
-         lease valid again",
+         nothing deleted back; {wakes} wakes; {lapsed} deletes landed whose hold was over",
         seeds
     );
 }
@@ -589,7 +588,9 @@ fn idle_holds(rules: Rules, what: &str) -> IdleCounts {
         t.pending_releases,
         t.continued_after_pending
     );
-    assert!(acked > seeds * 10, "too few writes ({acked})");
+    // Holders at rest are cut off for longer, and most of them only read.
+    let least = if rules.idle.at_rest() { 6 } else { 10 };
+    assert!(acked > seeds * least, "too few writes ({acked})");
     assert!(
         generations > seeds * 3,
         "ownership rarely changed ({generations})"
@@ -648,16 +649,26 @@ fn idle_compaction_beside_collection_keeps_every_acknowledged_write() {
 /// again or writes.
 #[test]
 fn a_holder_that_collects_below_the_snapshot_before_its_own_hold_loses_nothing() {
-    for collect in [Collect::Off, Collect::Safe] {
+    for (collect, stands_still) in [
+        (Collect::Off, false),
+        (Collect::Safe, false),
+        // With snapshots that no holder with a running clock sends.
+        (Collect::Off, true),
+    ] {
         let c = idle_holds(
             Rules {
                 idle: Idle::AtRest,
                 collect,
+                stands_still,
                 ..SAFE_IDLE
             },
             "with holders that collect at rest",
         );
         assert!(c.at_rest > 0, "no holder deleted anything: {c:?}");
+        assert!(
+            !stands_still || c.above_the_head > 0,
+            "no holder met a snapshot above its head: {c:?}"
+        );
     }
 }
 
@@ -666,7 +677,11 @@ fn a_holder_that_collects_below_the_snapshot_before_its_own_hold_loses_nothing()
 /// rule leaves it alone in the very run in which that is caught.
 #[test]
 fn a_holder_that_collects_below_a_snapshot_above_its_head_is_caught() {
-    let with = |idle| Rules { idle, ..SAFE_IDLE };
+    let with = |idle| Rules {
+        idle,
+        stands_still: true,
+        ..SAFE_IDLE
+    };
     // Rare: about one seed in 500.
     let budget = seeds().max(4_000);
     let seed = first_seed_within(budget, with(Idle::AtRestPastItsHead), |o| {

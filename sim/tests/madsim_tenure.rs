@@ -191,6 +191,10 @@ enum Did {
     Lapsed,
     Cut,
     SentAgain,
+    /// Another object had its name.
+    Taken,
+    /// Refused for good after an attempt that was not answered.
+    RefusedLater,
     /// Holds that ended with all their objects known.
     KnewAll,
 }
@@ -238,6 +242,10 @@ fn key_of(generation: u64, txid: u64) -> String {
     format!("wal/{generation:04}-{txid:04}")
 }
 
+fn body_of(generation: u64, txid: u64) -> Vec<u8> {
+    format!("{generation:04}{txid:04}").into_bytes()
+}
+
 /// One actor's holds in turn on a node: each writes until it fails or is let go of.
 async fn holds(
     fault: UploadFault,
@@ -276,8 +284,19 @@ async fn holds(
                 txid += 1;
                 (key_of(generation, txid), budget_for(IDLE, 8))
             };
-            let body = format!("{generation:04}{txid:04}").into_bytes();
+            let body = body_of(generation, txid);
+            if below(40) == 0 {
+                // Another's, of the same length or not.
+                let other = if below(2) == 0 {
+                    &b"another!"[..]
+                } else {
+                    b"longer than it"
+                };
+                let mut store = store.lock().unwrap();
+                store.entry(key.clone()).or_insert((other.to_vec(), 1));
+            }
             let to = History::new(&bucket, &view, bound);
+            to.refuses_one_in.set(15);
             let upload = Uploads::new(&to, &view, IDLE).with_fault(fault);
             let mut resends = 0;
             let sent = async {
@@ -320,7 +339,11 @@ async fn holds(
                 Ok(Err(e)) => {
                     match e {
                         NotUploaded::Late => count(Did::Late, 1),
-                        NotUploaded::Exists | NotUploaded::Bucket(_) => count(Did::GivenUp, 1),
+                        NotUploaded::Exists => count(Did::Taken, 1),
+                        NotUploaded::Bucket(why) => {
+                            count(Did::GivenUp, 1);
+                            count(Did::RefusedLater, u64::from(why == "403" && resends > 0));
+                        }
                         NotUploaded::Refused(never) => match never {},
                     }
                     count(Did::Lapsed, u64::from(!validity.valid_in(view.epoch)));
@@ -379,7 +402,8 @@ async fn node(fault: UploadFault, counts: &Rc<RefCell<Uploaded>>, store: &Store)
             _ => 0,
         };
         let beyond = key_of(hold.generation, head + 1);
-        if store.lock().unwrap().contains_key(&beyond) {
+        let there = store.lock().unwrap().get(&beyond).map(|(b, _)| b.clone());
+        if there == Some(body_of(hold.generation, head + 1)) {
             wrong.push(format!(
                 "{beyond} is beyond the head of a hold that knows all"
             ));
@@ -443,7 +467,7 @@ fn an_upload_is_sent_and_acknowledged_only_under_its_lease() {
         upload(seed, UploadFault::None, &mut did).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
     }
     eprintln!("{} seeds: {did:?}", seeds());
-    assert_eq!(did.len(), 8, "{did:?}");
+    assert_eq!(did.len(), 10, "{did:?}");
     assert!(did.values().all(|n| *n > seeds() / 4), "{did:?}");
 }
 
@@ -468,6 +492,11 @@ fn a_resend_after_the_lease_is_caught() {
 #[test]
 fn an_object_known_before_it_is_acknowledged_is_caught() {
     upload_is_caught(UploadFault::AnsweredFirst, "beyond the head");
+}
+
+#[test]
+fn a_refusal_that_says_nothing_of_the_attempts_before_it_is_caught() {
+    upload_is_caught(UploadFault::RefusedForAll, "beyond the head");
 }
 
 #[test]

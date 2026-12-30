@@ -222,8 +222,10 @@ impl HistoryStore for MemHistory<'_> {
             let request = madsim::task::spawn(async move {
                 sleep(Duration::from_millis(1 + takes)).await;
                 let failed = Err(Failure::Other("503".into()));
-                if meets == 0 {
-                    return failed;
+                match meets {
+                    0 => return failed,
+                    2 => return Err(Failure::Definite("403".into())),
+                    _ => {}
                 }
                 if !mem.create(key, body, lag) {
                     return Err(Failure::Exists);
@@ -511,6 +513,8 @@ enum Counter {
     Refusals,
     Relists,
     LinkedBack,
+    /// Of those, over a snapshot of another database ([`Breaks::Mislabel`]).
+    TookAMislabel,
     LocalFile,
     Replays,
     Lapses,
@@ -600,6 +604,10 @@ async fn restore_within(
         structural = Proof::Proven;
         floor = None;
         ctx.count(Counter::LinkedBack);
+        let body = ctx.mem.get(&snapshot_key(base)).map(|body| body.post);
+        if body.is_some_and(|sum| !ctx.lineage.lock().unwrap().contains_key(&sum)) {
+            ctx.count(Counter::TookAMislabel);
+        }
         ctx.linked.store(true, Ordering::SeqCst);
     }
     if structural == Proof::Missing {
@@ -1045,7 +1053,7 @@ async fn hand_over(
             *node.file.lock().unwrap() = Some((id, post));
         }
         if sent.is_err() {
-            if landed {
+            if landed && !view.is_valid() {
                 // Landed after the end: a late upload, never acknowledged.
                 ctx.count(Counter::LateUploads);
             }
@@ -1265,18 +1273,24 @@ fn broken_orderings_are_caught() {
         Breaks::Mislabel,
         Breaks::Unchecked,
     ] {
+        let mut mislabelled = 0;
         let caught = (0..seeds())
             .filter(|&seed| {
                 let o = simulate(seed, breaks);
+                mislabelled += u64::from(o.counts.contains_key(&Counter::TookAMislabel));
                 // A mislabelled snapshot must be caught where only its
                 // label is trusted: after `linked_back`.
                 o.violation.is_some() && (breaks != Breaks::Mislabel || o.via_linked_back)
             })
             .count() as u64;
         eprintln!("{} seeds: {breaks:?} caught on {caught}", seeds());
-        // Only `linked_back` trusts the label alone, and it seldom decides.
-        let one_in = if breaks == Breaks::Mislabel { 50 } else { 20 };
-        let floor = (seeds() / one_in).max(1);
+        let floor = if breaks == Breaks::Mislabel {
+            eprintln!("{mislabelled} seeds in which `linked_back` took such a snapshot");
+            // The others have a local file at that head, and read nothing of it.
+            (mislabelled / 3).max(1)
+        } else {
+            (seeds() / 20).max(1)
+        };
         assert!(
             caught >= floor,
             "{breaks:?}: caught on {caught}, want {floor}"

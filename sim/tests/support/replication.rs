@@ -95,6 +95,9 @@ struct Rules {
     idle: Idle,
     /// What is broken in the server's own upload.
     upload: UploadFault,
+    /// The clocks of the machines may stand still: a holder takes its lease for valid after
+    /// it ran out, and sends the snapshot of what landed then.
+    stands_still: bool,
 }
 
 /// Compacting an idle actor's history (ADR 0042): an idle snapshot at
@@ -145,14 +148,13 @@ enum Idle {
 
 impl Rules {
     /// It sends and acknowledges by a rule of its own, and not by the server's code, which
-    /// has none of this: broken in that rule, or on a machine whose clock may stand still, so
-    /// that it takes its lease for valid (`Idle::AtRest`).
+    /// has none of this: broken in that rule, or on machines whose clocks stand still.
     fn own_rule(self) -> bool {
         !self.ack_within_grant
             || self.ack_on_lease_only
             || self.act_until_answered
             || self.releases == Releases::AckAfterRelease
-            || self.idle.at_rest()
+            || self.stands_still
     }
 
     /// Whether what the bucket has is acknowledged by that rule; `released`: the hold let go.
@@ -241,6 +243,7 @@ const SAFE: Rules = Rules {
     restores: false,
     idle: Idle::Off,
     upload: UploadFault::None,
+    stands_still: false,
 };
 
 const SAFE_RELEASING: Rules = Rules {
@@ -254,6 +257,7 @@ const SAFE_RELEASING: Rules = Rules {
     restores: false,
     idle: Idle::Off,
     upload: UploadFault::None,
+    stands_still: false,
 };
 
 /// Lease cuts, and no hibernation: besides fences and restarts, the actor
@@ -274,6 +278,7 @@ const SAFE_COLLECTING: Rules = Rules {
     restores: false,
     idle: Idle::Off,
     upload: UploadFault::None,
+    stands_still: false,
 };
 
 const SAFE_DELETING: Rules = Rules {
@@ -577,11 +582,12 @@ fn record_backup_state(o: &Owner, id: SegmentId, reset: bool) {
 thread_local! {
     static RESTORE_COVERAGE: std::cell::Cell<[u64; 5]> = const { std::cell::Cell::new([0; 5]) };
     static BACKUP_HISTORY: std::cell::RefCell<BackupHistory> = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
-    /// Uploads in this run that succeeded after their hold ended. The
-    /// simulation runs on one thread, so a thread-local counts one run.
-    static LATE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// Deletes whose upload ended with the hold over: there, or given up as it ended.
-    static LAPSED_DELETES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The segments of this run whose hold was over by the end of their upload. The
+    /// simulation runs on one thread, so a thread-local is one run's.
+    static LATE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The same of deletes.
+    static LAPSED_DELETES: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// Objects collected in this run.
     static COLLECTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Releases sent after a lapse the lease task had not seen, that
@@ -960,7 +966,7 @@ async fn delete_actor(
         }
     }
     if !node.may_act(&o.held) {
-        LAPSED_DELETES.with(|l| l.set(l.get() + 1));
+        LAPSED_DELETES.with(|l| l.borrow_mut().push(key.clone()));
     }
     if !uploaded {
         trace(&format!(
@@ -976,7 +982,7 @@ async fn delete_actor(
         acked.lock().unwrap().push(segment.id);
         resets.lock().unwrap()[nth].acked = true;
     } else {
-        LATE.with(|l| l.set(l.get() + 1));
+        LATE.with(|l| l.borrow_mut().push(key));
     }
     o.head = segment.id;
     o.held_positions = saved;
@@ -1815,12 +1821,11 @@ async fn run_node(
         let key = format!("{PREFIX}{}", segment_key(&segment));
         record_backup_state(o, segment.id, false);
         let (body, at) = (b"x".to_vec(), Some(segment.id));
-        let sent = upload(node, bucket, rules, &o.held, key, body, at).await;
+        let sent = upload(node, bucket, rules, &o.held, key.clone(), body, at).await;
         if matches!(sent, Err(NotSent { landed: false })) {
             trace(&format!("{} upload failed {:?}", node.id(), segment.id));
-            // Given up as its hold ended: it may land yet.
             if !node.may_act(&o.held) {
-                LATE.with(|l| l.set(l.get() + 1));
+                LATE.with(|l| l.borrow_mut().push(key));
             }
             // Unknown whether it landed: stop, and restore again later.
             // Production gives the actor up and releases at once.
@@ -1851,12 +1856,12 @@ async fn run_node(
                 segment.id,
                 o.head
             ));
-            LATE.with(|l| l.set(l.get() + 1));
+            LATE.with(|l| l.borrow_mut().push(key));
         }
         o.head = segment.id;
         o.held_positions.insert(segment.id);
         o.since_snapshot += 1;
-        if rules.idle.at_rest() && !may_ack {
+        if rules.stands_still && !may_ack {
             // As a machine whose clock stood still: it takes its lease for valid, and
             // sends the snapshot of what just landed. Another holder has restored
             // from before that. No node with a running clock sends it.
@@ -1908,10 +1913,9 @@ struct Outcome {
     wakes: u64,
     /// Deletes acknowledged as found carried out.
     read_acks: u64,
-    /// Uploads that succeeded after the uploader's hold ended, or were given up as it did.
+    /// Segments in the bucket at the end whose hold was over by the end of their upload.
     late: u64,
-    /// Deletes that met what [`Rules::ack_on_lease_only`] gets wrong: the hold was over by the
-    /// end of the upload.
+    /// The same of deletes: what [`Rules::ack_on_lease_only`] gets wrong.
     lapsed_deletes: u64,
     /// Objects garbage collection deleted (or sent deletes for).
     collected: u64,
@@ -2018,8 +2022,8 @@ fn simulate_observed(
     BACKUP_HISTORY.with(|h| h.borrow_mut().clear());
     crate::bucket::clear_delays();
     EARLY.with(|e| e.set(0));
-    LATE.with(|l| l.set(0));
-    LAPSED_DELETES.with(|l| l.set(0));
+    LATE.with(|l| l.borrow_mut().clear());
+    LAPSED_DELETES.with(|l| l.borrow_mut().clear());
     COLLECTED.with(|c| c.set(0));
     WAKES.with(|w| w.set(0));
     READ_ACKS.with(|r| r.set(0));
@@ -2341,6 +2345,11 @@ fn simulate_observed(
     let mut problems = problems_out.lock().unwrap().clone();
     problems.extend(uploaded.wrong);
     problems.extend(take_sent_too_late());
+    // One given up before anything was sent, or that never landed, is not there.
+    let landed = |keys: Vec<String>| {
+        let store = store_out.lock().unwrap();
+        keys.iter().filter(|key| store.contains_key(*key)).count() as u64
+    };
     Outcome {
         uploads: [uploaded.resends, uploaded.read_back, uploaded.cut],
         restore_coverage: RESTORE_COVERAGE.with(std::cell::Cell::get),
@@ -2349,8 +2358,8 @@ fn simulate_observed(
         resets: resets_out.lock().unwrap().clone(),
         wakes: WAKES.with(std::cell::Cell::get),
         read_acks: READ_ACKS.with(std::cell::Cell::get),
-        late: LATE.with(std::cell::Cell::get),
-        lapsed_deletes: LAPSED_DELETES.with(std::cell::Cell::get),
+        late: landed(LATE.with(std::cell::RefCell::take)),
+        lapsed_deletes: landed(LAPSED_DELETES.with(std::cell::RefCell::take)),
         collected: COLLECTED.with(std::cell::Cell::get),
         fences: take_fences(),
         problems,

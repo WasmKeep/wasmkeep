@@ -229,3 +229,23 @@ fn a_guarded_request_goes_as_it_did() {
     }
     assert!(ends.iter().all(|n| *n > 300), "{ends:?}");
 }
+
+/// A task that used up its turn sees all the same that a time is over: what it was given in
+/// the same turn is not taken for an answer in time.
+#[tokio::test(start_paused = true)]
+async fn a_time_that_is_over_is_seen_at_the_end_of_a_turn() {
+    use wasmkeep_cluster::tenure::Timer as _;
+    let mut until = std::pin::pin!(RuntimeTimer.sleep_until(tokio::time::Instant::now()));
+    let mut after = std::pin::pin!(RuntimeTimer.sleep(Duration::from_secs(1)));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    std::future::poll_fn(|cx| {
+        while std::pin::pin!(tokio::task::consume_budget())
+            .poll(cx)
+            .is_ready()
+        {}
+        assert!(until.as_mut().poll(cx).is_ready());
+        assert!(after.as_mut().poll(cx).is_ready());
+        std::task::Poll::Ready(())
+    })
+    .await;
+}

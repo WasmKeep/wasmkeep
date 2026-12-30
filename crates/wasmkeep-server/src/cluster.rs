@@ -573,7 +573,9 @@ pub(crate) struct RuntimeTimer;
 
 impl wasmkeep_cluster::tenure::Timer for RuntimeTimer {
     type Moment = tokio::time::Instant;
-    type Sleep = tokio::time::Sleep;
+    // Asked also when the request used up the task's budget, as `tokio::time::timeout` does:
+    // an answer that came after its time is none.
+    type Sleep = tokio::task::Unconstrained<tokio::time::Sleep>;
 
     fn now(&self) -> Self::Moment {
         tokio::time::Instant::now()
@@ -584,11 +586,11 @@ impl wasmkeep_cluster::tenure::Timer for RuntimeTimer {
     }
 
     fn sleep_until(&self, then: Self::Moment) -> Self::Sleep {
-        tokio::time::sleep_until(then)
+        tokio::task::unconstrained(tokio::time::sleep_until(then))
     }
 
     fn sleep(&self, duration: Duration) -> Self::Sleep {
-        tokio::time::sleep(duration)
+        tokio::task::unconstrained(tokio::time::sleep(duration))
     }
 }
 

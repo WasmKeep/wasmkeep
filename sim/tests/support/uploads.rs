@@ -1,5 +1,9 @@
 //! The simulated bucket as the shared upload has it (`wasmkeep_cluster::tenure::Uploads`), and
 //! what a simulation knows beside it of the lease that each request is sent under.
+//!
+//! No simulation has an app that takes an object only once it was looked at, as one whose
+//! state is encrypted does (`HistoryStore::looks_first`): that branch of an upload has the
+//! server's tests alone.
 
 #![allow(dead_code)] // each simulation uses part of it
 
@@ -14,6 +18,9 @@ use wasmkeep_cluster::tenure::{Failure, HistoryStore, LeaseView, NodeValidity, N
 use wasmkeep_sim::driver::SimTimer;
 
 use crate::bucket::{EpBucket, Terms};
+
+/// How often a request is refused for good, as by a bucket whose rights were changed.
+const REFUSES_ONE_IN: u64 = 40;
 
 /// What a request is sent under in `epoch` of the lease that `validity` is of.
 pub(crate) fn terms<C>(validity: &Arc<NodeValidity<C, SimTimer>>, epoch: u64) -> Terms
@@ -34,6 +41,8 @@ pub(crate) struct History<'a> {
     /// Of the next request.
     terms: RefCell<Terms>,
     until: Instant,
+    /// One request in so many is refused for good, and never applied; none if 0.
+    pub(crate) refuses_one_in: Cell<u64>,
     /// The bucket said that it has the object.
     pub(crate) landed: Cell<bool>,
     /// An attempt without an answer had landed, and was read back.
@@ -56,6 +65,7 @@ impl<'a> History<'a> {
             bucket,
             terms: RefCell::new(terms(&view.validity, view.epoch)),
             until: Instant::now() + time,
+            refuses_one_in: Cell::new(REFUSES_ONE_IN),
             landed: Cell::new(false),
             read_back: Cell::new(false),
         }
@@ -91,6 +101,11 @@ impl HistoryStore for History<'_> {
                 ..self.terms.borrow().clone()
             };
             let terms = self.terms.replace(again);
+            let refuses = self.refuses_one_in.get();
+            if refuses > 0 && madsim::rand::random::<u64>().is_multiple_of(refuses) {
+                madsim::time::sleep(Duration::from_millis(5)).await;
+                return Err(Failure::Definite("403".into()));
+            }
             match self.bucket.create_under(&terms, key, object).await {
                 Ok(()) => {
                     self.landed.set(true);

@@ -1,5 +1,8 @@
 //! An object of a hold's own to the actor's history, sent again until it is known to be there
 //! or its time is over, and what then counts as acknowledged.
+//!
+//! The simulations run all of it but the branch of [`HistoryStore::looks_first`], an app whose
+//! state is encrypted: that one has the server's tests of sealed histories alone.
 
 use std::fmt::Display;
 use std::pin::{Pin, pin};
@@ -185,6 +188,8 @@ pub enum UploadFault {
     AnsweredFirst,
     /// Its time begins only after the look at the lease.
     BeginsLate,
+    /// A definite refusal says that nothing of it lands, whatever was sent before.
+    RefusedForAll,
 }
 
 /// The uploads of one hold: where to, under which lease, and the base bound of an attempt.
@@ -510,7 +515,10 @@ impl<'a, S: HistoryStore, C: Clock, T: Timer> Uploads<'a, S, C, T> {
                 }
                 Some(Err(Failure::Missing(e) | Failure::Definite(e))) => {
                     // Refused, and no attempt before it may still land.
-                    if stalled == 0 && *resends == 0 {
+                    let first = stalled == 0 && *resends == 0;
+                    #[cfg(madsim)]
+                    let first = first || self.fault == UploadFault::RefusedForAll;
+                    if first {
                         self.lease.answered();
                     }
                     return Err(NotUploaded::Bucket(e));
