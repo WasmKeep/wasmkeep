@@ -2307,12 +2307,14 @@ mod changes_recorded {
     async fn a_recreated_app_is_judged_before_its_tombstone_goes() {
         use wasmkeep_cluster::app_format::floor;
         let since = wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
+        // A later build raises a floor further below, to one that `since` may not serve.
+        let writer = since.max(wasmkeep_cluster::upgrade::this_minor().unwrap());
         for (at, begins) in [(since, true), (since.previous().unwrap(), false)] {
             let bucket: Arc<dyn ObjectStore> = Arc::new(AtSwap {
                 old_tombstone: true,
                 ..Default::default()
             });
-            let app = AppRef::new(bucket.clone(), "", "default", "shop").as_version(since);
+            let app = AppRef::new(bucket.clone(), "", "default", "shop").as_version(writer);
             app.write_tombstone("again").await.unwrap();
             let key = "formats/default/shop/floor".into();
             bucket.put(&key, floor::encode(at).into()).await.unwrap();
