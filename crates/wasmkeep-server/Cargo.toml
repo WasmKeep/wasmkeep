@@ -87,6 +87,7 @@ socket2.workspace = true
 [dev-dependencies]
 # This crate with its test hooks, for its integration tests.
 wasmkeep-server = { path = ".", features = ["test-hooks"] }
+wasmkeep-cluster = { workspace = true, features = ["test-hooks"] }
 parquet.workspace = true
 wasmkeep-cli = { path = "../wasmkeep-cli" }
 # The S3 connector's signatures against another signer's; already in the tree through the CLI.

@@ -3,7 +3,7 @@
 //! server runs them since ADR 0020 (`wasmkeep_sim::node`, whose holds act by
 //! the server's own rule, `wasmkeep_cluster::holds`), restore with the real
 //! planner (`wasmkeep_cluster::replication`), and upload one segment per
-//! transaction, under the same faults as the lease simulation (requests held
+//! transaction with the server's own code (`wasmkeep_cluster::tenure`), under the same faults as the lease simulation (requests held
 //! and delivered late, crashes and restarts as a new process, skewed clocks).
 //! The bucket also applies some requests late (a slow PUT that still
 //! succeeds), so uploads can complete after the uploader's hold ended.
@@ -17,12 +17,10 @@
 //! one that retried it). An owner here forgets that wait at every
 //! restore, where a server node keeps it for an actor it restores again
 //! itself: the simulation tries snapshots the server would hold back.
-//! Two more differences: with an interval of 5 here, the wait after a
+//! One more difference: with an interval of 5 here, the wait after a
 //! failure is 1 segment, then 5, for any growth factor of 5 or more, so
-//! the simulation cannot tell the server's 8 from another such factor;
-//! and a create refused as existing counts as "already there" at once,
-//! where the server first looks for the object. With
-//! collection on, owners delete history by ADR 0012's rule
+//! the simulation cannot tell the server's 8 from another such factor.
+//! With collection on, owners delete history by ADR 0012's rule
 //! (`collectable`) after their own acknowledged snapshots, through a client
 //! whose deletes can time out and land late.
 //!
@@ -33,7 +31,7 @@
 //! that release lands at once (answered a little later, within the
 //! client's timeout, as the bucket answers one request in 25 only after
 //! its client gave up). Releases are bounded as the server bounds them,
-//! and uploads wait a second, so a late reply or a slow apply leaves a
+//! and an upload is given up as its lease ends, so a late reply or a slow apply leaves a
 //! segment that lands after its uploader gave it up, possibly after the
 //! next owner restored.
 //!
@@ -89,6 +87,8 @@ mod runtime;
 
 #[path = "support/bucket.rs"]
 mod bucket;
+#[path = "support/uploads.rs"]
+mod uploads;
 
 include!("support/replication.rs");
 
@@ -129,7 +129,7 @@ fn acknowledged_writes_survive_every_handover() {
         "ownership rarely changed ({generations})"
     );
     assert!(
-        only.is_some() || late > seeds_run / 10,
+        only.is_some() || late > seeds_run / 4,
         "uploads rarely landed after their hold ended ({late})"
     );
     // Takeovers by fence happened, not only releases and restarts.
@@ -196,6 +196,7 @@ fn acknowledged_writes_survive_releases() {
 #[test]
 fn acknowledged_writes_survive_lease_write_cuts() {
     let (mut acked, mut early, mut late, mut generations) = (0, 0, 0, 0);
+    let mut uploads = [0; 3];
     for seed in 0..seeds() {
         let outcome = simulate(seed, SAFE_CUT, Duration::from_secs(30));
         match check(&outcome) {
@@ -204,6 +205,9 @@ fn acknowledged_writes_survive_lease_write_cuts() {
         }
         early += outcome.early;
         late += outcome.late;
+        for (all, n) in uploads.iter_mut().zip(outcome.uploads) {
+            *all += n;
+        }
         generations += outcome
             .acked
             .iter()
@@ -213,8 +217,9 @@ fn acknowledged_writes_survive_lease_write_cuts() {
     }
     eprintln!(
         "replication with lease cuts: {} seeds x 30 s: {acked} acknowledged writes, all \
-         restored; {early} releases after a lapse landed; {late} uploads landed after their \
-         hold ended; {generations} generations",
+         restored; {early} releases after a lapse landed; {late} uploads landed whose hold was \
+         over; {generations} generations; uploads sent \
+         again, read back and cut: {uploads:?}",
         seeds()
     );
     assert!(
@@ -226,9 +231,38 @@ fn acknowledged_writes_survive_lease_write_cuts() {
         "releases after a lapse rarely landed ({early})"
     );
     assert!(
-        late > seeds() / 10,
+        late > seeds() / 2,
         "uploads rarely landed after their hold ended ({late})"
     );
+    assert!(uploads.iter().all(|n| *n > seeds() / 10), "{uploads:?}");
+}
+
+/// The server's own upload, broken: caught, and for `why`.
+fn broken_upload_is_caught(upload: UploadFault, why: &str) {
+    let rules = Rules { upload, ..SAFE_CUT };
+    // The rarest is caught once in some 100 seeds.
+    let caught = (0..seeds().max(1_000)).find_map(|seed| {
+        let outcome = simulate(seed, rules, Duration::from_secs(30));
+        let wrong = outcome.problems.into_iter().find(|p| p.contains(why))?;
+        Some((seed, wrong))
+    });
+    eprintln!("{upload:?}: caught at {caught:?}");
+    assert!(caught.is_some(), "{upload:?} was not caught");
+}
+
+#[test]
+fn an_upload_acknowledged_without_a_look_at_its_hold_is_caught() {
+    broken_upload_is_caught(UploadFault::Unchecked, "may not act");
+}
+
+#[test]
+fn an_upload_sent_again_after_its_lease_is_caught() {
+    broken_upload_is_caught(UploadFault::ResendsLate, "after its sender's lease ended");
+}
+
+#[test]
+fn an_upload_whose_time_begins_after_the_look_is_caught() {
+    broken_upload_is_caught(UploadFault::BeginsLate, "after its time was over");
 }
 
 /// With lease cuts, a hold that keeps acting on its cell alone until its
@@ -362,14 +396,13 @@ fn deletes_hold(rules: Rules, what: &str) {
         "ownership rarely changed ({generations})"
     );
     assert!(
-        lapsed >= 4,
-        "{lapsed} deletes ended after their hold with the lease valid"
+        lapsed >= seeds / 250,
+        "{lapsed} deletes whose hold was over by the end of their upload"
     );
     eprintln!(
         "replication {what}: {} seeds x 30 s: {acked} acknowledged writes and {deletes} \
          acknowledged deletes ({read_acks} found carried out by a restore), none lost, \
-         nothing deleted back; {wakes} wakes; {lapsed} deletes ended after their hold, the \
-         lease valid again",
+         nothing deleted back; {wakes} wakes; {lapsed} deletes landed whose hold was over",
         seeds
     );
 }
@@ -392,8 +425,8 @@ fn a_delete_acked_after_its_hold_ended_can_bring_data_back() {
         ack_on_lease_only: true,
         ..SAFE_DELETING
     };
-    // Once in some 1,500 seeds: one that showed it first.
-    let seed = std::iter::once(2_001)
+    // Once in some thousands of seeds: one that showed it first.
+    let seed = std::iter::once(3_689)
         .chain(0..seeds())
         .find(|&s| {
             check(&simulate(s, rules, Duration::from_secs(30)))
@@ -496,9 +529,10 @@ fn actor_restore_racing_a_move_is_exercised() {
 /// seed passes every check, per pass and final. Returns the counts.
 fn idle_holds(rules: Rules, what: &str) -> IdleCounts {
     let (mut acked, mut generations, mut t) = (0, 0, IdleCounts::default());
-    // The rarest of what is counted shows once in some 50 seeds.
+    // The rarest of what is counted shows once in some 50 seeds, but for a snapshot above the
+    // head: once in some 500, so one that showed it first.
     let seeds = seeds().max(400);
-    for seed in 0..seeds {
+    for seed in (0..seeds).chain(rules.stands_still.then_some(479)) {
         let outcome = simulate(seed, rules, Duration::from_secs(30));
         match check(&outcome) {
             Ok(n) => acked += u64::try_from(n).unwrap(),
@@ -556,7 +590,9 @@ fn idle_holds(rules: Rules, what: &str) -> IdleCounts {
         t.pending_releases,
         t.continued_after_pending
     );
-    assert!(acked > seeds * 10, "too few writes ({acked})");
+    // Holders at rest are cut off for longer, and most of them only read.
+    let least = if rules.idle.at_rest() { 6 } else { 10 };
+    assert!(acked > seeds * least, "too few writes ({acked})");
     assert!(
         generations > seeds * 3,
         "ownership rarely changed ({generations})"
@@ -615,16 +651,26 @@ fn idle_compaction_beside_collection_keeps_every_acknowledged_write() {
 /// again or writes.
 #[test]
 fn a_holder_that_collects_below_the_snapshot_before_its_own_hold_loses_nothing() {
-    for collect in [Collect::Off, Collect::Safe] {
+    for (collect, stands_still) in [
+        (Collect::Off, false),
+        (Collect::Safe, false),
+        // With snapshots that no holder with a running clock sends.
+        (Collect::Off, true),
+    ] {
         let c = idle_holds(
             Rules {
                 idle: Idle::AtRest,
                 collect,
+                stands_still,
                 ..SAFE_IDLE
             },
             "with holders that collect at rest",
         );
         assert!(c.at_rest > 0, "no holder deleted anything: {c:?}");
+        assert!(
+            !stands_still || c.above_the_head > 0,
+            "no holder met a snapshot above its head: {c:?}"
+        );
     }
 }
 
@@ -633,7 +679,11 @@ fn a_holder_that_collects_below_the_snapshot_before_its_own_hold_loses_nothing()
 /// rule leaves it alone in the very run in which that is caught.
 #[test]
 fn a_holder_that_collects_below_a_snapshot_above_its_head_is_caught() {
-    let with = |idle| Rules { idle, ..SAFE_IDLE };
+    let with = |idle| Rules {
+        idle,
+        stands_still: true,
+        ..SAFE_IDLE
+    };
     // Rare: about one seed in 500.
     let budget = seeds().max(4_000);
     let seed = first_seed_within(budget, with(Idle::AtRestPastItsHead), |o| {

@@ -19,140 +19,25 @@ use std::sync::Weak;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use wasmkeep_cluster::app_format::{self, AppFormat};
-use wasmkeep_cluster::hold_cell::{self, Late};
+use wasmkeep_cluster::hold_cell;
 pub(super) use wasmkeep_cluster::holds::PendingEntry;
-use wasmkeep_cluster::holds::{Parked, Retried, Validity};
+use wasmkeep_cluster::holds::{Parked, Retried};
 use wasmkeep_cluster::local_heads::{LocalHeads, Requirement};
 use wasmkeep_cluster::node_lease::OwnerRecord;
 use wasmkeep_cluster::node_lease::{
     AcquireError, Hold, Naming, ReleaseAnswer, Released, Rewritten, WITNESS_FORMAT_TTL_MS,
 };
 use wasmkeep_cluster::recorded_head::Position;
+pub(crate) use wasmkeep_cluster::tenure::LeaseReturn;
+use wasmkeep_cluster::tenure::{self, Cell, Landed, ReadBack, Releases, Releasing};
 
 use super::*;
 
-/// One hold's state: the record hold while this node keeps it.
-type Cell = Arc<Mutex<Option<Hold>>>;
+/// This node's lease validity, shared with every hold.
+pub(crate) type NodeValidity = tenure::NodeValidity<SystemClock, RuntimeTimer>;
 
-/// This node's lease validity, shared with every hold (see
-/// [`LeaseView::is_valid`]): `wasmkeep_cluster::holds::Validity` (until when
-/// the lease is valid, and the epoch a lapse moves), in a watch channel so
-/// waiters learn of every change. One value: a read never sees a new
-/// validity with an old epoch.
-#[derive(Debug)]
-pub(crate) struct NodeValidity(tokio::sync::watch::Sender<Validity>);
-
-impl NodeValidity {
-    pub(crate) fn new() -> Self {
-        Self(tokio::sync::watch::Sender::new(Validity::default()))
-    }
-
-    /// The validity as of now.
-    pub(crate) fn get(&self) -> Validity {
-        *self.0.borrow()
-    }
-
-    /// For how long the lease is valid yet (ms), by the clock that ends it first.
-    pub(crate) fn left_ms(&self) -> u64 {
-        self.get().left_ms(now())
-    }
-
-    /// Until when the lease is valid (ms, this node's wall clock).
-    #[cfg(test)]
-    pub(crate) fn until(&self) -> Option<u64> {
-        self.get().until.map(|until| until.wall_ms)
-    }
-
-    /// The current epoch: a hold acquired now records it.
-    pub(crate) fn epoch(&self) -> u64 {
-        self.get().epoch
-    }
-
-    /// Whether the lease is valid now.
-    pub(crate) fn valid(&self) -> bool {
-        self.get().valid(now())
-    }
-
-    /// Whether a hold acquired in `epoch` may act now.
-    pub(crate) fn valid_in(&self, epoch: u64) -> bool {
-        self.get().valid_in(epoch, now())
-    }
-
-    /// Records a lease write's outcome ([`Validity::publish`]); `true` if
-    /// the lease had run out since, and every hold must end.
-    pub(crate) fn publish(&self, until: Option<Until>) -> bool {
-        let now = now();
-        let mut lapsed = false;
-        self.0.send_modify(|v| lapsed = v.publish(until, now));
-        lapsed
-    }
-
-    /// Makes the lease invalid at once, for every hold so far.
-    pub(crate) fn invalidate(&self) {
-        self.0.send_modify(Validity::invalidate);
-    }
-
-    /// `request`, given up (`None`) as soon as the lease of `epoch`, the one
-    /// it was decided under, is not valid any more. For a DELETE that goes on
-    /// behind its actor: the bucket's client sends one again after an error,
-    /// for minutes, and a restore of the whole app, which waits only for what
-    /// a node sent under its lease, may write the same key again.
-    pub(crate) async fn while_valid<T>(
-        &self,
-        epoch: u64,
-        request: impl Future<Output = T>,
-    ) -> Option<T> {
-        let mut changes = self.subscribe();
-        let mut request = std::pin::pin!(request);
-        loop {
-            // Marked seen before the check, as in `LeaseHold::expiry`.
-            let left = changes.borrow_and_update().left_ms(now());
-            if !self.valid_in(epoch) {
-                return None;
-            }
-            // Asked again each time the request goes on: a process that was
-            // frozen may find its answer, and the lease long gone, at once.
-            let going = std::future::poll_fn(|cx| {
-                if self.valid_in(epoch) {
-                    request.as_mut().poll(cx).map(Some)
-                } else {
-                    std::task::Poll::Ready(None)
-                }
-            });
-            tokio::select! {
-                done = going => return done,
-                () = tokio::time::sleep(Duration::from_millis(left)) => {}
-                changed = changes.changed() => {
-                    if changed.is_err() {
-                        return None;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Wakes on every change.
-    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<Validity> {
-        self.0.subscribe()
-    }
-
-    /// Sets the validity directly (tests).
-    #[cfg(test)]
-    pub(crate) fn set_until(&self, until_ms: Option<u64>) {
-        let now = now();
-        let until = until_ms.map(|wall_ms| Until {
-            wall_ms,
-            steady_ms: (now.steady_ms.saturating_add(wall_ms)).saturating_sub(now.wall_ms),
-        });
-        self.0.send_modify(|v| v.until = until);
-    }
-
-    /// Moves the epoch alone (tests).
-    #[cfg(test)]
-    pub(crate) fn bump_epoch(&self) {
-        self.0.send_modify(|v| v.epoch = v.epoch.wrapping_add(1));
-    }
-}
+/// Whether a hold is still valid, without owning it.
+pub(crate) type LeaseView = tenure::LeaseView<SystemClock, RuntimeTimer>;
 
 /// This node's pending releases and unresolved acquires, its live holds,
 /// and its lock per actor.
@@ -1191,7 +1076,7 @@ impl LeaseHold {
             loop {
                 // Marked seen before the check: a change landing after it
                 // wakes the wait below at once, never a renewal later.
-                let left = changes.borrow_and_update().left_ms(now());
+                let left = changes.look().left_ms(now());
                 if !view.is_valid() {
                     return;
                 }
@@ -1322,19 +1207,6 @@ pub(crate) enum Recheck {
     Unanswered,
 }
 
-/// What handing an actor back did (ADR 0014, 0020).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LeaseReturn {
-    /// Released: another node may take it at once.
-    Released,
-    /// Not ours any more (lost, taken over or already released).
-    Superseded,
-    /// The release did not land: it is pending, retried in the background;
-    /// the actor is free once it lands, or when this node stops or is
-    /// fenced.
-    Pending,
-}
-
 /// How long the gate of `wasmkeep-owner 3` is trusted as last read
 /// ([`Cluster::witness_gate`]): as long as `Owners` lets a record that
 /// carries a pointer be written on that read ([`WITNESS_FORMAT_TTL_MS`]).
@@ -1345,26 +1217,10 @@ const WITNESS_GATE_TTL: Duration = Duration::from_millis(WITNESS_FORMAT_TTL_MS);
 /// client that was told to retry does.
 const RELEASED_HEAD_KEPT: Duration = Duration::from_secs(30);
 
-/// How long a release is tried before it is left to the background.
-const RELEASE_TRIES: Duration = Duration::from_secs(1);
-
 /// Passes in a row whose read back of a superseded release finds the
 /// record unreadable before it is given up as superseded (#718). A read
 /// with no answer leaves the release pending, sent again as any other.
 const READ_BACK_TRIES: u32 = 10;
-
-/// What reading back a release that came back `Superseded` found
-/// ([`Cluster::superseded_release`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReadBack {
-    /// The record names nobody at the hold's generation: this release,
-    /// landed with its answer lost; handled as landed.
-    Landed,
-    /// Any other record, a removal's mark or none: superseded.
-    Superseded,
-    /// An unreadable record: nothing done; read again.
-    Unread,
-}
 
 /// Pending entries a pass tries at once.
 const PENDING_CONCURRENCY: usize = 32;
@@ -1396,10 +1252,10 @@ impl LeaseHold {
     /// lease attempt waiting for a rewrite of the record under way
     /// (`Cluster::after_rewrite`), up to two for the witness gate's reads
     /// when the hold must keep a pointer ([`Cluster::witness_gate`]), then
-    /// 1 s of tries ([`RELEASE_TRIES`], the last one ending about then).
+    /// 1 s of tries ([`Releases::tried`], the last one ending about then).
     ///
     /// `Pending`, and nothing written, once this node's lease was replaced
-    /// (as [`Cluster::send_release`]), also if that ended the hold first.
+    /// (as [`Releases::once`]), also if that ended the hold first.
     pub(crate) async fn release(self) -> LeaseReturn {
         // In flight from before it leaves the live set, as in `park`.
         let _in_flight = InFlight::start(&self.cluster.pending.in_flight);
@@ -1413,60 +1269,55 @@ impl LeaseHold {
         let cluster = Arc::clone(&self.cluster);
         drop(self); // finds no hold: sends nothing
         cluster.after_rewrite(&hold).await;
-        cluster.gate_for_release(&hold).await;
-        let deadline = tokio::time::Instant::now() + RELEASE_TRIES;
-        loop {
-            if cluster.identity_taken() {
-                cluster.pending.push(PendingEntry::Release(hold));
-                return LeaseReturn::Pending;
+        cluster.releases().tried(hold).await
+    }
+}
+
+impl Releasing for Cluster {
+    fn identity_taken(&self) -> bool {
+        self.identity_taken()
+    }
+
+    fn attempt(&self) -> Duration {
+        self.release_attempt()
+    }
+
+    async fn gate(&self, hold: &Hold) {
+        self.gate_for_release(hold).await;
+    }
+
+    /// One that was read back: an ended-shaped
+    /// actor's entry is queued, a delete's second erase is owed, and an
+    /// idle pass's continuation armed for the hold is queued; only the
+    /// frozen head's local entry stays ([`Cluster::landed`]).
+    fn landed(&self, hold: &Hold, landed: Landed) {
+        let after_lapse = || {
+            if landed.after_lapse {
+                self.released_after_lapse(&hold.key);
             }
-            // The last try ends by the deadline too.
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let bound = cluster
-                .release_attempt()
-                .min(left.max(Duration::from_millis(50)));
-            let invalid = !cluster.node_lease_valid();
-            let answer = tokio::time::timeout(bound, cluster.release_now(&hold))
-                .await
-                .unwrap_or(ReleaseAnswer::PENDING);
-            let (sent, written) = (answer.released, answer.written);
-            if invalid && sent == Released::Released {
-                cluster.released_after_lapse(&hold.key);
-            }
-            match sent {
-                Released::Released => {
-                    cluster.release_landed(&hold, written);
-                    return LeaseReturn::Released;
-                }
-                // A try cut off at its bound may have landed, its answer
-                // lost, and this one conflicted with it (#718), judged on
-                // the conflict's own read (#724). An unreadable record:
-                // left to the background, which reads again.
-                Released::Superseded => match cluster.superseded_release(&hold, answer.read_back) {
-                    ReadBack::Landed => {
-                        if invalid {
-                            cluster.released_after_lapse(&hold.key);
-                        }
-                        return LeaseReturn::Released;
-                    }
-                    ReadBack::Superseded => return LeaseReturn::Superseded,
-                    ReadBack::Unread => {
-                        cluster.pending.push(PendingEntry::Release(hold));
-                        return LeaseReturn::Pending;
-                    }
-                },
-                Released::Pending | Released::Unchanged
-                    if tokio::time::Instant::now() >= deadline =>
-                {
-                    tracing::warn!(key = %crate::logging::text(&hold.key), "releasing an actor failed; retried in the background");
-                    cluster.pending.push(PendingEntry::Release(hold));
-                    return LeaseReturn::Pending;
-                }
-                Released::Pending | Released::Unchanged => {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-            }
+        };
+        if landed.read_back {
+            self.read_back_done(&hold.key);
+            tracing::info!(key = %crate::logging::text(&hold.key), generation = hold.generation, "a release came back superseded, and the record read back shows it landed with its answer lost: handled as released");
+            self.landed(hold, landed.version, true);
+            after_lapse();
+        } else {
+            after_lapse();
+            self.landed(hold, landed.version, false);
         }
+    }
+
+    /// The hold's kept name goes (#702), and a continuation armed for it is cleared.
+    fn superseded(&self, hold: &Hold) {
+        self.read_back_done(&hold.key);
+        self.release_superseded(hold);
+    }
+
+    fn pending(&self, hold: Hold, gave_up: bool) {
+        if gave_up {
+            tracing::warn!(key = %crate::logging::text(&hold.key), "releasing an actor failed; retried in the background");
+        }
+        self.pending.push(PendingEntry::Release(hold));
     }
 }
 
@@ -1691,15 +1542,7 @@ impl Cluster {
     /// version 3 or stays pending, never on a stale "open". A release that
     /// keeps none reads nothing.
     async fn gate_for_release(&self, hold: &Hold) {
-        if !self.owners.witness_format()
-            && hold
-                .head
-                .peers
-                .released_tail(hold.generation)
-                .ok()
-                .flatten()
-                .is_some()
-        {
+        if !self.owners.witness_format() && self.releases().keeps_tail(hold) {
             self.witness_gate(false).await;
         }
     }
@@ -1927,18 +1770,11 @@ impl Cluster {
         }
     }
 
-    /// Anchors what the hold `lease` restored (ADR 0068, section 3): writes its record once
-    /// more, with the head that it verified and its own generation as the stamp, or finds
-    /// that a second write of it that names a witness did so. Asked before any guest code
-    /// runs in the hold. Sent at most twice, each for a lease attempt: the same bytes on
-    /// the same version, so a first one that landed with its answer lost is found, or fails
-    /// the second.
+    /// Anchors what the hold `lease` restored ([`tenure::Anchors::anchor`]), alone with its
+    /// record: under the actor's lock, so that no other write of it is on its way from here.
     ///
     /// # Errors
-    /// Why the hold may run nothing. The write may have landed, or may still: the hold's
-    /// release is conditional on the version that the hold knows, and finds it
-    /// ([`Owners::release`]). It then stamps the same head with the same generation, so
-    /// what landed is never taken back.
+    /// Why the hold may run nothing.
     pub(crate) async fn anchor_hold(
         &self,
         address: &ActorAddress,
@@ -1946,46 +1782,9 @@ impl Cluster {
     ) -> Result<(), String> {
         let key = self.owner_key(address);
         let lock = self.pending.lock_of(&key);
-        let _locked = lock.lock().await;
-        let valid = || lease.validity.valid_in(lease.epoch);
-        let mut last = Rewritten::NotSent;
-        for _ in 0..2 {
-            // Under the lock, so that no other write of this record is on its way from
-            // here: one before this may have ended either way.
-            match lease.anchored() {
-                None => return Err("the hold ended".into()),
-                Some(true) => break,
-                Some(false) => {}
-            }
-            // One recorded and never sent, by a call cut before it, may name a store that
-            // was not asked: it goes. One that was sent stays.
-            hold_cell::rewrite_dropped(&lease.cell);
-            match self.owners.anchoring(&lease.cell, valid) {
-                // The attempt before, still without an answer: sent again as it is.
-                Ok(_) | Err(hold_cell::NoRewrite::Unresolved) => {}
-                Err(why) => return Err(format!("its record cannot be written now: {why:?}")),
-            }
-            let sent = self.owners.rewrite(&lease.cell, valid);
-            last = tokio::time::timeout(self.lease_attempt, sent)
-                .await
-                .unwrap_or(Rewritten::Unresolved);
-            match last {
-                Rewritten::Written | Rewritten::Unresolved => {}
-                Rewritten::Superseded => return Err("another node holds the actor".into()),
-                Rewritten::NotSent => {
-                    hold_cell::rewrite_dropped(&lease.cell);
-                    return Err("nothing was sent: this node may not write it now".into());
-                }
-            }
-        }
-        // After the answer, not before it: the hold may have ended, or this node's lease
-        // run out, while it was awaited.
-        if lease.anchored() != Some(true) {
-            return Err(format!("its record was not written: {last:?}"));
-        }
-        lease
-            .acknowledge(None)
-            .map_err(|_| "the hold ended while its record was written".to_owned())
+        let locked = lock.lock().await;
+        let anchors = tenure::Anchors::new(&self.owners, self.lease_attempt);
+        anchors.anchor(lease, tenure::Alone::by(&locked)).await
     }
 
     /// The hold's generation, and where the bucket is for it as an open
@@ -2188,107 +1987,11 @@ impl Cluster {
         self.lease_attempt.min(Duration::from_secs(1))
     }
 
-    /// One try at the release of `hold`. What a hold that ran nothing may say of the history
-    /// is asked last, right before the write: this node's lease must be the one it was
-    /// acquired in, without a lapse since (ADR 0068, section 4).
-    async fn release_now(&self, hold: &Hold) -> ReleaseAnswer {
-        let since = hold.head.by_record.since;
-        let stands = || since.is_none_or(|epoch| self.validity.valid_in(epoch));
-        self.owners.release_answer_if(hold, stands).await
-    }
-
-    /// One release, bounded by [`Self::release_attempt`]. One sent while
-    /// this node's lease is not valid, with a hold in hand, is counted if
-    /// it lands (ADR 0020, section 1, amendment of 2026-11-14): sent
-    /// before the lease task saw a lapse (it ends every hold into the
-    /// pending releases, which wait for a valid lease, only at the end of
-    /// its next attempt), between its publishing the lapse and its ending
-    /// the holds (the lapse hook closing sockets runs in between), or for
-    /// a hold registered after that (an acquisition asked before the
-    /// lapse, its write landing after).
-    ///
-    /// Not sent once this node's lease was replaced by another writer: a
-    /// lost lease releases nothing (section 1), and the fence, or the next
-    /// process of this id, frees the record. Its reason is published before
-    /// anything ends by it, so whatever follows from the loss finds it here.
-    /// The release stays pending, for good: this process stops.
-    async fn send_release(&self, hold: &Hold) -> Released {
-        self.gate_for_release(hold).await;
-        if self.identity_taken() {
-            return Released::Pending;
-        }
-        let invalid = !self.node_lease_valid();
-        let answer = tokio::time::timeout(self.release_attempt(), self.release_now(hold))
-            .await
-            .unwrap_or(ReleaseAnswer::PENDING);
-        let (sent, written) = (answer.released, answer.written);
-        if invalid && sent == Released::Released {
-            self.released_after_lapse(&hold.key);
-        }
-        if sent == Released::Released {
-            self.release_landed(hold, written);
-        }
-        // Read back by the conflict's own read (#724): this release,
-        // landed with its answer lost (#718), or another hold's record
-        // now, and this one's long name goes (#702); an unreadable record,
-        // pending, read again in the background.
-        if sent == Released::Superseded {
-            return match self.superseded_release(hold, answer.read_back) {
-                ReadBack::Landed => {
-                    if invalid {
-                        self.released_after_lapse(&hold.key);
-                    }
-                    Released::Released
-                }
-                ReadBack::Superseded => Released::Superseded,
-                ReadBack::Unread => Released::Pending,
-            };
-        }
-        sent
-    }
-
-    /// A release of `hold` came back `Superseded`: the record no longer
-    /// is the version the hold knew. It is judged on the read the release
-    /// made after its conflict (`read`, #724: no second read is sent).
-    /// Naming nobody at the hold's generation, it is this release, landed
-    /// with its answer lost: a try cut off at its bound that landed, then
-    /// a try sent again that conflicted with it (ADR 0054, amendment 24;
-    /// #718). Within one incarnation of the app only this instance writes
-    /// that state ([`wasmkeep_cluster::node_lease::Owners::released_at`]):
-    /// another node's acquisition writes a higher generation, and a
-    /// removal its mark. (An app deleted and recreated while the release
-    /// is pending, which may be long on a slow bucket, starts again at low
-    /// generations: what this handling queues is then a hint, an entry the
-    /// removal judges again under its own hold, and a pass that checks the
-    /// app's incarnation before it deletes anything.) It is then handled
-    /// as a release that landed, on the version read: an ended-shaped
-    /// actor's entry is queued, a delete's second erase is owed, and an
-    /// idle pass's continuation armed for the hold is queued; only the
-    /// frozen head's local entry stays ([`Self::landed`]). Any other
-    /// record, a mark or none is superseded, as before: the hold's kept
-    /// name goes (#702), and a continuation armed for it is cleared. An
-    /// unreadable record (or no read) does nothing: the caller keeps the
-    /// release pending, read again.
-    fn superseded_release(
+    /// This node's releases, sent and judged by the shared code.
+    pub(super) fn releases(
         &self,
-        hold: &Hold,
-        read: Option<wasmkeep_cluster::node_lease::ReadBack>,
-    ) -> ReadBack {
-        use wasmkeep_cluster::node_lease::ReadBack as Read;
-        match read {
-            Some(Read::ReleasedAt(version)) => {
-                self.read_back_done(&hold.key);
-                tracing::info!(key = %crate::logging::text(&hold.key), generation = hold.generation, "a release came back superseded, and the record read back shows it landed with its answer lost: handled as released");
-                self.landed(hold, Some(version), true);
-                ReadBack::Landed
-            }
-            Some(Read::Other) => {
-                self.read_back_done(&hold.key);
-                self.release_superseded(hold);
-                ReadBack::Superseded
-            }
-            Some(Read::Unreadable) | None => ReadBack::Unread,
-        }
+    ) -> Releases<'_, Self, ObjectStoreBucket, SystemClock, SystemClock, RuntimeTimer> {
+        Releases::new(self, &self.owners, &self.validity)
     }
 
     /// A release of `hold` that did not land, as far as this node can
@@ -2302,13 +2005,10 @@ impl Cluster {
     /// A release of `hold` landed, `written` the version its answer gave:
     /// its frozen head's entry ends, and a hold that wrote is remembered
     /// for its idle pass (ADR 0042, section 3).
-    fn release_landed(&self, hold: &Hold, written: Option<wasmkeep_cluster::lease::Version>) {
-        self.landed(hold, written, false);
-    }
-
-    /// [`Self::release_landed`]; `read_back`: its version was read back
+    ///
+    /// `read_back`: its version was read back
     /// after the release came back `Superseded`
-    /// ([`Self::superseded_release`]). Then the frozen head's local entry
+    /// ([`Releases::read_back`]). Then the frozen head's local entry
     /// stays, as for a superseded release (ADR 0035, section 2): the
     /// record read back names nobody at the hold's generation, but the
     /// resolver of an unresolved acquire of this instance at that
@@ -2406,14 +2106,7 @@ impl Cluster {
     /// (a parked record's release): no rewrite of the hold is being sent,
     /// so there is none to wait for.
     async fn release_or_keep(&self, hold: Hold) -> LeaseReturn {
-        match self.send_release(&hold).await {
-            Released::Released => LeaseReturn::Released,
-            Released::Superseded => LeaseReturn::Superseded,
-            Released::Pending | Released::Unchanged => {
-                self.pending.push(PendingEntry::Release(hold));
-                LeaseReturn::Pending
-            }
-        }
+        self.releases().once_or_keep(hold).await
     }
 
     /// Where to send a request for `address`: the node its record names,
@@ -2654,12 +2347,10 @@ impl Cluster {
         // (ADR 0046, rule 7): with the gate as last read closed, it is read
         // again (bounded) before such a release is tried. Never for a
         // release that keeps none, so no other app reads anything more.
-        if !self.owners.witness_format()
-            && entries.iter().any(|e| {
-                matches!(e, PendingEntry::Release(h)
-                    if h.head.peers.released_tail(h.generation).ok().flatten().is_some())
-            })
-        {
+        let releases = self.releases();
+        let keeps =
+            |e: &PendingEntry| matches!(e, PendingEntry::Release(h) if releases.keeps_tail(h));
+        if !self.owners.witness_format() && entries.iter().any(keeps) {
             self.witness_gate(false).await;
         }
         // Up to PENDING_CONCURRENCY entries at once: after a lapse a node
@@ -2690,21 +2381,21 @@ impl Cluster {
                     // superseded one is read back first (#718).
                     PendingEntry::Release(hold) => {
                         self.after_rewrite(&hold).await;
-                        // As in `send_release`.
+                        // As in `Releases::once`.
                         if self.identity_taken() {
                             self.pending.push(PendingEntry::Release(hold));
                             return Tried::Refused;
                         }
                         let answer = tokio::time::timeout(
                             self.lease_attempt,
-                            self.owners.release_answer(&hold),
+                            self.releases().one_try(&hold),
                         )
                         .await
                         .unwrap_or(ReleaseAnswer::PENDING);
                         let (sent, written) = (answer.released, answer.written);
                         match sent {
                             Released::Released => {
-                                self.release_landed(&hold, written);
+                                self.landed(&hold, written, false);
                                 Retried::Ended
                             }
                             // Not this hold's record any more, unless it
@@ -2718,7 +2409,7 @@ impl Cluster {
                             // release pending, read again on the next
                             // passes, up to READ_BACK_TRIES in a row.
                             Released::Superseded => {
-                                match self.superseded_release(&hold, answer.read_back) {
+                                match self.releases().read_back(&hold, answer.read_back, false) {
                                     ReadBack::Landed | ReadBack::Superseded => Retried::Ended,
                                     ReadBack::Unread
                                         if self.read_back_unanswered(&hold.key, hold.generation)
@@ -2743,7 +2434,7 @@ impl Cluster {
                     entry @ PendingEntry::Unresolved { .. } => {
                         let lock = self.pending.lock_of(entry.key());
                         let _locked = lock.lock().await;
-                        // As in `send_release`.
+                        // As in `Releases::once`.
                         if self.identity_taken() {
                             self.pending.push(entry);
                             return Tried::Refused;
@@ -2835,315 +2526,6 @@ enum Opened {
     /// Not sent: the position is of an earlier generation and the store's
     /// node no longer announces `witness`.
     NotAsked,
-}
-
-/// Whether a hold is still valid, without owning it.
-#[derive(Debug, Clone)]
-pub(crate) struct LeaseView {
-    cell: Cell,
-    epoch: u64,
-    validity: Arc<NodeValidity>,
-}
-
-impl LeaseView {
-    /// A view that is always valid (tests of code that takes one).
-    #[cfg(test)]
-    pub(crate) fn always_valid(generation: u64) -> Self {
-        let validity = NodeValidity::new();
-        let _ = validity.publish(Some(now().plus(u64::MAX)));
-        Self {
-            cell: Arc::new(Mutex::new(Some(Hold {
-                key: "owners/test".into(),
-                generation,
-                version: wasmkeep_cluster::lease::Version(String::new()),
-                previous: None,
-                died_at_ms: None,
-                // Verified at the explicit pre-history position.
-                head: wasmkeep_cluster::hold_cell::HoldHead {
-                    acknowledged: Some(wasmkeep_cluster::recorded_head::Position::Empty),
-                    ..Default::default()
-                },
-            }))),
-            epoch: 0,
-            validity: Arc::new(validity),
-        }
-    }
-
-    /// A view valid until the returned validity is invalidated (tests of
-    /// what a lapse during an operation does).
-    #[cfg(test)]
-    pub(crate) fn lapsable(generation: u64) -> (Self, Arc<NodeValidity>) {
-        let view = Self::always_valid(generation);
-        let validity = Arc::clone(&view.validity);
-        (view, validity)
-    }
-
-    /// The acknowledgement critical section (ADR 0035, section 2): under
-    /// the hold cell's lock, the hold must still be here and valid in its
-    /// epoch; then `advance`, if given, becomes its acknowledged head.
-    /// `None` only checks (a periodic snapshot, the snapshot after a
-    /// reset). Refused: [`ReplicaError::Late`](crate::replica::ReplicaError).
-    pub(crate) fn acknowledge(&self, advance: Option<Position>) -> Result<(), Late> {
-        let (validity, epoch) = (&self.validity, self.epoch);
-        hold_cell::acknowledge(&self.cell, || validity.valid_in(epoch), advance)
-    }
-
-    /// The witness answered for segment `txid` of `backlog` (ADR 0046),
-    /// asked under the backlog's naming number `naming`: decided with the
-    /// hold's validity read under its cell's lock, after the round trip
-    /// ([`Queue::answered_under`](wasmkeep_cluster::backlog::Queue::answered_under)).
-    /// An answer asked before the level ended and came back is not this
-    /// level's. The caller holds the backlog's lock, taken before the
-    /// cell's.
-    pub(crate) fn answered_under<T>(
-        &self,
-        backlog: &mut wasmkeep_cluster::backlog::Queue<T>,
-        naming: u64,
-        txid: u64,
-        reply: wasmkeep_cluster::witness::WitnessReply,
-        elapsed: Duration,
-        now_ms: u64,
-    ) -> wasmkeep_cluster::witness::Decision {
-        let (validity, epoch) = (&self.validity, self.epoch);
-        backlog.answered_under(
-            naming,
-            &self.cell,
-            || validity.valid_in(epoch),
-            txid,
-            reply,
-            elapsed,
-            now_ms,
-        )
-    }
-
-    /// The level of `backlog` comes back on the store the hold's record
-    /// names, which was just told the bucket holds the tenure up to `told`
-    /// ([`Queue::resume`](wasmkeep_cluster::backlog::Queue::resume)).
-    pub(crate) fn resume<T>(
-        &self,
-        backlog: &mut wasmkeep_cluster::backlog::Queue<T>,
-        told: Option<u64>,
-    ) -> Result<u64, wasmkeep_cluster::backlog::NotNow> {
-        let (validity, epoch) = (&self.validity, self.epoch);
-        backlog.resume(&self.cell, || validity.valid_in(epoch), told)
-    }
-
-    /// The level of `backlog` starts on the store a rewritten record names
-    /// ([`Queue::renamed`](wasmkeep_cluster::backlog::Queue::renamed)).
-    pub(crate) fn renamed<T>(
-        &self,
-        backlog: &mut wasmkeep_cluster::backlog::Queue<T>,
-    ) -> Result<u64, wasmkeep_cluster::backlog::NotNow> {
-        let (validity, epoch) = (&self.validity, self.epoch);
-        backlog.renamed(&self.cell, || validity.valid_in(epoch))
-    }
-
-    /// Segment `txid` of `backlog` judged again after the backlog changed
-    /// ([`Queue::recheck`](wasmkeep_cluster::backlog::Queue::recheck)).
-    pub(crate) fn recheck<T>(
-        &self,
-        backlog: &mut wasmkeep_cluster::backlog::Queue<T>,
-        txid: u64,
-        now_ms: u64,
-    ) -> wasmkeep_cluster::witness::Decision {
-        let (validity, epoch) = (&self.validity, self.epoch);
-        backlog.recheck(&self.cell, || validity.valid_in(epoch), txid, now_ms)
-    }
-
-    /// The bucket holds segment `txid` of `backlog`, its oldest
-    /// ([`Queue::landed`](wasmkeep_cluster::backlog::Queue::landed)).
-    pub(crate) fn landed<T>(
-        &self,
-        backlog: &mut wasmkeep_cluster::backlog::Queue<T>,
-        txid: u64,
-    ) -> Option<Result<wasmkeep_cluster::backlog::Landed<T>, Late>> {
-        let (validity, epoch) = (&self.validity, self.epoch);
-        backlog.landed(&self.cell, || validity.valid_in(epoch), txid)
-    }
-
-    /// Marks a hold that names a witness drained (ADR 0046, rule 5): one
-    /// whose tenure acknowledges at the bucket only, never on the witness.
-    pub(crate) fn drained_strict(&self) {
-        let _ = hold_cell::drained(&self.cell);
-    }
-
-    /// Marks the hold drained if `backlog` is empty (ADR 0046, rule 5).
-    pub(crate) fn drained_if_empty<T>(&self, backlog: &wasmkeep_cluster::backlog::Queue<T>) {
-        backlog.drained_if_empty(&self.cell);
-    }
-
-    /// The hold's record is of the recorded-head format (tests of a
-    /// second write, which needs it).
-    #[cfg(test)]
-    pub(crate) fn set_recorded(&self) {
-        if let Some(hold) = self.cell.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
-            hold.head.recorded = true;
-        }
-    }
-
-    /// Names `witness` as this hold's (ADR 0046, section 3.2), in the hold
-    /// only: a stand-in for the acquisition that writes it into the record,
-    /// so that tests can run a tenure with a witness before a node picks
-    /// one. Refused (false) for a hold that carries a tail (rule 4) or
-    /// that ended.
-    #[cfg(test)]
-    pub(crate) fn name_witness(&self, witness: wasmkeep_cluster::recorded_head::Witness) -> bool {
-        let mut cell = self.cell.lock().unwrap_or_else(|p| p.into_inner());
-        match cell.as_mut() {
-            Some(hold) if hold.head.peers.tail.is_none() => {
-                hold.head.peers.witness = Some(witness);
-                // As an acquisition naming it: nothing is on it yet.
-                hold.head.peers.drained = true;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// The hold resolved its tail (ADR 0046, rule 2): under its cell's lock
-    /// and validity check. Late once the hold ended or lapsed.
-    pub(crate) fn tail_resolved(&self) -> Result<(), Late> {
-        let (validity, epoch) = (&self.validity, self.epoch);
-        hold_cell::resolved(&self.cell, || validity.valid_in(epoch))
-    }
-
-    /// The witness and the tail the hold carries (ADR 0046), while it
-    /// lives.
-    pub(crate) fn peers(&self) -> Option<hold_cell::Peers> {
-        self.cell
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .map(|h| h.head.peers)
-    }
-
-    /// After a successful restore: the verified head, set under the cell's
-    /// lock and validity check before activation.
-    pub(crate) fn verify(&self, position: Position) -> Result<(), Late> {
-        let (validity, epoch) = (&self.validity, self.epoch);
-        hold_cell::verify(&self.cell, || validity.valid_in(epoch), position)
-    }
-
-    /// The hold's acknowledged head while it lives (`None`: ended, or not
-    /// verified yet).
-    pub(crate) fn acknowledged_head(&self) -> Option<Position> {
-        self.cell
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .and_then(|h| h.head.acknowledged)
-    }
-
-    /// What the hold's restore must reach before activation (ADR 0035,
-    /// section 3): its inherited requirement, in an app that writes the
-    /// recorded-head format (`None` otherwise), and its record's key.
-    pub(crate) fn floor(&self) -> (Option<Requirement>, Option<String>) {
-        let cell = self.cell.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(hold) = cell.as_ref() else {
-            return (None, None);
-        };
-        (
-            hold.head.inherited.filter(|_| hold.head.recorded),
-            Some(hold.key.clone()),
-        )
-    }
-
-    /// Whether the hold may tell a history that ends at `end` only once it is anchored (ADR
-    /// 0068, section 2), in an app whose nodes go by the record. False for a hold that
-    /// ended: whatever follows finds that.
-    pub(crate) fn must_anchor(&self, end: wasmkeep_cluster::replication::SegmentId) -> bool {
-        let cell = self.cell.lock().unwrap_or_else(|p| p.into_inner());
-        cell.as_ref()
-            .is_some_and(|hold| hold.head.recorded && !hold.is_settled(end))
-    }
-
-    /// The app goes by its records, as this hold finds before it restores or lists
-    /// ([`hold_cell::goes_by_record`]).
-    pub(crate) fn goes_by_record(&self) {
-        hold_cell::goes_by_record(&self.cell, self.epoch);
-    }
-
-    /// Whether the record that it acquired may be of an open gate
-    /// ([`HoldHead::may_be_of_an_open_gate`](hold_cell::HoldHead::may_be_of_an_open_gate)).
-    pub(crate) fn may_be_of_an_open_gate(&self) -> bool {
-        let cell = self.cell.lock().unwrap_or_else(|p| p.into_inner());
-        cell.as_ref()
-            .is_some_and(|hold| hold.head.may_be_of_an_open_gate())
-    }
-
-    /// Whether it found that the app does.
-    pub(crate) fn by_record(&self) -> bool {
-        let cell = self.cell.lock().unwrap_or_else(|p| p.into_inner());
-        cell.as_ref()
-            .is_some_and(|hold| hold.head.by_record.since.is_some())
-    }
-
-    /// Has its release say that what it restored is the actor's history, and whether it will
-    /// ([`hold_cell::prove`]).
-    pub(crate) fn prove(&self) -> bool {
-        let (validity, epoch) = (&self.validity, self.epoch);
-        hold_cell::prove(&self.cell, || validity.valid_in(epoch))
-    }
-
-    /// The hold goes on to run the actor ([`hold_cell::activated`]).
-    pub(crate) fn activated(&self) {
-        hold_cell::activated(&self.cell);
-    }
-
-    /// An object of the hold's own goes to the history ([`hold_cell::sending`]).
-    pub(crate) fn sending(&self) {
-        hold_cell::sending(&self.cell);
-    }
-
-    /// What became of one is known ([`hold_cell::answered`]).
-    pub(crate) fn answered(&self) {
-        hold_cell::answered(&self.cell);
-    }
-
-    /// What an idle pass's own listing says of the stamp it found
-    /// ([`hold_cell::passes_on`]).
-    pub(crate) fn passes_on(&self, listing: &wasmkeep_cluster::replication::Listing) {
-        hold_cell::passes_on(&self.cell, listing);
-    }
-
-    /// Whether the hold's record is known to carry its own stamp; `None` once it ended.
-    pub(crate) fn anchored(&self) -> Option<bool> {
-        let cell = self.cell.lock().unwrap_or_else(|p| p.into_inner());
-        cell.as_ref().map(|hold| hold.head.anchored)
-    }
-
-    /// The requirement the hold inherited at acquisition (tests).
-    #[cfg(test)]
-    pub(crate) fn inherited(&self) -> Option<wasmkeep_cluster::local_heads::Requirement> {
-        self.cell
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .and_then(|h| h.head.inherited)
-    }
-
-    /// [`NodeValidity::while_valid`]. Not whether the hold is still here:
-    /// what its holder decided may still be sent once it let the actor go.
-    pub(crate) async fn while_valid<T>(&self, request: impl Future<Output = T>) -> Option<T> {
-        self.validity.while_valid(self.epoch, request).await
-    }
-
-    /// The epoch of this node's lease that the hold was acquired in.
-    pub(crate) fn epoch(&self) -> u64 {
-        self.epoch
-    }
-
-    /// Whether this node may still act as the owner: the hold exists here
-    /// and this node's lease is valid, without a lapse since the hold was
-    /// acquired.
-    pub(crate) fn is_valid(&self) -> bool {
-        self.validity.valid_in(self.epoch)
-            && self
-                .cell
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_some()
-    }
 }
 
 /// Why this node may not run an event for an actor.

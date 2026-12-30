@@ -3978,6 +3978,7 @@ dependencies = [
 name = "wasmkeep-cluster"
 version = "0.28.0"
 dependencies = [
+ "event-listener",
  "futures-util",
  "object_store",
  "rustix",

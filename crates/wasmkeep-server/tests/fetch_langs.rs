@@ -224,6 +224,8 @@ async fn start_service(
 ) -> (SocketAddr, ActorService) {
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 8,
+        // What an SDK answers, not how fast.
+        cpu_budget: Duration::from_secs(1),
         ..RuntimeConfig::default()
     })
     .unwrap();
@@ -270,7 +272,11 @@ async fn get_from_guest(addr: SocketAddr, path: &str) -> (String, Duration) {
     let took = started.elapsed();
     let raw = String::from_utf8_lossy(&raw).into_owned();
     let (head, body) = raw.split_once("\r\n\r\n").unwrap_or(("", ""));
-    assert!(head.starts_with("HTTP/1.1 200"), "{path}: {head}");
+    let cut = wasmkeep_runtime::cpu_budget_exceeded_total();
+    assert!(
+        head.starts_with("HTTP/1.1 200"),
+        "{path}: {head}\n{cut} calls ended by the CPU budget"
+    );
     if head
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked")

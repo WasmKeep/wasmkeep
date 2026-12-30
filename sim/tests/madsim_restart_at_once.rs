@@ -9,8 +9,10 @@
 //!
 //! Each process has writers that send PUTs and DELETEs in the background, each request
 //! under a key of its own that names the process, from its start until it is gone: also
-//! while it stops, and after. A client sends a request that got no answer again, by itself,
-//! and says only how the last attempt ended. At the stop some requests are under way, and
+//! while it stops, and after. Every other one is sent under the lease of the process, as
+//! what writes an actor's history is (`NodeValidity::while_valid`), which is paused now and
+//! then: nothing of it arrives that was sent after that lease ended. A client sends a request
+//! that got no answer again, by itself, and says only how the last attempt ended. At the stop some requests are under way, and
 //! some of those are cut. The stop closes the server's own gate ([`Unfinished`]), which
 //! refuses the writers from then on, asks it whether anything sent may still land, and says
 //! so in its `released` lease; one with too little time does not. The process then takes a
@@ -38,11 +40,11 @@ use std::time::Duration;
 use madsim::runtime::Handle;
 use madsim::time::{Instant, sleep};
 use wasmkeep_cluster::finishing::Unfinished;
-use wasmkeep_cluster::lease::{Bucket, BucketError, LeaseConfig};
+use wasmkeep_cluster::lease::{Bucket, BucketError, Clock, LeaseConfig};
 use wasmkeep_cluster::node_lease::{
     NodeLeaseObject, NodeState, encode_forgotten, is_stopped_complete,
 };
-use wasmkeep_sim::driver::{Env, SkewedClock};
+use wasmkeep_sim::driver::{Env, SkewedClock, stall_by};
 use wasmkeep_sim::node::{
     Breaks, LeaseNode, NodeBuckets, NodeSetup, Opening, PAYLOAD, UNRESOLVED_WAIT_MS,
 };
@@ -54,7 +56,10 @@ use runtime::Runtime;
 
 #[path = "support/bucket.rs"]
 mod bucket;
-use bucket::{EpBucket, Store, bucket_node_with};
+use bucket::{EpBucket, Store, bucket_node_with, take_sent_too_late};
+#[path = "support/uploads.rs"]
+mod uploads;
+use uploads::terms;
 
 const NODES: &str = "nodes/";
 const EPOCH_MS: u64 = 1_000_000;
@@ -120,6 +125,8 @@ enum Variant {
     FromTheQuestion,
     /// An end that came after the first read only shortens the wait that began before it.
     OnlyShortens,
+    /// What is sent under the lease looks at it only before its first attempt.
+    LooksOnce,
 }
 
 /// What a process of the past left in the bucket when its successor wrote its lease.
@@ -205,6 +212,7 @@ async fn one_life(
         word_of_any_instance: variant == Variant::WordOfAnyInstance,
         wait_from_the_question: variant == Variant::FromTheQuestion,
         end_only_shortens: variant == Variant::OnlyShortens,
+        guard_looks_once: variant == Variant::LooksOnce,
         ..Breaks::default()
     };
     let setup = NodeSetup {
@@ -333,6 +341,7 @@ async fn one_life(
             env,
             Rng::new(seed ^ (writer << 48) ^ 0x3A11),
             variant,
+            Rc::clone(&node),
             instance.clone(),
             writer,
             (most, stop_at),
@@ -402,6 +411,7 @@ async fn one_life(
         | Variant::WordOfAnyInstance
         | Variant::WithoutTheLock
         | Variant::FromTheQuestion
+        | Variant::LooksOnce
         | Variant::OnlyShortens => finished,
         Variant::AsksThenCloses => asked == Some(true),
         // Nothing unanswered before the stop, whatever is still under way.
@@ -453,6 +463,7 @@ async fn write_on(
     env: SimEnv,
     mut rng: Rng,
     variant: Variant,
+    node: Rc<LeaseNode<EpBucket, impl Clock + Copy + Send + Sync + 'static>>,
     instance: String,
     writer: u64,
     (most, stop_at): (u64, u64),
@@ -477,27 +488,39 @@ async fn write_on(
             known: false,
         });
         let (client, id, put) = (Rc::clone(&client), instance.clone(), rng.chance(50));
+        let (validity, epoch) = (Arc::clone(node.validity()), node.validity().epoch());
+        let under = rng.chance(50).then(|| terms(&validity, epoch));
         sent.borrow_mut()
             .push(madsim::task::spawn_local(async move {
-                // The whole of it, not its one field used here: dropped with this task.
-                let mut writing = writing;
-                // The client's own retries: up to three attempts, and the last one's answer.
-                for _ in 0..3 {
-                    let done = if put {
-                        client.put(&format!("w/{id}/{n}"), Vec::new()).await
-                    } else {
-                        client.delete(&format!("d/{id}/{n}")).await
-                    };
-                    let answered = !matches!(done, Err(BucketError::Unavailable(_)));
-                    if let Some(writing) = &mut writing {
-                        writing.known = answered;
-                        if !answered && variant != Variant::TrustsTheClient {
-                            writing.of.borrow_mut().unanswered(env.now());
+                let guarded = under.is_some();
+                let request = async move {
+                    // The whole of it, not its one field used here: dropped with this task.
+                    let mut writing = writing;
+                    // The client's own retries: up to three attempts, and the last one's answer.
+                    for _ in 0..3 {
+                        let done = if put {
+                            let key = format!("w/{id}/{n}");
+                            client.put_under(under.as_ref(), &key, Vec::new()).await
+                        } else {
+                            let key = format!("d/{id}/{n}");
+                            client.delete_under(under.as_ref(), &key).await
+                        };
+                        let answered = !matches!(done, Err(BucketError::Unavailable(_)));
+                        if let Some(writing) = &mut writing {
+                            writing.known = answered;
+                            if !answered && variant != Variant::TrustsTheClient {
+                                writing.of.borrow_mut().unanswered(env.now());
+                            }
+                        }
+                        if answered {
+                            break;
                         }
                     }
-                    if answered {
-                        break;
-                    }
+                };
+                if guarded {
+                    validity.while_valid(epoch, request).await;
+                } else {
+                    request.await;
                 }
             }));
     }
@@ -613,6 +636,15 @@ struct Outcome {
 fn simulate(seed: u64, variant: Variant) -> Outcome {
     bucket::clear_delays();
     bucket::watch_key("nodes/n1");
+    take_sent_too_late();
+    let mut pauses = Rng::new(seed ^ 0x57A1_1ED0);
+    let _stalls = stall_by(move |_| {
+        if pauses.chance(10) {
+            pauses.below(1_200)
+        } else {
+            0
+        }
+    });
     let rt = Runtime::with_seed_and_config(seed, madsim::Config::default());
     let seen = Arc::new(Mutex::new(Seen::default()));
     let out = Arc::clone(&seen);
@@ -663,8 +695,9 @@ fn simulate(seed: u64, variant: Variant) -> Outcome {
         }
     });
     let s = out.lock().unwrap();
+    let too_late = take_sent_too_late().into_iter().next();
     Outcome {
-        broken: s.broken.clone(),
+        broken: s.broken.clone().or(too_late),
         refused: s.refused,
         removed: s.removed,
         at_once: s.at_once,
@@ -741,6 +774,7 @@ fn each_broken_variant_is_caught() {
         Variant::WithoutTheLock,
         Variant::FromTheQuestion,
         Variant::OnlyShortens,
+        Variant::LooksOnce,
     ] {
         let caught =
             (0..seeds().max(200)).find_map(|seed| Some((seed, simulate(seed, variant).broken?)));

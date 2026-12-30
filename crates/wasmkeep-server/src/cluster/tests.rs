@@ -4307,6 +4307,153 @@ fn a_foreground_release_waits_at_most_a_second() {
     assert!(fast.release_attempt() < Duration::from_secs(1));
 }
 
+/// ADR 0068, section 4: a hold that ran nothing puts its own stamp on the head it restored
+/// only while its node's lease is the one it was acquired in. A release that waited, and is
+/// sent once the node's lease is back in a later epoch, leaves the head and the stamp as they
+/// were found. It ends all the same: the actor is free.
+#[tokio::test]
+async fn a_release_sent_after_a_lapse_leaves_the_stamp_it_found() {
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    use wasmkeep_cluster::recorded_head::{Completeness, Position, RecordedHead};
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let a = stall_tolerant_node("a", &store);
+    a.identity().await.unwrap();
+    wait_lease_valid(&a).await;
+    a.owners.set_recorded_head(true);
+    let end = Position::Known {
+        generation: 3,
+        txid: 2,
+        checksum: 7,
+    };
+    for (name, lapses, stamp) in [("kept", false, 6), ("lapsed", true, 5)] {
+        let x = ActorAddress::new("t", "c", name).unwrap();
+        let at = a.location(&a.owner_key(&x));
+        let found = OwnerRecord {
+            holder: None,
+            generation: 5,
+            recorded: Some(RecordedHead {
+                head: end,
+                set_at: 5,
+                completeness: Completeness::Complete,
+                ..RecordedHead::UNKNOWN
+            }),
+        };
+        store.put(&at, found.encode().into()).await.unwrap();
+        let hold = LeaseHold::acquire(&a, &x).await.unwrap();
+        let (mut hold, epoch) = hold.take_for_removal().unwrap();
+        hold.head.acknowledged = Some(end);
+        hold.head.by_record.since = Some(epoch);
+        a.pending.push(PendingEntry::Release(hold));
+        if lapses {
+            a.validity.bump_epoch();
+        }
+        assert!(a.node_lease_valid());
+        a.retry_pending().await;
+        assert!(a.nothing_pending(), "{name}: the release waits for good");
+        let body = store.get(&at).await.unwrap().bytes().await.unwrap();
+        let record = OwnerRecord::decode(&body).unwrap();
+        assert_eq!((record.holder, record.generation), (None, 6), "{name}");
+        let said = record.recorded.unwrap();
+        assert_eq!((said.head, said.set_at), (end, stamp), "{name}");
+    }
+}
+
+/// ADR 0046, rule 7, with ADR 0068, section 4: a hold resolved its tail, ran nothing, and
+/// restored an end from before the tail that its record did not name. Sent once the node's
+/// lease is back in a later epoch, its release says nothing of the history, so it keeps the
+/// tail, and the gate for that is read again when what was last read of it is of no use any
+/// more. The release ends. With its lease still there it lets go of the tail, and reads
+/// nothing.
+#[tokio::test]
+async fn a_release_that_keeps_a_resolved_tail_reads_the_gate_for_it() {
+    use wasmkeep_cluster::app_format::{self, floor};
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    use wasmkeep_cluster::recorded_head::{
+        Completeness, NodeName, Position, RecordedHead, StoreId, Tail,
+    };
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let a = stall_tolerant_node("a", &store);
+    let floor = object_store::path::Path::from(floor::key_of(&a.root).as_str());
+    let own = a.own_minor.clone().unwrap();
+    store.put(&floor, floor::encode(own).into()).await.unwrap();
+    a.identity().await.unwrap();
+    wait_lease_valid(&a).await;
+    // From its next heartbeat on it says that it has a witness store.
+    a.membership.set_witness_enabled(true);
+    let format = object_store::path::Path::from(app_format::key_of(&a.root).as_str());
+    let enabled = app_format::ENABLED_BODY.to_vec();
+    store.put(&format, enabled.into()).await.unwrap();
+    a.owners.set_recorded_head(true);
+    let at = |txid| Position::Known {
+        generation: 4,
+        txid,
+        checksum: txid,
+    };
+    let tail = Tail {
+        node: NodeName::new("w").unwrap(),
+        store: StoreId([7; 16]),
+        generation: 5,
+    };
+    // How it is sent: by the pass, or as a hold is released.
+    for (name, lapses, by_pass) in [
+        ("kept", false, true),
+        ("lapsed", true, true),
+        ("lapsed-first", true, false),
+    ] {
+        let x = ActorAddress::new("t", "c", name).unwrap();
+        let key = a.location(&a.owner_key(&x));
+        let found = OwnerRecord {
+            holder: None,
+            generation: 5,
+            recorded: Some(RecordedHead {
+                head: at(10),
+                set_at: 4,
+                completeness: Completeness::LowerBound,
+                tail: Some(tail),
+                ..RecordedHead::UNKNOWN
+            }),
+        };
+        store.put(&key, found.encode().into()).await.unwrap();
+        let opened = async {
+            while !a.witness_gate(true).await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let opened = tokio::time::timeout(Duration::from_secs(20), opened).await;
+        opened.expect("the gate does not open");
+        let hold = LeaseHold::acquire(&a, &x).await.unwrap();
+        let (mut hold, epoch) = hold.take_for_removal().unwrap();
+        assert_eq!(hold.head.peers.tail, Some(tail), "{name}");
+        hold.head.acknowledged = Some(at(14));
+        hold.head.by_record.since = Some(epoch);
+        hold.head.peers.tail_resolved = true;
+        if lapses {
+            a.validity.bump_epoch();
+        }
+        // As last read it says nothing any more.
+        *a.witness_gate.lock().unwrap() = None;
+        a.owners.set_witness_format(false);
+        if by_pass {
+            a.pending.push(PendingEntry::Release(hold));
+            a.retry_pending().await;
+        } else {
+            a.releases().once_or_keep(hold).await;
+        }
+        assert!(a.nothing_pending(), "{name}: the release waits for good");
+        assert_eq!(a.owners.witness_format(), lapses, "{name}: the gate's read");
+        let body = store.get(&key).await.unwrap().bytes().await.unwrap();
+        let record = OwnerRecord::decode(&body).unwrap();
+        assert_eq!((record.holder, record.generation), (None, 6), "{name}");
+        let said = record.recorded.unwrap();
+        let expected = if lapses {
+            (at(10), 4, Some(tail))
+        } else {
+            (at(14), 6, None)
+        };
+        assert_eq!((said.head, said.set_at, said.tail), expected, "{name}");
+    }
+}
+
 /// A bucket refusing every write: one pass over many pending releases
 /// stops starting new ones after a run of refusals, and puts the rest
 /// back, instead of sending them all.
@@ -11208,7 +11355,7 @@ async fn shaped_hold_released_over_in(
     (a, key.into(), generation)
 }
 
-/// #718: the drop's release (`send_release`) of an ended-shaped hold
+/// #718: the drop's release (`release_or_keep`) of an ended-shaped hold
 /// conflicts with a release of the same record at its generation (the
 /// resolver of an unresolved acquire of this instance at that generation,
 /// or its own earlier try landed with its answer lost): the record read

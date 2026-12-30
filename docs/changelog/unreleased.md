@@ -28,3 +28,9 @@
 - `wasmkeep app format --enable` no longer waits for a moment at which nobody asks for an actor. One that was written
   several times a second could keep its node from following for minutes, or for good. The command now says which nodes it
   waits for, and a node names in its log an actor that takes longer than 10 s.
+- An event that reached a node just as it lost the actor could be answered with "the history is incomplete" (500), as if
+  the actor were damaged, when another node had taken it and collected old parts of its history. It is now told to try
+  again.
+- A release that waited while its node's lease ran out, and was sent once the lease was back, could say in the actor's
+  ownership record that this node took the actor's history as it was, though it had run nothing of it. It now leaves what
+  the record said. No loss of data by this is known.

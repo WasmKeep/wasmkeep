@@ -18,12 +18,17 @@ object-store = ["dep:object_store"]
 # build's environment replaces the version the build reports, marked `+test`
 # (build.rs). For scripts/mixed-version.sh alone.
 test-version = []
+# Views and validities that a test sets as it likes, for the tests of the crates that use them
+# (through their dev-dependency); never in a normal build.
+test-hooks = []
 
 [dependencies]
 thiserror.workspace = true
 object_store = { workspace = true, optional = true }
 # Not optional: the upgrade status reads overlap with it in every build.
 futures-util.workspace = true
+# Word of a change without a runtime (`tenure::Signal`). Already in the graph through the simulation.
+event-listener = { version = "=5.4.2", default-features = false, features = ["std"] }
 
 # The clock that goes on while the machine sleeps (`lease::steady_ms`): `std` has none.
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]

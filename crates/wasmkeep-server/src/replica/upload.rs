@@ -1,45 +1,13 @@
 //! Uploading segments: the bounded, retried put and its read-back.
 
-use super::*;
-use crate::sealed;
+#[cfg(test)]
+pub(super) use wasmkeep_cluster::tenure::UPLOAD_ATTEMPTS;
+use wasmkeep_cluster::tenure::{Again, Failure, HistoryStore, NotUploaded, Note, Uploads};
+pub(super) use wasmkeep_cluster::tenure::{UPLOAD_BUDGET_IDLES, UPLOAD_IDLE};
 
-/// A segment upload (one transaction, usually a few pages) is bounded too:
-/// an attempt the bucket has not answered within this, plus a second per
-/// started megabyte, is given up and sent again, the next attempt allowed
-/// twice as long, up to [`UPLOAD_ATTEMPTS`] times. Without it one hung PUT
-/// waited for the client's own 30 s timeout, the event was cut and the
-/// actor given up (seen in a smoke run against a real bucket).
-///
-/// An attempt here is one call to the bucket's client, which may send
-/// more than one request within it: after an error answer (a 5xx, 429 or
-/// 408) or a request it could not send, it pauses and sends again. It
-/// has a timeout of its own on each request, 30 s from connecting to the
-/// last byte of the answer (its default, which `wasmkeep serve` leaves
-/// as the environment has it), and a conditional create that times out,
-/// or whose connection breaks, it does not send again: the call fails.
-/// So the bound above is the only limit on an attempt (one answered with
-/// errors can hold several requests and last past 30 s where the bound
-/// allows), and 30 s is the limit on a request: the second per megabyte
-/// gives a first attempt's request more time up to 25 MB and no further,
-/// and an object the bucket cannot take within 30 s in one request is
-/// never uploaded, whatever the deadline allows.
-///
-/// An actor's first snapshot and the one after a delete (the whole
-/// database) are uploaded under these bounds; a periodic snapshot under
-/// shorter ones, see [`periodic_snapshot_bound`]. An upload holds the
-/// actor's replica, and with it the actor, until it ends.
-pub(super) const UPLOAD_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
-/// Attempts per upload before it fails (a segment's stops replication;
-/// a periodic snapshot has one, and is tried again later).
-pub(super) const UPLOAD_ATTEMPTS: u32 = 3;
-/// The whole upload (every attempt and any read-back) ends within this
-/// many [`UPLOAD_IDLE`]s, plus the same second per started megabyte: 21 s
-/// for a segment under a megabyte, so one stalled upload leaves an event
-/// (30 s) some room; the bound is per upload, not per event. The last
-/// attempt has whatever is left. Attempts before it are cut at their
-/// limit even while moving, so a multi-megabyte upload slower than about
-/// a megabyte a second still fails, as it did under the client's 30 s.
-pub(super) const UPLOAD_BUDGET_IDLES: u32 = 4;
+use super::*;
+use crate::cluster::{RuntimeTimer, SystemClock};
+use crate::sealed;
 
 /// A file longer than this is sealed on a blocking thread: at this size it
 /// takes about a tenth of a millisecond.
@@ -206,105 +174,34 @@ impl UploadTarget {
         Ok(self.sealing.pass_on(key, bytes)?)
     }
 
-    /// One request of `object`, to `location`: a create. **Every request of an
-    /// actor's history is made here**, and none for an object that its app does
-    /// not take ([`Sealing::sends`]).
-    ///
-    /// Given up as soon as the hold's lease is not valid any more, and not sent at
-    /// all by a process that was paused until then ([`LeaseView::while_valid`]): the
-    /// client sends a request again by itself after an error, for minutes, and an
-    /// upload of `n` megabytes is tried for `20 + n` seconds. A restore of the whole
-    /// app waits 41 s after the lease's last write, then writes these keys again. Its
-    /// outcome is then unknown, as that of one without an answer: it may have
-    /// landed.
+    fn uploads(&self) -> Uploads<'_, Self, SystemClock, RuntimeTimer> {
+        Uploads::new(self, &self.lease, self.upload_idle)
+    }
+
+    fn location(&self, object: &HistoryObject) -> StorePath {
+        StorePath::from(format!("{}{}", self.prefix, object.key()))
+    }
+
+    /// See [`Uploads::create`].
+    #[cfg(test)]
     pub(super) fn create<'a>(
         &'a self,
         location: &'a StorePath,
-        object: &HistoryObject,
-    ) -> Result<
-        impl Future<Output = object_store::Result<object_store::PutResult>> + Send + use<'a>,
-        ReplicaError,
-    > {
-        self.sealing.sends(object)?;
-        let opts = PutOptions {
-            mode: PutMode::Create,
-            ..PutOptions::default()
-        };
-        let payload = PutPayload::from(object.bytes().clone());
-        let sent = self.store.put_opts(location, payload, opts);
-        Ok(async move {
-            let ended = || object_store::Error::Generic {
-                store: "bucket",
-                source: "the lease ran out before the answer".into(),
-            };
-            let answered = self.lease.while_valid(sent).await;
-            answered.unwrap_or_else(|| Err(ended()))
-        })
+        object: &'a HistoryObject,
+    ) -> Result<impl Future<Output = Result<(), Failure>> + use<'a>, ReplicaError> {
+        self.uploads().create(location, object)
     }
 
-    /// Another object is at `location`: that it exists, if it is one that the
-    /// app takes. One that it takes no more is not "already there": relied on,
-    /// what it stands for would be deleted.
-    async fn other(&self, location: &StorePath, until: tokio::time::Instant) -> Result<(), String> {
-        let looked = async {
-            if self.sealing.looks_first() {
-                self.sealing.takes(self.store.as_ref(), location).await
-            } else {
-                self.store.head(location).await.map(|_| true)
-            }
-        };
-        match tokio::time::timeout_at(until, looked).await {
-            Ok(Ok(true)) => Ok(()),
-            Ok(Ok(false)) => {
-                tracing::error!(object = %location, "an object that the app takes no more has this name: it landed after the end of a key rotation or of a conversion. Move it aside, under a name of its own outside of the app's state, and keep it: it may hold a write that was acknowledged");
-                Err("an object that the app takes no more has its name".into())
-            }
-            Ok(Err(e)) => Err(format!("refused as existing, then: {e}")),
-            Err(_) => Err("refused as existing, then no answer in time".into()),
-        }
-    }
-
-    /// A periodic snapshot's upload: one conditional create (one call
-    /// to the client, which may send it again after an error answer),
-    /// given up after `bound` and not called again, then the
-    /// acknowledgement rule as
-    /// in [`Self::put_bounded`]. What is given up may still land: no
-    /// restore depends on it, and a delete's second erase removes one
-    /// that lands after the delete's own erase (`ClusterConfig::late_landing`).
-    /// A create refused as existing counts as "already there" only if the
-    /// object is seen within the same bound.
+    /// See [`Uploads::put_once`].
     pub(super) async fn put_once(
         &self,
         object: HistoryObject,
         bound: std::time::Duration,
     ) -> Result<(), ReplicaError> {
-        use tokio::time::timeout_at;
-        // As in `put_bounded_attempts`: the time first, then the lease.
-        let until = tokio::time::Instant::now() + bound;
-        if !self.lease.is_valid() {
-            return Err(ReplicaError::Late);
-        }
-        let location = StorePath::from(format!("{}{}", self.prefix, object.key()));
-        let sent = self.create(&location, &object)?;
-        self.lease.sending();
-        let reason = match timeout_at(until, sent).await {
-            // A snapshot at the head: a check, never an advance.
-            Ok(Ok(_)) => return self.acknowledged(None),
-            Ok(Err(object_store::Error::AlreadyExists { .. })) => {
-                match self.other(&location, until).await {
-                    Ok(()) => {
-                        // Nothing lands on a key that is taken.
-                        self.lease.answered();
-                        return Err(ReplicaError::Exists);
-                    }
-                    Err(why) => why,
-                }
-            }
-            Ok(Err(e)) => e.to_string(),
-            Err(_) => format!("no answer within {bound:?}"),
-        };
-        tracing::warn!(object = %location, what = "snapshot", %reason, "a periodic snapshot's upload was given up");
-        Err(ReplicaError::Bucket(format!("{location}: {reason}")))
+        let location = self.location(&object);
+        let sent = self.uploads();
+        let sent = sent.put_once("snapshot", &location, &object, bound).await;
+        sent.map_err(ReplicaError::from)
     }
 
     /// See [`Replica::put_bounded`].
@@ -317,13 +214,9 @@ impl UploadTarget {
         self.put_bounded_by(object, what, advance, None).await
     }
 
-    /// The upload's budget for `len` bytes: its base idle bounds plus a
-    /// second per started megabyte (what [`Self::put_bounded`] allows).
+    /// The upload's budget for `len` bytes ([`wasmkeep_cluster::tenure::budget_for`]).
     pub(super) fn budget_for(&self, len: usize) -> std::time::Duration {
-        let megabytes = started_mib(len);
-        self.upload_idle
-            .saturating_mul(UPLOAD_BUDGET_IDLES)
-            .saturating_add(std::time::Duration::from_secs(1).saturating_mul(megabytes))
+        wasmkeep_cluster::tenure::budget_for(self.upload_idle, len)
     }
 
     /// [`Self::put_bounded`], ending by `cap` at the latest: a batched
@@ -338,170 +231,123 @@ impl UploadTarget {
     ) -> Result<(), ReplicaError> {
         let started = std::time::Instant::now();
         let mut resends = 0u64;
+        let location = self.location(&object);
         let result = self
-            .put_bounded_attempts(&object, what, advance, cap, &mut resends)
-            .await;
+            .uploads()
+            .put_bounded(what, &location, &object, advance, cap, &mut resends)
+            .await
+            .map_err(ReplicaError::from);
         if what == "segment" {
             crate::metrics::segment_upload(started.elapsed(), resends, result.is_ok());
         }
         result
     }
+}
 
-    /// [`Self::put_bounded_by`]'s attempts; `resends` counts the PUTs sent
-    /// again after the first.
-    async fn put_bounded_attempts(
-        &self,
-        object: &HistoryObject,
-        what: &'static str,
-        advance: Option<Position>,
-        cap: Option<tokio::time::Instant>,
-        resends: &mut u64,
-    ) -> Result<(), ReplicaError> {
-        use tokio::time::{Instant, timeout_at};
-        // Before the look at the lease: a process paused between the two would have
-        // the whole time again from when it wakes.
-        let began = Instant::now();
-        // Nothing is sent by a hold that ended, the first time as at every
-        // resend: a process frozen before this would land its upload
-        // whenever it wakes (ADR 0030, section 5, counts on it). (A renewal
-        // that read the clock just before the lease ran out, recorded just
-        // after, can be refused here though it holds: nothing was
-        // sent, and the write is not acknowledged.)
-        if !self.lease.is_valid() {
-            return Err(ReplicaError::Late);
-        }
-        let location = StorePath::from(format!("{}{}", self.prefix, object.key()));
+impl HistoryStore for UploadTarget {
+    type Key = StorePath;
+    type Object = HistoryObject;
+    type Bytes = bytes::Bytes;
+    type Refused = ReplicaError;
+
+    fn bytes(object: &HistoryObject) -> &[u8] {
+        object.bytes()
+    }
+
+    /// None for an object that its app does not take ([`Sealing::sends`]).
+    fn create<'a>(
+        &'a self,
+        location: &'a StorePath,
+        object: &'a HistoryObject,
+    ) -> Result<impl Future<Output = Result<(), Failure>>, ReplicaError> {
+        self.sealing.sends(object)?;
+        let opts = PutOptions {
+            mode: PutMode::Create,
+            ..PutOptions::default()
+        };
         // Shared, not copied, by each attempt.
-        let bytes = object.bytes();
-        let megabytes = started_mib(bytes.len());
-        let per_size = std::time::Duration::from_secs(1).saturating_mul(megabytes);
-        let first = self.upload_idle.saturating_add(per_size);
-        let budget = self.upload_idle.saturating_mul(UPLOAD_BUDGET_IDLES);
-        let deadline = began + budget.saturating_add(per_size);
-        let deadline = cap.map_or(deadline, |cap| deadline.min(cap));
-        let mut last: String;
-        // Attempts given up unanswered; a refusal with nothing there does
-        // not count (the attempt it raced may be about to land), it is
-        // sent again after a pause that grows, until the deadline.
-        let mut stalled = 0;
-        let mut pause = self.upload_idle / 10;
-        let mut counted = false;
-        loop {
-            let until = if stalled + 1 >= UPLOAD_ATTEMPTS {
-                deadline
-            } else {
-                deadline.min(Instant::now() + first.saturating_mul(1 << stalled))
-            };
-            let sent = self.create(&location, object)?;
-            if !std::mem::replace(&mut counted, true) {
-                self.lease.sending();
+        let payload = PutPayload::from(object.bytes().clone());
+        let sent = self.store.put_opts(location, payload, opts);
+        Ok(async move { sent.await.map(drop).map_err(|e| failure(&e)) })
+    }
+
+    async fn size(&self, location: &StorePath) -> Result<u64, Failure> {
+        let found = self.store.head(location).await;
+        found.map(|meta| meta.size).map_err(|e| match failure(&e) {
+            Failure::Other(e) => Failure::Other(ReplicaError::Bucket(e).to_string()),
+            failure => failure,
+        })
+    }
+
+    async fn read(&self, location: &StorePath, max: u64) -> Result<Option<bytes::Bytes>, Failure> {
+        match get_expected(&self.store, location, max).await {
+            Ok(found) => Ok(Some(found)),
+            Err(ReplicaError::Restore(_)) => Ok(None),
+            Err(e) => Err(Failure::Other(e.to_string())),
+        }
+    }
+
+    fn looks_first(&self) -> bool {
+        self.sealing.looks_first()
+    }
+
+    async fn taken(&self, location: &StorePath) -> Result<bool, Failure> {
+        let taken = if self.sealing.looks_first() {
+            self.sealing.takes(self.store.as_ref(), location).await
+        } else {
+            self.store.head(location).await.map(|_| true)
+        };
+        taken.map_err(|e| Failure::Other(e.to_string()))
+    }
+
+    fn note(&self, what: &'static str, location: &StorePath, note: Note<'_>) {
+        match note {
+            Note::Landed => {
+                tracing::info!(object = %location, what, "an upload had landed unanswered; acknowledged");
             }
-            match timeout_at(until, sent).await {
-                Ok(Ok(_)) => return self.acknowledged(advance),
-                Ok(Err(object_store::Error::AlreadyExists { .. })) => {
-                    match self.read_back(&location, bytes, deadline).await {
-                        ReadBack::Ours => {
-                            tracing::info!(object = %location, what, "an upload had landed unanswered; acknowledged");
-                            return self.acknowledged(advance);
-                        }
-                        // As it says, whoever sent it: but of one that
-                        // the app takes no more, that it is there says
-                        // nothing.
-                        ReadBack::Other if self.sealing.looks_first() => {
-                            return Err(match self.other(&location, deadline).await {
-                                Ok(()) => {
-                                    self.lease.answered();
-                                    ReplicaError::Exists
-                                }
-                                Err(why) => ReplicaError::Bucket(format!("{location}: {why}")),
-                            });
-                        }
-                        ReadBack::Other => {
-                            self.lease.answered();
-                            return Err(ReplicaError::Exists);
-                        }
-                        ReadBack::Refused(e) => return Err(e),
-                        ReadBack::Missing => {
-                            last = "refused as existing, yet not there".into();
-                            if !self.lease.is_valid() {
-                                last = format!("{last}; the lease ran out meanwhile");
-                                break;
-                            }
-                            *resends += 1;
-                            tracing::info!(object = %location, what, reason = %last, "an upload raced an earlier attempt; sending it again");
-                            let left = deadline.saturating_duration_since(Instant::now());
-                            tokio::time::sleep(pause.min(left)).await;
-                            pause = pause.saturating_mul(2).min(self.upload_idle);
-                        }
-                        // Maybe this upload's own: asked again until the
-                        // deadline, as a refusal with nothing there is.
-                        ReadBack::Failed(e) => {
-                            last = format!("reading back an existing object: {e}");
-                            if !self.lease.is_valid() {
-                                last = format!("{last}; the lease ran out meanwhile");
-                                break;
-                            }
-                            *resends += 1;
-                            tracing::info!(object = %location, what, reason = %last, "an upload's read-back failed; trying again");
-                            let left = deadline.saturating_duration_since(Instant::now());
-                            tokio::time::sleep(pause.min(left)).await;
-                            pause = pause.saturating_mul(2).min(self.upload_idle);
-                        }
-                        ReadBack::OutOfTime => {
-                            last = "reading back an existing object ran out of time".into();
-                            break;
-                        }
-                    }
-                }
-                Ok(Err(e)) if definite(&e) => {
-                    // Refused, and no attempt before it may still land.
-                    if stalled == 0 && *resends == 0 {
-                        self.lease.answered();
-                    }
-                    return Err(ReplicaError::Bucket(e.to_string()));
-                }
-                // A failure a resend may get past (a reset connection, a
-                // 5xx once the client's own retries are spent): an attempt
-                // used, sent again after a pause; a resend that meets an
-                // object it had landed reads it back.
-                Ok(Err(e)) => {
-                    stalled += 1;
-                    last = e.to_string();
-                    if stalled >= UPLOAD_ATTEMPTS {
-                        break;
-                    }
-                    if !self.lease.is_valid() {
-                        last = format!("{last}; the lease ran out meanwhile");
-                        break;
-                    }
-                    *resends += 1;
-                    tracing::info!(object = %location, what, reason = %last, "an upload failed; sending it again");
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    tokio::time::sleep(pause.min(left)).await;
-                    pause = pause.saturating_mul(2).min(self.upload_idle);
-                }
-                Err(_) => {
-                    stalled += 1;
-                    last = "no answer in time".into();
-                    if stalled >= UPLOAD_ATTEMPTS {
-                        break;
-                    }
-                    *resends += 1;
-                    tracing::info!(object = %location, what, reason = %last, "an upload stalled; sending it again");
-                }
+            Note::Again(Again::Raced, reason) => {
+                tracing::info!(object = %location, what, %reason, "an upload raced an earlier attempt; sending it again");
             }
-            if Instant::now() >= deadline {
-                break;
+            Note::Again(Again::ReadBackFailed, reason) => {
+                tracing::info!(object = %location, what, %reason, "an upload's read-back failed; trying again");
             }
-            // No resend once the hold may not act: what lands then would
-            // not be acknowledged anyway (`Late`), and the event ends.
-            if !self.lease.is_valid() {
-                last = format!("{last}; the lease ran out meanwhile");
-                break;
+            Note::Again(Again::Failed, reason) => {
+                tracing::info!(object = %location, what, %reason, "an upload failed; sending it again");
+            }
+            Note::Again(Again::Stalled, reason) => {
+                tracing::info!(object = %location, what, %reason, "an upload stalled; sending it again");
+            }
+            Note::GivenUp(reason) => {
+                tracing::warn!(object = %location, what, %reason, "a periodic snapshot's upload was given up");
+            }
+            Note::KeptFailing(reason) => {
+                tracing::warn!(object = %location, what, %reason, "an upload kept failing");
+            }
+            Note::TakenNoMore => {
+                tracing::error!(object = %location, "an object that the app takes no more has this name: it landed after the end of a key rotation or of a conversion. Move it aside, under a name of its own outside of the app's state, and keep it: it may hold a write that was acknowledged");
             }
         }
-        tracing::warn!(object = %location, what, reason = %last, "an upload kept failing");
-        Err(ReplicaError::Bucket(format!("{location}: {last}")))
+    }
+}
+
+/// What an error of the bucket's client says of a request to the history.
+fn failure(e: &object_store::Error) -> Failure {
+    match e {
+        object_store::Error::AlreadyExists { .. } => Failure::Exists,
+        object_store::Error::NotFound { .. } => Failure::Missing(e.to_string()),
+        e if definite(e) => Failure::Definite(e.to_string()),
+        e => Failure::Other(e.to_string()),
+    }
+}
+
+impl From<NotUploaded<Self>> for ReplicaError {
+    fn from(e: NotUploaded<Self>) -> Self {
+        match e {
+            NotUploaded::Late => Self::Late,
+            NotUploaded::Exists => Self::Exists,
+            NotUploaded::Refused(e) => e,
+            NotUploaded::Bucket(e) => Self::Bucket(e),
+        }
     }
 }
 
@@ -534,68 +380,6 @@ pub(super) fn definite(e: &object_store::Error) -> bool {
             | object_store::Error::NotImplemented { .. }
             | object_store::Error::NotSupported { .. }
     )
-}
-
-impl UploadTarget {
-    /// What sits at `location` after a create was refused, read before
-    /// `deadline`.
-    async fn read_back(
-        &self,
-        location: &StorePath,
-        bytes: &[u8],
-        deadline: tokio::time::Instant,
-    ) -> ReadBack {
-        use tokio::time::timeout_at;
-        match timeout_at(deadline, self.store.head(location)).await {
-            Err(_) => return ReadBack::OutOfTime,
-            Ok(Err(object_store::Error::NotFound { .. })) => return ReadBack::Missing,
-            Ok(Err(e)) if definite(&e) => {
-                return ReadBack::Refused(ReplicaError::Bucket(e.to_string()));
-            }
-            Ok(Err(e)) => return ReadBack::Failed(ReplicaError::Bucket(e.to_string())),
-            Ok(Ok(meta)) if meta.size != u64::try_from(bytes.len()).unwrap_or(u64::MAX) => {
-                return ReadBack::Other;
-            }
-            Ok(Ok(_)) => {}
-        }
-        let max = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        match timeout_at(deadline, get_expected(&self.store, location, max)).await {
-            Err(_) => ReadBack::OutOfTime,
-            Ok(Ok(found)) if found.as_ref() == bytes => ReadBack::Ours,
-            // Other bytes, or more of them than this upload sent.
-            Ok(Ok(_) | Err(ReplicaError::Restore(_))) => ReadBack::Other,
-            Ok(Err(e)) => ReadBack::Failed(e),
-        }
-    }
-
-    /// The acknowledgement rule: an upload counts only if it completed
-    /// while the hold could still act. Checked and, with `advance`, the
-    /// hold's acknowledged head moved, in one critical section of the hold
-    /// cell (ADR 0035, section 2), so an ending hold freezes it or this is
-    /// late.
-    fn acknowledged(&self, advance: Option<Position>) -> Result<(), ReplicaError> {
-        let acknowledged = self.lease.acknowledge(advance);
-        // After it, not before: between the two the hold has its own head.
-        self.lease.answered();
-        acknowledged.map_err(|_| ReplicaError::Late)
-    }
-}
-
-/// What a refused create found at its key.
-enum ReadBack {
-    /// This upload's own bytes: an earlier attempt landed.
-    Ours,
-    /// Anything else: a conflict.
-    Other,
-    /// Nothing yet (the refusal raced an attempt still in flight).
-    Missing,
-    /// The bucket failed the read; a resend may get past it.
-    Failed(ReplicaError),
-    /// The bucket refused the read itself (permission, authentication):
-    /// no resend changes it.
-    Refused(ReplicaError),
-    /// The upload's deadline passed first.
-    OutOfTime,
 }
 
 impl Replica {
@@ -879,26 +663,9 @@ impl Replica {
             .map_err(|e| ReplicaError::Local(e.to_string()))?
     }
 
-    /// A segment's upload, or a first or after-delete snapshot's (`what`,
-    /// for the log): a
-    /// conditional create, each attempt bounded and sent again when the
-    /// bucket does not answer, the whole upload within one deadline, then
-    /// the acknowledgement rule: the upload counts only if it completed
-    /// while the lease was still valid. A resend that finds the object (an
-    /// earlier attempt landed with its reply lost, or the client's own
-    /// retry did) reads it back: this upload's own bytes are acknowledged,
-    /// as any landed upload is; anything else is a conflict. Nobody else
-    /// writes these bytes at this key, which names this hold's generation
-    /// and the transaction, and every attempt sends the same bytes (a
-    /// snapshot's carry the time it was taken, so one taken again at the
-    /// same position is a conflict, which its caller reads as "already
-    /// there"). A refusal with nothing there yet (a bucket answering 409
-    /// to a create racing an earlier attempt still in flight) is sent
-    /// again.
-    ///
-    /// `advance`: the position this upload makes durable, which its
-    /// acknowledgement moves the hold's head to; `None` for an upload at
-    /// the head (ADR 0035, section 2).
+    /// A segment's upload, or a first or after-delete snapshot's (`what`, for the log):
+    /// [`Uploads::put_bounded`]. A snapshot's bytes carry the time it was taken, so one taken
+    /// again at the same position is a conflict, which its caller reads as "already there".
     pub(super) async fn put_bounded(
         &self,
         object: HistoryObject,
@@ -931,6 +698,11 @@ impl From<NotSealed> for ReplicaError {
         }
     }
 }
+
+#[cfg(test)]
+mod adapter_tests;
+#[cfg(test)]
+mod trace_tests;
 
 #[cfg(test)]
 mod longest_tests {

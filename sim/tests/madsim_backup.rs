@@ -5,6 +5,8 @@
 mod bucket;
 #[path = "support/runtime.rs"]
 mod runtime;
+#[path = "support/uploads.rs"]
+mod uploads;
 /// The replication model alone, without the replication tests.
 #[allow(dead_code, unused_imports)]
 mod replication {

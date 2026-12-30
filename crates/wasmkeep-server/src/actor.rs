@@ -44,6 +44,7 @@ use wasmkeep_wit::wasmkeep::actor::websockets::{
     self, Message as WsMessageWit, SendError as WsSendError,
 };
 
+mod activating;
 mod alarm_delivery;
 mod asked;
 mod blob_sweeps;
@@ -2197,6 +2198,8 @@ mod batched_state_tests;
 mod idle_state_tests;
 #[cfg(test)]
 mod peer_state_tests;
+#[cfg(test)]
+mod start_traces;
 
 #[cfg(test)]
 mod scheduler_tests;

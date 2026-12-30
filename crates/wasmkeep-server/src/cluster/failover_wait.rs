@@ -381,7 +381,7 @@ impl Ticket<'_> {
         let mut route = std::pin::pin!(route);
         loop {
             closed.borrow_and_update();
-            let valid = *validity.borrow_and_update();
+            let valid = validity.look();
             if self.over() {
                 return None;
             }
@@ -412,7 +412,7 @@ impl Ticket<'_> {
                 self.outcome = "shutdown";
                 return Waited::GiveUp;
             }
-            let valid = *validity.borrow_and_update();
+            let valid = validity.look();
             if !valid.valid_in(self.epoch, super::now()) {
                 self.outcome = "lease_lost";
                 return Waited::GiveUp;

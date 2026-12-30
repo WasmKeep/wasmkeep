@@ -913,6 +913,7 @@ async fn run_node(
         wall_clock_alone: false,
         resolve_while_held: variant == Variant::ResolveWhileHeld,
         epoch_ignored: variant == Variant::EpochIgnored,
+        guard_looks_once: false,
         pending_uncounted: false,
         wake_reuses_parked: false,
         lapse_forgets_parked: false,

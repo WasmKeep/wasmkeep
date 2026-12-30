@@ -53,6 +53,8 @@ const QUESTIONS: &[(&str, &str)] = &[
 async fn start(data: &Path, wasm: &[u8]) -> SocketAddr {
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 16,
+        // What an SDK answers, not how fast.
+        cpu_budget: Duration::from_secs(1),
         ..RuntimeConfig::default()
     })
     .unwrap();
