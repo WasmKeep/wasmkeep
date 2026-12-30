@@ -431,7 +431,9 @@ its first request.
 | `wasmkeep_local_copy_scan_errors_total{tenant,app}` | counter | Walks abandoned because a directory or file metadata could not be read. The last complete result stays on the page. |
 | `wasmkeep_https_connections_total{outcome}` | counter | Connections to the [HTTPS port](deploy/https.md), by how their handshake ended: `ok`, `failed`, `timed_out` (10 s), or `address_full`: closed before one, since the client's address holds as many as it may (`--max-connections-per-address`). |
 | `wasmkeep_https_certificate_end_seconds{name}` | gauge | When a certificate of the [HTTPS port](deploy/https.md) ends, in seconds since 1970, by the first name it is for. Alert at 14 days. |
-| `wasmkeep_https_certificate_refused{name}` | gauge | 1 while the certificate's files hold another that the node does not take; the log says why, and the one before is served. |
+| `wasmkeep_https_certificate_refused{name}` | gauge | 1 while the certificate's files, or the bucket for one that the nodes order, hold another that the node does not take; the log says why, and the one before is served. |
+| `wasmkeep_certificate_orders_total{name,outcome}` | counter | Certificates that this node [ordered](deploy/https.md#automatic-certificates) (`ordered`) for a hostname, and attempts that failed (`failed`). One node does it for all. |
+| `wasmkeep_certificate_order_failures{name}` | gauge | Attempts to order the hostname's certificate that failed in a row, on whatever node; at least 1 while none can be made. Every node that orders certificates shows it. `wasmkeep cluster status` says why. |
 | `wasmkeep_write_idle_cuts_total` | counter | Connections this process closed because the client took nothing of a waiting answer for the [write-idle limit](security.md) (60 s; 10 s on the metrics listener), on any of its ports. Clients that go away in the middle of a large answer count too. |
 | `wasmkeep_slow_routes_cut_total` | counter | Requests, calls, sockets and alarms that stopped waiting after 250 ms for the read that says which node holds their actor, because 512 on this node, or 64 for the same actor, already waited longer. Each then tries to take the actor here, which reads the record again: right, but slower, and never placed on a lighter node. Rising means a bucket that takes more than 250 ms to answer, under load. The 512 are for all the apps of the process, first come, first served. |
 | `wasmkeep_parked_wakes_total` | counter | Wakes of a parked room on this node, each an acquisition at a new generation (the record's read and write). |
@@ -987,8 +989,11 @@ the target list has no `up` sample.
   with no node id.
 - `WasmKeepCertificateEnding` means a certificate of the [HTTPS port](deploy/https.md)
   ends within 14 days and was not renewed.
-- `WasmKeepCertificateRefused` means a node has not taken a certificate's new files
-  for an hour. The one before is served to its end.
+- `WasmKeepCertificateRefused` means a node has not taken a new certificate from its
+  files, or from the bucket, for an hour. The one before is served to its end.
+- `WasmKeepCertificateNotOrdered` means every try to order a hostname's certificate
+  failed for a day. `wasmkeep cluster status` says why, and
+  [the guide](deploy/https.md#when-it-does-not-work) what to do.
 - `WasmKeepClockOff` means a node's clock was more than 1.5 s off from the other nodes'
   for five minutes. Have the machine's time service set it
   ([how far is safe](protocols/leases.md#a-clock-that-is-off)).

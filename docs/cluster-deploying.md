@@ -387,7 +387,8 @@ wasmkeep secrets list --bucket s3://acme-wasmkeep/prod --app acme/shop --key sec
   finishes. With `--all`, an app refused or left unfinished does not stop
   the others; the run fails at the end. Certificates that nodes ordered are
   sealed with the same key: `rotate-key` seals them again, and `--finish` refuses an app
-  while one of them is under another key, unless `--key old.key` opens it. On a bucket with object
+  while one of them is under another key, unless `--key old.key` opens it. If that key is
+  lost, [have others ordered](deploy/https.md#when-it-does-not-work). On a bucket with object
   versioning, the deleted objects stay as noncurrent versions until a
   lifecycle rule removes them.
 - **Finish with the version that rotated, never with an older one.** The
