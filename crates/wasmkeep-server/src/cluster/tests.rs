@@ -6469,9 +6469,28 @@ async fn the_app_format_setting_decides_the_record_version() {
 #[derive(Debug)]
 struct SlowSetting {
     inner: Arc<dyn ObjectStore>,
+    /// Or of another object: how its key ends.
+    of: &'static str,
+    /// How often it was read, and whether that fails.
+    reads: std::sync::atomic::AtomicU32,
+    fails: std::sync::atomic::AtomicBool,
     armed: std::sync::atomic::AtomicBool,
     asked: tokio::sync::Notify,
     let_go: tokio::sync::Notify,
+}
+
+impl SlowSetting {
+    fn of(of: &'static str) -> Self {
+        Self {
+            inner: Arc::new(object_store::memory::InMemory::new()),
+            of,
+            reads: std::sync::atomic::AtomicU32::new(0),
+            fails: std::sync::atomic::AtomicBool::new(false),
+            armed: std::sync::atomic::AtomicBool::new(false),
+            asked: tokio::sync::Notify::new(),
+            let_go: tokio::sync::Notify::new(),
+        }
+    }
 }
 
 impl std::fmt::Display for SlowSetting {
@@ -6505,9 +6524,16 @@ impl ObjectStore for SlowSetting {
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
         let answer = self.inner.get_opts(location, options).await;
-        if location.as_ref().ends_with("/recorded-head")
-            && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
+        let setting = location.as_ref().ends_with(self.of);
+        self.reads
+            .fetch_add(u32::from(setting), std::sync::atomic::Ordering::SeqCst);
+        if setting && self.fails.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(object_store::Error::Generic {
+                store: "slow",
+                source: "no answer".into(),
+            });
+        }
+        if setting && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.asked.notify_one();
             self.let_go.notified().await;
         }
@@ -6554,12 +6580,7 @@ impl ObjectStore for SlowSetting {
 async fn an_older_answer_does_not_replace_the_format_read_since() {
     use wasmkeep_cluster::app_format;
     for lapse in [false, true] {
-        let slow = Arc::new(SlowSetting {
-            inner: Arc::new(object_store::memory::InMemory::new()),
-            armed: std::sync::atomic::AtomicBool::new(false),
-            asked: tokio::sync::Notify::new(),
-            let_go: tokio::sync::Notify::new(),
-        });
+        let slow = Arc::new(SlowSetting::of("/recorded-head"));
         let store: Arc<dyn ObjectStore> = slow.clone();
         let a = stall_tolerant_node("a", &store);
         a.identity().await.unwrap();
@@ -6595,6 +6616,90 @@ async fn an_older_answer_does_not_replace_the_format_read_since() {
         assert!(a.owners.recorded_head(), "{lapse}: the older format");
         assert!(a.records_heads().await.unwrap(), "{lapse}");
     }
+}
+
+/// A node whose app's records carry no head reads the setting again once for each change of
+/// `control/changed`, not at each look at that. One that does not know it, and has taken
+/// nothing, leaves it to its first acquisition.
+#[tokio::test]
+async fn the_format_setting_is_read_once_a_change_of_the_marker() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let counted = Arc::new(SlowSetting::of("/recorded-head"));
+    let store: Arc<dyn ObjectStore> = counted.clone();
+    let mut config = ClusterConfig::over_one_client("a", "http://a", store);
+    let release = wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
+    config.version = Some(format!("{release}.0"));
+    // No look of its own in this time.
+    config.heartbeat = Duration::from_secs(3);
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    let marker = |n: u8| Some(vec![n]);
+    let mut with = None;
+    a.follow_format(Some(&marker(0)), &mut with).await;
+    assert_eq!(counted.reads.load(SeqCst), 0);
+    assert!(!a.records_heads().await.unwrap());
+    let before = counted.reads.load(SeqCst);
+    for (change, looks) in [(1, 3), (2, 2)] {
+        for _ in 0..looks {
+            a.follow_format(Some(&marker(change)), &mut with).await;
+        }
+        let read = counted.reads.load(SeqCst) - before;
+        assert_eq!(read, u32::from(change));
+    }
+}
+
+/// What a record carries as its idle origin is read once for each version of it, by every
+/// expiry pass after it: not again until it is another, and again after a read that failed.
+#[tokio::test]
+async fn a_carried_idle_origin_is_read_once_a_version() {
+    use wasmkeep_cluster::app_format;
+    use wasmkeep_cluster::recorded_head::RecordedHead;
+    let counted = Arc::new(SlowSetting::of("/owners/c/x"));
+    let store: Arc<dyn ObjectStore> = counted.clone();
+    let setting = StorePath::from(app_format::key("", "t", "default"));
+    let body = app_format::ENABLED_BODY.to_vec();
+    store.put(&setting, body.into()).await.unwrap();
+    let a = stall_tolerant_node("a", &store);
+    assert!(a.records_heads().await.unwrap());
+    let address = ActorAddress::new("t", "c", "x").unwrap();
+    let key = a.location(&a.owner_key(&address));
+    let write = async |since: u64| {
+        let record = wasmkeep_cluster::node_lease::OwnerRecord {
+            holder: None,
+            generation: 3,
+            recorded: Some(RecordedHead {
+                idle_since_ms: Some(since),
+                ..RecordedHead::UNKNOWN
+            }),
+        };
+        let put = store.put(&key, record.encode().into()).await.unwrap();
+        put.e_tag.unwrap()
+    };
+    let reads = || counted.reads.load(std::sync::atomic::Ordering::SeqCst);
+    let first = write(1_234).await;
+    assert_eq!(a.carried_idle_since(&address, &first).await, None);
+    assert_eq!(reads(), 0, "nobody judged it here");
+    a.note_judged(&address);
+    for _ in 0..3 {
+        assert_eq!(a.carried_idle_since(&address, &first).await, Some(1_234));
+    }
+    assert_eq!(reads(), 1);
+    // Written since it was listed: true now, and not remembered for what was listed.
+    let second = write(5_678).await;
+    let third = write(9_012).await;
+    assert_eq!(a.carried_idle_since(&address, &second).await, Some(9_012));
+    assert_eq!(a.carried_idle_since(&address, &second).await, Some(9_012));
+    assert_eq!(reads(), 3);
+    counted
+        .fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(a.carried_idle_since(&address, &third).await, None);
+    counted
+        .fails
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..3 {
+        assert_eq!(a.carried_idle_since(&address, &third).await, Some(9_012));
+    }
+    assert_eq!(reads(), 5);
 }
 
 /// A bucket whose listings leave out history keys written while `lag` is

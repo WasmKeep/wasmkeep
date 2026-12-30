@@ -1187,7 +1187,11 @@ rollback restores the limit the version had.
   is checked for an alarm in its own database before it is deleted, so
   an entry the pass did not read never lets an actor with an alarm go.
   A pass deletes at most 1,000 actors, four at a time;
-  another node takes over once that one stops heartbeating.
+  another node takes over once that one stops heartbeating. An actor that
+  WasmKeep itself took while it slept, to stamp its history for instance,
+  keeps its time of last use. The collecting node knows in memory which
+  those are: after its restart, or on the next node, such an actor may expire
+  up to one limit late, never early.
 - **The delete** runs none of the actor's code. The node acquires the
   actor only if its record still names nobody and is exactly the version
   listed, restores it, checks its database for an alarm, then deletes it

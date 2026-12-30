@@ -312,7 +312,7 @@ its first request.
 | `wasmkeep_reseal_actors{tenant,app,state}` | gauge | The actors it is not done with: `waiting`, `collecting` (their old objects go after the retention window) and `stuck`. If `stuck` stays above 0, the log says why for each actor. |
 | `wasmkeep_resealed_actors_total{tenant,app,outcome}` | counter | Actors looked at for it, by outcome |
 | `wasmkeep_ownership_anchors_total{tenant,app,outcome}` | counter | Ownership records written once more before the actor ran: a hold before this one was lost, and an upload of it may still land. After `failed` the event is not run (`503`) and another node may take the actor: a lasting increase says that the bucket refuses writes |
-| `wasmkeep_unproven_actors{tenant,app,state}` | gauge | Sleeping actors that a backup marks as provisional, since their record does not say yet what their history is. One node of the app has it say so, every half hour, up to 500 actors at a time: `waiting` at 0 means that it is through. `witness`: the next wake of the actor settles it. If `stuck` stays above 0, the log says why for each actor |
+| `wasmkeep_unproven_actors{tenant,app,state}` | gauge | Sleeping actors that a backup marks as provisional, since their record does not say yet what their history is. One node of the app has it say so, every half hour, up to 500 actors at a time. `waiting`: still to be looked at or taken. `witness`: the next wake of the actor settles it. `stuck`: its restore failed, the log says why, and it is tried again a day later. Not counted, so `waiting` at 0 does not say that no actor is provisional: one with a name so long that its key has only a hash, one without an ownership record, and one whose last node is gone but may still have its lease, which a later round takes. `backup create` counts them all. That node keeps a local copy of each actor that it took, and takes no more while its disk has less than 5 GiB free, or less than 10% if that is more: the log says so once |
 | `wasmkeep_proved_actors_total{tenant,app,outcome}` | counter | Actors taken for it, by outcome |
 | `wasmkeep_restore_late_objects_total{tenant,app}` | counter | Uploads that landed after their hold had ended and are not of the history that the actor's ownership record names, left out as the actor was restored, once per restore. No acknowledged write is in them, and nothing is to be done: they stay until a collection passes them |
 | `wasmkeep_restore_left_out_objects_total{tenant,app}` | counter | Objects that an encrypted app takes no more, left out as an actor was restored: they came after `--finish`, from a machine whose clock had stood still or from somebody who may write to the bucket. Any increase: the log names the actor and the object; `wasmkeep cluster verify` finds them all |
@@ -497,6 +497,11 @@ time since a move. The node reads no file contents and makes no bucket
 requests for this report. It cannot tell who owns the actor now or whether
 the bucket has the same data. **Do not use these numbers to decide which
 files to remove.** The report removes nothing.
+
+In an app that goes by its ownership records, the node that settles
+[sleeping actors](#metrics) (`wasmkeep_unproven_actors`) keeps a copy of each that it took. After
+[a switch](cluster-upgrades.md#the-recorded-head-ownership-format) that can be most actors of the app. It stops while
+the disk is short.
 
 The process gives apps turns six seconds apart, each for up to 1,000 directory
 entries: about an hour for a walk over 100,000 actors. Each class is read once for set-aside names and again for databases.

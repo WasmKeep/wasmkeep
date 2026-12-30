@@ -605,6 +605,8 @@ struct ServiceInner {
     /// sample, and when that was (ms; 0: not sampled yet). Sampled off the
     /// request path by `sample_disk`.
     disk_low: std::sync::atomic::AtomicBool,
+    /// The same of [`disk::disk_is_short`].
+    disk_short: std::sync::atomic::AtomicBool,
     disk_sampled_ms: std::sync::atomic::AtomicU64,
     /// Other nodes that own actors this node relays to, until when (ms):
     /// learned from the bucket or from an event that found it was not the
@@ -1600,11 +1602,12 @@ impl ActorService {
     }
 
     /// Tests: one round of the pass that stamps sleeping actors (ADR 0068), at the supplied
-    /// clock, whichever node is elected.
+    /// clock, whichever node is elected and whatever room its disk has.
     #[doc(hidden)]
     pub async fn prove_histories_at(&self, now: u64) {
         if let Some(cluster) = &self.inner.cluster {
             let mut proving = cluster.proving.lock().await;
+            proving.disk = Some((u64::MAX, u64::MAX));
             proving.round(&self.inner, cluster, now, true).await;
         }
     }

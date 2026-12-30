@@ -123,7 +123,9 @@ one case of no record, below.
   and is provisional as an event would, from a node that is gone too, and restores it; the release says that this is its
   history. It is one actor at a time, beside the serving, and stops where the node's lease is in doubt. An actor whose
   record points at a witness it leaves alone and counts, and one that a live node has. It does not find an actor with a
-  long name, of which the key has only a hash, nor one without a record: their next wake stamps them.
+  long name, of which the key has only a hash, nor one without a record: their next wake stamps them. A round reads at
+  most 20,000 records, lists the history of at most 1,000 and takes at most 500 actors, and the next one goes on after it. An
+  actor that was taken and whose restore failed is left for a day.
 - **Certified is not complete.** A record with a tail can name writes that its witness alone has. The history that the
   bucket has is that actor's all the same, and a refusal would come just when a node is down. So nothing is refused, and
   it is said: a run counts these actors apart (`on_witness`), and each has the witness's node in its entry; `create`

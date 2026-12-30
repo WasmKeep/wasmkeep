@@ -299,8 +299,9 @@ reads that record too, in an app that
 An actor is provisional while a node is waking it, for a moment. It stays so for longer
 when its last node died, and the one that took it over has only answered reads since: until
 the actor's next write, or its next sleep after a wake. So are the sleeping actors of an app
-that was switched a short time ago. A node of the app goes over all of these every half hour, up to 500 actors at a
-time. Credentials that may not read
+that was switched a short time ago. A node of the app settles these in the background, up to 500
+every half hour. It does not find an actor with a very long name, or one without an ownership
+record, and leaves one that points at a witness: their next wake settles them. Credentials that may not read
 `owners/` still make a run; all its actors are provisional. So are all actors of such an app in
 a run made by an older `wasmkeep` that does not read these records: it copies what the bucket
 lists, and does not say whether that is what the app has. If `create` cannot tell whether the app goes by its ownership

@@ -63,6 +63,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use futures_util::StreamExt as _;
+
 use super::*;
 use crate::cluster::RECORD_CHANGED;
 use wasmkeep_cluster::expiry::{
@@ -81,6 +83,9 @@ const EXPIRE_WAIT: Duration = Duration::from_secs(60);
 /// Records an earlier pass found changed or held, kept at most this many
 /// (then forgotten, and listed again).
 const SKIPPED_MAX: usize = 100_000;
+
+/// Records read at once for the idle origin that they carry.
+const CARRIED_READS: usize = 4;
 
 /// Records remembered as an empty, deleted actor's, at most this many
 /// (then forgotten, each found deleted again once).
@@ -596,17 +601,24 @@ async fn pass(
         let idle_ms = surely_idle(cluster, *idle);
         // ADR 0035: a record this node refused was rewritten by its refused
         // cycles; its carried `idle-since` is its idle origin.
-        for l in &mut listed {
+        let recent = listed.iter().enumerate().filter_map(|(n, l)| {
             if now.saturating_sub(l.modified_ms) > idle_ms {
-                continue;
+                return None;
             }
-            let Some(name) = wasmkeep_storage::decode_segment(&l.name) else {
-                continue;
-            };
-            if let Ok(address) = ActorAddress::new(&inner.tenant, class, &name) {
-                l.idle_since_ms = cluster.carried_idle_since(&address).await;
-            }
+            let name = wasmkeep_storage::decode_segment(&l.name)?;
+            let address = ActorAddress::new(&inner.tenant, class, &name).ok()?;
+            Some((n, address, l.version.clone()))
+        });
+        let recent: Vec<_> = recent.collect();
+        let mut carried = futures_util::stream::iter(recent)
+            .map(|(n, address, version)| async move {
+                (n, cluster.carried_idle_since(&address, &version).await)
+            })
+            .buffer_unordered(CARRIED_READS);
+        while let Some((n, since)) = carried.next().await {
+            listed[n].idle_since_ms = since;
         }
+        drop(carried);
         let with_alarm: BTreeSet<String> = alarmed
             .iter()
             .filter(|(c, _)| c == class)

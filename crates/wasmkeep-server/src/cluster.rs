@@ -647,6 +647,8 @@ pub(crate) struct Cluster {
     /// Ownership records a sweep judgement released with their idle origin
     /// carried (ADR 0030, decision 8): an expiry pass reads it back.
     pub(crate) judged: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// By the record's key: the ETag of the version that such a pass read, and what it said.
+    carried: std::sync::Mutex<std::collections::HashMap<String, (String, Option<u64>)>>,
     membership: Membership<ObjectStoreBucket, SystemClock>,
     /// Live nodes by id, with their addresses; refreshed with every
     /// listing of the heartbeats.
@@ -1382,6 +1384,7 @@ impl Cluster {
             witness_sent: Mutex::default(),
             pending: Pending::default(),
             judged: std::sync::Mutex::default(),
+            carried: std::sync::Mutex::default(),
             membership,
             peers: RwLock::new(HashMap::new()),
             #[cfg(test)]

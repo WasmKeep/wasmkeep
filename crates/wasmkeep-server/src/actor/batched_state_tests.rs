@@ -96,6 +96,7 @@ pub(super) fn state(
         cluster: Some(cluster),
         held: None,
         owner_hint: None,
+        acquired: false,
         behind_deploy: false,
         activation_interrupted: false,
         waiting: None,

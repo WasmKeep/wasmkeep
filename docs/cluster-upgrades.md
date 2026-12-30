@@ -46,7 +46,8 @@ is at risk meanwhile. Keep the cluster mixed only for the upgrade.
    [`--accept-provisional`](deploy/backup-and-restore.md#how-certain-a-backed-up-actor-is).
    A 0.27 command cannot read the runs that 0.28 makes of such an app.
 5. **When you will no longer go back**, repeat the finalize with `--yes` using
-   0.28. Check `cluster upgrade status` for every app.
+   0.28. No backup may be running at that moment, by any version, nor at the switch of step 6: it
+   can be of the app as it was before, and does not say so. Check `cluster upgrade status` for every app.
 6. **Switch each app whose records carry no head.** `wasmkeep app format --app TENANT/APP`
    says which it is. [The switch](#the-recorded-head-ownership-format) is made while the app
    runs, and closes its open sockets once.
@@ -57,8 +58,9 @@ is at risk meanwhile. Keep the cluster mixed only for the upgrade.
 
    An app that recorded heads already goes by its records from the finalize on. A node then keeps the actors that it
    has, and what one of them had read can still be taken back once, until it has been taken again. Actors that sleep are
-   gone through in the background: `wasmkeep_unproven_actors` in
-   [the metrics](monitoring.md#metrics) says how many are left. Until then a backup counts them as provisional.
+   gone through in the background, up to 500 every half hour. Until then a backup counts them as provisional.
+   `wasmkeep_unproven_actors` in [the metrics](monitoring.md#metrics) says how many of them the node still has to take. It
+   does not count actors with very long names or without an ownership record: these stay provisional until their next wake.
 
 Until step 5 you can return to 0.27 by the same steps, one node at a time.
 **If you may go back, do not create an app once the last 0.27 node is

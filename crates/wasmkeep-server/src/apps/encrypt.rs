@@ -30,6 +30,7 @@
 
 use object_store::path::Path as StorePath;
 use wasmkeep_cluster::app_format::{self, floor};
+use wasmkeep_cluster::control;
 use wasmkeep_cluster::state_root::StateRoot;
 use wasmkeep_cluster::upgrade::{self, FILES_SEALING_RELEASE};
 
@@ -118,7 +119,14 @@ impl AppRef {
     pub(super) async fn begin_recorded_heads(&self) -> Result<(), DeployError> {
         if self.may_go_by_records().await? && self.holds().await?.is_none() {
             let root = StateRoot::new(&self.prefix, &self.tenant, &self.app);
-            enable_recorded_head(&self.store, &app_format::key_of(&root)).await?;
+            if enable_recorded_head(&self.store, &app_format::key_of(&root)).await? {
+                // A node that served the app before it was deleted has read that there is none.
+                let (store, at) = (Arc::clone(&self.store), self.prefix.clone());
+                let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(store, at);
+                let token = control::new_request_id();
+                let told = control::announce(&keys, &token).await;
+                told.map_err(bucket)?;
+            }
         }
         Ok(())
     }

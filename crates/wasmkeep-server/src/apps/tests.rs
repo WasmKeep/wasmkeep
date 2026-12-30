@@ -509,6 +509,9 @@ async fn an_app_that_begins_again_has_recorded_heads() {
         };
         let wanted = has.then_some(ENABLED_BODY);
         assert_eq!(setting.as_deref(), wanted, "{writer} {at} {holds}");
+        // A node that served the app before may have read that there is none.
+        let told = store.get(&"control/changed".into()).await.is_ok();
+        assert_eq!(told, has, "{writer} {at} {holds}");
     }
 }
 

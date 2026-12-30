@@ -201,6 +201,8 @@ pub(super) struct ActorState {
     pub(super) held: Option<Held>,
     /// Another node's lease seen on the bucket: (owner, expiry in ms).
     pub(super) owner_hint: Option<(String, u64)>,
+    /// The last [`Self::ensure_owner_with`] took the actor, whatever came of it then.
+    pub(super) acquired: bool,
     /// The last `ensure_ready` failed because the actor already ran a newer
     /// deploy than this node has: a temporary refusal (503), not an error.
     pub(super) behind_deploy: bool,
@@ -1089,6 +1091,7 @@ impl ActorState {
                 until_ms: *until,
             });
         }
+        self.acquired = false;
         let _timed = self.timing.work(super::timing::Work::Restore);
         // Whatever ran before may be stale now: close it all. The database
         // is rebuilt from the bucket unless it is already current.
@@ -1171,6 +1174,7 @@ impl ActorState {
         match LeaseHold::acquire_for(&cluster, &self.address, listed, peer_held).await {
             Ok(hold) => {
                 self.owner_hint = None;
+                self.acquired = true;
                 let (view, generation) = (hold.view(), hold.generation().unwrap_or(0));
                 // Its level (ADR 0046) is fixed now, for the tenure.
                 let level = self.peer_level_for(&cluster, &view);

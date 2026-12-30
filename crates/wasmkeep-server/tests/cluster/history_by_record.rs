@@ -467,7 +467,7 @@ async fn a_recorded_head_is_not_hidden_for_good_by_a_late_upload() {
 /// reach is where the actor's history ends, not where the listing does: that one the
 /// restore never reaches, and the actor would wait for good.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_empty_tail_behind_a_late_upload_is_resolved() {
+async fn an_empty_tail_behind_a_late_upload_is_resolved_over_tls_only() {
     if !over_tls() {
         return;
     }
@@ -511,7 +511,7 @@ async fn an_empty_tail_behind_a_late_upload_is_resolved() {
 /// the record says after it is the end with the tail in it, by the hold's own stamp, and no
 /// tail any more. A clean hand-over after it writes nothing more, and nothing is lost.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_hold_that_brought_a_tail_to_the_bucket_anchors_what_it_makes() {
+async fn a_hold_that_brought_a_tail_to_the_bucket_anchors_what_it_makes_over_tls_only() {
     if !over_tls() {
         return;
     }
@@ -575,7 +575,7 @@ async fn lost_with_the_tail_on_its_way(t: &Trio, node: &str) -> u64 {
 /// acknowledged writes to the bucket and its record lets go of the tail: so its release says
 /// how far they reach, by its own stamp. The next hold has them.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_release_that_lets_go_of_a_tail_names_a_head_that_reaches_it() {
+async fn a_release_that_lets_go_of_a_tail_names_a_head_that_reaches_it_over_tls_only() {
     if !over_tls() {
         return;
     }
@@ -620,7 +620,7 @@ async fn a_release_that_lets_go_of_a_tail_names_a_head_that_reaches_it() {
 /// So the hold's release says nothing of them: the record keeps the tail, and the head and
 /// stamp that it had. The next hold brings the tail again.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_tail_whose_uploads_are_not_known_to_be_there_stays_in_the_record() {
+async fn a_tail_whose_uploads_are_not_known_to_be_there_stays_in_the_record_over_tls_only() {
     if !over_tls() {
         return;
     }
@@ -668,7 +668,7 @@ async fn a_tail_whose_uploads_are_not_known_to_be_there_stays_in_the_record() {
 /// A hold that was anchored names a witness after it, and acknowledges a write that only
 /// that witness has. The node is lost before its upload: the next hold has the write.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_write_on_the_witness_after_an_anchor_is_found_by_the_next_hold() {
+async fn a_write_on_the_witness_after_an_anchor_is_found_by_the_next_hold_over_tls_only() {
     use object_store::ObjectStoreExt as _;
     if !over_tls() {
         return;
@@ -760,7 +760,7 @@ pub(crate) async fn accept_loss(store: &Arc<dyn ObjectStore>, open: bool) -> u64
 /// is accepted. What the bucket has becomes the head, by the same stamp: the next node opens
 /// the actor with that.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_head_that_only_a_lost_witness_had_goes_with_the_accepted_loss() {
+async fn a_head_that_only_a_lost_witness_had_goes_with_the_accepted_loss_over_tls_only() {
     if !over_tls() {
         return;
     }
@@ -817,7 +817,7 @@ async fn a_head_that_only_a_lost_witness_had_goes_with_the_accepted_loss() {
 /// names a witness, and both are lost; the operator accepts the loss. Then the upload lands.
 /// The record still says which history the second hold took, so it is left out.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_late_upload_is_left_out_after_an_accepted_loss() {
+async fn a_late_upload_is_left_out_after_an_accepted_loss_over_tls_only() {
     use object_store::ObjectStoreExt as _;
     if !over_tls() {
         return;
@@ -890,7 +890,7 @@ async fn a_late_upload_is_left_out_after_an_accepted_loss() {
 /// only the witness had, and of the one that the bucket has: so what was left out stays out,
 /// and what was told and was in the bucket is still there.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_accepted_loss_does_not_bring_back_what_was_left_out() {
+async fn an_accepted_loss_does_not_bring_back_what_was_left_out_over_tls_only() {
     use object_store::ObjectStoreExt as _;
     if !over_tls() {
         return;
@@ -982,7 +982,7 @@ async fn an_accepted_loss_does_not_bring_back_what_was_left_out() {
 /// says how far the writes reach that it acknowledged, so the actor is not opened without
 /// them, though the record also says what the bucket has. Only the operator gives them up.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_witness_that_came_back_empty_is_still_refused() {
+async fn a_witness_that_came_back_empty_is_still_refused_over_tls_only() {
     use object_store::ObjectStoreExt as _;
     if !over_tls() {
         return;
@@ -1385,6 +1385,15 @@ fn an_hour_on() -> u64 {
     u64::try_from(now.unwrap().as_millis()).unwrap() + 60 * 60 * 1_000
 }
 
+/// The actors that this process's passes had stamped.
+async fn stamped_by_the_pass() -> u64 {
+    let series =
+        "wasmkeep_proved_actors_total{tenant=\"default\",app=\"default\",outcome=\"stamped\"} ";
+    let page = metrics_page().await;
+    let found = page.lines().find_map(|l| l.strip_prefix(series));
+    found.map_or(0, |n| n.trim().parse().unwrap())
+}
+
 async fn unproven(state: &str) -> Option<u64> {
     let series = format!(
         "wasmkeep_unproven_actors{{tenant=\"default\",app=\"default\",state=\"{state}\"}} "
@@ -1495,6 +1504,67 @@ async fn a_pass_stamps_the_actors_that_sleep() {
     assert_eq!(anchors().await, anchored);
 }
 
+/// A node that has served nothing since it started goes over the actors that sleep too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_served_nothing_stamps_an_actor_that_sleeps() {
+    use wasmkeep_server::history::standing::Standing;
+    let mut order = Order::new(new_minor()).await;
+    let shared = Arc::clone(&order.shared);
+    let first = order.node("n").await;
+    settle().await;
+    let r = send(first.addr, "POST", PATH, "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    released_by(&shared, first).await;
+    without_head(&shared, "x").await;
+    let had = record_of(&shared, "x").await.generation;
+    let quiet = order.node("c").await;
+    settle().await;
+    quiet.service.prove_histories_at(an_hour_on()).await;
+    assert_eq!(record_of(&shared, "x").await.generation, had + 1, "taken");
+    eventually("its release says it", async || {
+        standing_of(&shared, "x").await == Standing::Certified
+    })
+    .await;
+}
+
+/// The bucket does not give an object of an actor's history: the pass takes the actor, its
+/// restore fails, and it is left for a day and counted, not taken again by each round.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_actor_whose_restore_fails_is_left_for_a_day() {
+    let mut order = Order::new(new_minor()).await;
+    let shared = Arc::clone(&order.shared);
+    let first = order.node("n").await;
+    settle().await;
+    let r = send(first.addr, "POST", PATH, "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    released_by(&shared, first).await;
+    without_head(&shared, "x").await;
+    let had = record_of(&shared, "x").await.generation;
+    let c = order.node_on("c", order.cut[0].clone()).await;
+    settle().await;
+    // It has read the app's settings.
+    let r = send(c.addr, "POST", &durable("mine"), "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    let keys = bucket_keys(&shared).await;
+    let newest = keys.into_iter().rfind(|k| k.contains("t/x/"));
+    *order.cut[0].fail_gets_of.lock().unwrap() = newest;
+    c.service.prove_histories_at(an_hour_on()).await;
+    assert_eq!(record_of(&shared, "x").await.generation, had + 1, "taken");
+    assert_eq!(unproven("stuck").await, Some(1));
+    assert_eq!(unproven("waiting").await, Some(0));
+    for _ in 0..2 {
+        c.service.prove_histories_at(an_hour_on()).await;
+    }
+    assert_eq!(record_of(&shared, "x").await.generation, had + 1, "once");
+    assert_eq!(unproven("stuck").await, Some(1));
+
+    *order.cut[0].fail_gets_of.lock().unwrap() = None;
+    let two_days = an_hour_on() + 2 * 24 * 60 * 60 * 1_000;
+    c.service.prove_histories_at(two_days).await;
+    assert_eq!(record_of(&shared, "x").await.generation, had + 2);
+    assert_eq!(unproven("stuck").await, Some(0));
+}
+
 /// Actors that sleep are woken, on the node of the pass and on another, while the pass goes
 /// over them. Every write is there once, and is told to whoever asks next.
 #[tokio::test(flavor = "multi_thread")]
@@ -1540,7 +1610,10 @@ async fn a_pass_that_stamps_beside_wakes_loses_nothing() {
             panic!("{name} never answered");
         }
     }));
+    let before = stamped_by_the_pass().await;
     let (woken, ()) = tokio::join!(wakes, c.service.prove_histories_at(an_hour_on()));
+    let took = stamped_by_the_pass().await - before;
+    assert!(took > 0, "the pass took nobody: nothing was beside a wake");
     for (name, said) in woken {
         assert_eq!(said, "2", "{name}");
     }
@@ -1677,6 +1750,32 @@ async fn an_app_switches_to_recorded_heads_while_it_runs() {
     let r = send(b.addr, "GET", &durable("still"), "").await;
     assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
     drop(c);
+}
+
+/// The switch of a node whose read of the setting has no answer when it is told: it reads it
+/// again at the next look, lets go of what it has, and the gate opens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_whose_first_read_fails_is_made_at_the_next() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    markers_cleaned(&shared, "default", "default").await;
+    finalize_at(&shared, new_minor()).await;
+    let mut order = Order::on(Arc::clone(&shared));
+    let a = order.node_on("a", order.cut[0].clone()).await;
+    settle().await;
+    let r = send(a.addr, "POST", PATH, "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    assert_eq!(record(&shared).await.unwrap().recorded, None);
+    let setting = wasmkeep_cluster::app_format::key("", "default", "default");
+    *order.cut[0].fail_gets_of.lock().unwrap() = Some(setting);
+    switched_on(&shared).await;
+    // Several looks at what changed, a second apart.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(record(&shared).await.unwrap().holder.is_some());
+    *order.cut[0].fail_gets_of.lock().unwrap() = None;
+    gate_opens(&shared).await;
+    assert_eq!(record(&shared).await.unwrap().holder, None, "let go");
+    let r = send(a.addr, "GET", PATH, "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
 }
 
 /// An app that nobody deployed before is born with the head in its records: its first node

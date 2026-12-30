@@ -1452,6 +1452,9 @@ impl LeaseHold {
     }
 }
 
+/// How many actors [`Cluster::note_judged`] keeps, and how many answers about them.
+const JUDGED_MAX: usize = 100_000;
+
 /// Whether the live hold in `cell` wrote a record that carries no head.
 fn without_head(cell: &Cell) -> bool {
     let hold = cell.lock().unwrap_or_else(|p| p.into_inner());
@@ -1471,7 +1474,14 @@ impl Cluster {
         let Some(marker) = marker.filter(|now| with.as_ref() != Some(*now)) else {
             return;
         };
-        if !self.may_switch() || self.format_known() != Some(AppFormat::Version1) {
+        // Not known: a read of it failed, or an acquisition met a record with a head. One that
+        // has taken nothing without a head reads it before it takes anything.
+        let behind = match self.format_known() {
+            Some(AppFormat::RecordedHead) => false,
+            Some(AppFormat::Version1) => true,
+            None => self.holds_without_head(),
+        };
+        if !self.may_switch() || !behind {
             return;
         }
         self.forget_version_1();
@@ -1484,7 +1494,7 @@ impl Cluster {
     }
 
     /// This build switches while it runs: from the release that goes by the records on.
-    fn may_switch(&self) -> bool {
+    pub(crate) fn may_switch(&self) -> bool {
         let release = wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE;
         self.own_minor.as_ref().is_ok_and(|this| *this >= release)
     }
@@ -2005,7 +2015,7 @@ impl Cluster {
     pub(crate) fn note_judged(&self, address: &ActorAddress) {
         let key = self.owner_key(address);
         let mut judged = self.judged.lock().unwrap_or_else(|p| p.into_inner());
-        if judged.len() >= 100_000 {
+        if judged.len() >= JUDGED_MAX {
             judged.clear();
         }
         judged.insert(key.into());
@@ -2013,9 +2023,14 @@ impl Cluster {
 
     /// The idle origin an actor's version 2 record carries (`idle-since`,
     /// ADR 0035), for an idle expiry pass: read only for actors this node
-    /// refused, whose refused cycles rewrote the record. `None`: none,
-    /// unreadable, or not refused here.
-    pub(crate) async fn carried_idle_since(&self, address: &ActorAddress) -> Option<u64> {
+    /// refused, whose refused cycles rewrote the record, and once for each
+    /// `version` of it (the listing's `ETag`). `None`: none, unreadable, or
+    /// not refused here.
+    pub(crate) async fn carried_idle_since(
+        &self,
+        address: &ActorAddress,
+        version: &str,
+    ) -> Option<u64> {
         if !self.owners.recorded_head() {
             return None;
         }
@@ -2028,15 +2043,29 @@ impl Cluster {
         if !self.pending.was_refused(&key) && !judged {
             return None;
         }
-        let read = tokio::time::timeout(self.lease_attempt, async {
-            self.store.get(&self.location(&key)).await?.bytes().await
+        let carried = || self.carried.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, since)) = carried().get(&*key).filter(|(of, _)| of == version) {
+            return *since;
+        }
+        let (read, of) = tokio::time::timeout(self.lease_attempt, async {
+            let got = self.store.get(&self.location(&key)).await?;
+            let of = got.meta.e_tag.clone();
+            Ok::<_, object_store::Error>((got.bytes().await?, of))
         })
         .await
         .ok()?
         .ok()?;
-        wasmkeep_cluster::node_lease::OwnerRecord::decode(&read)?
-            .recorded?
-            .idle_since_ms
+        let record = wasmkeep_cluster::node_lease::OwnerRecord::decode(&read)?;
+        let since = record.recorded.and_then(|recorded| recorded.idle_since_ms);
+        // Another version than was listed, or none that could be told: read again.
+        if !version.is_empty() && of.as_deref() == Some(version) {
+            let mut carried = carried();
+            if carried.len() >= JUDGED_MAX {
+                carried.clear();
+            }
+            carried.insert(key.into(), (version.to_owned(), since));
+        }
+        since
     }
 
     /// The generation of `address`'s parked hold if its wake gives no tail
