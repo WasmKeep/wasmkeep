@@ -319,6 +319,11 @@ if [ "$only" = stopped ]; then mode="every node stopped between $old_minor and $
 echo "mixed-version: $OLD_VERSION -> $new_label, $mode"
 # Whether minor version A is B or later.
 minor_ge() { [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$2" ]; }
+check_through() {
+  # Ignore build metadata. The three versions must be strictly increasing.
+  printf '%s\n' "${1%%+*}" "$2" "${3%%+*}" | sort -V -C -u || {
+    echo "expected old < through < new, got $1, $2, $3" >&2; exit 2; }
+}
 # A rolling upgrade is one minor version (ADR 0043, section 5): a node
 # refuses to start beside a live node two minor versions away. With every node
 # stopped in between, any two from the oldest floor on.
@@ -1759,6 +1764,7 @@ stopped_pair() {
   if minor_ge "$old_minor" 0.26; then args+=(--seal); fi
   if [ -n "$through" ]; then
     [ -n "${PINNED_SHA256[$through]:-}" ] || { echo "no SHA-256 pinned for MIXED_VERSION_THROUGH $through" >&2; exit 2; }
+    check_through "$old_label" "${through#v}" "$new_label"
     fetch_release "$through" "${PINNED_SHA256[$through]}"
     args+=(--through "$RELEASE_BIN" --through-label "${through#v}")
   fi

@@ -710,10 +710,11 @@ jobs:
   # started by hand, with the `macos` nextest profile: a test that fails
   # there is retried up to twice and reported as FLAKY, a test failing every
   # time still fails the job. That profile leaves out the cluster suite's
-  # copy over mutual TLS (.config/nextest.toml). A shard builds for 15 to 31
-  # minutes, as fast as its runner is, then tests for about 50 on three cores.
+  # copy over mutual TLS (.config/nextest.toml). A shard builds for 15 to 38
+  # minutes, as fast as its runner is, then tests for about 40 on three cores.
+  # Of four shards one passed all its tests in the minute its time ran out.
   test-macos:
-    name: test shard (macos-latest, ${{ matrix.shard }}/4)
+    name: test shard (macos-latest, ${{ matrix.shard }}/5)
     timeout-minutes: 90
     needs: changes
     if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
@@ -721,7 +722,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -745,7 +746,7 @@ jobs:
       # 2 s on this throwaway runner (Linux has 28,232 ports and 60 s).
       - name: More ephemeral ports, shorter TIME_WAIT
         run: sudo sysctl -w net.inet.ip.portrange.first=16384 net.inet.ip.portrange.hifirst=16384 net.inet.tcp.msl=1000
-      - run: cargo nextest run --workspace --locked --no-tests=pass --profile macos --partition hash:${{ matrix.shard }}/4
+      - run: cargo nextest run --workspace --locked --no-tests=pass --profile macos --partition hash:${{ matrix.shard }}/5
 
   # The required check, as for Linux. A shard stopped by its time limit is
   # `cancelled`, which would leave the whole run grey: it fails here.

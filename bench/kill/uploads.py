@@ -13,7 +13,7 @@ relay's name. Addresses are path-style.
                           the relay lets go is dropped: it never reaches the bucket
     POST /hold?how=late   the same, but it is sent all the same: it lands late
     POST /pass            let go
-    GET /                 how it holds, how many now, how many in all, and what landed late
+    GET /                 how it holds, how many now, how many in all, and the bucket answers to held PUTs
 
 One line in --events for each change and each held request, and what became of it.
 Bodies are read whole before they are sent on. Standard library only.
@@ -82,6 +82,7 @@ class Uploads:
         self.env, self.events = env, events
         self.there = urllib.parse.urlsplit(env["AWS_ENDPOINT"])
         self.how, self.held, self.total, self.late = "pass", 0, 0, []
+        self.answered = []
         self.changed = threading.Condition()
 
     def event(self, **what):
@@ -101,28 +102,32 @@ class Uploads:
 
     def goes_on(self, method, path, sender):
         """Holds an upload of a segment, if it holds: whether it is then to be sent, and
-        whether nobody waits for it any more."""
+        whether nobody waits for it any more, and its number if held."""
         if method != "PUT" or not SEGMENT.search(path):
-            return True, False
+            return True, False, None
         with self.changed:
             if self.how == "pass":
-                return True, False
+                return True, False, None
             how = self.how
             self.held, self.total = self.held + 1, self.total + 1
-        self.event(held=path)
+            number = self.total
+        self.event(held=path, id=number)
         with self.changed:
             self.changed.wait_for(lambda: self.how == "pass")
             self.held -= 1
         gone = left(sender)
         sent = not gone or how == "late"
         self.event(let_go=path, sender="gone" if gone else "waits", sent=sent)
-        return sent, gone
+        return sent, gone, number
 
-    def landed(self, path, status):
-        """The bucket answered an upload whose sender is gone."""
+    def landed(self, number, path, status, gone):
+        """Record the bucket's answer even if the sender still waits."""
+        answer = {"id": number, "at": time.time(), "path": path, "status": status}
         with self.changed:
-            self.late.append({"at": time.time(), "path": path, "status": status})
-        self.event(late=path, status=status)
+            self.answered.append(answer)
+            if gone:
+                self.late.append(answer)
+        self.event(answered=answer, gone=gone)
 
 
 class Relay(http.server.BaseHTTPRequestHandler):
@@ -161,14 +166,14 @@ class Relay(http.server.BaseHTTPRequestHandler):
     def forward(self):
         body = self.body()
         path = self.path.partition("?")[0]
-        sent, gone = self.uploads.goes_on(self.command, path, self.connection)
+        sent, gone, number = self.uploads.goes_on(self.command, path, self.connection)
         if not sent:
             self.close_connection = True
             return
         try:
             answer = self.ask(body)
-            if gone:
-                self.uploads.landed(path, answer.status)
+            if number is not None:
+                self.uploads.landed(number, path, answer.status, gone)
             length = answer.getheader("content-length")
             self.send_response_only(answer.status, answer.reason)
             for name, value in answer.getheaders():
@@ -214,7 +219,8 @@ class Control(http.server.BaseHTTPRequestHandler):
         if self.client_address[0] not in self.allowed:
             return self.answer(403, "not from here")
         with self.uploads.changed:
-            seen = {"how": self.uploads.how, "held": self.uploads.held, "total": self.uploads.total, "late": list(self.uploads.late)}
+            seen = {"how": self.uploads.how, "held": self.uploads.held, "total": self.uploads.total,
+                    "late": list(self.uploads.late), "answered": list(self.uploads.answered)}
         return self.answer(200, json.dumps(seen))
 
     def do_POST(self):

@@ -20,10 +20,10 @@ from measure_table import (CASES, FAILURES, FIELDS, HTTP, LIMITED, MACHINES, UNA
 from measure_nodes import ROOT, SETTINGS, build, trial, versions
 
 
-def execute(mode, case, smoke=False, fixture=None):
+def execute(mode, case, refused, smoke=False, fixture=None):
     with trial(mode, case, smoke, fixture) as nodes:
         load = SETTINGS["smoke" if smoke else "load"][case]
-        return measure_load.run(case, load, nodes)
+        return measure_load.run(case, load, nodes, refused)
 
 
 def check_disk(mode, smoke):
@@ -42,7 +42,7 @@ async def smoke_test(product):
             print(f"{mode} {case} {UNAVAILABLE}", flush=True)
             return
         try:
-            execute(mode, case, True, fixture)
+            execute(mode, case, [], True, fixture)
         except Exception as error:
             failed = True
             reason = str(error) if str(error) in FAILURES else type(error).__name__
@@ -110,8 +110,9 @@ def collect(out, workload, pins, commit, machine, run):
             if not enabled(mode):
                 row.update(status=UNAVAILABLE)
                 continue
+            refused = []
             try:
-                result = run(mode, case)
+                result = run(mode, case, refused)
                 row.update(status="ok", **{k: str(v) for k, v in result.items()})
             except Exception as error:
                 failed = True
@@ -119,6 +120,8 @@ def collect(out, workload, pins, commit, machine, run):
                 if isinstance(error, ValueError) and str(error) in FAILURES:
                     row.update(status=str(error))
                 print(f'{case} {mode} {row["status"]}', file=sys.stderr)
+            if case != "room":
+                row["setup_refused"] = str(len(refused))
         if speed and limited(group):
             failed = True
             for row in group:
@@ -170,10 +173,10 @@ def main():
                 except Exception as error:
                     disk[mode] = str(error) if str(error) in FAILURES else "restart failed"
 
-    def checked_run(mode, case):
+    def checked_run(mode, case, refused):
         if mode in disk:
             raise ValueError(disk[mode])
-        return execute(mode, case)
+        return execute(mode, case, refused)
 
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d-%H%M%S")
     path = ROOT / "bench/results" / f"{stamp}-{commit[:12]}-measure-{args.workload}.csv"

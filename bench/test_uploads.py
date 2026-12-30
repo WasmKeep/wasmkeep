@@ -98,7 +98,7 @@ class UploadsTest(unittest.TestCase):
             self.ask("PUT", SEGMENT, b"x", timeout=0.2)
         self.assertEqual(self.asked, [])
         seen = json.loads(self.ask("GET", "/", server=self.control)[1])
-        self.assertEqual(seen, {"how": "lost", "held": 1, "total": 1, "late": []})
+        self.assertEqual(seen, {"how": "lost", "held": 1, "total": 1, "late": [], "answered": []})
 
     def test_one_whose_sender_waits_goes_on(self):
         for how in ("lost", "late"):
@@ -110,6 +110,11 @@ class UploadsTest(unittest.TestCase):
             self.assertEqual(self.ask("POST", "/pass", server=self.control)[0], 200)
             waits.join(5)
             self.assertEqual(got[0][:2], (200, b"told:y"), how)
+            seen = json.loads(self.ask("GET", "/", server=self.control)[1])
+            self.assertEqual(seen["late"], [])
+            answer = seen["answered"][-1]
+            self.assertEqual((answer["id"], answer["path"], answer["status"]), (seen["total"], SEGMENT, 200))
+            self.assertLessEqual(answer["at"], time.time())
 
     def test_one_whose_sender_left_is_lost_or_lands_late(self):
         for how, lands in (("lost", 0), ("late", 1)):

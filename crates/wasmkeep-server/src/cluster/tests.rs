@@ -8644,9 +8644,195 @@ async fn a_death_met_by_an_old_end_is_fenced_by_the_next_look() {
             break;
         }
         soon();
+        // The next reading of the heartbeats shows it unchanged.
         watched();
+        a.fence_stale_nodes(&[dead_b(written)]).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// A store in which another node's fence of b lands just before the first conditional
+/// write of `nodes/b`, and whose reads of `nodes/b` can be made to fail.
+#[derive(Debug)]
+struct FenceOfB {
+    inner: Arc<dyn ObjectStore>,
+    another_first: std::sync::atomic::AtomicBool,
+    no_answer: std::sync::atomic::AtomicBool,
+}
+
+impl FenceOfB {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new(object_store::memory::InMemory::new()),
+            another_first: false.into(),
+            no_answer: false.into(),
+        })
+    }
+
+    async fn body(&self) -> String {
+        let key = StorePath::from("nodes/b");
+        let body = self.inner.get(&key).await.unwrap().bytes().await.unwrap();
+        String::from_utf8_lossy(&body).into_owned()
+    }
+}
+
+impl std::fmt::Display for FenceOfB {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FenceOfB({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for FenceOfB {
+    async fn put_opts(
+        &self,
+        location: &StorePath,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if location.as_ref() == "nodes/b" && self.another_first.swap(false, SeqCst) {
+            let ended = self.body().await.replace("\nlive ", "\nfenced ");
+            self.inner.put(location, ended.into_bytes().into()).await?;
+        }
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &StorePath,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &StorePath,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        let no_answer = self.no_answer.load(std::sync::atomic::Ordering::SeqCst);
+        if location.as_ref() == "nodes/b" && no_answer {
+            return Err(object_store::Error::Generic {
+                store: "test",
+                source: "no answer".into(),
+            });
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures_util::stream::BoxStream<'static, object_store::Result<StorePath>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<StorePath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&StorePath>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&StorePath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &StorePath,
+        to: &StorePath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// The lease of a dead b as a reading of the heartbeats shows it.
+fn dead_b(written: u64) -> NodeInfo {
+    let live = wasmkeep_cluster::node_lease::NodeState::Live;
+    let mut dead = listed("b", live, Duration::ZERO);
+    (dead.instance, dead.written_at_ms) = (Some("beef".to_owned()), written);
+    dead
+}
+
+/// Node a over `store`, which reads no heartbeats by itself, with the lease of a dead b in
+/// the bucket, written at the time returned.
+async fn beside_a_dead_b(store: &Arc<FenceOfB>) -> (Arc<Cluster>, u64) {
+    let bucket = Arc::clone(store) as Arc<dyn ObjectStore>;
+    let mut config = ClusterConfig::over_one_client("a", "http://a", bucket);
+    config.heartbeat = Duration::from_secs(3_600);
+    config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
+    config.failover_wait = Some(Duration::from_secs(30));
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    let written = now_ms() - 4 * 3_600_000;
+    let body = live_lease_body("b", "beef", written).into_bytes();
+    let key = StorePath::from("nodes/b");
+    store.inner.put(&key, body.into()).await.unwrap();
+    (a, written)
+}
+
+/// Two survivors fence a dead node in the same moment, and this one's write comes second.
+/// It reads the lease once more, finds the other's fence, and asks again for the actors of
+/// the requests that it keeps: it does not wait for its next reading of the heartbeats.
+#[tokio::test]
+async fn the_survivor_whose_fence_comes_second_asks_for_its_kept_requests_at_once() {
+    let store = FenceOfB::new();
+    let (a, written) = beside_a_dead_b(&store).await;
+    let far = Some(now_ms() + 10_000_000);
+    a.validity.set_until(far);
+    a.failover.observe(&[dead_b(written)], now_ms());
+    let x = ActorAddress::new("t", "c", "x").unwrap();
+    let deadline = a.failover.deadline_ms().unwrap();
+    let mut kept = a.keep("b", &x, deadline, Kept::Request).unwrap();
+    store
+        .another_first
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    {
+        let mut watch = a.fence_watch.lock().unwrap();
+        watch.own_lease(far.map(until_wall), at_wall(written));
+        watch.observe("b", "beef", written, at_wall(written));
+    }
+    let waited = tokio::time::timeout(Duration::from_secs(5), kept.wait()).await;
+    let body = store.body().await;
+    assert!(body.contains("\nfenced beef\n"), "{body}");
+    assert_eq!(waited, Ok(Waited::Try), "it waits for its next reading");
+}
+
+/// A fence that gets no answer is tried again at the next reading of the heartbeats, not a
+/// whole watch later.
+#[tokio::test]
+async fn a_fence_without_an_answer_is_tried_again_at_the_next_reading() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let store = FenceOfB::new();
+    let (a, written) = beside_a_dead_b(&store).await;
+    let far = Some(now_ms() + 10_000_000);
+    a.validity.set_until(far);
+    {
+        let mut watch = a.fence_watch.lock().unwrap();
+        watch.own_lease(far.map(until_wall), at_wall(written));
+        watch.observe("b", "beef", written, at_wall(written));
+    }
+    let all = [dead_b(written)];
+    store.no_answer.store(true, SeqCst);
+    // The look between two readings, and a reading: neither gets an answer.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    a.fence_stale_nodes(&all).await;
+    assert!(store.body().await.contains("\nlive beef\n"));
+    store.no_answer.store(false, SeqCst);
+    let began = std::time::Instant::now();
+    a.fence_stale_nodes(&all).await;
+    let body = store.body().await;
+    assert!(
+        body.contains("\nfenced beef\n"),
+        "not fenced at the next reading, {:?} after it: {body}",
+        began.elapsed()
+    );
 }
 
 /// The bucket answers no more, and somebody sets this node's clock back: it stops acting
@@ -8732,6 +8918,8 @@ async fn a_late_write_over_a_forgotten_fence_is_fenced_again() {
                 watch.own_lease(far.map(until_wall), at_wall(written));
                 watch.observe("b", "beef", written, at_wall(written));
             }
+            // A reading of the heartbeats, which shows it unchanged.
+            a.fence_stale_nodes(&[dead_b(written)]).await;
             tokio::time::sleep(Duration::from_millis(50)).await;
             let body = store.get(&key).await.unwrap().bytes().await.unwrap();
             if String::from_utf8_lossy(&body).contains("\nfenced beef\n") {

@@ -57,6 +57,18 @@ class Selection(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not X.Y.Z"):
             self.run_script("after")
 
+    def test_nightly_reports_skipped_tests(self):
+        text = (ROOT / ".github/workflows/nightly.yml").read_text()
+        job = text.split("\n  after-next:\n")[1].split("\n  #")[0]
+        self.assertLess(job.index("scripts/skips-here.sh"), job.index("scripts/next-release-suites.sh"))
+        summary = job.split("run: |")[-1].replace("${{ matrix.shard }}", "3")
+        with tempfile.TemporaryDirectory() as tmp:
+            skips, report = Path(tmp) / "skips", Path(tmp) / "report"
+            skips.write_text("1\tredis_cluster\tslots\tmissing\tcluster\n" * 2 + "2\tredis\tget\tthere\turl\n")
+            subprocess.run(["bash", "-euo", "pipefail", "-c", summary], check=True, cwd=tmp,
+                           env=dict(os.environ, WASMKEEP_SKIPS=str(skips), GITHUB_STEP_SUMMARY=str(report)))
+            self.assertEqual(report.read_text().splitlines(), ["### Skipped tests in shard 3 (1)", "- redis_cluster slots"])
+
     def test_nightly_covers_every_partition_and_builds_all_guests(self):
         text = (ROOT / ".github/workflows/nightly.yml").read_text()
         job = text.split("\n  after-next:\n")[1].split("\n  #")[0]

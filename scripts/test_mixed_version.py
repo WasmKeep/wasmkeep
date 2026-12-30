@@ -16,6 +16,11 @@ class MixedVersion(unittest.TestCase):
             return subprocess.run(['bash', '-eu', '-c', body[0] + '\n' + commands],
                                   cwd=tmp, text=True, capture_output=True)
 
+    def test_through_is_strictly_between_the_two_releases(self):
+        for through, expected in [('0.26.0', 2), ('0.27.0', 2), ('0.28.0', 0), ('0.29.0', 2), ('0.30.0', 2)]:
+            result = self.helper('check_through', f'check_through 0.27.0 {through} 0.29.0+test.abc')
+            self.assertEqual(result.returncode, expected, through)
+
     def test_missing_cosign(self):
         result = self.helper('require_cosign', 'PATH=/missing require_cosign')
         self.assertEqual(result.returncode, 1)

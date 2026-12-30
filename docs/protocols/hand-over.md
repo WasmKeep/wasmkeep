@@ -25,11 +25,13 @@ to list every upload that it answered, as
 
 ## Switching it on
 
-A new app has it from its first deploy or its first node on, and a restored one from its restore. Any other is
-switched by `wasmkeep app format --enable`
-([how](../cluster-upgrades.md#the-recorded-head-ownership-format)), one way, while it runs. The app must be
-finalized first. Otherwise no node of it may be live, and the last one must have written its lease more
-than 40 s ago.
+A new app gets the setting at its first deploy or first node, and a restored
+app at its whole-app restore, if the resulting floor is at least 0.28. An encrypted
+app needs the setting too. Otherwise use
+[`wasmkeep app format --enable`](../cluster-upgrades.md#the-recorded-head-ownership-format).
+Run no backup during this one-way switch. A live switch requires the floor and
+every live node at 0.28 or later. With every node stopped, wait 40 s after the last
+lease write. On exit code 3 the switch is made. Repeat `--enable` to wait again.
 
 The setting is the object `formats/<tenant>/<app>/recorded-head` with exactly this body:
 
@@ -192,8 +194,8 @@ actor without it, and answered a read. If the upload were taken later, that answ
 decides what counts, not the listing alone. [ADR 0068](../adr/0068-which-history-is-an-actors.md)
 has the reasons and the model that was searched for a counterexample.
 
-An app **goes by its ownership records** if they carry a head, the app is
-[finalized](../cluster-upgrades.md#versions-the-upgrade-floor-and-finalize), and every live node says
+An app **goes by its ownership records** if they carry a head, the app's
+[upgrade floor](../cluster-upgrades.md#versions-the-upgrade-floor-and-finalize) is at least 0.28, and every live node says
 `history-by-record` in its heartbeat. A node withholds the word while it still holds an actor that it took before the app
 [was switched](#switching-it-on). A node looks at this again after 10 s.
 

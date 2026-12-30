@@ -8,7 +8,8 @@ Use a disposable local S3 fixture. It keeps the buckets until it exits.
 Actors stay resident. The full run has 60 s at rest and 18 s of writes.
 Each second we visit the same 100 actors (or all if fewer), rotating
 the entry node. A reply from another node counts as a forward.
-Write times are client round trips. Takeover starts at
+Write times start when the write was due. A star beside writes/s means
+the run fell short of its target. Takeover starts at
 SIGKILL. Spread means the original even split, within one actor.
 The table shows the mean per node and the sum. A dash means no even
 split within 12 seconds of readiness (one second in smoke).
@@ -151,9 +152,14 @@ def workers(nodes, count):
             raise
 
 
-def sample(nodes, owners):
+def sample(nodes, owners, times=None):
     expected = Counter(owners)
-    pages = {n.name: n.sample() for n in nodes}
+    pages = {}
+    for n in nodes:
+        start = monotonic()
+        pages[n.name] = n.sample()
+        if times is not None:
+            times[n.name] = (start + monotonic()) / 2
     if Counter({n: count for n, (count, _) in pages.items()}) != expected:
         raise RuntimeError('resident counts disagree with the actors served')
     return {n: counts for n, (_, counts) in pages.items()}
@@ -164,6 +170,7 @@ def bucket(rows, phase, before, after, seconds=None):
     unit = 'requests_s' if seconds else 'requests'
     total = Counter()
     for node, counts in after.items():
+        elapsed = seconds[node] if isinstance(seconds, dict) else seconds
         delta = counts.copy()
         delta.subtract(before[node])
         if any(v < 0 for v in delta.values()):
@@ -171,7 +178,7 @@ def bucket(rows, phase, before, after, seconds=None):
         values = Counter()
         for (op, family), count in delta.items():
             if count:
-                value = count / seconds if seconds else count
+                value = count / elapsed if elapsed else count
                 values[unit] += value
                 values[f'{unit}.{family}'] += value
                 values[f'{unit}.{op}.{family}'] += value
@@ -189,19 +196,23 @@ def distribution(rows, phase, counts):
 
 
 def rest(rows, nodes, owners, seconds):
-    before = sample(nodes, owners)
+    # Each counter spans two scrapes of its own node, including time
+    # spent scraping the other nodes in between.
+    start, end_times = {}, {}
+    before = sample(nodes, owners, start)
     cpu = {n.name: usage(n.child.pid)[0] for n in nodes}
-    start = monotonic()
     sleep(seconds)
-    elapsed = monotonic() - start
     for n in nodes:
         end, rss = usage(n.child.pid)
         rows['rest', n.name, 'cpu_s'] = end - cpu[n.name]
         rows['rest', n.name, 'rss_bytes'] = rss
-    after = sample(nodes, owners)
+    after = sample(nodes, owners, end_times)
+    elapsed = {name: end_times[name] - at for name, at in start.items()}
+    for name, duration in elapsed.items():
+        rows['rest', name, 'seconds'] = duration
     for key in ('cpu_s', 'rss_bytes'):
         rows['rest', 'all', key] = sum(rows['rest', n.name, key] for n in nodes)
-    rows['rest', 'all', 'seconds'] = elapsed
+    rows['rest', 'all', 'seconds'] = sum(elapsed.values()) / len(nodes)
     distribution(rows, 'rest', Counter(owners))
     bucket(rows, 'rest', before, after, elapsed)
 
@@ -213,31 +224,38 @@ def p99(values):
 def load(rows, nodes, owners, acks, pool, seconds):
     size, hot = len(nodes), min(100, len(acks))
 
-    def write(node, actor, token):
-        start = monotonic()
+    def write(node, actor, token, due):
         owner, _ = node.request(actor, token)
-        return node.name, actor, token, owner, (monotonic() - start) * 1000
+        return node.name, actor, token, owner, monotonic(), due
 
     start = monotonic()
     pending = []
     for i in range(hot * seconds):
         turn, actor = divmod(i, hot)
         node = nodes[(actor + actor // size + turn) % size]
-        sleep(max(0, start + i / hot - monotonic()))
-        pending.append(pool.submit(write, node, actor, len(acks) + i))
+        due = start + i / hot
+        sleep(max(0, due - monotonic()))
+        pending.append(pool.submit(write, node, actor, len(acks) + i, due))
 
     latencies = {n.name: [] for n in nodes}
     latencies['all'] = []
     forwards = Counter()
+    last = start
     for future in pending:
-        entry, actor, token, owner, ms = future.result()
+        entry, actor, token, owner, done, due = future.result()
+        last = max(last, done)
+        ms = (done - due) * 1000
         acks[actor].append(token)
         owners[actor] = owner
         for key in (entry, 'all'):
             latencies[key].append(ms)
             forwards[key] += owner != entry
 
-    rows['load', 'all', 'seconds'] = monotonic() - start
+    elapsed = max(seconds, last - start)
+    rows['load', 'all', 'seconds'] = elapsed
+    rows['load', 'all', 'writes_s'] = len(pending) / elapsed
+    rows['load', 'all', 'target_writes_s'] = hot
+    rows['load', 'all', 'target_met'] = int(last <= start + seconds)
     for key, times in latencies.items():
         rows['load', key, 'writes'] = len(times)
         rows['load', key, 'forwarded'] = forwards[key]
@@ -293,13 +311,14 @@ def restart(rows, nodes, acks, pool, watch):
     while True:
         counts = {n.name: n.sample()[0] for n in nodes}
         now = monotonic()
-        even = sum(counts.values()) == len(acks) and max(counts.values()) - min(counts.values()) <= 1
+        even = (now - ready <= watch and sum(counts.values()) == len(acks)
+                and max(counts.values()) - min(counts.values()) <= 1)
         if even:
             rows['restart', 'all', 'spread_s'] = now - start
             break
         if now - ready >= watch:
             break
-        sleep(.5)
+        sleep(min(.5, ready + watch - now))
     rows['restart', 'all', 'watched_s'] = now - ready
     rows['restart', 'all', 'even'] = int(even)
     distribution(rows, 'restart', counts)
@@ -353,7 +372,7 @@ def run(args, size):
 
 
 def table(results):
-    lines = ['N  actors  req/s node/all  RSS MiB node/all  CPU s node/all  fwd%  p50/p99 ms  '
+    lines = ['N  actors  req/s node/all  RSS MiB node/all  CPU s node/all  fwd%  writes/s (*below target)  p50/p99 ms  '
              'takeover med/p99/max s  ready/spread s']
     for size, rows in sorted(results.items()):
         def pair(name, scale=1):
@@ -363,10 +382,11 @@ def table(results):
         def times(phase, *names):
             return '/'.join(f'{rows[phase, "all", name]:.2f}' for name in names)
 
+        rate = times('load', 'writes_s') + ('' if rows['load', 'all', 'target_met'] else '*')
         spread = rows.get(('restart', 'all', 'spread_s'))
         lines.append(f'{size}  {rows["rest", "all", "actors"]:6}  {pair("requests_s"):>14}  '
                      f'{pair("rss_bytes", 2**20):>16}  {pair("cpu_s"):>14}  '
-                     f'{rows["load", "all", "forward_share"] * 100:4.1f}  '
+                     f'{rows["load", "all", "forward_share"] * 100:4.1f}  {rate}  '
                      f'{times("load", "p50_ms", "p99_ms"):>10}  '
                      f'{times("takeover", "median_s", "p99_s", "worst_s"):>22}  '
                      f'{rows["restart", "a", "ready_s"]:.2f}/'

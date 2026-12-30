@@ -346,9 +346,22 @@ Why rule 2: a date alone rests on two clocks. Six seconds are three times the 2 
 between two renewals. A node that still renews shows a new date in that time,
 whatever its clock says.
 
-The fence is conditional on that last read. If the other node wrote in between,
-the fence fails: that node is alive. A node fences 8 others at once at most, on a
-task of its own.
+The fence is conditional on that last read. If the object changed in between, the
+write is refused, and the node reads the object once more:
+
+- It shows the end, `fenced` or `released`, of the very lease that was watched, or
+  nothing: another node's fence landed first, or the bucket's client sent this write
+  twice. The requests kept here for that node's actors ask again at once.
+- Anything else: the other node wrote, so it is alive, and its watch begins again.
+
+Both reads and the write end within the one attempt of rule 1.
+
+A fence that gets no answer, or that is not sent for lack of room in this node's own
+lease, leaves the watch as it is: the next round that reads the lease unchanged tries
+again. Only a lapse of this node's own lease, or a new write of the other, starts the 6 s
+over.
+
+A node fences 8 others at once at most, on a task of its own.
 
 **When.** At the moment rules 2 and 3 begin to hold, by this node's clock, not at its
 next round of reads, which is up to 3 s later. The read of rule 4 is the only one that
@@ -749,6 +762,8 @@ another broken promise. This shows that it can see the fault.
 | A slow node that still renews | Never fenced | `nodes_that_renew_are_never_fenced`, `a_node_is_fenced_only_after_a_full_watch_of_an_unchanged_object` |
 | The fencing node's own lease lapses | It drops the fence | `a_lapse_after_a_node_was_found_due_cancels_its_fence`, `no_fence_is_started_without_room_left_in_the_lease` |
 | A fence request hangs | The reads of the peers go on | `a_hung_fence_does_not_hold_up_the_listing` |
+| A fence gets no answer | Tried again at the next round, not a whole watch later | `a_fence_without_an_answer_is_tried_again_at_the_next_reading`, `a_fence_without_an_answer_keeps_the_watch` |
+| Two nodes fence a dead one in the same moment | The second finds the first's fence, and its kept requests ask again at once | `the_survivor_whose_fence_comes_second_asks_for_its_kept_requests_at_once`, `a_fence_refused_over_an_end_of_the_same_lease_is_not_called_alive` |
 | A node is fenced while it runs | It stops serving and sends no release | `a_fenced_node_stops_serving_its_actors`, `a_release_in_hand_is_not_sent_once_the_lease_was_replaced` |
 | The lease object is deleted | It frees nothing | `a_deleted_heartbeat_frees_nothing` |
 | An operator fences a node without an object | Its actors are free after the date ahead | `a_fence_over_a_deleted_heartbeat_frees_its_actors` |

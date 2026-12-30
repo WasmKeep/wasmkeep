@@ -507,11 +507,9 @@ async fn status_names_every_app_too_old_for_this_version() {
     raw("apps/acme/new/current", b"x").await;
     raw("apps/acme/gone/deleted", b"x").await;
     raw("apps/acme/early/secrets/x", b"x").await;
-    let statuses = upgrade::read_statuses(&b, None, crate::status::now_ms(), horizon_ms())
-        .await
-        .unwrap();
-    assert_eq!(statuses.len(), 1, "only acme/shop has a node");
-    let old = read_too_old(&b, None, &statuses).await.unwrap();
+    let status = read_status(&b, None).await.unwrap();
+    assert_eq!(status.apps.len(), 1, "only acme/shop has a node");
+    let old = status.old;
     let names: Vec<&str> = old.iter().map(|(app, _)| app.as_str()).collect();
     assert_eq!(names, ["acme/shop", "acme/stale"]);
     let text = too_old_text(&old);
@@ -522,7 +520,7 @@ async fn status_names_every_app_too_old_for_this_version() {
         "{text}"
     );
     // One app named: only it.
-    let one = read_too_old(&b, Some("acme/blog"), &[]).await.unwrap();
+    let one = read_status(&b, Some("acme/blog")).await.unwrap().old;
     assert_eq!(too_old_text(&one), "");
 }
 
@@ -606,5 +604,68 @@ async fn status_says_which_app_the_next_version_does_not_start_for() {
         let apps = read(&format!("acme/{app}")).await;
         assert_eq!(start_warning(&apps[0], v(0, 21)), None, "{app}");
         assert_eq!(status_exit(&apps, v(0, 21)), code, "{app}");
+    }
+}
+
+#[tokio::test]
+async fn status_names_an_unreadable_dormant_floor_alongside_the_other_apps() {
+    let b = bucket();
+    let this = v(0, 29);
+    put(&b, "acme/shop", "a", "0.29.0", "live").await;
+    b.put_body("formats/acme/shop/floor", floor::encode(this))
+        .await
+        .unwrap();
+    b.put_body("state/acme/quiet/owners/c/x", vec![1])
+        .await
+        .unwrap();
+    b.put_body("formats/acme/quiet/floor", b"junk".to_vec())
+        .await
+        .unwrap();
+    let status = read_status(&b, None).await.unwrap();
+    let text = status_text("s3://b", &status.apps, this);
+    assert!(
+        text.contains("acme/quiet") && text.contains("unreadable (4 bytes)"),
+        "{text}"
+    );
+    let json = status_json(&status.apps, this);
+    assert_eq!(json["apps"][0]["app"], "acme/quiet");
+    assert_eq!(json["apps"][0]["state"], "refused");
+    assert_eq!(json["apps"][0]["floor_unreadable_bytes"], 4);
+    assert_eq!(json["apps"][1]["app"], "acme/shop");
+    assert_eq!(json["apps"][1]["state"], "one version");
+    assert_eq!(json["exit_code"], 1);
+    assert!(status.old.is_empty() && status.errors.is_empty());
+}
+
+#[tokio::test]
+async fn restart_advice_checks_the_floor_and_the_other_nodes() {
+    for (floor, live, stale, command, advice, code) in [
+        (28, Some(28), 27, 29, "own", 0),
+        (28, None, 25, 27, "refuse", 1),
+        (28, None, 27, 29, "own", 3),
+        (28, Some(28), 28, 29, "none", 0),
+        (27, Some(28), 27, 29, "refuse", 1),
+        (27, None, 27, 29, "own", 3),
+        (28, Some(27), 26, 29, "refuse", 1),
+        (28, Some(29), 27, 29, "none", 3),
+    ] {
+        let b = bucket();
+        b.put_body("formats/t/a/floor", floor::encode(v(0, floor)))
+            .await
+            .unwrap();
+        put(&b, "t/a", "cut", &format!("0.{stale}.0"), "stale").await;
+        if let Some(live) = live {
+            put(&b, "t/a", "up", &format!("0.{live}.0"), "live").await;
+        }
+        let apps = upgrade::read_statuses(&b, None, crate::status::now_ms(), horizon_ms())
+            .await
+            .unwrap();
+        let this = v(0, command);
+        let json = status_json(&apps, this);
+        let note = json["notes"].to_string();
+        let warning = json["warnings"].to_string();
+        assert_eq!(note.contains("in its own place"), advice == "own", "{json}");
+        assert_eq!(warning.contains("no node of"), advice == "refuse", "{json}");
+        assert_eq!(json["exit_code"], code, "{json}");
     }
 }

@@ -466,7 +466,7 @@ Usage: `wasmkeep cluster upgrade status [OPTIONS] --bucket <BUCKET>`
 | Flag or argument | Default | Meaning |
 |---|---|---|
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables; read access is enough) |
-| `--app <APP>` |  | One app, TENANT/APP, instead of every app with registered nodes (and, for those too old, every app with state or a deploy) |
+| `--app <APP>` |  | One app, TENANT/APP, instead of every app with registered nodes (including checks for old or unreadable floors on dormant apps) |
 | `--json` |  | Print JSON instead of text, for scripts |
 
 #### `wasmkeep cluster upgrade finalize`
@@ -1092,4 +1092,4 @@ Usage: `wasmkeep app format [OPTIONS] --app <APP> --bucket <BUCKET>`
 | `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--app <APP>` |  | The app, TENANT/APP |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
-| `--enable` |  | Enable the recorded-head format (cannot be undone). |
+| `--enable` |  | Enable the recorded-head format for good (exit 3 if still waiting for nodes). |

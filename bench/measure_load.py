@@ -116,11 +116,10 @@ def capacity(binary, cfg):
     return min(drive(binary, cfg, rivet=rivet)[0]["rps"] for rivet in (False, True))
 
 
-def counter(pool, port, cfg, binary):
+def counter(pool, port, cfg, binary, refused):
     names = [f"a{i}" for i in range(cfg["actors"])]
 
-    acks, refused = zip(*pool.map(lambda a: first_write(port, a), names))
-    acks = list(acks)
+    acks = list(pool.map(lambda a: first_write(port, a, refused), names))
     metrics, answers = drive(binary, cfg, port)
     # The numbers have no gap: one would be a write without an answer.
     for i in range(len(answers)):
@@ -130,32 +129,32 @@ def counter(pool, port, cfg, binary):
         require(actor == names[i % len(names)] and seq.isascii() and seq.isdecimal() and int(seq) > 0)
         acks.append((actor, token, int(seq)))
     audit(acks, {a: get(port, f"ledger/{a}/export") for a in names})
-    return dict(metrics, setup_refused=sum(refused))
+    return metrics
 
 
-def first_write(port, actor):
+def first_write(port, actor, refused):
     """Create an actor with one write, outside the measured part. A refused one
-    is sent again with the same ID, which no product stores twice. Return the
-    acknowledged write and how often it was refused: the row says so."""
-    for refused in range(5):
+    is sent again with the same ID. Count each refusal as it happens so a
+    failed setup or a later error cannot lose the count."""
+    for _ in range(5):
         status, body = request(port, f"ledger/{actor}/op?id={actor}", "POST")
         if status == 200:
             require(body.isascii() and body.isdecimal() and int(body) > 0)
-            return (actor, actor, int(body)), refused
+            return actor, actor, int(body)
+        refused.append(actor)
         time.sleep(.5)
     raise ValueError("request failed")
 
 
-def seed(pool, port, count):
+def seed(pool, port, count, refused):
     names = [f"a{i}" for i in range(count)]
 
     def prepare(a):
-        ack, refused = first_write(port, a)
+        ack = first_write(port, a, refused)
         require(get(port, f"ledger/{a}/probe") == f"cold\n1 {a}")
         require(get(port, f"ledger/{a}/probe") == f"warm\n1 {a}")
-        return ack, refused
-    acks, refused = zip(*pool.map(prepare, names))
-    return list(acks), sum(refused)
+        return ack
+    return list(pool.map(prepare, names))
 
 
 def cold(body):
@@ -164,8 +163,8 @@ def cold(body):
     return rows if sep else ""
 
 
-def wake(pool, port, cfg, binary):
-    acks, refused = seed(pool, port, cfg["actors"])
+def wake(pool, port, cfg, binary, refused):
+    acks = seed(pool, port, cfg["actors"], refused)
     time.sleep(cfg["idle"])
     metrics, answers = drive(binary, cfg, port)
     bodies = {}
@@ -174,7 +173,7 @@ def wake(pool, port, cfg, binary):
         require(name == actor)
         bodies[name] = cold(body)
     audit(acks, bodies)
-    return dict(metrics, setup_refused=refused)
+    return metrics
 
 
 def failover(pool, nodes, peers, acks):
@@ -267,16 +266,16 @@ def room(port, cfg, binary):
     return deliveries(raw, get(port, f"{path}/export"), cfg["sockets"], cfg["seconds"] * cfg["rate"])
 
 
-def run(case, cfg, nodes):
+def run(case, cfg, nodes, refused):
     port, _ = nodes.start()
     if case == "room":
         return dict(ns=room(port, cfg, nodes.bin / 'roomload'))
     with ThreadPoolExecutor(max_workers=cfg["clients"]) as pool:
         if case in ("hot", "many"):
-            return counter(pool, port, cfg, nodes.bin / "ledgerload")
+            return counter(pool, port, cfg, nodes.bin / "ledgerload", refused)
         if case == "wake":
-            return wake(pool, port, cfg, nodes.bin / "ledgerload")
+            return wake(pool, port, cfg, nodes.bin / "ledgerload", refused)
         require(case == "failover")
-        acks, refused = seed(pool, port, cfg["actors"])
+        acks = seed(pool, port, cfg["actors"], refused)
         peers = nodes.join_pair()
-        return dict(ns=failover(pool, nodes, peers, acks), setup_refused=refused)
+        return dict(ns=failover(pool, nodes, peers, acks))

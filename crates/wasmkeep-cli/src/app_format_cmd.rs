@@ -26,7 +26,7 @@ const LOOKS: std::time::Duration = std::time::Duration::from_secs(2);
 const SAYS: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// `wasmkeep app format`.
-pub(crate) fn run(args: &AppFormatArgs) -> anyhow::Result<()> {
+pub(crate) fn run(args: &AppFormatArgs) -> anyhow::Result<i32> {
     let (store, prefix) = crate::open_bucket(&args.bucket)?;
     let (tenant, app) = &args.app;
     // The servers' own key: the prefix as their state root normalises it.
@@ -48,7 +48,7 @@ pub(crate) fn run(args: &AppFormatArgs) -> anyhow::Result<()> {
     })?;
     if !args.enable {
         println!("{}", describe(tenant, app, &key, body.as_deref()));
-        return Ok(());
+        return Ok(0);
     }
     let enabled = match app_format::decode(body.as_deref()) {
         Ok(format) => format == AppFormat::RecordedHead,
@@ -75,13 +75,13 @@ pub(crate) fn run(args: &AppFormatArgs) -> anyhow::Result<()> {
     let now = clock.now_ms();
     let runs = !live(&nodes, &served, now, horizon).is_empty();
     if enabled {
-        println!("{served}: the recorded-head format is already enabled");
-        // Told once more: a node may have missed it, or the command was stopped here.
-        if !behind(&nodes, &served, now, horizon).is_empty() {
-            crate::announce_intent(&rt, &keys);
-            rt.block_on(followed(&keys, &served, &clock, horizon));
+        if behind(&nodes, &served, now, horizon).is_empty() {
+            println!("{served}: the recorded-head format is already enabled");
+            return Ok(0);
         }
-        return Ok(());
+        // A node may have missed the switch, or the command stopped while waiting.
+        crate::announce_intent(&rt, &keys);
+        return Ok(rt.block_on(followed(&keys, &served, &clock, horizon)));
     }
     // The writer itself (ADR 0043, sections 3 and 5): not a `wasmkeep`
     // older than the app's upgrade floor.
@@ -115,9 +115,9 @@ pub(crate) fn run(args: &AppFormatArgs) -> anyhow::Result<()> {
     );
     if runs {
         crate::announce_intent(&rt, &keys);
-        rt.block_on(followed(&keys, &served, &clock, horizon));
+        return Ok(rt.block_on(followed(&keys, &served, &clock, horizon)));
     }
-    Ok(())
+    Ok(0)
 }
 
 /// The live nodes of the app.
@@ -148,7 +148,7 @@ async fn followed(
     served: &str,
     clock: &crate::status::BucketClock,
     horizon_ms: u64,
-) {
+) -> i32 {
     println!(
         "{served}: its nodes let go of the actors that they took before, and close their open \
          sockets as for a move. Waiting for them."
@@ -164,14 +164,14 @@ async fn followed(
         };
         if left.is_empty() {
             println!("{served}: every node goes by the ownership records from now on.");
-            return;
+            return 0;
         }
         if began.elapsed() >= FOLLOWS {
             println!(
-                "{served}: not every node has followed yet ({left}). They go on by themselves; \
-                 run this again to look. {WHY}"
+                "{served}: the switch is made, but the wait timed out ({left}). The nodes go on \
+                 by themselves. Run this command again to wait. {WHY}"
             );
-            return;
+            return 3;
         }
         if let Some(says) = waiting.says(&left, began.elapsed()) {
             println!("{served}: {says}");
@@ -345,6 +345,25 @@ mod tests {
         let below = HISTORY_BY_RECORD_RELEASE.previous();
         let why = enable_check(&both, "t/a", now, horizon, late, below).unwrap_err();
         assert!(why.contains("finalize"), "{why}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_switch_waits_again_until_the_last_node_follows() {
+        use wasmkeep_cluster::control::Keys as _;
+        let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(
+            std::sync::Arc::new(object_store::memory::InMemory::new()),
+            "",
+        );
+        let clock = crate::status::BucketClock::read(&keys).await.unwrap();
+        for (words, code) in [("", 3), ("", 3), ("history-by-record", 0)] {
+            let now = clock.now_ms();
+            let body = format!(
+                "wasmkeep-node 3\nlive i\n{now}\na\nhttp://a\n0.28.0\nt/a\n\n\nserving\n\ntake {words}\n"
+            );
+            keys.put_body("nodes/a", body.into_bytes()).await.unwrap();
+            let result = followed(&keys, "t/a", &clock, 10_000).await;
+            assert_eq!(result, code);
+        }
     }
 
     /// While it waits the command says for whom, again when that changes and now and then.

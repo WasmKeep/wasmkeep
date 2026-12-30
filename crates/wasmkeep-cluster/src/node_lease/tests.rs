@@ -298,8 +298,8 @@ fn a_node_is_fenced_only_after_a_full_watch_of_an_unchanged_object() {
     assert!(!w.observe("a", "i1", 100, Now::both(B)));
     assert!(!w.observe("a", "i1", 100, Now::both(B + (window - 1))));
     assert!(w.observe("a", "i1", 100, Now::both(B + (window))));
-    // It starts over after an attempt.
-    assert!(!w.observe("a", "i1", 100, Now::both(B + (window + 1))));
+    // It stays watched: seen again unchanged, it is due again.
+    assert!(w.observe("a", "i1", 100, Now::both(B + (window + 1))));
 
     // A new write restarts the watch, and so does another instance.
     let mut w = FenceWatch::new(&cfg(), 2_000);
@@ -417,10 +417,10 @@ fn a_watched_node_is_ripe_when_its_lease_and_grace_end() {
     assert_eq!(
         w.take_ripe(Now::both(ripe + 40), turn),
         [],
-        "its watch starts over"
+        "once between two readings"
     );
     // Seen for less than a window: b waits for that, though its lease is over.
-    assert_eq!(w.watched(), 1);
+    assert_eq!(w.watched(), 2, "a stays watched");
     assert_eq!(w.take_ripe(Now::both(3_000 + stale), at_once), []);
     // A lapse of this node's own: a window from its lease's return.
     w.own_lease(None, Now::both(18_000));
@@ -428,7 +428,8 @@ fn a_watched_node_is_ripe_when_its_lease_and_grace_end() {
     assert_eq!(w.take_ripe(Now::both(30_000), at_once), []);
     w.own_lease(Some(Now::default().plus(1_000_000)), Now::both(30_000));
     assert_eq!(w.take_ripe(Now::both(30_000 + window - 1), at_once), []);
-    assert_eq!(w.take_ripe(Now::both(30_000 + window), at_once).len(), 1);
+    // Both: the wait began again for a too.
+    assert_eq!(w.take_ripe(Now::both(30_000 + window), at_once).len(), 2);
 }
 
 /// The watch is a time of this node: a wall clock that somebody sets forward ends none, and
@@ -5255,4 +5256,103 @@ mod peers {
         assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Unresolved);
         assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Written);
     }
+}
+
+/// A fence whose conditional write is refused reads the lease once more: an end of the
+/// very lease it looked at, or no object, is not a node that lives.
+#[test]
+fn a_fence_refused_over_an_end_of_the_same_lease_is_not_called_alive() {
+    use crate::lease::tests::{At, Mem, run};
+    use std::cell::Cell;
+    let body = |state, instance: &str, written_at_ms| {
+        NodeLeaseObject {
+            state,
+            instance: Some(instance.into()),
+            written_at_ms,
+        }
+        .encode()
+    };
+    let stale = 1_000 + cfg().ttl_ms() + cfg().grace_ms() + 1;
+    let looked = |arrange: &dyn Fn(&Mem)| {
+        let mem = Mem::default();
+        mem.overwrite("nodes/a", Some(&body(NodeState::Live, "i1", 1_000)));
+        arrange(&mem);
+        let t = Cell::new(stale);
+        run(fence(&&mem, &At(&t), &cfg(), "nodes/a", "i1", 1_000))
+    };
+    let between = |other: Vec<u8>| {
+        move |mem: &Mem| *mem.steal_next.borrow_mut() = Some(("nodes/a".to_owned(), other.clone()))
+    };
+    // Another survivor's fence, or this lease's own release, landed between the read and
+    // the write.
+    for state in [NodeState::Fenced, NodeState::Released] {
+        let found = looked(&between(body(state, "i1", 1_000)));
+        assert_eq!(found, Fence::NotLive, "{state:?}");
+    }
+    // The bucket client sent this fence a second time after its first try landed.
+    let found = looked(&|mem: &Mem| mem.conflict_after_landing.set(true));
+    assert_eq!(found, Fence::NotLive, "its own write");
+    // The node wrote, another process took the id, or an end of another date: not this lease's end.
+    for other in [
+        body(NodeState::Live, "i1", 9_000),
+        body(NodeState::Live, "i2", 1_000),
+        body(NodeState::Fenced, "i2", 1_000),
+        body(NodeState::Released, "i1", 9_000),
+        b"something else".to_vec(),
+    ] {
+        let found = looked(&between(other.clone()));
+        assert_eq!(found, Fence::Alive, "{}", String::from_utf8_lossy(&other));
+    }
+    // No answer to the second read: nothing is known.
+    let found = looked(&|mem: &Mem| {
+        *mem.steal_next.borrow_mut() =
+            Some(("nodes/a".to_owned(), body(NodeState::Fenced, "i1", 1_000)));
+        mem.fail_get_after.set(Some(1));
+    });
+    assert_eq!(found, Fence::Unavailable);
+}
+
+/// An attempt that got no answer, or that was dropped before it was sent, does not start
+/// the watch over: the next reading of the unchanged lease finds it due at once, and
+/// between two readings it is taken up once only. A lapse of this node's own lease still
+/// starts the wait over.
+#[test]
+fn a_fence_without_an_answer_keeps_the_watch() {
+    let stale = cfg().ttl_ms() + cfg().grace_ms();
+    let window = 5_333;
+    let at_once = |_: &str| 0;
+    let mut w = FenceWatch::new(&cfg(), 2_000);
+    w.own_lease(Some(Now::default().plus(1_000_000)), Now::both(0));
+    assert!(!w.observe("a", "i1", 1_000, Now::both(1_000)));
+    let ripe = 1_000 + stale + 1;
+    // Between two readings: once, and nothing more to wait for.
+    assert_eq!(w.take_ripe(Now::both(ripe), at_once).len(), 1);
+    assert_eq!(w.take_ripe(Now::both(ripe + 1), at_once), []);
+    assert_eq!(w.next_ripe_in(Now::both(ripe + 1), at_once), Some(window));
+    // The next reading shows the same lease: due at once, not a window later.
+    assert!(w.observe("a", "i1", 1_000, Now::both(ripe + 2_000)));
+    // And the one after it, if that attempt had no answer either.
+    assert!(w.observe("a", "i1", 1_000, Now::both(ripe + 5_000)));
+    // A reading arms the look between two readings again, once.
+    assert_eq!(w.take_ripe(Now::both(ripe + 5_001), at_once).len(), 1);
+    assert_eq!(w.take_ripe(Now::both(ripe + 5_002), at_once), []);
+    // A lapse of this node's own lease: a window from its return, as for any node.
+    w.own_lease(None, Now::both(ripe + 6_000));
+    assert!(!w.observe("a", "i1", 1_000, Now::both(ripe + 6_000)));
+    w.own_lease(
+        Some(Now::default().plus(1_000_000)),
+        Now::both(ripe + 7_000),
+    );
+    assert!(!w.observe("a", "i1", 1_000, Now::both(ripe + 7_000 + window - 1)));
+    assert_eq!(
+        w.take_ripe(Now::both(ripe + 7_000 + window - 1), at_once),
+        []
+    );
+    assert_eq!(
+        w.take_ripe(Now::both(ripe + 7_000 + window), at_once).len(),
+        1
+    );
+    // A node that wrote is watched from that reading on.
+    assert!(!w.observe("a", "i1", 50_000, Now::both(60_000)));
+    assert!(!w.observe("a", "i1", 50_000, Now::both(60_000 + window - 1)));
 }

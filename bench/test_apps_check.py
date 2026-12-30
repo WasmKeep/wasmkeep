@@ -58,7 +58,9 @@ def cell(run):
         (run / "jobs.json").write_text(json.dumps({**shown, app: jobs}))
         put(run / f"files-{app}.json", {"files": 12, "marked_files": 12 if app == "sealed" else 0})
         put(run / f"verify-{app}.log", "fine", "verify-exit=0")
-    put(run / "rule.jsonl", json.dumps({"at": 0, "nodes": {}, "apps": {app: {"floor": "0.28", "live": 3, "say": 3, "heads": True} for app in ("kill/open", "kill/sealed")}}))
+    nodes = {n: {'unproven_actors state="stuck"': 0} for n in "abc"}
+    status = {app: {"floor": "0.28", "live": 3, "say": 3, "heads": True} for app in ("kill/open", "kill/sealed")}
+    put(run / "rule.jsonl", json.dumps({"at": 0, "nodes": nodes, "apps": status}))
     put(run / "scan.jsonl", {"round": 3, "last": True})
     put(run / "keyless.jsonl", {"exit": 1, "said": "needs a key"})
     put(run / "flood.jsonl", {"node": "a", "seconds": 20, "told": {"200": 870, "429": 5000}})
@@ -86,6 +88,10 @@ class AppsCheck(unittest.TestCase):
 
     def test_the_contract_kept_passes(self):
         self.assertEqual(self.judged(), ([], []))
+
+    def test_both_apps_must_be_seen(self):
+        self.assertEqual(self.judged(("rule.jsonl", "kill/sealed", "kill/other"))[0],
+                         ["kill/sealed goes by its ownership records"])
 
     def test_a_lost_write_and_an_actor_that_cannot_be_read(self):
         gate = "s-strict (sealed, strict), bucket after the stop"

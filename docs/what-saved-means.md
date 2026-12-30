@@ -37,9 +37,10 @@ the same bucket and prefix. See [Replication](cluster.md#replication).
 **What a read answered stays true** through a crash of the node that restored the actor from the
 bucket. A crashed node can leave an upload on its way that lands much later. Once another node has taken the actor
 without it, the actor's ownership record says so before any of its code runs, and the late upload never becomes
-part of the history ([how](protocols/hand-over.md#which-history-is-the-actors)). This holds in an app that is
-[finalized](cluster-upgrades.md#versions-the-upgrade-floor-and-finalize) and has
-[the recorded head](#enabling-the-recorded-head-format). It is about what was in the bucket. A read that answers with a plain
+part of the history ([how](protocols/hand-over.md#which-history-is-the-actors)). This holds once the
+[upgrade floor](cluster-upgrades.md#versions-the-upgrade-floor-and-finalize) is at least 0.28,
+the app [records heads](#enabling-the-recorded-head-format) and every live node announces
+`history-by-record`. It is about what was in the bucket. A read that answers with a plain
 write that is not uploaded yet can still be taken back.
 
 In strict mode, plain `exec` returns after the local commit. At the end of
@@ -307,7 +308,7 @@ A deploy of such a class is refused, saying what to do, until:
   cluster listener (TLS), and does not withhold the word
   (`serve --no-witness`);
 - the app writes ownership records with the recorded head, as a new app
-  does from its first deploy on, that of this class included (for any other, see
+  does from its first deploy at floor 0.28 or higher, that of this class included (for any other, see
   [below](#enabling-the-recorded-head-format)).
 
 Each tenure names its witness right after it acquired and restored the actor: the node with
@@ -405,14 +406,16 @@ available now, see [Designing for hot actors](designing-for-hot-actors.md).
 
 ### Enabling the recorded-head format
 
-A new app has it. For any other, look, and switch it if its records are in version 1. That goes one way, while the
-app runs:
+Check the setting and switch if the app still writes version 1 records.
+A live switch needs [floor 0.28 or higher](cluster-upgrades.md#versions-the-upgrade-floor-and-finalize)
+and every live node on 0.28 or later. Pause backups and wait for any running backup to finish.
 
 ```bash
 wasmkeep app format --app acme/shop --bucket s3://my-bucket/prefix
 wasmkeep app format --enable --app acme/shop --bucket s3://my-bucket/prefix
 ```
 
-[Finalize the app](cluster-upgrades.md#versions-the-upgrade-floor-and-finalize) first. Each node then lets go of
+On exit code 3 the switch is made. Repeat `--enable` until it exits with 0 before resuming backups.
+Each node lets go of
 the actors that it has: their open sockets close once, as before a move, and the next request takes the actor again
 ([the recorded-head ownership format](cluster-upgrades.md#the-recorded-head-ownership-format)). Then deploy the class.

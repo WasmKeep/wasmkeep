@@ -59,7 +59,9 @@ def cell(run):
             (run / "read" / folder / class_ / "f0.txt").write_text("durable 0\nplain 3\nfired 0\n")
     listed = {folder.name: sorted(f.stem for f in folder.glob("*.txt")) for folder in (run / "read/bucket1").iterdir() if folder.is_dir()}
     (run / "read/bucket1/actors.json").write_text(json.dumps(listed))
-    (run / "rule.jsonl").write_text(json.dumps({"at": 0, "nodes": {}, "apps": {app: {"floor": "0.28", "live": 3, "say": 3, "heads": True} for app in ("kill/main", "kill/held")}}) + "\n")
+    nodes = {n: {'unproven_actors state="stuck"': 0} for n in "abc"}
+    apps = {app: {"floor": "0.28", "live": 3, "say": 3, "heads": True} for app in ("kill/main", "kill/held")}
+    (run / "rule.jsonl").write_text(json.dumps({"at": 0, "nodes": nodes, "apps": apps}) + "\n")
     (run / "node-a.log").write_text("2027-01-15T08:00:00Z WARN replication failed; giving the actor up app=kill/main actor=t/f0 reason=an upload was interrupted\n")
     # Node a is killed and follows itself 15.1 s after its last lease; b stops completely.
     ms = KILL * 1000

@@ -151,9 +151,11 @@ provider opens it.
 - **Finish the [upgrade](../cluster-upgrades.md) on every node** before encrypting.
 - **The app has the
   [recorded-head format](../cluster-upgrades.md#the-recorded-head-ownership-format).**
-  `state seal` refuses without it. A new app has it. For any other it is a one-way switch, made while the
-  app runs, which closes its open sockets once: `wasmkeep app format --app acme/shop
-  --enable`.
+  `state seal` refuses without it. A first deploy into an empty app enables it at floor 0.28
+  or higher. For a live switch the floor and all live nodes must be at least 0.28.
+  Pause backups, wait for any running backup to finish and run
+  `wasmkeep app format --app acme/shop --bucket s3://BUCKET/PREFIX --enable`.
+  Open sockets close once. On exit code 3 repeat the command until it exits with 0.
 - **Upgrade command hosts too**, including backup servers, CI and laptops.
   With `--backups-are-upgraded` you confirm that every backup job for this
   bucket runs the current command and has the app's secrets key. WasmKeep

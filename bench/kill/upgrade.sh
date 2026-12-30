@@ -30,7 +30,8 @@ for app in kill/main kill/held; do
 done
 for app in kill/main kill/held; do
   while true; do
-    out=$("$KILL_BIN" app format --enable --app $app --bucket "$KILL_BUCKET" 2>&1) && break
+    out=$("$KILL_BIN" app format --enable --app $app --bucket "$KILL_BUCKET" 2>&1) &&
+      [[ $out != *"not every node has followed"* ]] && break
     # It names the nodes that are not through yet: it is run again to look.
     say "$app: not switched yet: $(tail -1 <<< "$out" | cut -c1-300)"
     [ $SECONDS -lt $until ] || { say "$app was never switched"; exit 1; }

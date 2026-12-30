@@ -128,6 +128,7 @@ for crate in ('wasmkeep-runtime', 'wasmkeep-storage'):
 PYTHON
 
 rust=false; everything=false; simulation=false; scripts=false; preflight=false
+measure=false; nodes=false; clock=false
 workflows=false; room_harness=false; ledger_check=false; channels_check=false
 channels_room=false; shard_check=false; agg_check=false; metrics_delta=false
 packages=(); sdk_ts=false; sdk_py=false; sdk_go=false; sdk_c=false; sdk_zig=false; sdk_d=false; sdk_moonbit=false
@@ -165,7 +166,10 @@ for path in "${changed[@]}"; do
     sdks/test/*) sdk_d=true; sdk_moonbit=true ;;
   esac
   case "$path" in bench/*.sh) preflight=true ;; esac
-  case "$path" in bench/ledger_check.py|bench/test_ledger_check.py|bench/kill/pairs.py|bench/kill/pairs_check.py|bench/kill/collect.py|bench/kill/rule.py|bench/test_pairs_check.py|bench/kill/check.py|bench/kill/tenures_check.py|bench/test_tenures_check.py|bench/kill/relay.py|bench/test_relay.py|bench/kill/uploads.py|bench/test_uploads.py|bench/kill/apps.py|bench/kill/apps_check.py|bench/test_apps_check.py|bench/kill/live_check.py|bench/test_live_check.py|bench/kill/recorded/*) ledger_check=true ;; esac
+  case "$path" in bench/measure*.py|bench/measure/*|bench/rivet/*|bench/test_measure.py) measure=true ;; esac
+  case "$path" in bench/nodes.py|bench/idle-requests.py|bench/test_nodes.py) nodes=true ;; esac
+  case "$path" in bench/kill/clock.c|bench/kill/node.py|bench/test_clock.py) clock=true ;; esac
+  case "$path" in bench/ledger_check.py|bench/test_ledger_check.py|bench/kill/pairs.py|bench/kill/pairs_check.py|bench/kill/collect.py|bench/kill/rule.py|bench/test_pairs_check.py|bench/kill/check.py|bench/kill/tenures_check.py|bench/test_tenures_check.py|bench/kill/relay.py|bench/test_relay.py|bench/kill/uploads.py|bench/test_uploads.py|bench/kill/apps.py|bench/kill/apps_check.py|bench/test_apps_check.py|bench/kill/live.py|bench/kill/live_check.py|bench/kill/upgrade.sh|bench/test_live_check.py|bench/kill/recorded/*) ledger_check=true ;; esac
   case "$path" in bench/channels_check.py|bench/test_channels_check.py) channels_check=true ;; esac
   case "$path" in bench/shardcheck.py|bench/test_shardcheck.py|bench/shardwindow.py|bench/test_shardwindow.py) shard_check=true ;; esac
   case "$path" in bench/metrics_delta.py|bench/test_metrics_delta.py) metrics_delta=true ;; esac
@@ -196,6 +200,9 @@ if $full || $scripts; then
   step 'script tests'
   for test in scripts/test_*.py; do python3 -I "$test"; done
 fi
+if $full || $measure; then python3 -I bench/test_measure.py; fi
+if $full || $nodes; then python3 -I bench/test_nodes.py; fi
+if $full || $clock; then python3 -I bench/test_clock.py; fi
 # The ledger checker's own test, on synthetic logs, and those of the test that
 # kills a node and its witness together, of the one with old tenures and starts, of
 # the one with apps that begin with this version, and of the relays: the one that cuts a network, and the one that holds uploads.

@@ -71,9 +71,21 @@ const EPOCH_MS: u64 = 1_000_000;
 /// The bucket client's timeout (`EpBucket::connect`): one attempt's limit.
 const ATTEMPT_MS: u64 = 300;
 
-/// ttl 1 s, grace 500 ms, safety 200 ms: tolerates 350 ms of skew.
+/// The grace of the rule: with it, ttl 1 s and safety 200 ms tolerate 350 ms of skew.
+const GRACE_MS: u64 = 500;
+
+thread_local! {
+    /// The grace of this thread's runs: [`GRACE_MS`], or one that is too short.
+    static GRACE: std::cell::Cell<u64> = const { std::cell::Cell::new(GRACE_MS) };
+}
+
+/// ttl 1 s, grace 500 ms, safety 200 ms: tolerates 350 ms of skew. With a grace that is
+/// too short, the same without the check of `LeaseConfig::new`.
 fn config() -> LeaseConfig {
-    LeaseConfig::new(1_000, 500, 200, 300).unwrap()
+    match GRACE.get() {
+        GRACE_MS => LeaseConfig::new(1_000, GRACE_MS, 200, 300).unwrap(),
+        short => LeaseConfig::new_unchecked(1_000, short, 200, 300),
+    }
 }
 
 /// When the next event of an actor comes whose hold was just given up.
@@ -565,6 +577,37 @@ fn a_release_after_a_lapse_hands_the_actor_over_safely() {
         after_lapse >= floor,
         "{after_lapse} acquisitions of a record a release after a lapse freed, want {floor}"
     );
+}
+
+/// A grace too short for the clocks' skew is caught: two owners, or a write acknowledged
+/// after a later acquisition landed. The seeds that showed each first come first.
+#[test]
+fn a_grace_too_short_for_the_skew_is_caught() {
+    for (grace_ms, known) in [(0, [1016, 109]), (100, [1609, 1161])] {
+        assert!(LeaseConfig::new(1_000, grace_ms, 200, 300).is_err());
+        GRACE.set(grace_ms);
+        let caught = known.into_iter().chain(0..seeds()).find_map(|seed| {
+            let o = simulate(
+                seed,
+                Breaks::default(),
+                true,
+                Next::Later,
+                Duration::from_secs(20),
+            );
+            if double_ownership(&o.claims).is_some() {
+                Some((seed, "two owners"))
+            } else {
+                o.lost_ack
+                    .map(|_| (seed, "acknowledged after a later acquisition"))
+            }
+        });
+        GRACE.set(GRACE_MS);
+        eprintln!("a grace of {grace_ms} ms: caught by {caught:?}");
+        assert!(
+            caught.is_some(),
+            "a grace of {grace_ms} ms was never caught"
+        );
+    }
 }
 
 /// A hold that keeps acting until its release is answered is caught: the

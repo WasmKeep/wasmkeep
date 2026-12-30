@@ -2,11 +2,16 @@
 """Tests of bench/kill/pairs_check.py: a round that keeps the contract passes,
 and each way to break it is reported under its own line of the gates."""
 
+import argparse
+import http.server
 import json
 import pathlib
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "kill"))
 import check  # noqa: E402
@@ -255,8 +260,11 @@ def told():
         "between": {a: [115, 116, "b", rows[:5]] for a, rows in said.items()}, "told": {a: [130, 131, "c", rows] for a, rows in said.items()},
         "late": {"b": [{"at": 135, "status": 200, "path": f"/b/x/state/kill/main/actors/{a}/wal/2-6-6.ltx"} for a in actors]},
         "rule": {"before": {}, "after": {"ownership_anchors_total/written": 4}, "then": [{"restore_late_objects_total": 1}, {"restore_late_objects_total": 3}]},
-        "readings": {"after the late upload, node a": {"at": 150, "rows": said, "errors": []}, "bucket at the end": {"at": 200, "rows": end, "errors": []}},
-        "operator": [{"exit": 0}, {"exit": 0}]}))
+        "readings": {**{label: {"at": 150, "rows": said, "errors": []} for label in
+                         ("bucket after the late upload", "after the late upload, node a", "after the late upload, node b")},
+                     **{f"back, node {n}": {"at": 190, "rows": end, "errors": []} for n in "abc"},
+                     "bucket at the end": {"at": 200, "rows": end, "errors": []}},
+        "operator": [{"words": ["cluster", "verify", "--app", app], "exit": 0} for app in ("kill/main", "kill/held")]}))
 
 
 class Told(unittest.TestCase):
@@ -264,6 +272,36 @@ class Told(unittest.TestCase):
         problems, void, numbers = pairs_check.judge(told())
         self.assertEqual((problems, void), ([], None))
         self.assertEqual(numbers, {"about": 4, "anchors": 4, "late_left_out": 4})
+
+    def test_the_first_two_answers_must_include_earlier_writes(self):
+        for word in ("between", "told"):
+            for size in (0, 4):
+                with self.subTest(word=word, size=size):
+                    out = told()
+                    del out[word]["ledger/r0-0"][3][size:]
+                    self.assertIn(2, lines(out))
+
+    def test_every_later_reading_of_each_actor(self):
+        for label in told()["readings"]:
+            with self.subTest(label=label):
+                out = told()
+                del out["readings"][label]["rows"]["ledger/r0-0"]
+                self.assertIn(4, lines(out))
+                del out["readings"][label]
+                self.assertIn(4, lines(out))
+
+    def test_a_retry_does_not_erase_an_acknowledgement(self):
+        out = told()
+        out["ops"].append({**out["ops"][0], "acked": None, "seq": None})
+        out["between"]["ledger/r0-0"][3].pop(0)
+        self.assertIn(2, lines(out))
+
+    def test_verify_both_apps(self):
+        out = told()
+        out["operator"].pop()
+        self.assertIn(6, lines(out))
+        out["operator"] *= 2
+        self.assertIn(6, lines(out))
 
     def test_an_answer_taken_back(self):
         out = told()
@@ -321,38 +359,124 @@ class Rule(unittest.TestCase):
         on = {"floor": "0.28", "live": 3, "say": 3, "heads": True}
         return [{"at": 0, "nodes": {"a": {anchors: 5, stuck: 1}, "b": None}, "apps": {"kill/main": {**on, "floor": "0.27", "say": 0}}},
                 {"at": 60, "nodes": {"a": {anchors: 2, stuck: 0}, "b": {}}, "apps": {"kill/main": on}},
-                {"at": 120, "nodes": {"a": {anchors: 3, stuck: 0}, "b": {}}, "apps": {"kill/main": {**on, "live": 2, "say": 2}}}]
+                {"at": 120, "nodes": {"a": {anchors: 3, stuck: 0}, "b": {stuck: 0}, "c": {stuck: 0}},
+                 "apps": {"kill/main": on.copy(), "kill/held": on.copy()}}]
 
     def judge(self, rows, **how):
         with tempfile.TemporaryDirectory() as run:
             (pathlib.Path(run) / "rule.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
             return [good for _, good, _ in rule.judge(run, **how)]
 
+    def test_only_the_last_look_counts(self):
+        for last in ({"live": 2, "say": 2}, {"say": 0}):
+            rows = self.rows()
+            rows[-1]["apps"]["kill/main"].update(last)
+            self.assertIn(False, self.judge(rows))
+        for apps in ("status failed", {}, {"kill/main": self.rows()[-1]["apps"]["kill/main"]}):
+            rows = self.rows()
+            rows[-1]["apps"] = apps
+            self.assertIn(False, self.judge(rows))
+
+    def test_every_node_must_answer_with_metrics(self):
+        rows = self.rows()
+        rows[-1]["nodes"]["b"] = None
+        self.assertIn(False, self.judge(rows))
+
+    def test_a_cell_in_which_no_node_looked_says_so(self):
+        rows = self.rows()
+        for row in rows:
+            row["nodes"] = {n: {} for n in "abc"}
+        with tempfile.TemporaryDirectory() as run:
+            (pathlib.Path(run) / "rule.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+            said = {what: (good, detail) for what, good, detail in rule.judge(run)}
+        self.assertEqual(said["no sleeping actor whose restore failed"][0], True)
+        self.assertIn("not tried", said["no sleeping actor whose restore failed"][1])
+
+    def test_a_page_without_our_metrics_is_no_page(self):
+        class Answer(http.server.BaseHTTPRequestHandler):
+            text = ""
+
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(self.text.encode())
+
+            def log_message(self, *_):
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Answer) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            target = f"127.0.0.1:{server.server_port}"
+            for text, want in (("", None), ("starting", None), ('wasmkeep_info{version="1"} 1\n', {})):
+                Answer.text = text
+                self.assertEqual(rule.page(target), want)
+            server.shutdown()
+
+    def test_a_missing_measurement_is_not_a_zero(self):
+        for metrics in ({'info version="0.28.0"': 1}, {'bad': 0}):
+            rows = self.rows()
+            rows[-1]["nodes"]["b"] = metrics
+            self.assertIn(False, self.judge(rows))
+
+    def test_missing_words_or_unreadable_count(self):
+        rows = self.rows()
+        del rows[-1]["apps"]["kill/main"]["say"]
+        self.assertIn(False, self.judge(rows))
+        rows = self.rows()
+        rows[-1]["nodes"]["b"] = {'unproven_actors state="stuck"': None}
+        self.assertIn(False, self.judge(rows))
+
+    def test_one_final_look_before_shutdown(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder) / "rule.jsonl"
+            args = argparse.Namespace(out=path, target=list("abc"))
+            stop = threading.Event()
+
+            def status(_):
+                stop.set()
+                return self.rows()[-1]["apps"]
+
+            with patch.object(rule, "state", status), patch.object(rule, "page", return_value={'unproven_actors state="stuck"': 0}):
+                rule.watch(args, stop)
+            rows = path.read_text().splitlines()
+            self.assertEqual(len(rows), 2)
+            self.assertIn("apps", json.loads(rows[-1]))
+            self.assertTrue(all(good for _, good, _ in rule.judge(folder)))
+
+    def test_missing_rule_file(self):
+        with tempfile.TemporaryDirectory() as run:
+            script = pathlib.Path(pairs_check.__file__)
+            result = subprocess.run([sys.executable, "-I", script, run], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn("rule.jsonl", result.stdout)
+
     def test_on_from_the_finalize(self):
         self.assertEqual(rule.counted(self.rows())["ownership_anchors_total/written"], 8, "a node that began again counts from 0")
-        self.assertEqual(self.judge(self.rows(), anchors=True), [True, True, True])
+        self.assertEqual(self.judge(self.rows(), anchors=True), [True, True, True, True])
 
     def test_each_way_to_be_off(self):
         for what in ({"floor": "0.27"}, {"floor": None}, {"heads": False}, {"say": 2}):
             rows = self.rows()
-            rows[1]["apps"]["kill/main"] |= what
-            self.assertEqual(self.judge(rows)[0], False, what)
+            rows[-1]["apps"]["kill/main"] |= what
+            self.assertIn(False, self.judge(rows), what)
         rows = self.rows()
         rows[2]["nodes"]["a"]['unproven_actors app="main",state="stuck"'] = 1
         for row in rows:
             row["nodes"]["a"].pop('ownership_anchors_total app="main",outcome="written"')
-        self.assertEqual(self.judge(rows, anchors=True), [True, False, False])
+        self.assertEqual(self.judge(rows, anchors=True), [True, True, False, False])
         self.assertEqual(self.judge([]), [False])
 
 
 class OnlyRead(unittest.TestCase):
-    def verdict(self, answer="1:q{n}-0,2:q{n}-1,3:q{n}-2,4:q{n}-3,5:q{n}-4", rows=5):
+    def verdict(self, answer="1:q{n}-0,2:q{n}-1,3:q{n}-2,4:q{n}-3,5:q{n}-4", rows=5, readers=6):
         with tempfile.TemporaryDirectory() as folder:
             run, out = pathlib.Path(folder), []
             (run / "logs").mkdir()
             (run / "read/ledger").mkdir(parents=True)
             for n in range(6):
-                out += [f"ack 1 q{n} q{n}-{i} {i + 1}" for i in range(5)] + [f"told 2 q{n} 1:q{n}-0,2:q{n}-1,3:q{n}-2,4:q{n}-3,5:q{n}-4"]
+                out += [f"ack 1 q{n} q{n}-{i} {i + 1}" for i in range(5)]
+                if n < readers:
+                    out.append(f"told 2 q{n} 1:q{n}-0,2:q{n}-1,3:q{n}-2,4:q{n}-3,5:q{n}-4")
                 (run / f"read/ledger/q{n}.txt").write_text("".join(f"{i + 1} q{n}-{i}\n" for i in range(rows)))
             out.append("told 3 q0 " + answer.replace("{n}", "0"))
             (run / "logs/reads-ledger.log").write_text("\n".join(out) + "\n")
@@ -360,10 +484,39 @@ class OnlyRead(unittest.TestCase):
             check.judge_reads(verdict, run, "ledger", {"node a": run / "read"})
             return bool(verdict.failed), bool(verdict.void)
 
+    def test_one_actor_read_is_not_enough(self):
+        self.assertEqual(self.verdict(readers=0), (False, True))
+
     def test_each_answer_is_the_same(self):
         self.assertEqual(self.verdict(), (False, False))
         self.assertEqual(self.verdict(answer="1:q{n}-0"), (True, False))
         self.assertEqual(self.verdict(rows=4), (True, False))
+
+
+class Upgrade(unittest.TestCase):
+    def test_timeout_even_with_exit_zero(self):
+        script = pathlib.Path(check.__file__).with_name("upgrade.sh")
+        with tempfile.TemporaryDirectory() as folder:
+            for name, reply in (("curl", 'wasmkeep_info{version="1.2.3"} 1'), ("cli", "not every node has followed yet (b)")):
+                path = pathlib.Path(folder) / name
+                path.write_text(f"#!/bin/sh\necho '{reply}'\n")
+                path.chmod(0o700)
+            result = subprocess.run(["bash", script, "1.2.3", "0"], capture_output=True, text=True,
+                                    env=dict(PATH=f"{folder}:/usr/bin", KILL_A="a", KILL_B="b", KILL_C="c",
+                                             KILL_METRICS="1", KILL_BIN="cli", KILL_BUCKET="bucket"))
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertNotIn("upgraded", result.stdout)
+
+    def test_no_switch_evidence(self):
+        self.assertFalse(check.upgraded(["upgraded"]))
+        self.assertFalse(check.upgraded(["not every node has followed yet (b)", "upgraded"]))
+
+    def test_only_a_later_success_for_the_same_app_settles_a_timeout(self):
+        log = ["time kill/main: kill/main: not every node has followed yet (b)",
+               "time kill/held: kill/held: the recorded-head format is already enabled", "upgraded"]
+        self.assertFalse(check.upgraded(log))
+        log.insert(1, "time kill/main: kill/main: every node goes by the ownership records from now on.")
+        self.assertTrue(check.upgraded(log))
 
 
 class TheEnd(unittest.TestCase):

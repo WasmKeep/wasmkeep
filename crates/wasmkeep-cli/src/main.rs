@@ -253,11 +253,12 @@ struct AppFormatArgs {
     #[arg(long)]
     bucket: String,
 
-    /// Enable the recorded-head format (cannot be undone). An app that runs is
-    /// switched where it is, once its upgrade is finalized: each node lets go of the
-    /// actors that it has, and their open sockets are closed as for a move. Before that
-    /// it is refused while a node runs the app, and within the late-write window after
-    /// the last stopped.
+    /// Enable the recorded-head format for good (exit 3 if still waiting for nodes).
+    /// A running app needs an upgrade floor of at least 0.28 and every live node
+    /// on 0.28 or later. With all nodes stopped, wait 40 s after the last lease
+    /// write. Run no backup during the switch. Open sockets close once. Exit 3
+    /// after three minutes means the setting is in place but the wait is unfinished.
+    /// Repeat --enable to wait again.
     #[arg(long)]
     enable: bool,
 }
@@ -934,7 +935,15 @@ fn main() -> anyhow::Result<()> {
         Command::App(AppCommand::Changes(args)) => wasmkeep_cli::changes::run(&args),
         Command::App(AppCommand::Files(args)) => wasmkeep_cli::app_files::run(&args),
         Command::App(AppCommand::Delete(args)) => args.record.report(app_delete::run(&args)),
-        Command::App(AppCommand::Format(args)) => args.record.report(app_format_cmd::run(&args)),
+        Command::App(AppCommand::Format(args)) => {
+            let code = args.record.report(app_format_cmd::run(&args))?;
+            if code != 0 {
+                use std::io::Write as _;
+                let _ = std::io::stdout().flush();
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         Command::Map(command) => map_cmd::run(&command),
         Command::App(AppCommand::Jobs(command)) => jobs_cmd::run(&command),
         Command::Secrets(command) => secrets_cmd::run(command),

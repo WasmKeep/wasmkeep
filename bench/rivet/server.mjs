@@ -18,12 +18,13 @@ async function lines(c, query) {
 
 const ledger = actor({
   options,
-  db: storage("CREATE TABLE IF NOT EXISTS ops (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE)"),
+  db: storage("CREATE TABLE IF NOT EXISTS ops (seq INTEGER NOT NULL UNIQUE, id TEXT NOT NULL UNIQUE)"),
   createVars: () => ({ probed: false }),
   actions: {
     async increment(c, id) {
-      const [row] = await c.db.execute(
-        "INSERT INTO ops (id) VALUES (?) ON CONFLICT (id) DO UPDATE SET id = excluded.id RETURNING seq", id);
+      await c.db.execute(`INSERT INTO ops (seq, id) SELECT COALESCE(MAX(seq), 0) + 1, ?
+                          FROM ops WHERE true ON CONFLICT (id) DO UPDATE SET seq = seq`, id);
+      const [row] = await c.db.execute("SELECT seq FROM ops WHERE id = ?", id);
       return row.seq;
     },
     async read(c, probe) {
