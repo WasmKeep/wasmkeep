@@ -124,12 +124,16 @@ pub(crate) struct Issued {
     pub(crate) id: String,
     /// The id of the one it was ordered in place of.
     pub(crate) replaces: Option<String>,
+    /// When, by its clock.
+    pub(crate) at: i64,
     chain: String,
 }
 
 type Answer = Pin<Box<dyn Future<Output = Option<String>> + Send>>;
 /// `GET http://<name>/.well-known/acme-challenge/<token>`: the body of a 200.
 type Fetch = Box<dyn Fn(String, String) -> Answer + Send + Sync>;
+
+type Clock = Box<dyn Fn() -> i64 + Send>;
 
 /// The authority. A clone is the same one.
 #[derive(Clone)]
@@ -148,7 +152,10 @@ struct State {
     accounts: Vec<Vec<u8>>,
     /// The account and the name of each check that went well.
     shown: HashSet<(usize, String)>,
-    failed: usize,
+    /// When a check failed.
+    failed: Vec<i64>,
+    /// Its clock, if it is not [`Behaviour::now`].
+    clock: Option<Clock>,
     orders: Vec<Ordered>,
     issued: Vec<Issued>,
     issuer: rcgen::CertifiedIssuer<'static, rcgen::KeyPair>,
@@ -205,7 +212,8 @@ impl Authority {
             nonces: HashSet::new(),
             accounts: Vec::new(),
             shown: HashSet::new(),
-            failed: 0,
+            failed: Vec::new(),
+            clock: None,
             orders: Vec::new(),
             issued: Vec::new(),
             issuer: rcgen::CertifiedIssuer::self_signed(params, key).unwrap(),
@@ -250,7 +258,24 @@ impl Authority {
 
     /// Names that it checked and did not find to be the account's.
     pub(crate) fn failed_checks(&self) -> usize {
-        self.state().failed
+        self.state().failed.len()
+    }
+
+    /// When those were.
+    pub(crate) fn failed_at(&self) -> Vec<i64> {
+        self.state().failed.clone()
+    }
+
+    /// Goes by `clock`, in seconds since 1970.
+    pub(crate) fn by_clock(&self, clock: impl Fn() -> i64 + Send + 'static) {
+        self.state().clock = Some(Box::new(clock));
+    }
+
+    /// Knows no order any more, as after a week.
+    pub(crate) fn forget_orders(&self) {
+        for order in &mut self.state().orders {
+            order.account = usize::MAX;
+        }
     }
 
     pub(crate) fn issued(&self) -> Vec<Issued> {
@@ -355,7 +380,8 @@ impl Authority {
         if good {
             state.shown.insert((account, name));
         } else {
-            state.failed += 1;
+            let now = state.now();
+            state.failed.push(now);
         }
         let of = &mut state.orders[n].names[i];
         of.status = if good { "valid" } else { "invalid" };
@@ -377,6 +403,11 @@ impl HttpClient for Authority {
 }
 
 impl State {
+    fn now(&self) -> i64 {
+        let clock = self.clock.as_ref();
+        clock.map_or(self.behaviour.now, |clock| clock())
+    }
+
     fn nonce(&mut self) -> String {
         self.given += 1;
         let nonce = B64.encode(format!("nonce {}", self.given));
@@ -564,11 +595,9 @@ impl State {
 
     fn issue(&self, point: Vec<u8>, names: Vec<String>, replaces: Option<String>) -> Issued {
         let Behaviour {
-            issues,
-            now,
-            lifetime,
-            ..
+            issues, lifetime, ..
         } = self.behaviour;
+        let now = self.now();
         let on_it = match issues {
             Issues::OtherName => vec!["other.test".to_owned()],
             _ => names.clone(),
@@ -603,6 +632,7 @@ impl State {
             names,
             id: format!("{}.{}", B64.encode(signer), B64.encode(serial)),
             replaces,
+            at: now,
             chain,
         }
     }

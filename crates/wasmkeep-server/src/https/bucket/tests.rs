@@ -37,11 +37,23 @@ fn order() -> Order {
         }),
         attempt: Some(Attempt {
             id: "0123456789abcdef".into(),
+            directory: AT.into(),
             address: Some("https://authority.test/order/7".into()),
+            asked: true,
         }),
         failures: 2,
         not_before_ms: 1_803_902_500_000,
-        asked_ms: vec![1_803_000_000_000, 1_803_500_000_000],
+        asked: [1_803_000_000_000, 1_803_500_000_000]
+            .map(|at_ms| Asked {
+                at_ms,
+                directory: AT.into(),
+            })
+            .into(),
+        renewal: Some(Renewal {
+            seq: 4,
+            again_ms: 1_803_600_000_000,
+            at_ms: Some(1_803_700_000_000),
+        }),
         why: Some("the answer was not there".into()),
     }
 }
@@ -274,11 +286,13 @@ fn an_order_is_read_as_it_is_written_and_no_other_way() {
         good,
         "wasmkeep-tls-order 1\n\
          claim node-1 00c0ffee00c0ffee 1803902400000\n\
-         attempt 0123456789abcdef https://authority.test/order/7\n\
+         attempt 0123456789abcdef https://authority.test/directory \
+         https://authority.test/order/7 asked\n\
          failures 2\n\
          not-before 1803902500000\n\
-         asked 1803000000000\n\
-         asked 1803500000000\n\
+         asked 1803000000000 https://authority.test/directory\n\
+         asked 1803500000000 https://authority.test/directory\n\
+         renewal 4 1803600000000 1803700000000\n\
          why the answer was not there\n"
     );
     let changed = |from: &str, to: &str| {
@@ -296,7 +310,9 @@ fn an_order_is_read_as_it_is_written_and_no_other_way() {
         changed("failures 2\n", ""),
         changed("failures 2\n", "failures 2\nfailures 2\n"),
         changed("failures 2\n", "failures 2\nlater thing\n"),
-        changed("order/7", "order/7 more"),
+        changed("order/7 asked", "order/7 more"),
+        changed("order/7 asked", "order/7 asked more"),
+        changed(" 1803700000000", " soon"),
         changed("not there\n", "not there"),
         changed("not there\n", "not there\n\n"),
     ] {

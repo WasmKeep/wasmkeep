@@ -15,8 +15,11 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use zeroize::Zeroizing;
 
+use crate::cluster_tls::pinning::der_element;
+
 pub mod bucket;
 mod followed;
+pub mod ordering;
 use followed::Followed;
 
 /// How often the files are looked at.
@@ -443,10 +446,30 @@ impl Pair {
 // WebPKI enumerates DNS names but only tests individual IP addresses.
 // Walk the parsed leaf's extensions to enumerate iPAddress (RFC 5280).
 fn ip_addresses(leaf: &[u8]) -> Option<Vec<IpAddr>> {
-    use crate::cluster_tls::pinning::der_element;
-    let (cert, _) = der_element(leaf, 0x30)?;
-    let (mut fields, _) = der_element(cert, 0x30)?;
     let mut addresses = Vec::new();
+    // subjectAltName
+    for value in extensions(leaf, &[0x55, 0x1d, 0x11])? {
+        let (mut names, _) = der_element(value, 0x30)?;
+        while let Some(&kind) = names.first() {
+            let (bytes, rest) = der_element(names, kind)?;
+            names = rest;
+            if kind == 0x87 {
+                addresses.push(match bytes.len() {
+                    4 => IpAddr::from(<[u8; 4]>::try_from(bytes).ok()?),
+                    16 => IpAddr::from(<[u8; 16]>::try_from(bytes).ok()?),
+                    _ => return None,
+                });
+            }
+        }
+    }
+    Some(addresses)
+}
+
+/// The values of a certificate's extensions of type `id`; `None`: it does not decode.
+fn extensions<'a>(cert: &'a [u8], id: &[u8]) -> Option<Vec<&'a [u8]>> {
+    let (cert, _) = der_element(cert, 0x30)?;
+    let (mut fields, _) = der_element(cert, 0x30)?;
+    let mut values = Vec::new();
     while let Some(&tag) = fields.first() {
         let (field, rest) = der_element(fields, tag)?;
         fields = rest;
@@ -459,27 +482,14 @@ fn ip_addresses(leaf: &[u8]) -> Option<Vec<IpAddr>> {
             let (extension, rest) = der_element(extensions, 0x30)?;
             extensions = rest;
             let (oid, value) = der_element(extension, 0x06)?;
-            // subjectAltName
-            if oid != [0x55, 0x1d, 0x11] {
+            if oid != id {
                 continue;
             }
             let value = der_element(value, 0x01).map_or(value, |(_, rest)| rest); // critical
-            let (encoded, _) = der_element(value, 0x04)?;
-            let (mut names, _) = der_element(encoded, 0x30)?;
-            while let Some(&kind) = names.first() {
-                let (bytes, rest) = der_element(names, kind)?;
-                names = rest;
-                if kind == 0x87 {
-                    addresses.push(match bytes.len() {
-                        4 => IpAddr::from(<[u8; 4]>::try_from(bytes).ok()?),
-                        16 => IpAddr::from(<[u8; 16]>::try_from(bytes).ok()?),
-                        _ => return None,
-                    });
-                }
-            }
+            values.push(der_element(value, 0x04)?.0);
         }
     }
-    Some(addresses)
+    Some(values)
 }
 
 impl Loaded {

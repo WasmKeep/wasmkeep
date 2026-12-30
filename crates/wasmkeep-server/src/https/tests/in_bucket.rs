@@ -356,31 +356,11 @@ async fn a_name_that_can_have_none_in_the_bucket_stops_the_start() {
     }
 }
 
-#[derive(Clone, Default)]
-struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Logs {
-    fn write(&mut self, some: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(some);
-        Ok(some.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Each new certificate and each reason not to take one is told once, and nothing of a key.
 #[tokio::test]
 async fn the_log_says_it_once_and_holds_no_key() {
     let logs = Logs::default();
-    let writer = logs.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = logs.catch();
     let app = App::new();
     let node = app.node(&[], &[HOST]);
     let (first, bad) = (good(HOST), good("other.test"));
@@ -390,7 +370,7 @@ async fn the_log_says_it_once_and_holds_no_key() {
             node.look_in_bucket().await;
         }
     }
-    let said = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let said = logs.text();
     assert_eq!(said.matches("a new certificate").count(), 1, "{said}");
     assert_eq!(said.matches("it is not for shop.test").count(), 1, "{said}");
     for (_, key) in [&first, &bad] {

@@ -125,9 +125,19 @@ impl Followed {
     }
 }
 
-/// `certificate`, if `host` can be served with it at `now_ms`: its chain parses, its key is
-/// its key, `host` is on it, and it is valid. The error holds nothing of the key.
+/// `certificate`, if `host` can be served with it at `now_ms`: it is [`whole`], and valid.
+/// The error holds nothing of the key.
 pub(super) fn good(certificate: &Certificate, host: &str, now_ms: u64) -> Result<Loaded, String> {
+    let loaded = whole(certificate, host)?;
+    let now = i64::try_from(now_ms / 1000).unwrap_or(i64::MAX);
+    loaded
+        .valid_at(now)
+        .map_err(|why| format!("{why} by the bucket's clock"))?;
+    Ok(loaded)
+}
+
+/// `certificate`, if its chain parses, its key is its key, and `host` is on it.
+pub(super) fn whole(certificate: &Certificate, host: &str) -> Result<Loaded, String> {
     let key = certificate.key.der().into();
     let chain = certificate.chain.as_bytes();
     let loaded = super::parse(&"the certificate", &"the key with it", chain, &key)?;
@@ -138,9 +148,5 @@ pub(super) fn good(certificate: &Certificate, host: &str, now_ms: u64) -> Result
     if !loaded.covers(host) {
         return Err(format!("it is not for {host}"));
     }
-    let now = i64::try_from(now_ms / 1000).unwrap_or(i64::MAX);
-    loaded
-        .valid_at(now)
-        .map_err(|why| format!("{why} by the bucket's clock"))?;
     Ok(loaded)
 }

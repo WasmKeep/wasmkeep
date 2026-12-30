@@ -3,6 +3,7 @@
 #![allow(dead_code)] // not all of it in every test crate
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -39,7 +40,7 @@ pub(crate) struct Shared {
     objects: InMemory,
     begun: tokio::time::Instant,
     /// Its clock, ahead of this machine's by so many seconds, or behind.
-    ahead: i64,
+    ahead: AtomicI64,
     written: Mutex<HashMap<Path, Duration>>,
 }
 
@@ -48,7 +49,7 @@ impl Shared {
         Arc::new(Self {
             objects: InMemory::new(),
             begun: tokio::time::Instant::now(),
-            ahead,
+            ahead: AtomicI64::new(ahead),
             written: Mutex::default(),
         })
     }
@@ -60,7 +61,12 @@ impl Shared {
             .unwrap();
         // The machine's clock stands still while the test's runs ahead.
         let at = i64::try_from((ours + self.begun.elapsed()).as_secs()).unwrap();
-        at + self.ahead
+        at + self.ahead.load(Ordering::SeqCst)
+    }
+
+    /// So many seconds pass that this machine, which stood still, does not notice.
+    pub(crate) fn passes(&self, seconds: i64) {
+        self.ahead.fetch_add(seconds, Ordering::SeqCst);
     }
 
     /// The way of one node to it.
@@ -81,8 +87,9 @@ impl Shared {
     fn dated(&self, mut meta: ObjectMeta) -> ObjectMeta {
         let written = self.written.lock().unwrap();
         meta.last_modified += written.get(&meta.location).copied().unwrap_or_default();
-        let by = Duration::from_secs(self.ahead.unsigned_abs());
-        if self.ahead < 0 {
+        let ahead = self.ahead.load(Ordering::SeqCst);
+        let by = Duration::from_secs(ahead.unsigned_abs());
+        if ahead < 0 {
             meta.last_modified -= by;
         } else {
             meta.last_modified += by;

@@ -17,9 +17,7 @@
 //! of which says their form; what a later form says is refused, never guessed.
 //!
 //! Every write is conditional: it creates its object, or replaces the version that the writer
-//! read. No key is in an error, nor in any `Debug`.
-//!
-//! No node orders yet.
+//! read. No key is in an error, nor in any `Debug`. Who writes them is [`super::ordering`].
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,6 +51,11 @@ const MAX_TEXT: usize = 8 * 1024;
 const MAX_WHY: usize = 500;
 /// Numbers tried for a certificate before giving up.
 const ATTEMPTS: usize = 8;
+/// The last certificates of a hostname that are kept, beside the current one.
+const KEPT: usize = 3;
+/// How long the answer to a challenge is kept. Authorities give an authorization up well
+/// before, a week after it was made or sooner.
+const ANSWER_FOR: Duration = Duration::from_secs(30 * 86_400);
 /// How long the bucket's clock is counted on from one reading.
 const CLOCK_FOR: Duration = Duration::from_secs(3600);
 
@@ -128,6 +131,10 @@ pub struct Certificate {
 /// How the order of a hostname's certificate stands. It is never deleted: it is what keeps
 /// a restart, or another node, from asking an authority too often. Times are milliseconds
 /// since 1970 by the bucket's clock.
+///
+/// A node that does not know the form of one leaves the hostname to the nodes that do: it
+/// writes nothing, and orders nothing. No more is needed while nodes of two versions run,
+/// for a node serves by `current` alone and never looks here to do it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Order {
     /// The node that orders now.
@@ -138,8 +145,10 @@ pub struct Order {
     pub failures: u32,
     /// No new attempt before.
     pub not_before_ms: u64,
-    /// When the last certificates were asked for, the oldest first.
-    pub asked_ms: Vec<u64>,
+    /// The last certificates that were asked for, the oldest first.
+    pub asked: Vec<Asked>,
+    /// What the authority said of the renewal of a certificate.
+    pub renewal: Option<Renewal>,
     /// Why the last attempt failed. Line breaks become spaces, and a long text is cut.
     pub why: Option<String>,
 }
@@ -159,10 +168,34 @@ pub struct Claim {
 /// One attempt at a certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attempt {
-    /// What its key is stored under.
+    /// What its key is stored under. Drawn for each, and never used again.
     pub id: String,
+    /// The directory of the authority that is asked.
+    pub directory: String,
     /// Where the authority has the order, once it said so.
     pub address: Option<String>,
+    /// The certificate was asked for, or was about to be: it is in [`Order::asked`].
+    pub asked: bool,
+}
+
+/// A certificate that an authority was asked for, whether it came or not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked {
+    /// When.
+    pub at_ms: u64,
+    /// The authority's directory: each counts for itself.
+    pub directory: String,
+}
+
+/// When an authority would have a certificate renewed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Renewal {
+    /// The certificate's number.
+    pub seq: u64,
+    /// When to ask again.
+    pub again_ms: u64,
+    /// The moment, if it named one.
+    pub at_ms: Option<u64>,
 }
 
 impl Order {
@@ -172,19 +205,24 @@ impl Order {
         if let Some(Claim { node, id, at_ms }) = &self.claim {
             let _ = writeln!(out, "claim {node} {id} {at_ms}");
         }
-        if let Some(Attempt { id, address }) = &self.attempt {
-            let address = address.as_ref().map(|a| format!(" {a}"));
-            let _ = writeln!(out, "attempt {id}{}", address.unwrap_or_default());
+        if let Some(of) = &self.attempt {
+            let _ = write!(out, "attempt {} {}", of.id, of.directory);
+            if let Some(address) = &of.address {
+                let _ = write!(out, " {address}{}", if of.asked { " asked" } else { "" });
+            }
+            out.push('\n');
         }
         let _ = writeln!(out, "failures {}", self.failures);
         let _ = writeln!(out, "not-before {}", self.not_before_ms);
-        for at in &self.asked_ms {
-            let _ = writeln!(out, "asked {at}");
+        for Asked { at_ms, directory } in &self.asked {
+            let _ = writeln!(out, "asked {at_ms} {directory}");
+        }
+        if let Some(of) = &self.renewal {
+            let at = of.at_ms.map(|at| format!(" {at}")).unwrap_or_default();
+            let _ = writeln!(out, "renewal {} {}{at}", of.seq, of.again_ms);
         }
         if let Some(why) = &self.why {
-            let plain = |c: char| if c.is_control() { ' ' } else { c };
-            let why: String = why.chars().map(plain).take(MAX_WHY).collect();
-            let _ = writeln!(out, "why {why}");
+            let _ = writeln!(out, "why {}", plain(why));
         }
         out
     }
@@ -203,15 +241,34 @@ impl Order {
                         at_ms: at.parse().ok()?,
                     });
                 }
-                ("attempt", &[id, ref address @ ..]) if address.len() < 2 => {
+                ("attempt", &[id, directory, ref rest @ ..]) => {
+                    let (address, asked) = match rest {
+                        [] => (None, false),
+                        [address] => (Some((*address).to_owned()), false),
+                        [address, "asked"] => (Some((*address).to_owned()), true),
+                        _ => return None,
+                    };
                     order.attempt = Some(Attempt {
                         id: id.to_owned(),
-                        address: address.first().map(|a| (*a).to_owned()),
+                        directory: directory.to_owned(),
+                        address,
+                        asked,
                     });
                 }
                 ("failures", &[n]) => order.failures = n.parse().ok()?,
                 ("not-before", &[at]) => order.not_before_ms = at.parse().ok()?,
-                ("asked", &[at]) => order.asked_ms.push(at.parse().ok()?),
+                ("asked", &[at, directory]) => order.asked.push(Asked {
+                    at_ms: at.parse().ok()?,
+                    directory: directory.to_owned(),
+                }),
+                ("renewal", &[seq, again, ref at @ ..]) if at.len() < 2 => {
+                    let at = at.first().map(|at| at.parse()).transpose();
+                    order.renewal = Some(Renewal {
+                        seq: seq.parse().ok()?,
+                        again_ms: again.parse().ok()?,
+                        at_ms: at.ok()?,
+                    });
+                }
                 ("why", _) => order.why = Some(rest.to_owned()),
                 _ => return None,
             }
@@ -299,12 +356,22 @@ impl CertificateStore {
     /// # Errors
     /// The bucket's. The machine's clock does not stand in for it.
     pub async fn now_ms(&self) -> Result<u64, TlsError> {
-        let mut clock = self.clock.lock().await;
-        if let Some((read, at)) = *clock
-            && at.elapsed() < CLOCK_FOR
-        {
-            return Ok(read.saturating_add(millis(at.elapsed())));
+        let known = *self.clock.lock().await;
+        match known {
+            Some((read, at)) if at.elapsed() < CLOCK_FOR => {
+                Ok(read.saturating_add(millis(at.elapsed())))
+            }
+            _ => self.read_clock().await,
         }
+    }
+
+    /// [`Self::now_ms`], read now: for what must hold on a machine that stood still
+    /// meanwhile, whose steady clock did too.
+    ///
+    /// # Errors
+    /// As [`Self::now_ms`].
+    pub async fn read_clock(&self) -> Result<u64, TlsError> {
+        let mut clock = self.clock.lock().await;
         let bucket = ObjectStoreBucket::new(Arc::clone(&self.store), &self.prefix);
         let read = bucket.clock_ms().await;
         let read = read.map_err(|e| TlsError::Bucket(e.to_string()))?;
@@ -523,6 +590,47 @@ impl CertificateStore {
         Ok(self.put(&name, body, None).await?.is_some())
     }
 
+    /// Deletes what is left of `host`'s attempts and certificates, each by its exact name,
+    /// and says how much. A DELETE may be sent twice, or reach the bucket late, so only a
+    /// name goes that nobody writes or needs again (the table in
+    /// [ADR 0054](../../../../docs/adr/0054-ownership-records-that-are-removed.md)):
+    ///
+    /// - the key of an attempt that is not under way any more: each has an id of its own;
+    /// - a certificate that is neither current nor one of the last [`KEPT`]: numbers only go
+    ///   up, and the highest stays;
+    /// - an answer to a challenge that is [`ANSWER_FOR`] old. Not at once: an authority may
+    ///   ask for the same token in the next attempt, while it holds the name unproven.
+    ///
+    /// # Errors
+    /// The bucket's, or `order` or `current` is of a later form. Nothing is deleted unless
+    /// the listing came whole.
+    pub async fn tidy(&self, host: &str, now_ms: u64) -> Result<usize, TlsError> {
+        let listed = self.listed(&of_host(host, "")?).await?;
+        // After the listing: an attempt is in `order` before its key is there, so of a key
+        // that was listed and is not the one named now, the attempt has ended.
+        let under_way = self.order(host).await?.and_then(|(order, _)| order.attempt);
+        let current = self.current(host).await?.map(|(seq, _)| seq);
+        let mut seqs: Vec<_> = listed.iter().filter_map(|(n, _)| seq_of(n)).collect();
+        seqs.sort_unstable();
+        let last = seqs.split_off(seqs.len().saturating_sub(KEPT));
+        let goes = |(name, written): &(String, u64)| match name.split('/').collect::<Vec<_>>()[..] {
+            [_, _, "key", id] => under_way.as_ref().is_none_or(|a| a.id != id),
+            [_, _, "cert", _] => {
+                seq_of(name).is_some_and(|seq| !last.contains(&seq) && current != Some(seq))
+            }
+            [_, _, "challenge", _] => written.saturating_add(millis(ANSWER_FOR)) < now_ms,
+            _ => false,
+        };
+        let mut deleted = 0;
+        for (name, _) in listed.iter().filter(|each| goes(each)) {
+            match self.store.delete(&self.path(name)).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => deleted += 1,
+                Err(e) => return Err(bucket(e)),
+            }
+        }
+        Ok(deleted)
+    }
+
     /// Whether anything of a certificate is there.
     ///
     /// # Errors
@@ -539,7 +647,7 @@ impl CertificateStore {
     /// # Errors
     /// The bucket's: a listing that is not whole is none.
     pub async fn sealed(&self) -> Result<Vec<String>, TlsError> {
-        let names = self.names("tls").await?;
+        let names = self.listed("tls").await?.into_iter().map(|(name, _)| name);
         let text = |name: &str| {
             let parts: Vec<_> = name.split('/').collect();
             matches!(
@@ -547,7 +655,7 @@ impl CertificateStore {
                 ["tls", _, "order" | "current"] | ["tls", _, "challenge", _]
             )
         };
-        Ok(names.into_iter().filter(|n| !text(n)).collect())
+        Ok(names.filter(|n| !text(n)).collect())
     }
 
     /// Seals every sealed object again with `new`: the same, under the same name, each in
@@ -611,8 +719,8 @@ impl CertificateStore {
         Err(TlsError::Busy(name.to_owned()))
     }
 
-    /// The names of the objects under `folder`, sorted.
-    async fn names(&self, folder: &str) -> Result<Vec<String>, TlsError> {
+    /// The names of the objects under `folder`, sorted, and when each was written.
+    async fn listed(&self, folder: &str) -> Result<Vec<(String, u64)>, TlsError> {
         let listed: Vec<_> = self
             .store
             .list(Some(&self.path(folder)))
@@ -620,11 +728,12 @@ impl CertificateStore {
             .await
             .map_err(bucket)?;
         let app = self.path("");
-        let name = |at: &StorePath| {
-            let name = at.as_ref().strip_prefix(app.as_ref())?;
-            Some(name.trim_start_matches('/').to_owned())
+        let name = |m: &object_store::ObjectMeta| {
+            let name = m.location.as_ref().strip_prefix(app.as_ref())?;
+            let written = u64::try_from(m.last_modified.timestamp_millis()).unwrap_or(u64::MAX);
+            Some((name.trim_start_matches('/').to_owned(), written))
         };
-        let mut names: Vec<_> = listed.iter().filter_map(|m| name(&m.location)).collect();
+        let mut names: Vec<_> = listed.iter().filter_map(name).collect();
         names.sort_unstable();
         Ok(names)
     }
@@ -707,6 +816,12 @@ impl CertificateStore {
     }
 }
 
+/// What somebody else says, as part of a line: without line breaks, and cut.
+pub(super) fn plain(text: &str) -> String {
+    let plain = |c: char| if c.is_control() { ' ' } else { c };
+    text.chars().map(plain).take(MAX_WHY).collect()
+}
+
 fn millis(time: Duration) -> u64 {
     u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
 }
@@ -740,6 +855,12 @@ fn of_host(host: &str, tail: &str) -> Result<String, TlsError> {
         return Err(TlsError::BadName(host.to_owned()));
     }
     Ok(format!("tls/{host}/{tail}"))
+}
+
+/// The number of a certificate by the name of its object.
+fn seq_of(name: &str) -> Option<u64> {
+    let (folder, seq) = name.rsplit_once('/')?;
+    folder.ends_with("/cert").then(|| parse_object_name(seq))?
 }
 
 fn certificate_name(host: &str, seq: u64) -> Result<String, TlsError> {
