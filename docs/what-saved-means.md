@@ -361,6 +361,9 @@ What it does not promise:
   them, until the witness's node returns with its data directory or an
   operator gives them up with `wasmkeep actor accept-loss`
   ([cluster operations](cluster-operations.md#an-actor-that-waits-for-its-witness)).
+  The choice of a witness does not know which nodes share a machine. With two
+  nodes of an app on one machine, some actors have both copies there, and
+  losing that machine's disks is this case. **Run one node of an app on each machine.**
 - **Two failures in sequence** can stop an actor that owes nothing. A
   record keeps naming its witness after the backlog emptied. If that
   witness's data directory is lost for good (a replaced disk, a wiped

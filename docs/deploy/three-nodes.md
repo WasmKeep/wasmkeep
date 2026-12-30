@@ -21,6 +21,8 @@ only the flags differ, and the stop timeout: a cluster node needs
 > ([measured](../benchmarks.md#three-nodes-against-a-real-bucket)), but not
 > yet under production load.
 
+Give each node a machine of its own. A write that a peer holds may otherwise
+have [both its copies on one](../what-saved-means.md#opt-in-to-writes-held-by-a-peer).
 To try a cluster on one machine first, [`deploy/compose/`](../../deploy/compose/README.md)
 runs the three nodes below in containers against MinIO, with the same
 flags.

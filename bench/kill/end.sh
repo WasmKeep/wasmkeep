@@ -1,6 +1,10 @@
 # What the ownership records say, all through a cell (rule.py): `ruled` begins it, and the end of a cell ends it.
 ruled() {
-  python3 -I "$here/rule.py" --target "$KILL_A:$KILL_METRICS" --target "$KILL_B:$KILL_METRICS" --target "$KILL_C:$KILL_METRICS" \
+  if ! declare -p controls &>/dev/null; then
+    controls=("$KILL_A" "$KILL_B" "$KILL_C")
+    metrics=(--target "$KILL_A:$KILL_METRICS" --target "$KILL_B:$KILL_METRICS" --target "$KILL_C:$KILL_METRICS")
+  fi
+  python3 -I "$here/rule.py" "${metrics[@]}" \
     --binary "$KILL_BIN" --bucket "$KILL_BUCKET" --out rule.jsonl 2>> run.log & rule=$!
 }
 
@@ -24,7 +28,7 @@ ending() {
   [ -z "${KILL_TAMPER_END:-}" ] || bash -c "$KILL_TAMPER_END" >> run.log 2>&1
   # SIGTERM asks for one last sample while the nodes are still serving.
   if ! kill "$rule" || ! wait "$rule"; then echo "final look failed" >> stopped; fi
-  for n in "$KILL_A" "$KILL_B" "$KILL_C"; do say "$(ctl "$n" stop)"; done
+  for n in "${controls[@]}"; do say "$(ctl "$n" stop)"; done
   say "reading the bucket with every node stopped"
   python3 -I "$here/collect.py" bucket --binary "$KILL_BIN" --bucket "$KILL_BUCKET" --out read/bucket2 2>> run.log || say "bucket2: some actors not read"
   "$KILL_BIN" cluster verify --deep --bucket "$KILL_BUCKET" > verify.log 2>&1

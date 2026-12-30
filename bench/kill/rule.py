@@ -18,6 +18,7 @@ import json
 import pathlib
 import re
 import signal
+import string
 import subprocess
 import sys
 import threading
@@ -61,17 +62,19 @@ def state(args):
             nodes = [n for n in said["nodes"] if n["app"] == app["app"] and n["live"]]
             apps[app["app"]] = {"floor": app["floor"], "live": len(nodes), "say": sum(WORD in n["words"] for n in nodes),
                                 "heads": "recorded-head format is enabled" in run("app", "format", "--app", app["app"])}
+            if len(args.target) > 3:
+                apps[app["app"]]["ids"] = sorted(n["id"] for n in nodes)
         return apps
     except (RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
         return f"{type(error).__name__}: {error}"
 
 
 def watch(args, stop):
-    with open(args.out, "a", encoding="utf-8", buffering=1) as out, concurrent.futures.ThreadPoolExecutor(3) as pool:
+    with open(args.out, "a", encoding="utf-8", buffering=1) as out, concurrent.futures.ThreadPoolExecutor(len(args.target)) as pool:
         for n in range(10**9):
             final = stop.is_set()
             begun = time.monotonic()
-            line = {"at": time.time(), "nodes": dict(zip("abc", pool.map(page, args.target)))}
+            line = {"at": time.time(), "nodes": dict(zip(string.ascii_lowercase, pool.map(page, args.target)))}
             if final or n % STATES == 0:
                 line["apps"] = state(args)
             out.write(json.dumps(line) + "\n")
@@ -80,11 +83,11 @@ def watch(args, stop):
             stop.wait(max(0, EVERY - (time.monotonic() - begun)))
 
 
-def by_record(app):
+def by_record(app, size=3):
     if not isinstance(app, dict) or not re.fullmatch(r"\d+\.\d+", str(app.get("floor"))):
         return False
     floor = tuple(map(int, app["floor"].split(".")))
-    return floor >= SINCE and app.get("heads") is True and app.get("live") == app.get("say") == 3
+    return floor >= SINCE and app.get("heads") is True and app.get("live") == app.get("say") == size
 
 
 def counted(rows):
@@ -105,7 +108,7 @@ def counted(rows):
     return total
 
 
-def judge(run, anchors=False, expected=APPS):
+def judge(run, anchors=False, expected=APPS, ids="abc"):
     """[(what, good, detail)] of a cell's rule.jsonl. `anchors`: the cell has holds that wrote
     nothing and died, so that without a record written once more the rule was not on."""
     path = pathlib.Path(run) / "rule.jsonl"
@@ -115,27 +118,35 @@ def judge(run, anchors=False, expected=APPS):
         return [("the ownership records", False, f"cannot read rule.jsonl: {error}")]
     out = []
     states = [(row["at"], row["apps"]) for row in rows if "apps" in row]
-    if not states or not isinstance(states[-1][1], dict):
+    if not states or not isinstance(states[-1][1], dict) or (len(ids) > 3 and "apps" not in rows[-1]):
         return [("the ownership records", False, "no final app status")]
     last = states[-1][1]
     states = [(at, said) for at, said in states if isinstance(said, dict)]
     for app in sorted(set(expected) | {app for _, said in states for app in said}):
         mine = [(at, said[app]) for at, said in states if isinstance(said.get(app), dict)]
-        since = next((at for at, said in mine if by_record(said)), None)
-        good = by_record(last.get(app))
-        off = sum(1 for at, said in mine if since is not None and at > since and said.get("live") == 3 and not by_record(said))
+        since = next((at for at, said in mine if by_record(said, len(ids))), None)
+        good = by_record(last.get(app), len(ids))
+        if good and len(ids) > 3:
+            prefix = "held-" if app == "kill/held" else ""
+            good = last[app].get("ids") == [prefix + n for n in ids]
+        off = sum(1 for at, said in mine if since is not None and at > since and said.get("live") == len(ids) and not by_record(said, len(ids)))
         detail = (f"from {since - rows[0]['at']:.0f} s on, {len(mine)} looks, {off} later ones with a node that did not say so"
                   if good else f"the last look: {last.get(app, 'missing')}")
         out.append((f"{app} goes by its ownership records", good, detail))
     nodes = rows[-1].get("nodes") or {}
-    bad = {}
-    for node in "abc":
+    bad, missing = {}, []
+    for node in ids:
         series = nodes.get(node)
         if not isinstance(series, dict) or not all(
                 name.partition(" ")[0] in METRICS and type(n) is int and n >= 0 for name, n in series.items()):
-            bad[node] = "no readable metrics"
+            if len(ids) > 3:
+                missing.append(node)
+            else:
+                bad[node] = "no readable metrics"
         elif stuck := {name: n for name, n in series.items() if name.startswith("unproven_actors ") and 'state="stuck"' in name and n}:
             bad[node] = stuck
+    if len(ids) > 3:
+        out.append(("final metrics from every node", not missing, f"missing: {missing}" if missing else ", ".join(ids)))
     # One node of an app goes through the sleeping actors, every half hour, and only then says
     # how many are left: a shorter cell has not tried this.
     looked = any(name.startswith("unproven_actors ") for row in rows for series in (row.get("nodes") or {}).values() for name in series or {})

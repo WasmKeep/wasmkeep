@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Judges one cell of tenures.py from its directory (bench/kill/PLAN.md).
 
-    tenures_check.py RUN_DIR [--retention SECS] [--deaths N] [--quick-starts N] [--soon N]
+    tenures_check.py RUN_DIR --six
+    tenures_check.py RUN_DIR [--retention SECS] --deaths N [--quick-starts N] [--soon N]
 
 RUN_DIR holds what tenures.sh leaves, and each node's events-[abc].jsonl and
 node-[abc].log. --retention judges whether the tenures were old: at each kill, and
@@ -24,6 +25,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import check  # noqa: E402
+from tenures import SIX  # noqa: E402
 from check import ledger_check, metric, percentile  # noqa: E402
 
 MODE = check.MODE
@@ -250,25 +252,107 @@ def judge_starts(verdict, run, actions, quick, soon=0):
     metric("tenures/complete_stops", whole)
 
 
-def judge(run, retention, deaths, quick, soon=0):
+def six_deaths(verdict, actions, events, peer_log):
+    """The driver's times bound each death. The two signals also share one machine clock."""
+    print("six nodes:", [a["action"] for a in actions if a["what"] == "begin"])
+    for n, log in events.items():
+        wanted = (["start", "kill", -9] if n in "acd" else []) + ["start", "stop", 0]
+        got = [e["code"] if e["event"] == "exit" else e["event"] for e in log]
+        verdict.gate(f"{n}, signals and exits", got == wanted, str(got))
+
+    def times(what):
+        return {a["node"]: a["at_ms"] for a in actions if a["what"] == what}
+
+    kill, dead, start, ready = map(times, ("kill", "kill done", "start", "ready"))
+    together = [e["at_ms"] for n in "cd" for e in events[n] if e["event"] == "kill"]
+    delta = abs(together[0] - together[1]) if len(together) == 2 else None
+    verdict.gate("both on one machine killed together", delta is not None and delta <= 1000, f"{delta} ms apart")
+    before = [a for a in actions if a["what"] == "before"]
+    [after] = [a for a in actions if a["what"] == "survivors"]
+    at, down, back = min(kill["c"], kill["d"]), max(dead["c"], dead["d"]), min(start["c"], start["d"])
+    order = (before[0]["at_ms"] <= kill["a"] <= dead["a"] < after["at_ms"] <= start["a"] <= ready["a"]
+             <= before[1]["at_ms"] <= at)
+    verdict.gate("a back before the machine dies", order and down < back
+                 and all(kill[n] <= dead[n] < start[n] <= ready[n] for n in "cd"), str(kill))
+    actors = {f"{c}/a{i}" for c, count in SIX.items() for i in range(count)}
+    for look, victims in zip(before, ("a", "cd"), strict=True):
+        records = look["records"]
+        complete = records.keys() == actors and all(owner in events for owner, _ in records.values())
+        verdict.gate(f"ownership before {victims}", complete, f"{len(records)} actors")
+        for n in victims:
+            mine = {a: w for a, (owner, w) in records.items() if owner == n}
+            modes = collections.Counter(MODE[a.split("/")[0]] for a in mine)
+            named = sum(a.startswith("ledgerh/") and w in events and w != n for a, w in mine.items())
+            verdict.valid(f"all modes on {n}", len(modes) == 3 and named, f"{dict(modes)}, {named} witnessed")
+    held = [a for a, (owner, _) in before[0]["records"].items() if owner == "a"]
+    counts = collections.Counter(after["records"][a][0] for a in held)
+    verdict.gate("ownership sampled while a was down", all(n in events for n in counts), f"{len(held)} actors")
+    counts.pop("a", None)
+    print(f"of five survivors, {len(counts)} took actors of a: {dict(counts)}")
+    both = [a for a, (owner, w) in before[1]["records"].items() if a.startswith("ledgerh/") and {owner, w} == {"c", "d"}]
+    verdict.valid("owner and witness on the dead machine", bool(both), f"{len(both)} {both}")
+    early = {a for duration, a, sent, ack in waits(peer_log) if duration is not None and f"ledgerh/{a}" in both
+             and down + 1 <= sent * 1000 <= ack * 1000 < back}
+    verdict.gate("a takeover waits for its witness", not early, f"answered while both down: {sorted(early)}")
+    return [("a", kill["a"], dead["a"]), ("cd", at, down)]
+
+
+def again(verdict, faults, class_, actors, took):
+    # Action times are rounded down to milliseconds. Skip the millisecond of the last exit.
+    for i, (nodes, at, down) in enumerate(faults):
+        until = min(at + AGAIN * 1000, faults[i + 1][1] if i + 1 < len(faults) else float("inf"))
+        first = {}
+        for duration, actor, sent, ack in took:
+            if duration is not None and down + 1 <= sent * 1000 <= ack * 1000 <= until:
+                first.setdefault(actor, ack - at / 1000)
+        missing = sorted(actors - first.keys())
+        verdict.gate(f"{class_}, every actor acknowledges within {AGAIN} s after {nodes}", not missing,
+                     f"missing: {missing}" if missing else f"last after {max(first.values()):.2f} s")
+
+
+def first_bucket(verdict, read, actors):
+    """The next read (itself checked against every ack) may have caught up."""
+    late = bad = 0
+    for actor in actors:
+        first, next_ = (check.lines_of(read / via, "ledgerh", actor) for via in ("bucket1", "nodes/a"))
+        if first is None or next_ is None or first != next_[:len(first)]:
+            bad += 1
+        else:
+            late += len(next_) - len(first)
+    verdict.gate("ledgerh, bucket at once", not bad, f"{bad} unreadable or different prefixes, {late} still to upload")
+
+
+def judge(run, retention, deaths, quick, soon=0, six=False):
     verdict = check.Verdict()
+    ids = "abcdef" if six else "abc"
+    events = {n: rows(run / f"events-{n}.jsonl") for n in ids}
+    actions = rows(run / "actions.jsonl")
+    if six:
+        faults = six_deaths(verdict, actions, events, run / "logs/ledgerh.log")
     read = run / "read"
-    folders = {"nodes a": read / "nodes/a", "nodes b": read / "nodes/b", "nodes c": read / "nodes/c",
-               "bucket after the stop": read / "bucket2"}
+    folders = {f"nodes {n}": read / "nodes" / n for n in ids}
+    folders["bucket after the stop"] = read / "bucket2"
     answered = True
-    for class_, wanted in ACTORS.items():
+    for class_, wanted in (SIX if six else ACTORS).items():
         log = run / "logs" / f"{class_}.log"
         batches = {}
         sent, acked, _ = ledger_check.read_logs([log], batches)
         verdict.valid(f"{class_}, all written to", len(set(sent.values())) == wanted, f"{len(set(sent.values()))} of {wanted}")
         all_sent, all_acked, missed = check.with_last(run, class_, sent, acked)
         more = len(all_sent) - len(sent)
-        verdict.gate(f"{class_}, one more write through every node", more == 3 * wanted and not missed,
-                     f"{more - len(missed)} of {3 * wanted} acknowledged")
+        last = more == len(ids) * wanted and not missed
+        if six:
+            actors = {f"a{i}" for i in range(wanted)}
+            expected = {f"last-{n}-{a}": a for a in actors for n in ids}
+            last &= all_sent == {**sent, **expected} and set(sent.values()) == actors
+            if class_ == "ledgerh":
+                first_bucket(verdict, read, actors)
+        verdict.gate(f"{class_}, one more write through every node", last,
+                     f"{more - len(missed)} of {len(ids) * wanted} acknowledged")
         where = dict(folders) if class_ == "ledgerh" else {"bucket at once": read / "bucket1", **folders}
         for name, folder in where.items():
-            ids = (all_sent, all_acked) if name == "bucket after the stop" else (sent, acked)
-            summary, problems, silent = check.check_ids(folder, class_, *ids, batches=batches)
+            writes = (all_sent, all_acked) if name == "bucket after the stop" else (sent, acked)
+            summary, problems, silent = check.check_ids(folder, class_, *writes, batches=batches)
             answered &= not silent
             verdict.gate(f"{class_} answers, {name}", not silent, f"not readable: {', '.join(silent)}" if silent else "every actor")
             verdict.gate(f"{class_}, {name}", bool(acked) and not ledger_check.violations(summary, problems),
@@ -277,15 +361,17 @@ def judge(run, retention, deaths, quick, soon=0):
             for problem in problems[:20]:
                 print(f"  PROBLEM {problem}")
         took = waits(log)
+        if six:
+            again(verdict, faults, class_, actors, took)
         long = sorted((a, round(last - at if s is None else s)) for s, a, at, last in took if s is None or s > AGAIN)
         verdict.gate(f"{class_}, every write acknowledged within {AGAIN} s", not long,
-                     f"actor and seconds: {long[:9]}" if long else f"the longest took {max(s for s, *_ in took):.1f} s")
+                     f"actor and seconds: {long[:9]}" if long else f"the longest took {max((s for s, *_ in took), default=0):.1f} s")
         good = [s for s, *_ in took if s is not None]
         metric(f"tenures/{class_}/acked", len(acked))
         for label, p in (("p50", 0.5), ("p99", 0.99), ("max", 1)):
             metric(f"tenures/{class_}/ack_{label}", round(percentile(good, p) * 1e9), "ns")
 
-    for class_ in ("t", "tb"):
+    for class_ in (() if six else ("t", "tb")):
         problems, told, cut = flushes(run / "logs" / f"{class_}.log", class_, {"bucket at once": read / "bucket1", **folders})
         if class_ == "t":
             # A strict actor is given up when its flush is cut: the client gets an error.
@@ -295,19 +381,18 @@ def judge(run, retention, deaths, quick, soon=0):
         metric(f"tenures/flush_{class_}/answers", told)
         metric(f"tenures/flush_{class_}/cut", cut)
 
-    check.judge_restores(verdict, run)
-    check.judge_all_open(verdict, run)
-    check.judge_rule(verdict, run)
+    if not six:
+        check.judge_restores(verdict, run)
+    check.judge_all_open(verdict, run, ids)
+    check.judge_rule(verdict, run, ids=ids)
 
     verify = (run / "verify.log").read_text(encoding="utf-8").rstrip()
     whole = verify.endswith("verify-exit=0")
     verdict.gate("cluster verify --deep", whole, verify.splitlines()[-1])
     verdict.gate("whatever verify calls whole answered", answered or not whole, "every actor" if answered else "verify found nothing, and actors did not answer")
 
-    events = {n: rows(run / f"events-{n}.jsonl") for n in "abc"}
     unasked = [(n, e) for n, es in events.items() for e in es if e["event"] == "exit-unasked"]
     verdict.gate("no node stopped by itself", not unasked, str(unasked[:3]) if unasked else "none")
-    actions = rows(run / "actions.jsonl")
     kills = sum(a["what"] == "kill done" and "exit -9" in a["said"] for a in actions)
     begun, ended = (sum(a["what"] == w for a in actions) for w in ("begin", "end"))
     verdict.valid("deaths", kills == deaths and begun == ended > 0, f"{kills} of {deaths} SIGKILLs, {ended} of {begun} actions done")
@@ -315,6 +400,8 @@ def judge(run, retention, deaths, quick, soon=0):
     verdict.gate("every start ready within 120 s", not late, str(late) if late else "all")
     verdict.valid("run not cut short", not (run / "stopped").exists(), "whole" if not (run / "stopped").exists() else (run / "stopped").read_text(encoding="utf-8").strip())
 
+    if six:
+        return verdict
     if (run / "leases.jsonl").exists():
         judge_starts(verdict, run, actions, quick, soon)
     else:
@@ -354,11 +441,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("run", type=pathlib.Path)
     parser.add_argument("--retention", type=float)
-    parser.add_argument("--deaths", type=int, required=True, help="the SIGKILLs the cell was meant to have")
+    cell = parser.add_mutually_exclusive_group(required=True)
+    cell.add_argument("--six", action="store_true")
+    cell.add_argument("--deaths", type=int, help="the SIGKILLs the cell was meant to have")
     parser.add_argument("--quick-starts", type=int, default=0)
     parser.add_argument("--soon", type=int, default=0)
     args = parser.parse_args()
-    verdict = judge(args.run, args.retention, args.deaths, args.quick_starts, args.soon)
+    try:
+        verdict = judge(args.run, args.retention, 3 if args.six else args.deaths, args.quick_starts, args.soon, args.six)
+    except (OSError, KeyError, IndexError, ValueError, TypeError, ledger_check.Bad) as error:
+        print(f"RESULT FAIL: incomplete or invalid records: {error}")
+        return 1
     if verdict.failed:
         print(f"RESULT FAIL: {', '.join(verdict.failed)}" + (f" (and void: {', '.join(verdict.void)})" if verdict.void else ""))
         return 1

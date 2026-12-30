@@ -25,6 +25,7 @@ cannot be read is not counted as lost writes.
 | **A node and its witness** | what a double loss gives up | 30 rounds of `pairs.py` for the [full test](#what-a-minor-release-needs-again) |
 | **Paused owner** | whether the former owner can acknowledge after takeover | `live.py paused`, four stops under ledger load, one with uploads in flight |
 | **Moving clock** | what a step or drift changes for owners and alarms | `live.py clock`, one process only, with the driver's clock left alone |
+| **Six nodes** | who takes the actors of one node, and what survives two deaths on one machine | one run of `tenures.sh RUN_DIR six` on the released binary and a real bucket |
 
 Killing each node every nine minutes cannot test what happens when an
 actor stays on one node longer than the bucket keeps its history.
@@ -58,6 +59,43 @@ actor stays on one node longer than the bucket keeps its history.
 3. The nodes stop; the bucket is read again; `cluster verify --deep`.
 4. Whatever `verify` calls whole must have answered in step 2. If not, that is a
    failure of its own.
+
+## Six nodes: the gates
+
+One fresh prefix, both apps on all six processes, a and b on one machine,
+c and d on another, e and f on the third. Write once a second to six ledgers
+of each strict and batched class and 48 of the peer-held class, so that some
+almost surely have both copies on one machine. At 600 s
+kill a. At 960 s kill c and d together. Each time, start the dead nodes
+after 60 s with their own data directories. At 1320 s do the usual end.
+The short local trial has the same gates, with shorter waits.
+
+- Keep each actor's owner and named witness just before each death.
+  Require actors of all three modes on each victim and a named witness
+  among its peer-held actors. Count the actors with both copies on the
+  machine that dies. Require at least one, or the trial missed that case.
+  While a is down, read ownership again and report how
+  many of the five survivors took some and how many each took.
+  [Placement](../../docs/failover-and-scaling.md#how-it-scales) promises
+  no minimum number of takers.
+- Require the three SIGKILL exits, the two on the same machine within
+  one second, all three starts ready, no unasked exit and six clean final
+  exits. After **each** fault every actor of every class must acknowledge
+  a write sent after the deaths, within 120 s of the first kill and before
+  the next fault. Count from the driver's clock, including retries.
+- Every acknowledged id exactly once with its number, no gaps, repeats or
+  unsent ids. Require every actor through all six routes, one further write
+  through each and everything in the stopped bucket. Require the first
+  bucket read too, allowing only a trailing run still to upload in peer-held.
+  Strict and batched lose nothing. Even when owner and witness die together
+  a takeover must wait for the witness and recover its writes. Fail if
+  a new write to such an actor succeeds while both are down. Only **permanent**
+  loss of both copies before upload risks the outstanding tail (at most
+  4 MiB and 2 s per actor, measured ahead of the bucket). We neither wipe
+  a store nor accept loss, so excuse no missing id after recovery
+  ([promise](../../docs/what-saved-means.md), [wait](../../docs/cluster-operations.md#an-actor-that-waits-for-its-witness)).
+- Require deep verification, both apps going by their ownership records on
+  all six nodes and readable final metrics from each (`rule.py`).
 
 ## A live owner: the gates
 
@@ -213,7 +251,7 @@ run the following tests.
 ## Not covered by any of these yet
 
 A network cut between nodes and a bucket that is slow or refuses (`relay.py` is
-there for both), machines instead of processes, operator commands during faults
+there for both), physical power loss, operator commands during faults
 (delete, restore, move) and AWS S3.
 
 A stall of everything before one node's bucket is worth an ending of its own in `pairs.py`: a
