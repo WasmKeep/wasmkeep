@@ -6,12 +6,16 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+[Full notes](docs/changelog/unreleased.md)
+
+## 0.28.0 (2026-12-30)
+
 - **Before you finalize a cluster to 0.28, upgrade every machine that runs `wasmkeep` commands,** a backup host above all, and let no backup run meanwhile: an older `wasmkeep` cannot read the new backups, and what it backs up afterwards is restored only with a flag.
 - **What a read answered stays true after a crash.** An upload that a lost node had left on its way could take an answer back, or leave an actor that no node opened. Each actor's record now says which history is its own. Backups say how certain they are of each actor.
 - **An app moves to these records while it runs:** `wasmkeep app format --enable` closed it for more than 40 seconds before.
 - **Deploy from GitHub Actions,** with the bucket key in the deploy step alone.
 
-[Full notes](docs/changelog/unreleased.md)
+[Full notes](docs/changelog/0.28.0.md)
 
 ## 0.27.0 (2026-12-29)
 
@@ -174,16 +178,9 @@ Tagged, and never published: all of it comes with 0.20.1.
 
 [Full notes](docs/changelog/0.18.6.md)
 
-## 0.18.5 (2026-12-24)
-
-- Upgrade soon if a class has `writes = "peer-held"`: since 0.13, an actor that one node held for over an hour could answer `503` for good after that node was lost. No write was lost, and an actor that is stuck answers again once a node runs this version.
-- `wasmkeep cluster verify` says it of such an actor. It called it whole.
-- A `wasmkeep actor restore` asked for before an actor deleted itself can no longer bring the deleted data back.
-
-[Full notes](docs/changelog/0.18.5.md)
-
 ## Older versions
 
+- [0.18.5](docs/changelog/0.18.5.md) (2026-12-24): Upgrade soon if a class has `writes = "peer-held"`: since 0.13, an actor that one node held for over an hour could answer `503` for good after that node was lost. No write was lost, and an actor that is stuck answers again once a node runs this version.
 - [0.18.4](docs/changelog/0.18.4.md) (2026-12-24): Act now if a class of an aggregation tree or of a large room has `expire-after-idle`: that limit deletes their parts one by one, and with them totals and messages. Take the limit off with a deploy, then upgrade.
 - [0.18.3](docs/changelog/0.18.3.md) (2026-12-24): Act now if a class of a sharded map has `expire-after-idle`: since 0.12.0, that limit deletes parts of the map that nobody used for a while, with their rows and without an error. Take the limit off with a deploy, then upgrade.
 - [0.18.2](docs/changelog/0.18.2.md) (2026-12-24): Upgrade soon if you restored a shard of a sharded key-value map: since 0.17.0, `check` could say clean while that shard served old rows. The fix is in the SDKs, so build and deploy your app again.

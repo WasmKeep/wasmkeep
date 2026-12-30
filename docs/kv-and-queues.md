@@ -28,7 +28,7 @@ notices of the libraries compiled into them.
 a clone instead.
 
 ```bash
-v=0.27.0   # the version your nodes run
+v=0.28.0   # the version your nodes run
 c=wasmkeep-components-$v
 curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
   tar xz --strip-components=1 "$c/kv.wasm" "$c/queue.wasm"
@@ -216,7 +216,7 @@ and their keeper), `directory.wasm` (the published map) and `map-operator.wasm`
 `wasmkeep-components-<version>.tar.gz`, with the notices of the libraries in them.
 
 ```bash
-v=0.27.0   # the version your nodes run
+v=0.28.0   # the version your nodes run
 c=wasmkeep-components-$v
 curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
   tar xz --strip-components=1 "$c/sharded-kv.wasm" "$c/directory.wasm" "$c/map-operator.wasm"
