@@ -1,0 +1,23 @@
+//! What a node does with an actor while it holds it, as one piece of code: the server runs it,
+//! and the simulations in `sim/` run the same. What it needs of either comes in through small
+//! traits ([`Clock`](crate::lease::Clock), [`Timer`]); it knows no runtime and no store.
+//!
+//! - [`NodeValidity`]: until when the node's lease is valid, for every hold under it.
+//! - [`LeaseView`]: what a hold's own work asks of it, above all whether it may still act.
+//!
+//! No future here is said to be `Send`: it is if the caller's types are, as a server's, and
+//! need not be in a simulation. Nothing here blocks: in a simulation that would stop the time.
+
+mod signal;
+mod timer;
+mod validity;
+mod view;
+
+pub use signal::{Changes, Closed, Signal};
+#[cfg(madsim)]
+pub use timer::Stall;
+pub use timer::Timer;
+pub use validity::NodeValidity;
+#[cfg(madsim)]
+pub use validity::ValidityFault;
+pub use view::{Cell, LeaseView};

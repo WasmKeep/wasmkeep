@@ -3,7 +3,12 @@
 //! different clocks can be compared, and its skewed clock. (The driver of
 //! the retired per-actor lease and `madsim_lease` were removed in 0.15.)
 
+use std::time::Duration;
+
 use wasmkeep_cluster::lease::Clock;
+#[cfg(madsim)]
+use wasmkeep_cluster::tenure::Stall;
+use wasmkeep_cluster::tenure::Timer;
 
 /// What a node believed: "I own the actor from `from_ms` to `until_ms`",
 /// both in global time.
@@ -42,6 +47,81 @@ pub fn machine_start_ms() -> u64 {
     #[cfg(not(madsim))]
     let machine: u64 = 0;
     machine.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 30
+}
+
+/// The timer of the simulated runtime, whose time is the same on every machine.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SimTimer;
+
+impl Timer for SimTimer {
+    #[cfg(madsim)]
+    type Moment = madsim::time::Instant;
+    #[cfg(madsim)]
+    type Sleep = madsim::time::Sleep;
+    /// Outside of a simulation nothing waits.
+    #[cfg(not(madsim))]
+    type Moment = std::time::Instant;
+    #[cfg(not(madsim))]
+    type Sleep = std::future::Pending<()>;
+
+    fn now(&self) -> Self::Moment {
+        Self::Moment::now()
+    }
+
+    fn left(&self, then: Self::Moment) -> Duration {
+        then.saturating_duration_since(self.now())
+    }
+
+    #[cfg(madsim)]
+    fn sleep_until(&self, then: Self::Moment) -> Self::Sleep {
+        madsim::time::sleep_until(then)
+    }
+
+    #[cfg(not(madsim))]
+    fn sleep_until(&self, _then: Self::Moment) -> Self::Sleep {
+        std::future::pending()
+    }
+
+    fn sleep(&self, duration: Duration) -> Self::Sleep {
+        const FAR: Duration = Duration::from_secs(1 << 30);
+        self.sleep_until(self.now() + duration.min(FAR))
+    }
+
+    #[cfg(madsim)]
+    async fn stalls(&self, at: Stall) {
+        let for_ms = STALLS.with(|s| s.borrow_mut().as_mut().map_or(0, |stalls| stalls(at)));
+        if for_ms > 0 {
+            madsim::time::sleep(Duration::from_millis(for_ms)).await;
+        }
+    }
+}
+
+#[cfg(madsim)]
+type Stalls = Box<dyn FnMut(Stall) -> u64>;
+
+#[cfg(madsim)]
+thread_local! {
+    static STALLS: std::cell::RefCell<Option<Stalls>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Pauses the shared code where it says that it may be paused, by the milliseconds that
+/// `stalls` gives for each place, until the guard is dropped: one simulation's own.
+#[cfg(madsim)]
+pub fn stall_by(stalls: impl FnMut(Stall) -> u64 + 'static) -> StallGuard {
+    STALLS.with(|s| *s.borrow_mut() = Some(Box::new(stalls)));
+    StallGuard(())
+}
+
+#[cfg(madsim)]
+#[must_use]
+#[derive(Debug)]
+pub struct StallGuard(());
+
+#[cfg(madsim)]
+impl Drop for StallGuard {
+    fn drop(&mut self) {
+        STALLS.with(|s| s.borrow_mut().take());
+    }
 }
 
 /// A node's clock: global time shifted by a fixed skew.

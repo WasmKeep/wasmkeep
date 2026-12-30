@@ -1,0 +1,42 @@
+use std::ops::Add;
+use std::time::Duration;
+
+/// The timer of the runtime that the code runs on: what an upload and its pauses are bounded
+/// by. Not [`Clock::steady_ms`](crate::lease::Clock::steady_ms), which a lease is held against:
+/// that one goes on while the machine sleeps, and a runtime's need not.
+///
+/// A deadline is a moment and never what is left: a process that was paused in between would
+/// have that much again from when it goes on.
+pub trait Timer {
+    type Moment: Copy + Ord + Add<Duration, Output = Self::Moment>;
+    /// What the sleeps give.
+    type Sleep: Future<Output = ()>;
+
+    fn now(&self) -> Self::Moment;
+
+    /// What is left until `then`, nothing once it is over.
+    fn left(&self, then: Self::Moment) -> Duration;
+
+    /// Done at `then`.
+    fn sleep_until(&self, then: Self::Moment) -> Self::Sleep;
+
+    /// Done once `duration` is over from this call on, whatever its length.
+    fn sleep(&self, duration: Duration) -> Self::Sleep;
+
+    /// Where a process may be paused for any time and it matters (simulation builds only):
+    /// a simulation makes some of them last.
+    #[cfg(madsim)]
+    fn stalls(&self, _at: Stall) -> impl Future<Output = ()> {
+        std::future::ready(())
+    }
+}
+
+/// The places that a simulation may pause at ([`Timer::stalls`]).
+#[cfg(madsim)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stall {
+    /// A request under a lease: before the look at how long it is valid.
+    BeforeLook,
+    /// After that look, and before the first or next part of the request is sent.
+    BeforeSend,
+}

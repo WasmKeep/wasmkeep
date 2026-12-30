@@ -20,7 +20,9 @@ use object_store::path::Path as StorePath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use wasmkeep_cluster::alarm_index::{self, Entry};
 use wasmkeep_cluster::control::{self, Control};
-use wasmkeep_cluster::lease::{Clock, LeaseConfig, Now, Until, Version};
+#[cfg(test)]
+use wasmkeep_cluster::lease::Until;
+use wasmkeep_cluster::lease::{Clock, LeaseConfig, Now, Version};
 use wasmkeep_cluster::membership::{DrainState, InvalidNodeId, Membership, NODES_PREFIX, NodeInfo};
 use wasmkeep_cluster::node_lease::Owners;
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
@@ -552,7 +554,7 @@ pub fn restored_actor_waits() -> Duration {
 pub const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(3);
 
 /// Wall clock in milliseconds since the Unix epoch.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct SystemClock;
 
 impl Clock for SystemClock {
@@ -562,6 +564,31 @@ impl Clock for SystemClock {
 
     fn steady_ms(&self) -> u64 {
         wasmkeep_cluster::lease::steady_ms()
+    }
+}
+
+/// The timer of this process's runtime.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RuntimeTimer;
+
+impl wasmkeep_cluster::tenure::Timer for RuntimeTimer {
+    type Moment = tokio::time::Instant;
+    type Sleep = tokio::time::Sleep;
+
+    fn now(&self) -> Self::Moment {
+        tokio::time::Instant::now()
+    }
+
+    fn left(&self, then: Self::Moment) -> Duration {
+        then.saturating_duration_since(self.now())
+    }
+
+    fn sleep_until(&self, then: Self::Moment) -> Self::Sleep {
+        tokio::time::sleep_until(then)
+    }
+
+    fn sleep(&self, duration: Duration) -> Self::Sleep {
+        tokio::time::sleep(duration)
     }
 }
 
@@ -3747,6 +3774,8 @@ mod hop_check_tests;
 mod placing_tests;
 #[cfg(test)]
 mod sender_tests;
+#[cfg(test)]
+mod tenure_traces;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

@@ -326,14 +326,14 @@ pub(super) fn close_for_lapse(sockets: &Sockets) {
 /// lease. Ends when the cluster goes.
 pub(super) async fn close_sockets_at_lapse(
     sockets: std::sync::Weak<Sockets>,
-    mut changes: tokio::sync::watch::Receiver<wasmkeep_cluster::holds::Validity>,
+    mut changes: wasmkeep_cluster::tenure::Changes<wasmkeep_cluster::holds::Validity>,
 ) {
     // The epoch of the validity sockets were opened under, while valid.
     let mut armed: Option<u64> = None;
     loop {
         // Marked seen before the check: a change landing after it wakes the
         // wait below at once.
-        let validity = *changes.borrow_and_update();
+        let validity = changes.look();
         let now = crate::cluster::now();
         let valid = validity.valid(now);
         if let Some(epoch) = armed
@@ -367,6 +367,7 @@ mod tests {
     use super::*;
     use crate::websocket::Outgoing;
     use wasmkeep_cluster::holds::Validity;
+    use wasmkeep_cluster::tenure::Signal;
 
     fn opened(sockets: &Sockets, name: &str) -> crate::websocket::Opened {
         let owner = ActorAddress::new("default", "chat", name).unwrap();
@@ -389,24 +390,26 @@ mod tests {
         let sockets = Arc::new(Sockets::default());
         let mut one = opened(&sockets, "one");
         let far = crate::cluster::now().plus(600_000);
-        let (validity, changes) = tokio::sync::watch::channel(Validity {
+        let validity = Signal::new(Validity {
             until: Some(far),
             epoch: 1,
         });
-        tokio::spawn(close_sockets_at_lapse(Arc::downgrade(&sockets), changes));
+        tokio::spawn(close_sockets_at_lapse(
+            Arc::downgrade(&sockets),
+            validity.subscribe(),
+        ));
         tokio::task::yield_now().await;
         // Seen late: valid again already, in a later epoch.
-        validity.send_replace(Validity {
-            until: Some(far),
-            epoch: 2,
-        });
+        validity.modify(|v| v.epoch = 2);
         assert_eq!(closed(&mut one).await, (1012, "node lost its lease".into()));
         // Armed again in the new epoch: a socket opened now is closed at
         // the next lapse.
         let mut two = opened(&sockets, "two");
-        validity.send_replace(Validity {
-            until: None,
-            epoch: 3,
+        validity.modify(|v| {
+            *v = Validity {
+                until: None,
+                epoch: 3,
+            };
         });
         assert_eq!(closed(&mut two).await.0, 1012);
     }
@@ -415,11 +418,14 @@ mod tests {
     async fn the_end_of_validity_closes_every_socket_without_a_write() {
         let sockets = Arc::new(Sockets::default());
         let mut one = opened(&sockets, "one");
-        let (_validity, changes) = tokio::sync::watch::channel(Validity {
+        let validity = Signal::new(Validity {
             until: Some(crate::cluster::now().plus(200)),
             epoch: 1,
         });
-        tokio::spawn(close_sockets_at_lapse(Arc::downgrade(&sockets), changes));
+        tokio::spawn(close_sockets_at_lapse(
+            Arc::downgrade(&sockets),
+            validity.subscribe(),
+        ));
         assert_eq!(closed(&mut one).await.0, 1012);
     }
 
