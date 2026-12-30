@@ -15,9 +15,9 @@ Workers strong is the platform, not the runtime.
 
 - **Durable actors on your own servers, with failover.** Each actor's
   SQLite database is replicated to any S3-compatible bucket, and when a
-  node dies another takes its actors over. In the [2026-12-29 test on 0.27.0](benchmarks.md#three-nodes-against-a-real-bucket),
+  node dies another takes its actors over. In the [2026-12-30 test on 0.28.0](benchmarks.md#three-nodes-against-a-real-bucket),
   39 process kills in two hours lost no acknowledged durable writes and
-  two plain ledger writes. A separate test lost peer-held writes when
+  one plain ledger write. A separate test lost peer-held writes when
   both holders failed. workerd also supports clustering as an
   [experiment](https://workerd.dev/docs/cluster/): several instances share a
   bucket, and each write waits for it
