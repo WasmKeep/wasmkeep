@@ -92,6 +92,7 @@ pub(super) async fn node_lease_loop(cluster: std::sync::Weak<Cluster>) {
         c.release_node_lease(&mut lease).await;
         return;
     }
+    let written = tokio::time::Instant::now();
     let renewals = c.renewals;
     // A raised pool claim asks for a write now (ADR 0055, section 4).
     let claims_write = Arc::clone(&c.claims_write);
@@ -111,6 +112,7 @@ pub(super) async fn node_lease_loop(cluster: std::sync::Weak<Cluster>) {
     // stops it before it serves. Refused only on an answer; without one
     // the node stays checking (no acquisition waits less), its lease
     // renewed each period, and the floor is read again after each renewal.
+    // Over a floor far below, the nodes are listed again too, after a wait.
     let mut floor_read = false;
     // Whether the write before this one brought no newer date.
     let mut failed_before = false;
@@ -122,7 +124,7 @@ pub(super) async fn node_lease_loop(cluster: std::sync::Weak<Cluster>) {
             // Never past a renewal that is due: the read is dropped, made
             // again after the renewal.
             let read = tokio::select! {
-                read = c.read_floor() => Some(Some(read)),
+                read = c.floor_once_live(written) => Some(Some(read)),
                 _ = stop.wait_for(|s| *s) => None,
                 () = tokio::time::sleep_until(next) => Some(None),
             };
@@ -133,7 +135,14 @@ pub(super) async fn node_lease_loop(cluster: std::sync::Weak<Cluster>) {
                     return;
                 }
                 Some(None) => {}
-                Some(Some(read)) => match read {
+                Some(Some(Err(why))) => {
+                    tracing::error!("{why}");
+                    // It held nothing: acquisitions wait for the verdict.
+                    c.release_node_lease(&mut lease).await;
+                    c.identity.send_replace(Identity::VersionSkew(why));
+                    return;
+                }
+                Some(Some(Ok(read))) => match read {
                     super::identity::FloorRead::Allowed(_) => {
                         floor_read = true;
                         // A verdict reached meanwhile (a twin found by the
@@ -382,7 +391,7 @@ impl Cluster {
                             return None;
                         }
                         // The nodes listed again, right before the write.
-                        if let Some(why) = self.version_recheck(&listed.0, listed.1).await {
+                        if let Some(why) = self.version_recheck(floor, &listed.0, listed.1).await {
                             tracing::error!("{why}");
                             self.identity.send_replace(Identity::VersionSkew(why));
                             return None;

@@ -60,7 +60,7 @@ pub fn skew<'a>(this: Minor, live: impl IntoIterator<Item = &'a NodeInfo>) -> Ve
             Some(other) if beside(this, other) => None,
             Some(_) => Some(format!(
                 "node `{}` runs `{}`; this version ({this}) runs only beside {}. Upgrade one \
-                 minor version at a time",
+                 minor version at a time, or stop every node and start them all on one version",
                 n.id,
                 n.version,
                 range(this)
@@ -76,56 +76,96 @@ pub fn skew<'a>(this: Minor, live: impl IntoIterator<Item = &'a NodeInfo>) -> Ve
         .collect()
 }
 
+/// Whether a floor (as read) is more than one minor version below `this`: a node of `this`
+/// then starts only while no node of another version runs ([`starts_over`]), and looks
+/// for one again once its own lease is there.
+pub fn far_below(found: Option<Minor>, this: Minor) -> bool {
+    let floor = floor::in_force(found);
+    floor < this && this.previous() != Some(floor)
+}
+
 /// Whether a node of minor version `this` may start over `floor` from
-/// below (section 3): refused when the app has registered nodes and its
-/// floor is below N-1, since the upgrade before this one was never
-/// finalized. An app with no registered node passes: nothing ran it, and what
-/// is older than the forms this version reads is refused before ([`too_old`]).
+/// below (section 3). Over a floor of N-1 or higher it may: the upgrade is a rolling one, and
+/// [`skew`] judges the live nodes. Over an older one, from [`floor::OLDEST`] on, it may once
+/// every node of another version has stopped for sure ([`NodeVersion::stopped`]).
 ///
-/// `live_at_this` names the live nodes of the app that run `this` minor
-/// version (the asking node left out). One is there when the app's first
-/// node of `this` started with nothing registered (an app with state but
-/// no floor record, section 3): no older node needs to be brought back,
-/// and `finalize` with this version records the floor, so the refusal
-/// names that instead of the way down.
-pub fn floor_from_below(
+/// What the bucket then holds is what a version from that floor on wrote, under that floor,
+/// and this version reads all of it. That holds too where a later version ran and nobody
+/// finalized it: it wrote nothing that the floor's version does not read. The danger of such
+/// a floor is a node of an old version that comes back beside this one, which the floor
+/// alone lets start. So a live one refuses this start, and so does one whose lease does not
+/// prove its end: it may still act, and an ownership record may name it. An ownership record
+/// names no other holder: each is a node with its lease. One that starts later finds this
+/// node live and refuses itself ([`skew`], in every version since 0.9), unless it is of the
+/// version right before or after: such a pair may serve together, whatever the floor.
+///
+/// An app with no registered node passes: nothing ran it, and what
+/// is older than the forms this version reads is refused before ([`too_old`]).
+/// `others`: the registered nodes of the app, the asking node left out.
+///
+/// # Errors
+/// Why not, naming the nodes, and what to do.
+pub fn starts_over(
     floor: Option<Minor>,
     this: Minor,
     registered: bool,
-    live_at_this: &[&str],
+    others: &[NodeVersion],
 ) -> Result<(), String> {
-    let found = floor;
-    let floor = floor::in_force(floor);
-    if !registered || floor >= this || this.previous() == Some(floor) {
+    if !registered || !far_below(floor, this) {
         return Ok(());
     }
-    if !live_at_this.is_empty() {
-        let record = found.map_or_else(
-            || format!("has no upgrade floor record (in force: {floor})"),
-            |f| format!("has its upgrade floor at {f}"),
-        );
-        let nodes = live_at_this
-            .iter()
-            .map(|n| format!("`{n}`"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(format!(
-            "this app {record}, and this binary is {this}, but a node of {this} already serves \
-             it ({nodes}): run `wasmkeep cluster upgrade finalize` with this version's \
-             `wasmkeep` to record the floor at {this}, then start this node again. Finalize \
-             names any node that must stop or be upgraded first"
-        ));
-    }
+    let floor = floor::in_force(floor);
     let step = this.previous().map_or_else(
         || "the version before this one".to_owned(),
         |p| p.to_string(),
     );
-    Err(format!(
-        "this app's upgrade floor is {floor}: its upgrade to {step} was never finalized, and \
-         this binary is {this}. Upgrade one minor version at a time: bring every node to \
-         {step}, run `wasmkeep cluster upgrade finalize` with that version's `wasmkeep`, then \
-         install {this}"
-    ))
+    if floor < floor::OLDEST || floor.major != this.major {
+        return Err(format!(
+            "this app's upgrade floor is {floor}, and this binary is {this}. Bring every node to \
+             {step}, run `wasmkeep cluster upgrade finalize` with that version's `wasmkeep`, then \
+             install {this}"
+        ));
+    }
+    let other: Vec<&NodeVersion> = others.iter().filter(|n| n.minor != Some(this)).collect();
+    let live: Vec<&NodeVersion> = other.iter().copied().filter(|n| n.live).collect();
+    if !live.is_empty() {
+        return Err(format!(
+            "this app's upgrade floor is {floor}, more than one minor version below this binary \
+             ({this}), and nodes of another version run: {}. Either stop every node, and start \
+             them all on {this}. Or go on one minor version at a time, while they serve: with \
+             every node on {step}, run `wasmkeep cluster upgrade finalize` with the `wasmkeep` \
+             of {step}, then start this node again",
+            named(&live)
+        ));
+    }
+    let unproven: Vec<&NodeVersion> = other.into_iter().filter(|n| !n.stopped()).collect();
+    if !unproven.is_empty() {
+        return Err(format!(
+            "this app's upgrade floor is {floor}, more than one minor version below this binary \
+             ({this}), so no node of another version may run, and the lease of these was never \
+             released, nor fenced for longer than a lease's ttl plus grace: {}. A stale lease is \
+             not proof of a stop (the node may be cut off or slow, and still act): make sure \
+             that each has ended, run `wasmkeep cluster fence <id>` for it, wait 15 s, then \
+             start this node again",
+            named(&unproven)
+        ));
+    }
+    Ok(())
+}
+
+/// [`starts_over`] with every node of another version stopped for sure, for the simulation of
+/// two versions, whose nodes are live or gone and are judged by [`skew`].
+///
+/// # Errors
+/// As [`starts_over`].
+#[doc(hidden)]
+pub fn floor_from_below(
+    floor: Option<Minor>,
+    this: Minor,
+    registered: bool,
+    _live_at_this: &[&str],
+) -> Result<(), String> {
+    starts_over(floor, this, registered, &[])
 }
 
 /// What the gate table says of one format (section 2).
@@ -1930,10 +1970,12 @@ pub enum Born {
     TooOld(String),
 }
 
-/// The lowest floor that a node of this version starts on beside other nodes of the
-/// app ([`floor_from_below`]): the minor version before this one, and never below
-/// [`floor::OLDEST`], which stays when a release removes no reader. A major version has
-/// none before it ([`Minor::previous`]): before 1.0, `floor_from_below` and this have to
+/// The lowest floor that a node of this version starts on beside live nodes of another
+/// version, which is what an app that is created again gets: the minor version before this
+/// one, and never below [`floor::OLDEST`], which stays when a release removes no reader. Over
+/// a lower one, from the oldest on, a node starts too, once those have all stopped
+/// ([`starts_over`]). A major version has
+/// none before it ([`Minor::previous`]): before 1.0, `starts_over` and this have to
 /// say which 0.x comes before.
 ///
 /// # Errors

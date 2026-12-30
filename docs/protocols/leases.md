@@ -191,13 +191,16 @@ The steps, in this order:
    actors in the bucket or another registered node. Then read the app's generation floor
    ([ADR 0045](../adr/0045-the-generation-floor-of-a-restored-app.md)).
 4. **Check the versions of the other nodes**
-   ([ADR 0043](../adr/0043-rolling-upgrades.md)). Beside it, **check that nobody
-   else uses this node id** (below).
+   ([ADR 0043](../adr/0043-rolling-upgrades.md)). Over an upgrade floor more than one
+   minor version below, every node of another version must have released its lease, or be fenced for
+   ttl plus grace. Beside it, **check that nobody else uses this node id** (below).
 5. **Write the lease `live`** for the first time.
 6. **Read the upgrade floor again.** It may have been raised while no other node
    could see this one. A refusal here releases the lease. Without an answer, the
    node goes on renewing its lease and asks again after each renewal. It takes no
-   actor meanwhile.
+   actor meanwhile. Over a floor more than one minor version below, it also waits ttl plus grace after
+   step 5 and lists the nodes again: one of another version may have started at the same moment. If
+   one is live, this node releases its lease and stops.
 7. **Take actors.**
 
 A failed read is tried again. It never counts as a good answer.

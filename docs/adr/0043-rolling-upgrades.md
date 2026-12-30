@@ -464,7 +464,8 @@ away.
 A serving node reads the floor only when it sees a newer live node, so
 an idle cluster on one version adds no bucket request.
 
-**A node also checks the floor from below**, from `0.9` on. A node of
+**A node also checks the floor from below**, from `0.9` on. *(Since 0.29 only
+while a node of another version runs or may still run: amendment of 2026-12-30.)* A node of
 minor version N refuses to start when the app has registered nodes and
 the floor is below N-1: the previous upgrade was never finalized. With
 an absent floor, that stops `0.10` and passes `0.9`.
@@ -1592,6 +1593,66 @@ a node that forwards, moves, sweeps or tells a witness where the bucket is.
   No heartbeat of a node that can serve the app lacks it. The 30 s within which a call may start, and
   the 31 s that a restored actor waits, stay: they are about calls on their way.
 - **The lease of a stopped node from before 0.19 holds no restore up.** It cannot start again.
+
+## Amendment of 2026-12-30: several minor versions in one step, with every node stopped (0.29)
+
+**The rule.** A node starts over any floor from `floor::OLDEST` on, finalized last or not, when
+every other registered node of the app that names another version has stopped for sure: its lease
+is `released`, or `fenced` for longer than a lease's ttl plus grace (`upgrade::starts_over`). It replaces
+"refuses to start when the floor is below N-1" (section 3) for that case alone.
+
+| Floor | Another node of the app | A node of N |
+|---|---|---|
+| N-1 or N | live | judged by the skew check alone, as before |
+| `OLDEST` to N-2 | every one of another version released, or fenced long enough; those of N in any state | starts |
+| `OLDEST` to N-2 | live, of another version, N-1 included | refused, naming it |
+| `OLDEST` to N-2 | of another version, neither released nor fenced long enough | refused, naming it and `cluster fence` |
+| below `OLDEST`, none, or of another major version | any | refused, as before |
+
+A rolling upgrade is unchanged: one minor version apart, and finalized before the next.
+
+**What the old rule was for.** A floor of N-2 with nodes that last ran N-1: an upgrade that nobody
+finalized. The floor then lets a node of N-2 start, and N may write what N-2 does not read. The
+rule never protected the data that is there:
+
+- What N-1 wrote under that floor, a node of N-2 reads. That is what "before finalize" means
+  (section 4), and N holds to it as well: each gate on a form that stays compares with the floor, not
+  with the version before. (The requests gated by words alone are transient, and an older node refuses them.)
+- N reads every form from `OLDEST` on. That constant rises only with a release that removes a reader.
+
+What it protected from is a node of N-2 beside one of N. That needs a node that is live or may still
+act, so the rule now asks for exactly that. An older node that starts later finds N live
+and refuses itself, by the skew check that every version since 0.9 has. A node of N-1 is the exception: it starts
+beside N, as in a rolling upgrade, and reads what N writes, since N writes only what the floor's version reads.
+The other way round, N does not start beside a live N-1 over a floor of N-2: that order is the rolling upgrade,
+which finalizes N-1 first.
+
+**No ownership record is read for it.** A record names its holder by node and instance, and is valid as long
+as that node's lease. A holder that may still act is a registered node that did not stop for sure, and no command
+removes such a lease: `cluster forget` takes released ones only.
+
+**Two nodes at one moment.** A node lists the others, checks its id, lists again and
+writes its lease. Two nodes, of N-2 and of N, can both list before either writes. The older one never looks
+again, and cannot be changed. So over a floor below N-1 the new node looks once more: a lease's ttl plus
+grace after its first lease write landed (15 s), and before it takes an actor. If a node of another version is
+live then, it writes its lease `released`, reports why, and does not serve. If the older node lists after
+that write, it finds the new node and stops. One of the two serves. The wait is that of `finalize` (section
+4, step 5) for the same reason. The bound is not absolute: an older node that is suspended for longer than 15 s
+between its second listing and its write lands unseen. Its tries are otherwise given up well before. It then
+serves beside N under a floor of its own, where N writes nothing into the bucket that it cannot read; what the two
+say to each other is not checked for that distance. `cluster upgrade status` says `refused` and names it.
+
+**The cost:** each start over such a floor is about 15 s longer until `finalize`. A rolling upgrade
+does not pay it.
+
+**Going back** before the finalize is a start of the older version with every node stopped. Its own rule applies:
+0.28 and older start over a floor of their own version or one below. It is checked back to N-2.
+
+**`lowest_floor` stays at N-1.** It is the floor that `deploy --recreate` gives, and a node of N-1 beside
+one of N has to be able to start on it.
+
+**The proof** is `MIXED_VERSION_ONLY=stopped` of `scripts/mixed-version.sh`: N-2 to N, back and forth
+again, and `OLDEST` to N, forward.
 
 ## Not settled
 

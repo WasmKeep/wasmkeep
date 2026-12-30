@@ -8,6 +8,11 @@
 
 ### Changed
 
+- An app may go from 0.19 or any later version to this one in one step, with every node stopped. Before, each minor
+  version in between had to be installed and finalized. A node now starts over such an older upgrade floor once every
+  node of another version has stopped cleanly or was fenced, whether or not the last upgrade was finalized. It serves
+  about 15 s later than usual until the app is finalized. A rolling upgrade stays one minor version at a time
+  ([Upgrading WasmKeep](../cluster-upgrades.md#with-every-node-stopped)).
 - The first wake of an actor after a quiet time is faster by up to three requests to the bucket. A node asks
   whether the app goes by its ownership records while it acquires the actor, no longer after that
   ([ADR 0068](../adr/0068-which-history-is-an-actors.md)).

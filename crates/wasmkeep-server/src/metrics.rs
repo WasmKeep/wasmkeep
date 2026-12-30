@@ -2040,7 +2040,7 @@ pub(crate) const NOT_READY_REASONS: [&str; 28] = [
     "this node's witness store could not be compared with its lease, or not set aside as an older copy",
     "the app's upgrade floor is not one that this node's version serves, or is unreadable",
     "the app's generation floor does not say `markers none`: run `wasmkeep cluster markers clean` with a `wasmkeep` of 0.14",
-    "a node of a WasmKeep version this one cannot run beside is live, or the app's last upgrade was not finalized",
+    "a node of a WasmKeep version this one cannot run beside is live, or did not stop for sure",
     "cluster secret not loaded",
     "bucket unreachable (node lease not renewed)",
     "cluster identity not published for a heartbeat period yet",

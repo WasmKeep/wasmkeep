@@ -30,9 +30,15 @@ fn node_at(id: &str, version: &str, store: &Arc<dyn ObjectStore>) -> Arc<Cluster
 }
 
 /// The node lease of `id` for `app`, written directly: a node of
-/// `version`, in `state`. A live one is dated ahead, so it stays live.
+/// `version`, in `state`. A live one is dated ahead, so it stays live; a `stale` one is of
+/// a node that went away without a release.
 async fn lease_of(store: &Arc<dyn ObjectStore>, id: &str, app: &str, version: &str, state: &str) {
-    let at = now_ms() + if state == "live" { 60_000 } else { 0 };
+    let (state, at) = match state {
+        "live" => (state, now_ms() + 60_000),
+        "stale" => ("live", now_ms() - 60_000),
+        "fenced long ago" => ("fenced", now_ms() - 60_000),
+        _ => (state, now_ms()),
+    };
     let body = format!(
         "wasmkeep-node 3\n{state} beef\n{at}\n{id}\nhttp://{id}\n{version}\n{app}\n\n\nserving\n\ntake front\n"
     );
@@ -103,8 +109,8 @@ async fn a_node_starts_only_beside_the_version_before_and_the_one_after() {
             assert_eq!(
                 a.not_ready(),
                 Some(
-                    "a node of a WasmKeep version this one cannot run beside is live, or the \
-                     app's last upgrade was not finalized"
+                    "a node of a WasmKeep version this one cannot run beside is live, or did not \
+                     stop for sure"
                 )
             );
         }
@@ -156,65 +162,186 @@ async fn an_unread_node_object_written_during_the_start_refuses_it() {
     }
 }
 
-/// Section 3: a node of N refuses an app with registered nodes whose
-/// floor is below N-1 (the upgrade before was never finalized): at 0.19, that
-/// stops 0.21 and passes 0.20.
-#[tokio::test]
-async fn a_floor_below_the_previous_version_stops_the_start() {
-    let set_floor = async |store: &Arc<dyn ObjectStore>, at: Minor| {
-        let key = StorePath::from("formats/t/default/floor");
-        store.put(&key, floor::encode(at).into()).await.unwrap();
-    };
-    let unfinalized = store();
-    lease_of(&unfinalized, "gone", "t/default", "0.20.0", "released").await;
-    set_floor(&unfinalized, v(0, 19)).await;
-    let two_up = node_at("a", "0.21.0", &unfinalized);
-    let one_up = node_at("b", "0.20.0", &unfinalized);
-    let finalized = store();
-    lease_of(&finalized, "gone", "t/default", "0.20.0", "released").await;
-    set_floor(&finalized, v(0, 20)).await;
-    let after = node_at("a", "0.21.0", &finalized);
-
-    let why = two_up.identity().await.unwrap_err();
-    assert!(
-        why.contains("upgrade floor is 0.19")
-            && why.contains("never finalized")
-            && why.contains("this binary is 0.21"),
-        "{why}"
-    );
-    assert!(!exists(&unfinalized, "nodes/a").await, "no lease written");
-    one_up.identity().await.unwrap();
-    after.identity().await.unwrap();
-    assert_eq!(
-        floor_of(&unfinalized).await,
-        Some(v(0, 19)),
-        "a start raises no floor"
-    );
-    assert_eq!(floor_of(&finalized).await, Some(v(0, 20)));
+async fn set_floor(store: &Arc<dyn ObjectStore>, at: Minor) {
+    let key = StorePath::from("formats/t/default/floor");
+    store.put(&key, floor::encode(at).into()).await.unwrap();
 }
 
-/// Section 3, issue #362: an app two minor versions back, with no registered
-/// node, lets its first node start. The next one is refused, and the refusal
-/// names `finalize` with this version (which records the floor with that node
-/// live), not the way down through the version between. No lease is written.
+/// Section 3: a floor more than one minor version below. With every other node stopped for
+/// sure, a node starts, whether the upgrade before was finalized or not. While one of
+/// another version runs, or may still run, it does not, writes no lease, and names it. No
+/// start raises the floor.
 #[tokio::test]
-async fn a_second_node_beside_a_live_one_of_its_version_is_told_to_finalize() {
+async fn a_floor_far_below_starts_once_every_older_node_has_stopped() {
+    let cases = [
+        // The floor's own version ran last, or a later one that nobody finalized.
+        ("0.19.1", "released", true),
+        ("0.21.0", "released", true),
+        ("0.22.0", "live", true),
+        ("0.21.0", "live", false),
+        ("0.19.1", "live", false),
+        ("0.21.0", "stale", false),
+        ("0.19.1", "fenced", false),
+        ("0.19.1", "fenced long ago", true),
+    ];
+    let run = async |(version, state, starts): (&str, &str, bool)| {
+        let store = store();
+        set_floor(&store, v(0, 19)).await;
+        lease_of(&store, "gone", "t/default", version, state).await;
+        let a = node_at("a", "0.22.0", &store);
+        let got = a.identity().await;
+        assert_eq!(got.is_ok(), starts, "{version}, {state}: {got:?}");
+        assert_eq!(exists(&store, "nodes/a").await, starts, "{version} {state}");
+        if let Err(why) = got {
+            assert!(
+                why.contains("gone") && why.contains(version),
+                "{version}, {state}: {why}"
+            );
+        }
+        assert_eq!(floor_of(&store).await, Some(v(0, 19)), "raised no floor");
+    };
+    futures_util::future::join_all(cases.into_iter().map(run)).await;
+    // The only node, started again in its place.
+    let alone = store();
+    set_floor(&alone, v(0, 19)).await;
+    lease_of(&alone, "a", "t/default", "0.19.1", "released").await;
+    node_at("a", "0.22.0", &alone).identity().await.unwrap();
+}
+
+/// Section 3: all the nodes of a stopped app may start on the new version at one moment, and
+/// each finds the others.
+#[tokio::test]
+async fn every_node_of_a_stopped_app_starts_far_above_its_floor() {
     let store = store();
-    lease_of(&store, "first", "t/default", "0.21.0", "live").await;
-    let key = StorePath::from("formats/t/default/floor");
-    let at = floor::encode(v(0, 19));
-    store.put(&key, at.into()).await.unwrap();
-    let second = node_at("second", "0.21.0", &store);
-    let why = second.identity().await.unwrap_err();
-    assert!(
-        why.contains("has its upgrade floor at 0.19")
-            && why.contains("`first`")
-            && why.contains("`wasmkeep cluster upgrade finalize` with this version's"),
-        "{why}"
-    );
-    assert!(!why.contains("bring every node to 0.20"), "{why}");
-    assert!(!exists(&store, "nodes/second").await, "no lease written");
+    set_floor(&store, v(0, 19)).await;
+    for id in ["a", "b", "c"] {
+        lease_of(&store, id, "t/default", "0.19.1", "released").await;
+    }
+    let nodes = ["a", "b", "c"].map(|id| node_at(id, "0.22.0", &store));
+    for node in &nodes {
+        node.identity().await.unwrap();
+    }
     assert_eq!(floor_of(&store).await, Some(v(0, 19)));
+}
+
+/// Holds the first lease write of node `old` until that of node `new` is there, or the other
+/// way round: two nodes that both listed the nodes before either wrote.
+#[derive(Debug)]
+struct Holds {
+    inner: Arc<dyn ObjectStore>,
+    /// The key whose first write waits, and the one that it waits for.
+    held: &'static str,
+    until: &'static str,
+}
+
+impl std::fmt::Display for Holds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Holds({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Holds {
+    async fn put_opts(
+        &self,
+        p: &StorePath,
+        b: object_store::PutPayload,
+        o: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        if p.as_ref() == self.held {
+            while self.inner.head(&StorePath::from(self.until)).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        self.inner.put_opts(p, b, o).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        p: &StorePath,
+        o: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(p, o).await
+    }
+    async fn get_opts(
+        &self,
+        p: &StorePath,
+        o: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(p, o).await
+    }
+    fn delete_stream(
+        &self,
+        p: futures_util::stream::BoxStream<'static, object_store::Result<StorePath>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<StorePath>> {
+        self.inner.delete_stream(p)
+    }
+    fn list(
+        &self,
+        p: Option<&StorePath>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list(p)
+    }
+    async fn list_with_delimiter(
+        &self,
+        p: Option<&StorePath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(p).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &StorePath,
+        to: &StorePath,
+        o: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, o).await
+    }
+}
+
+/// Section 3: a node of N-2 and one of N that start at the same moment over a floor of N-2.
+/// Both listed no node before either wrote its lease, and that of N-2 lands last: it never
+/// looks again, so the new node has to, and gives up the lease it wrote. The other way round
+/// too, and with nothing held back. One of them serves, never both, never none.
+#[tokio::test]
+async fn an_old_and_a_new_node_that_start_at_once_never_both_serve() {
+    let run = async |held: Option<(&'static str, &'static str)>| {
+        let bucket = store();
+        set_floor(&bucket, v(0, 19)).await;
+        let store: Arc<dyn ObjectStore> = match held {
+            Some((held, until)) => Arc::new(Holds {
+                inner: Arc::clone(&bucket),
+                held,
+                until,
+            }),
+            None => Arc::clone(&bucket),
+        };
+        let old = node_at("old", "0.19.1", &store);
+        let new = node_at("new", "0.21.0", &store);
+        let (old_says, new_says) = tokio::join!(old.identity(), new.identity());
+        assert!(
+            old_says.is_ok() != new_says.is_ok(),
+            "{held:?}: old {old_says:?}, new {new_says:?}"
+        );
+        if let Err(why) = &new_says {
+            assert!(why.contains("old") && why.contains("0.19.1"), "{why}");
+            // It wrote a lease: released, so nothing waits for it.
+            let lease = bucket.get(&StorePath::from("nodes/new")).await;
+            if let Ok(lease) = lease {
+                let body = lease.bytes().await.unwrap();
+                let body = String::from_utf8_lossy(&body);
+                assert!(body.contains("\nreleased "), "{body}");
+            }
+        }
+        if held == Some(("nodes/old", "nodes/new")) {
+            assert!(old_says.is_ok(), "{old_says:?}");
+        }
+    };
+    let mut cases = vec![
+        Some(("nodes/old", "nodes/new")),
+        Some(("nodes/new", "nodes/old")),
+    ];
+    cases.extend([None; 20]);
+    futures_util::future::join_all(cases.into_iter().map(run)).await;
 }
 
 /// A node whose version has no minor version to compare is never judged

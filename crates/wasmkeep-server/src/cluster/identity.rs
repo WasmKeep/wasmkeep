@@ -432,6 +432,39 @@ impl Cluster {
         }
     }
 
+    /// The read of the app's upgrade floor once this node's first lease write is there, at
+    /// `written`: [`Self::read_floor`]. Over a floor more than one minor version below, the
+    /// nodes are listed once more too, a lease's ttl plus grace after that write; `Err(why)`
+    /// if one of another version is live then.
+    ///
+    /// Such a node may have listed the nodes before this one's lease was there and written its
+    /// own since. It does not look again, whatever its version, so this one does: the older
+    /// one serves, and this one gives its lease back, having held nothing. One that lists later
+    /// than this node's write finds it, and does not start. The time in between is a lease
+    /// write of the other one, whose every try is shorter than a lease, so the wait covers
+    /// several (ADR 0043, section 3).
+    pub(super) async fn floor_once_live(
+        &self,
+        written: tokio::time::Instant,
+    ) -> Result<FloorRead, String> {
+        let read = self.read_floor().await;
+        let FloorRead::Allowed(found) = &read else {
+            return Ok(read);
+        };
+        if !wasmkeep_cluster::upgrade::far_below(*found, self.own_minor.clone()?) {
+            return Ok(read);
+        }
+        tokio::time::sleep_until(written + self.alarm_overdue).await;
+        let list = wasmkeep_cluster::upgrade::list_nodes(&self.control_keys);
+        match tokio::time::timeout(self.lease_attempt, list).await {
+            Ok(Ok(listed)) => self.over_the_floor(*found, &listed).map(|()| read),
+            Ok(Err(e)) => Ok(FloorRead::NoAnswer(e.to_string())),
+            Err(_) => Ok(FloorRead::NoAnswer(
+                "no answer to the listing of nodes".into(),
+            )),
+        }
+    }
+
     /// The app's generation floor at start (ADR 0045, section 6, as built
     /// in 0.11), after the upgrade floor (`floor`, as read) and before the
     /// first lease write: `Err(why)` if this node must not start. It reads
@@ -678,14 +711,13 @@ impl Cluster {
     ///
     /// A node of minor version N refuses to start while a live node of
     /// its app runs a version outside N-1 to N+1, or names one that does
-    /// not parse, and names that node. It also refuses when the app has
-    /// registered nodes and `floor` (as read before) is below N-1: the
-    /// upgrade before this one was never finalized (section 3).
+    /// not parse, and names that node. Over a floor (as read before) below N-1 it
+    /// also refuses unless every node of another version has stopped for sure
+    /// ([`Self::over_the_floor`]).
     pub(super) async fn version_guard(
         &self,
         floor: Option<wasmkeep_cluster::app_format::floor::Minor>,
     ) -> Result<(wasmkeep_cluster::upgrade::Listed, tokio::time::Instant), String> {
-        let this = self.own_minor.clone()?;
         let born_late = self
             .born_late
             .lock()
@@ -698,28 +730,46 @@ impl Cluster {
         if let Some(why) = self.skewed(&first) {
             return Err(why);
         }
+        self.over_the_floor(floor, &first)?;
+        if wasmkeep_cluster::upgrade::far_below(floor, self.own_minor.clone()?) {
+            tracing::info!(
+                floor = %wasmkeep_cluster::app_format::floor::in_force(floor),
+                "this app's upgrade floor is more than one minor version below this binary: every \
+                 node of another version has stopped, and this one serves {} s after its first \
+                 lease write, if none started meanwhile. Until `wasmkeep cluster upgrade \
+                 finalize`, each start waits so",
+                self.alarm_overdue.as_secs()
+            );
+        }
+        Ok((first, tokio::time::Instant::now()))
+    }
+
+    /// Whether this node may start over the app's upgrade floor (`floor`, as read) beside
+    /// the nodes in `listed` ([`wasmkeep_cluster::upgrade::starts_over`], section 3).
+    /// What is under its own id is the node id check's to judge: that one waits for a lease
+    /// which may still be renewed, and this node's first write replaces it.
+    fn over_the_floor(
+        &self,
+        floor: Option<wasmkeep_cluster::app_format::floor::Minor>,
+        listed: &wasmkeep_cluster::upgrade::Listed,
+    ) -> Result<(), String> {
+        let this = self.own_minor.clone()?;
+        let served = format!("{}/{}", self.root.tenant(), self.root.app());
         // This node's own earlier lease counts when it names an older
         // version: a node restarted in place on a newer binary.
-        let served = format!("{}/{}", self.root.tenant(), self.root.app());
-        let registered = first.registered_at_start(&served, &self.node_id, this);
-        // The live nodes of this app on this minor version: with one, the
-        // way out of a floor below is `finalize` with this version.
-        let now = now_ms();
-        let live_at_this: Vec<&str> = first
-            .nodes
-            .iter()
-            .filter(|n| {
-                n.id != self.node_id
-                    && wasmkeep_cluster::membership::serves(n, &served)
-                    && n.lease.is_some()
-                    && wasmkeep_cluster::membership::is_live(n, now, self.heartbeat_horizon_ms)
-                    && wasmkeep_cluster::app_format::floor::Minor::of_node_version(&n.version)
-                        == Some(this)
-            })
-            .map(|n| n.id.as_str())
+        let registered = listed.registered_at_start(&served, &self.node_id, this);
+        let others: Vec<NodeInfo> = (listed.nodes.iter())
+            .filter(|n| n.id != self.node_id)
+            .cloned()
             .collect();
-        wasmkeep_cluster::upgrade::floor_from_below(floor, this, registered, &live_at_this)?;
-        Ok((first, tokio::time::Instant::now()))
+        let judged = wasmkeep_cluster::upgrade::assess(
+            &served,
+            Ok(floor),
+            &others,
+            now_ms(),
+            self.heartbeat_horizon_ms,
+        );
+        wasmkeep_cluster::upgrade::starts_over(floor, this, registered, &judged.nodes)
     }
 
     /// The skew check's second half, once the node id check passed and
@@ -735,6 +785,7 @@ impl Cluster {
     /// is the node id check's to judge.
     pub(super) async fn version_recheck(
         &self,
+        floor: Option<wasmkeep_cluster::app_format::floor::Minor>,
         first: &wasmkeep_cluster::upgrade::Listed,
         at: tokio::time::Instant,
     ) -> Option<String> {
@@ -743,7 +794,7 @@ impl Cluster {
             tokio::time::sleep_until(at + self.alarm_overdue).await;
         }
         let second = self.list_for_start().await;
-        if let Some(why) = self.skewed(&second) {
+        if let Some(why) = (self.skewed(&second)).or(self.over_the_floor(floor, &second).err()) {
             return Some(why);
         }
         let rewritten: Vec<&str> = second
