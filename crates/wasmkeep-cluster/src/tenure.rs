@@ -4,12 +4,15 @@
 //!
 //! - [`NodeValidity`]: until when the node's lease is valid, for every hold under it.
 //! - [`LeaseView`]: what a hold's own work asks of it, above all whether it may still act.
+//! - [`Uploads`]: an object of its own to the history, and what is acknowledged, against a
+//!   [`HistoryStore`].
 //!
 //! No future here is said to be `Send`: it is if the caller's types are, as a server's, and
 //! need not be in a simulation. Nothing here blocks: in a simulation that would stop the time.
 
 mod signal;
 mod timer;
+mod upload;
 mod validity;
 mod view;
 
@@ -17,6 +20,12 @@ pub use signal::{Changes, Closed, Signal};
 #[cfg(madsim)]
 pub use timer::Stall;
 pub use timer::Timer;
+#[cfg(madsim)]
+pub use upload::UploadFault;
+pub use upload::{
+    Again, Failure, HistoryStore, NotUploaded, Note, UPLOAD_ATTEMPTS, UPLOAD_BUDGET_IDLES,
+    UPLOAD_IDLE, Uploads, budget_for, started_mib,
+};
 pub use validity::NodeValidity;
 #[cfg(madsim)]
 pub use validity::ValidityFault;

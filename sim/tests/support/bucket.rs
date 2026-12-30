@@ -398,10 +398,51 @@ pub(crate) async fn bucket_node_with(store: Store, faults: Faults) {
     }
 }
 
+/// What a request is sent under, as the simulation knows it beside the code that sends it.
+#[derive(Clone)]
+#[allow(dead_code, reason = "not every simulation sends under a lease")]
+pub(crate) struct Terms {
+    /// Whether the lease that it is sent under is over by now.
+    pub(crate) over: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// It is one of an upload that was sent before, whose time ends then.
+    pub(crate) until: Option<madsim::time::Instant>,
+}
+
+impl Terms {
+    /// What is wrong with sending `what` now.
+    fn broken_by(&self, what: &str) -> Option<String> {
+        let now = madsim::time::Instant::now();
+        if (self.over)() {
+            Some(format!("{what} was sent after its sender's lease ended"))
+        } else {
+            let until = self.until.filter(|until| now > *until)?;
+            let late = now.duration_since(until);
+            Some(format!("{what} was sent {late:?} after its time was over"))
+        }
+    }
+}
+
+thread_local! {
+    /// What was wrong with the requests under way, by their tag, and with those that arrived.
+    static TOO_LATE: std::cell::RefCell<(BTreeMap<u64, String>, Vec<String>)> =
+        const { std::cell::RefCell::new((BTreeMap::new(), Vec::new())) };
+}
+
+/// The requests that arrived though they were sent against their [`Terms`], since the last
+/// call: a simulation calls it before it starts too.
+#[allow(dead_code, reason = "not every simulation sends under a lease")]
+pub(crate) fn take_sent_too_late() -> Vec<String> {
+    TOO_LATE.with(|t| std::mem::take(&mut *t.borrow_mut()).1)
+}
+
 /// Applies one request to the store; returns the reply tag and the reply.
 fn apply(store: &Store, next: &AtomicU64, request: &[u8]) -> (u64, Vec<u8>) {
     let (h, body) = split_lines(request, 4);
     let (tag, cmd, key, version) = (h[0].parse::<u64>().unwrap(), &h[1], &h[2], &h[3]);
+    TOO_LATE.with(|t| {
+        let (under_way, arrived) = &mut *t.borrow_mut();
+        arrived.extend(under_way.remove(&tag));
+    });
     let mut store = store.lock().unwrap();
     let current = store.get(key.as_str()).map(|(_, v)| v.to_string());
     let was = WATCHED
@@ -520,9 +561,23 @@ impl EpBucket {
         version: &str,
         body: &[u8],
     ) -> Result<(String, Option<String>, Vec<u8>), BucketError> {
+        self.call_under(None, cmd, key, version, body).await
+    }
+
+    async fn call_under(
+        &self,
+        terms: Option<&Terms>,
+        cmd: &str,
+        key: &str,
+        version: &str,
+        body: &[u8],
+    ) -> Result<(String, Option<String>, Vec<u8>), BucketError> {
         let tag = 1_000 + self.next_tag.fetch_add(1, Ordering::Relaxed);
         let addr: SocketAddr = BUCKET.parse().unwrap();
         let exchange = async {
+            if let Some(broken) = terms.and_then(|terms| terms.broken_by(&format!("{cmd} {key}"))) {
+                TOO_LATE.with(|t| t.borrow_mut().0.insert(tag, broken));
+            }
             self.ep
                 .send_to(addr, REQUEST_TAG, &encode(tag, cmd, key, version, body))
                 .await
@@ -553,6 +608,41 @@ impl EpBucket {
     /// Removes exactly `key` (absent is fine).
     pub(crate) async fn delete(&self, key: &str) -> Result<(), BucketError> {
         self.call("DELETE", key, "", &[]).await.map(drop)
+    }
+
+    /// [`Bucket::create`] under `terms` ([`take_sent_too_late`]).
+    #[allow(dead_code, reason = "not every simulation sends under a lease")]
+    pub(crate) async fn create_under(
+        &self,
+        terms: &Terms,
+        key: &str,
+        body: &[u8],
+    ) -> Result<(), BucketError> {
+        let sent = self.call_under(Some(terms), "CREATE", key, "", body);
+        sent.await.map(drop)
+    }
+
+    /// [`Self::delete`] under `terms`.
+    #[allow(dead_code, reason = "not every simulation sends under a lease")]
+    pub(crate) async fn delete_under(
+        &self,
+        terms: Option<&Terms>,
+        key: &str,
+    ) -> Result<(), BucketError> {
+        let sent = self.call_under(terms, "DELETE", key, "", &[]);
+        sent.await.map(drop)
+    }
+
+    /// [`Self::put`] under `terms`.
+    #[allow(dead_code, reason = "not every simulation sends under a lease")]
+    pub(crate) async fn put_under(
+        &self,
+        terms: Option<&Terms>,
+        key: &str,
+        body: Vec<u8>,
+    ) -> Result<(), BucketError> {
+        let sent = self.call_under(terms, "PUT", key, "", &body);
+        sent.await.map(drop)
     }
 
     /// Every object under `prefix`, as a listing shows it: (key, version,

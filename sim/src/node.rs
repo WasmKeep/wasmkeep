@@ -83,6 +83,8 @@ pub struct Breaks {
     /// A lapse ends no hold: holds stay through it and act again once the
     /// lease is valid, whatever epoch they were acquired in.
     pub epoch_ignored: bool,
+    /// What is sent under the lease asks whether it is valid only before it is made.
+    pub guard_looks_once: bool,
     /// A retry pass's entries are not counted while they are out of the
     /// pending set: nothing reads as pending meanwhile.
     pub pending_uncounted: bool,
@@ -687,9 +689,12 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
         };
         let validity = NodeValidity::with(clock, SimTimer);
         #[cfg(madsim)]
-        let validity = match setup.breaks.epoch_ignored {
-            true => validity.with_fault(tenure::ValidityFault::EpochIgnored),
-            false => validity,
+        let validity = if setup.breaks.epoch_ignored {
+            validity.with_fault(tenure::ValidityFault::EpochIgnored)
+        } else if setup.breaks.guard_looks_once {
+            validity.with_fault(tenure::ValidityFault::LooksOnce)
+        } else {
+            validity
         };
         let _ = validity.publish(lease.valid_until());
         let validity = Arc::new(validity);
@@ -774,6 +779,11 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
             OLD_EPOCH_ACTS.with(|k| k.set(k.get() + 1));
         }
         may
+    }
+
+    /// The validity of this node's lease, which what it sends without a hold goes by.
+    pub fn validity(&self) -> &Arc<NodeValidity<C>> {
+        &self.validity
     }
 
     /// The view of `held` that the server's code works with, if it still lives here.

@@ -3,7 +3,7 @@
 //! server runs them since ADR 0020 (`wasmkeep_sim::node`, whose holds act by
 //! the server's own rule, `wasmkeep_cluster::holds`), restore with the real
 //! planner (`wasmkeep_cluster::replication`), and upload one segment per
-//! transaction, under the same faults as the lease simulation (requests held
+//! transaction with the server's own code (`wasmkeep_cluster::tenure`), under the same faults as the lease simulation (requests held
 //! and delivered late, crashes and restarts as a new process, skewed clocks).
 //! The bucket also applies some requests late (a slow PUT that still
 //! succeeds), so uploads can complete after the uploader's hold ended.
@@ -17,12 +17,10 @@
 //! one that retried it). An owner here forgets that wait at every
 //! restore, where a server node keeps it for an actor it restores again
 //! itself: the simulation tries snapshots the server would hold back.
-//! Two more differences: with an interval of 5 here, the wait after a
+//! One more difference: with an interval of 5 here, the wait after a
 //! failure is 1 segment, then 5, for any growth factor of 5 or more, so
-//! the simulation cannot tell the server's 8 from another such factor;
-//! and a create refused as existing counts as "already there" at once,
-//! where the server first looks for the object. With
-//! collection on, owners delete history by ADR 0012's rule
+//! the simulation cannot tell the server's 8 from another such factor.
+//! With collection on, owners delete history by ADR 0012's rule
 //! (`collectable`) after their own acknowledged snapshots, through a client
 //! whose deletes can time out and land late.
 //!
@@ -33,7 +31,7 @@
 //! that release lands at once (answered a little later, within the
 //! client's timeout, as the bucket answers one request in 25 only after
 //! its client gave up). Releases are bounded as the server bounds them,
-//! and uploads wait a second, so a late reply or a slow apply leaves a
+//! and an upload is given up as its lease ends, so a late reply or a slow apply leaves a
 //! segment that lands after its uploader gave it up, possibly after the
 //! next owner restored.
 //!
@@ -89,6 +87,8 @@ mod runtime;
 
 #[path = "support/bucket.rs"]
 mod bucket;
+#[path = "support/uploads.rs"]
+mod uploads;
 
 include!("support/replication.rs");
 
@@ -196,6 +196,7 @@ fn acknowledged_writes_survive_releases() {
 #[test]
 fn acknowledged_writes_survive_lease_write_cuts() {
     let (mut acked, mut early, mut late, mut generations) = (0, 0, 0, 0);
+    let mut uploads = [0; 3];
     for seed in 0..seeds() {
         let outcome = simulate(seed, SAFE_CUT, Duration::from_secs(30));
         match check(&outcome) {
@@ -204,6 +205,9 @@ fn acknowledged_writes_survive_lease_write_cuts() {
         }
         early += outcome.early;
         late += outcome.late;
+        for (all, n) in uploads.iter_mut().zip(outcome.uploads) {
+            *all += n;
+        }
         generations += outcome
             .acked
             .iter()
@@ -214,7 +218,8 @@ fn acknowledged_writes_survive_lease_write_cuts() {
     eprintln!(
         "replication with lease cuts: {} seeds x 30 s: {acked} acknowledged writes, all \
          restored; {early} releases after a lapse landed; {late} uploads landed after their \
-         hold ended; {generations} generations",
+         hold ended, or were given up as it did; {generations} generations; uploads sent \
+         again, read back and cut: {uploads:?}",
         seeds()
     );
     assert!(
@@ -229,6 +234,34 @@ fn acknowledged_writes_survive_lease_write_cuts() {
         late > seeds() / 10,
         "uploads rarely landed after their hold ended ({late})"
     );
+    assert!(uploads.iter().all(|n| *n > seeds() / 10), "{uploads:?}");
+}
+
+/// The server's own upload, broken: caught, and for `why`.
+fn broken_upload_is_caught(upload: UploadFault, why: &str) {
+    let rules = Rules { upload, ..SAFE_CUT };
+    let caught = (0..seeds()).find_map(|seed| {
+        let outcome = simulate(seed, rules, Duration::from_secs(30));
+        let wrong = outcome.problems.into_iter().find(|p| p.contains(why))?;
+        Some((seed, wrong))
+    });
+    eprintln!("{upload:?}: caught at {caught:?}");
+    assert!(caught.is_some(), "{upload:?} was not caught");
+}
+
+#[test]
+fn an_upload_acknowledged_without_a_look_at_its_hold_is_caught() {
+    broken_upload_is_caught(UploadFault::Unchecked, "may not act");
+}
+
+#[test]
+fn an_upload_sent_again_after_its_lease_is_caught() {
+    broken_upload_is_caught(UploadFault::ResendsLate, "after its sender's lease ended");
+}
+
+#[test]
+fn an_upload_whose_time_begins_after_the_look_is_caught() {
+    broken_upload_is_caught(UploadFault::BeginsLate, "after its time was over");
 }
 
 /// With lease cuts, a hold that keeps acting on its cell alone until its
@@ -363,7 +396,7 @@ fn deletes_hold(rules: Rules, what: &str) {
     );
     assert!(
         lapsed >= 4,
-        "{lapsed} deletes ended after their hold with the lease valid"
+        "{lapsed} deletes whose hold was over by the end of their upload"
     );
     eprintln!(
         "replication {what}: {} seeds x 30 s: {acked} acknowledged writes and {deletes} \

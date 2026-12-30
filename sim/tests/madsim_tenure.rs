@@ -5,27 +5,46 @@
 //! A request under a lease: every part of it (a client sends a request again by itself) goes
 //! out while the lease is valid in the epoch it began in, and what was given up sends nothing
 //! more.
+//!
+//! An upload (`Uploads`), to a bucket that is slow, answers late or not at all:
+//!
+//! - nothing arrives that was sent after its sender's lease ended, or sent again after the
+//!   time that the upload has;
+//! - what is acknowledged is in the bucket as it was sent, and its hold could still act;
+//! - a hold let go of under its lease, with all its objects known, has its last one as its
+//!   head: nothing of it that lies beyond is in the bucket, or lands later.
+//!
+//! Each broken variant of the shared code itself has to be caught.
 #![cfg(madsim)]
 #![allow(clippy::unwrap_used)] // test code
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use madsim::time::{Instant, sleep, timeout};
-use wasmkeep_cluster::lease::Clock;
-use wasmkeep_cluster::tenure::{NodeValidity, ValidityFault};
+use wasmkeep_cluster::hold_cell::{self, HoldHead};
+use wasmkeep_cluster::lease::{Clock, Version};
+use wasmkeep_cluster::node_lease::Hold;
+use wasmkeep_cluster::recorded_head::Position;
+use wasmkeep_cluster::tenure::{
+    LeaseView, NodeValidity, NotUploaded, UploadFault, Uploads, ValidityFault, budget_for,
+};
 use wasmkeep_sim::driver::{SimTimer, stall_by};
 
+use bucket::{EpBucket, Faults, Store, bucket_node_with, take_sent_too_late};
+use uploads::History;
+
+#[path = "support/bucket.rs"]
+mod bucket;
 #[path = "support/runtime.rs"]
 mod runtime;
+#[path = "support/uploads.rs"]
+mod uploads;
 
 fn seeds() -> u64 {
-    std::env::var("WASMKEEP_SIM_SEEDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(200)
+    wasmkeep_sim::seeds()
 }
 
 fn below(n: u64) -> u64 {
@@ -153,4 +172,305 @@ fn a_request_that_asks_only_at_first_is_caught() {
 #[test]
 fn a_hold_that_acts_in_a_later_epoch_is_caught() {
     is_caught(ValidityFault::EpochIgnored);
+}
+
+/// The base bound of an attempt.
+const IDLE: Duration = Duration::from_millis(100);
+
+type View = LeaseView<Global, SimTimer>;
+
+/// What the uploads did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Did {
+    Acknowledged,
+    /// Of those, by an attempt that had not been answered.
+    ReadBack,
+    Late,
+    GivenUp,
+    /// Of those not acknowledged, the lease had run out.
+    Lapsed,
+    Cut,
+    SentAgain,
+    /// Holds that ended with all their objects known.
+    KnewAll,
+}
+
+type Uploaded = std::collections::BTreeMap<Did, u64>;
+
+/// What was wrong in a run, and what it did.
+type End = (Vec<String>, Uploaded);
+
+fn count(counts: &Rc<RefCell<Uploaded>>, did: Did, n: u64) {
+    *counts.borrow_mut().entry(did).or_default() += n;
+}
+
+/// The holds as they ended, those whose lease was still valid: only of them does a release
+/// say what their history is (`HoldHead::took`).
+type Ended = Rc<RefCell<Vec<Hold>>>;
+
+fn end(view: &View, ended: &Ended) {
+    let stands = view.validity.valid_in(view.epoch);
+    let hold = hold_cell::end(&view.cell).filter(|_| stands);
+    ended.borrow_mut().extend(hold);
+}
+
+fn hold(generation: u64, validity: &Arc<NodeValidity<Global, SimTimer>>) -> View {
+    let view = LeaseView {
+        cell: Arc::new(Mutex::new(Some(Hold {
+            key: "owners/t/c/a".into(),
+            generation,
+            version: Version(String::new()),
+            previous: None,
+            died_at_ms: None,
+            head: HoldHead {
+                acknowledged: Some(Position::Empty),
+                ..HoldHead::default()
+            },
+        }))),
+        epoch: validity.epoch(),
+        validity: Arc::clone(validity),
+    };
+    hold_cell::goes_by_record(&view.cell, view.epoch);
+    view
+}
+
+fn key_of(generation: u64, txid: u64) -> String {
+    format!("wal/{generation:04}-{txid:04}")
+}
+
+/// One actor's holds in turn on a node: each writes until it fails or is let go of.
+async fn holds(
+    fault: UploadFault,
+    clock: Global,
+    validity: Arc<NodeValidity<Global, SimTimer>>,
+    ended: Ended,
+    counts: Rc<RefCell<Uploaded>>,
+    wrong: Rc<RefCell<Vec<String>>>,
+    store: Store,
+) {
+    let bucket = EpBucket::connect_with_timeout(Duration::from_millis(1_600)).await;
+    let mut generation = 0;
+    while clock.0.elapsed() < Duration::from_secs(40) {
+        sleep(Duration::from_millis(20)).await;
+        if !validity.valid() {
+            continue;
+        }
+        generation += 1;
+        let view = hold(generation, &validity);
+        let mut txid = 0;
+        while view.is_valid() {
+            sleep(Duration::from_millis(below(40))).await;
+            // Let go of beside an upload, now and then: by an operator, or a drain.
+            let let_go = (below(12) == 0).then(|| {
+                let (view, ended) = (view.clone(), Rc::clone(&ended));
+                madsim::task::spawn_local(async move {
+                    sleep(Duration::from_millis(below(300))).await;
+                    end(&view, &ended);
+                })
+            });
+            // A periodic snapshot, at the head, or the next segment.
+            let snapshot = below(5) == 0;
+            let (key, bound) = if snapshot {
+                (format!("snapshot/{generation:04}-{txid:04}"), IDLE * 5)
+            } else {
+                txid += 1;
+                (key_of(generation, txid), budget_for(IDLE, 8))
+            };
+            let body = format!("{generation:04}{txid:04}").into_bytes();
+            let to = History::new(&bucket, &view, bound);
+            let upload = Uploads::new(&to, &view, IDLE).with_fault(fault);
+            let mut resends = 0;
+            let sent = async {
+                if snapshot {
+                    return upload.put_once("snapshot", &key, &body, bound).await;
+                }
+                let advance = Position::Known {
+                    generation,
+                    txid,
+                    checksum: txid,
+                };
+                upload
+                    .put_bounded("segment", &key, &body, Some(advance), None, &mut resends)
+                    .await
+            };
+            // An event is cut at any moment.
+            let limit = if below(15) == 0 { below(400) } else { 60_000 };
+            let sent = timeout(Duration::from_millis(limit), Box::pin(sent)).await;
+            let count = |did, n| count(&counts, did, n);
+            count(Did::SentAgain, resends);
+            match sent {
+                Ok(Ok(())) => {
+                    count(Did::Acknowledged, 1);
+                    count(Did::ReadBack, u64::from(to.read_back.get()));
+                    let there = store.lock().unwrap().get(&key).map(|(b, _)| b.clone());
+                    if there.as_ref() != Some(&body) {
+                        wrong
+                            .borrow_mut()
+                            .push(format!("{key} acknowledged, there: {there:?}"));
+                    }
+                    if !validity.get().valid_in(view.epoch, clock.now())
+                        || view.cell.lock().unwrap().is_none()
+                    {
+                        let why = format!("{key} acknowledged by a hold that may not act");
+                        wrong.borrow_mut().push(why);
+                    }
+                }
+                // What a server does after a snapshot that failed: it goes on.
+                Ok(Err(_)) if snapshot => {}
+                Ok(Err(e)) => {
+                    match e {
+                        NotUploaded::Late => count(Did::Late, 1),
+                        NotUploaded::Exists | NotUploaded::Bucket(_) => count(Did::GivenUp, 1),
+                        NotUploaded::Refused(never) => match never {},
+                    }
+                    count(Did::Lapsed, u64::from(!validity.valid_in(view.epoch)));
+                    end(&view, &ended);
+                }
+                Err(_) => {
+                    count(Did::Cut, 1);
+                    end(&view, &ended);
+                }
+            }
+            drop(let_go);
+        }
+        end(&view, &ended);
+    }
+}
+
+/// The node's life: its lease renewed late now and then, and one hold after the other.
+async fn node(fault: UploadFault, counts: &Rc<RefCell<Uploaded>>, store: &Store) -> Vec<String> {
+    let clock = Global(Instant::now());
+    let validity = Arc::new(NodeValidity::with(clock, SimTimer));
+    let _stalls = stall_by(|_| if below(12) == 0 { below(1_500) } else { 0 });
+    let renewing = madsim::task::spawn_local({
+        let validity = Arc::clone(&validity);
+        async move {
+            loop {
+                let _ = validity.publish(Some(clock.now().plus(800 + below(400))));
+                // Late by a little more than that, now and then.
+                let late = if below(8) == 0 { 700 + below(600) } else { 0 };
+                sleep(Duration::from_millis(300 + late)).await;
+            }
+        }
+    });
+    let (ended, wrong) = (Ended::default(), Rc::<RefCell<Vec<String>>>::default());
+    holds(
+        fault,
+        clock,
+        validity,
+        Rc::clone(&ended),
+        Rc::clone(counts),
+        Rc::clone(&wrong),
+        Arc::clone(store),
+    )
+    .await;
+    renewing.abort();
+    // What is on its way lands.
+    sleep(Duration::from_secs(5)).await;
+    let mut wrong = wrong.take();
+    wrong.extend(take_sent_too_late());
+    for hold in ended.take() {
+        if hold.head.by_record.unconfirmed > 0 {
+            continue;
+        }
+        count(counts, Did::KnewAll, 1);
+        let head = match hold.head.acknowledged {
+            Some(Position::Known { txid, .. }) => txid,
+            _ => 0,
+        };
+        let beyond = key_of(hold.generation, head + 1);
+        if store.lock().unwrap().contains_key(&beyond) {
+            wrong.push(format!(
+                "{beyond} is beyond the head of a hold that knows all"
+            ));
+        }
+    }
+    wrong
+}
+
+fn upload(seed: u64, fault: UploadFault, counts: &mut Uploaded) -> Result<(), String> {
+    take_sent_too_late();
+    let runtime = runtime::Runtime::with_seed_and_config(seed, madsim::Config::default());
+    let (wrong, did) = runtime.block_on(async move {
+        let handle = madsim::runtime::Handle::current();
+        let store = Store::default();
+        let bucket = Arc::clone(&store);
+        handle
+            .create_node()
+            .name("bucket")
+            .ip("10.0.0.1".parse().unwrap())
+            .init(move || {
+                let faults = Faults {
+                    slow_one_in: 8,
+                    late_reply_one_in: 6,
+                };
+                bucket_node_with(Arc::clone(&bucket), faults)
+            })
+            .build();
+        sleep(Duration::from_millis(10)).await;
+        let done: Arc<Mutex<Option<End>>> = Arc::default();
+        let came = Arc::clone(&done);
+        handle
+            .create_node()
+            .name("node")
+            .ip("10.0.0.2".parse().unwrap())
+            .init(move || {
+                let (store, done) = (Arc::clone(&store), Arc::clone(&done));
+                async move {
+                    let counts = Rc::default();
+                    let wrong = node(fault, &counts, &store).await;
+                    *done.lock().unwrap() = Some((wrong, counts.take()));
+                }
+            })
+            .build();
+        loop {
+            sleep(Duration::from_secs(1)).await;
+            if let Some(did) = came.lock().unwrap().take() {
+                return did;
+            }
+        }
+    });
+    for (did, n) in did {
+        *counts.entry(did).or_default() += n;
+    }
+    wrong.into_iter().next().map_or(Ok(()), Err)
+}
+
+#[test]
+fn an_upload_is_sent_and_acknowledged_only_under_its_lease() {
+    let mut did = Uploaded::new();
+    for seed in 0..seeds() {
+        upload(seed, UploadFault::None, &mut did).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
+    eprintln!("{} seeds: {did:?}", seeds());
+    assert_eq!(did.len(), 8, "{did:?}");
+    assert!(did.values().all(|n| *n > seeds() / 4), "{did:?}");
+}
+
+/// That `fault` is caught, on many seeds and for `why`.
+fn upload_is_caught(fault: UploadFault, why: &str) {
+    let failed = (0..seeds()).filter_map(|seed| upload(seed, fault, &mut Uploaded::new()).err());
+    let caught = failed.filter(|e| e.contains(why)).count();
+    eprintln!("{} seeds: {fault:?} caught on {caught}", seeds());
+    assert!(caught as u64 > seeds() / 20, "{fault:?}: {caught}");
+}
+
+#[test]
+fn an_acknowledgement_without_a_look_at_the_hold_is_caught() {
+    upload_is_caught(UploadFault::Unchecked, "may not act");
+}
+
+#[test]
+fn a_resend_after_the_lease_is_caught() {
+    upload_is_caught(UploadFault::ResendsLate, "after its sender's lease ended");
+}
+
+#[test]
+fn an_object_known_before_it_is_acknowledged_is_caught() {
+    upload_is_caught(UploadFault::AnsweredFirst, "beyond the head");
+}
+
+#[test]
+fn an_upload_whose_time_begins_after_the_look_is_caught() {
+    upload_is_caught(UploadFault::BeginsLate, "after its time was over");
 }

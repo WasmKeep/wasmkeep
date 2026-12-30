@@ -127,11 +127,7 @@ impl Drop for InFlightBytes {
     }
 }
 
-/// The started megabytes of `bytes`, saturating at `u32::MAX`: what the
-/// per-megabyte time and permit allowances count.
-pub(crate) fn started_mib(bytes: impl TryInto<u64>) -> u32 {
-    u32::try_from(bytes.try_into().unwrap_or(u64::MAX).div_ceil(1 << 20)).unwrap_or(u32::MAX)
-}
+pub(crate) use wasmkeep_cluster::tenure::started_mib;
 
 /// The limit of one try of a read: [`READ_IDLE`] plus a second per
 /// started megabyte of `bytes`, the bytes read over the same link

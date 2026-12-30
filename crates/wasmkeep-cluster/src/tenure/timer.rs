@@ -39,4 +39,8 @@ pub enum Stall {
     BeforeLook,
     /// After that look, and before the first or next part of the request is sent.
     BeforeSend,
+    /// An upload: after the moment that its time goes from, before the look at the lease.
+    Began,
+    /// The bucket has it: before it is acknowledged.
+    Answered,
 }
