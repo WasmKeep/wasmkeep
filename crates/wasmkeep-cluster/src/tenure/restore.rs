@@ -614,13 +614,15 @@ impl<'a, C: Clock, T: Timer> Restores<'a, C, T> {
                     looking.without = Some(Without::default());
                     looking.listings = Listings::NONE;
                 }
-                Err(NotRestored::NotVisible(why) | NotRestored::MissingLink(why))
-                    if let Some(ms) = looking.listings.pause() =>
-                {
-                    // The hold ended: late, whatever the listing showed.
-                    if !self.may_pause() {
+                Err(NotRestored::NotVisible(why) | NotRestored::MissingLink(why)) => {
+                    // The hold ended: late, whatever the listing showed. A later one may have
+                    // collected what is missing.
+                    if !self.may_go_on() {
                         return Err(NotRestored::Late);
                     }
+                    let Some(ms) = looking.listings.pause() else {
+                        return Err(gave_up(why, looking.listings.all_missing));
+                    };
                     let pause = on.jittered(Duration::from_millis(ms));
                     // The deadline, spent before the ten listings: nothing
                     // proven either way, retryable.
@@ -631,17 +633,13 @@ impl<'a, C: Clock, T: Timer> Restores<'a, C, T> {
                     on.note(RestoreNote::Again(pause));
                     self.timer().sleep(pause).await;
                 }
-                // The tenth listing.
-                Err(NotRestored::MissingLink(why)) => {
-                    return Err(gave_up(why, looking.listings.all_missing));
-                }
                 other => return other,
             }
         }
     }
 
-    /// Whether the hold still lives, for another listing.
-    fn may_pause(&self) -> bool {
+    /// Whether the hold still lives, for another listing or for what all of them showed.
+    fn may_go_on(&self) -> bool {
         #[cfg(madsim)]
         if self.fault == RestoreFault::PausesUnasked {
             return true;

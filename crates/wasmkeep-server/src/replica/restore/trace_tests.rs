@@ -397,6 +397,8 @@ struct Trace {
     waits: String,
     /// Objects counted as left out: taken no more, and not of the record's history.
     left_out: [u64; 2],
+    /// The hold was over at the end.
+    over: bool,
     /// What it went through ([`went_through`]).
     seen: Vec<&'static str>,
 }
@@ -411,11 +413,7 @@ fn went_through(
     last: Position,
 ) -> Vec<&'static str> {
     let (at, end) = &trace.ended;
-    let asked = |kind: &str| {
-        let requests = trace.requests.iter();
-        requests.filter(|(_, r)| r.starts_with(kind)).count()
-    };
-    let lists = asked("LIST ");
+    let tenth = tenth(trace);
     // Whole objects of the history: a look at one reads a part.
     let read = trace
         .requests
@@ -428,10 +426,10 @@ fn went_through(
     let set_aside = trace.files.keys().any(|name| name.contains(".replaced"));
     let came_to = restored.map(Replica::verified_head);
     [
-        ("damaged in all ten listings", damaged && lists >= 10),
-        ("not in ten listings", not_listed && lists >= 10),
+        ("damaged in all ten listings", damaged && tenth),
+        ("not in ten listings", not_listed && tenth),
         // The last pause would have ended after it.
-        ("deadline spent", not_listed && lists < 10 && *at >= 13_000),
+        ("deadline spent", not_listed && !tenth && *at >= 13_000),
         ("tail resolved", head.peers.tail_resolved),
         ("must anchor", restored.is_some_and(|r| r.must_anchor)),
         ("local file taken", known(came_to).is_some() && !read),
@@ -449,6 +447,12 @@ fn went_through(
     .into_iter()
     .filter_map(|(what, so)| so.then_some(what))
     .collect()
+}
+
+/// Whether it listed the history as often as it may.
+fn tenth(trace: &Trace) -> bool {
+    let lists = trace.requests.iter();
+    lists.filter(|(_, r)| r.starts_with("LIST ")).count() >= 10
 }
 
 /// Whether both are at one place, with another checksum.
@@ -484,6 +488,8 @@ async fn traced(world: &World, seed: u64, old: bool) -> Trace {
     // that lists slowly never shows its end. Nothing else happens to these.
     let (damaged, behind) = (of(12, 30) == 0, of(12, 30) == 1);
     let quiet = damaged || behind;
+    // Of the first, half end in the last pause before the tenth listing.
+    let ends_late = damaged && of(2, 32) == 0;
     let link = segment_key(&Segment {
         id: SegmentId {
             generation: 2,
@@ -599,8 +605,16 @@ async fn traced(world: &World, seed: u64, old: bool) -> Trace {
     });
     let ends = tokio::spawn({
         let lease = lease.clone();
-        let after = Duration::from_millis(of(if of(2, 20) == 0 { 150 } else { 4_000 }, 21));
-        let how = if quiet { 3 } else { of(8, 22) };
+        let after = Duration::from_millis(if ends_late {
+            8_500 + of(1_000, 21)
+        } else {
+            of(if of(2, 20) == 0 { 150 } else { 4_000 }, 21)
+        });
+        let how = match (ends_late, quiet) {
+            (true, _) => of(3, 22),
+            (_, true) => 3,
+            _ => of(8, 22),
+        };
         async move {
             tokio::time::sleep(after).await;
             match how {
@@ -661,6 +675,7 @@ async fn traced(world: &World, seed: u64, old: bool) -> Trace {
             .collect(),
         waits: format!("{:?}", waits.map(|(_, why)| why)),
         left_out: [after[0] - before[0], after[1] - before[1]],
+        over: !lease.is_valid(),
         seen: Vec::new(),
     };
     let opened = restored.as_ref().ok().and_then(|r| r.as_ref().ok());
@@ -678,8 +693,20 @@ fn a_restore_goes_as_it_did() {
     let mut ends = BTreeMap::<&str, u32>::new();
     for seed in 0..2_000 {
         let world = &worlds[usize::from(seed % 3 == 0)];
-        let (old, new) = (trace(world, seed, true), trace(world, seed, false));
+        let (mut old, new) = (trace(world, seed, true), trace(world, seed, false));
+        // The one difference that is meant: a hold that ended before the tenth listing is
+        // late too, whatever that listing showed, and the next acquisition need not wait.
+        if new.over && new.ended.1 == "Late" && old.ended.1 != "Late" {
+            assert!(tenth(&old), "seed {seed}: {old:?}");
+            assert_eq!(old.ended.0, new.ended.0, "seed {seed}");
+            old.ended.1.clone_from(&new.ended.1);
+            (old.waits, old.seen) = (new.waits.clone(), new.seen.clone());
+            *ends.entry("late at the tenth listing").or_default() += 1;
+        }
         assert_eq!(old, new, "seed {seed}");
+        let judged = ["Visibility", "still after the discovery bound"];
+        let judged = judged.iter().any(|text| new.ended.1.contains(text));
+        assert!(!new.over || !judged, "seed {seed}: {:?}", new.ended);
         let end = new.ended.1.as_str();
         let kinds = [
             ("Ok Empty", "empty"),
@@ -731,6 +758,7 @@ fn a_restore_goes_as_it_did() {
         "local file set aside",
         "local file over nothing",
         "local file differs",
+        "late at the tenth listing",
     ] {
         assert!(seen(kind) >= 10, "{kind}: {ends:?}");
     }
