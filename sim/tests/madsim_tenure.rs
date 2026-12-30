@@ -14,6 +14,14 @@
 //! - a hold let go of under its lease, with all its objects known, has its last one as its
 //!   head: nothing of it that lies beyond is in the bucket, or lands later.
 //!
+//! A hold that starts its actor (`activate`, `Anchors`), while a rival takes its record as
+//! soon as it may:
+//!
+//! - when the actor's own code runs, what the hold restored is settled, or its record carries
+//!   the hold's own stamp and the hold may still act;
+//! - a hold that ran nothing, and whose anchor never landed, says no more of the history in
+//!   its release than its record did, and no stamp is ever taken back.
+//!
 //! Each broken variant of the shared code itself has to be caught.
 #![cfg(madsim)]
 #![allow(clippy::unwrap_used)] // test code
@@ -29,13 +37,16 @@ use wasmkeep_cluster::lease::{Clock, Version};
 use wasmkeep_cluster::node_lease::Hold;
 use wasmkeep_cluster::recorded_head::Position;
 use wasmkeep_cluster::tenure::{
-    LeaseView, NodeValidity, NotUploaded, UploadFault, Uploads, ValidityFault, budget_for,
+    ActivateFault, LeaseView, NodeValidity, NotUploaded, UploadFault, Uploads, ValidityFault,
+    budget_for,
 };
 use wasmkeep_sim::driver::{SimTimer, stall_by};
 
 use bucket::{EpBucket, Faults, Store, bucket_node_with, take_sent_too_late};
 use uploads::History;
 
+#[path = "support/activations.rs"]
+mod activations;
 #[path = "support/bucket.rs"]
 mod bucket;
 #[path = "support/runtime.rs"]
@@ -200,9 +211,6 @@ enum Did {
 }
 
 type Uploaded = std::collections::BTreeMap<Did, u64>;
-
-/// What was wrong in a run, and what it did.
-type End = (Vec<String>, Uploaded);
 
 fn count(counts: &Rc<RefCell<Uploaded>>, did: Did, n: u64) {
     *counts.borrow_mut().entry(did).or_default() += n;
@@ -412,48 +420,58 @@ async fn node(fault: UploadFault, counts: &Rc<RefCell<Uploaded>>, store: &Store)
     wrong
 }
 
+/// What `life` comes to on a node of its own, beside a bucket that is slow and answers late.
+async fn on_a_node<R, F>(life: impl Fn(Store) -> F + Send + Sync + 'static) -> R
+where
+    R: Send + 'static,
+    F: Future<Output = R> + 'static,
+{
+    let handle = madsim::runtime::Handle::current();
+    let store = Store::default();
+    let bucket = Arc::clone(&store);
+    handle
+        .create_node()
+        .name("bucket")
+        .ip("10.0.0.1".parse().unwrap())
+        .init(move || {
+            let faults = Faults {
+                slow_one_in: 8,
+                late_reply_one_in: 6,
+            };
+            bucket_node_with(Arc::clone(&bucket), faults)
+        })
+        .build();
+    sleep(Duration::from_millis(10)).await;
+    let done: Arc<Mutex<Option<R>>> = Arc::default();
+    let came = Arc::clone(&done);
+    handle
+        .create_node()
+        .name("node")
+        .ip("10.0.0.2".parse().unwrap())
+        .init(move || {
+            let (life, done) = (life(Arc::clone(&store)), Arc::clone(&done));
+            async move {
+                let end = life.await;
+                *done.lock().unwrap() = Some(end);
+            }
+        })
+        .build();
+    loop {
+        sleep(Duration::from_secs(1)).await;
+        if let Some(did) = came.lock().unwrap().take() {
+            return did;
+        }
+    }
+}
+
 fn upload(seed: u64, fault: UploadFault, counts: &mut Uploaded) -> Result<(), String> {
     take_sent_too_late();
     let runtime = runtime::Runtime::with_seed_and_config(seed, madsim::Config::default());
-    let (wrong, did) = runtime.block_on(async move {
-        let handle = madsim::runtime::Handle::current();
-        let store = Store::default();
-        let bucket = Arc::clone(&store);
-        handle
-            .create_node()
-            .name("bucket")
-            .ip("10.0.0.1".parse().unwrap())
-            .init(move || {
-                let faults = Faults {
-                    slow_one_in: 8,
-                    late_reply_one_in: 6,
-                };
-                bucket_node_with(Arc::clone(&bucket), faults)
-            })
-            .build();
-        sleep(Duration::from_millis(10)).await;
-        let done: Arc<Mutex<Option<End>>> = Arc::default();
-        let came = Arc::clone(&done);
-        handle
-            .create_node()
-            .name("node")
-            .ip("10.0.0.2".parse().unwrap())
-            .init(move || {
-                let (store, done) = (Arc::clone(&store), Arc::clone(&done));
-                async move {
-                    let counts = Rc::default();
-                    let wrong = node(fault, &counts, &store).await;
-                    *done.lock().unwrap() = Some((wrong, counts.take()));
-                }
-            })
-            .build();
-        loop {
-            sleep(Duration::from_secs(1)).await;
-            if let Some(did) = came.lock().unwrap().take() {
-                return did;
-            }
-        }
-    });
+    let (wrong, did) = runtime.block_on(on_a_node(move |store| async move {
+        let counts = Rc::default();
+        let wrong = node(fault, &counts, &store).await;
+        (wrong, counts.take())
+    }));
     for (did, n) in did {
         *counts.entry(did).or_default() += n;
     }
@@ -502,4 +520,40 @@ fn a_refusal_that_says_nothing_of_the_attempts_before_it_is_caught() {
 #[test]
 fn an_upload_whose_time_begins_after_the_look_is_caught() {
     upload_is_caught(UploadFault::BeginsLate, "after its time was over");
+}
+
+#[test]
+fn an_actor_runs_only_once_its_hold_is_anchored() {
+    let mut did = activations::Counts::new();
+    for seed in 0..seeds() {
+        let ran = activations::run(seed, ActivateFault::None, &mut did);
+        ran.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
+    eprintln!("{} seeds: {did:?}", seeds());
+    assert_eq!(did.len(), 9, "{did:?}");
+    assert!(did.values().all(|n| *n > seeds() / 10), "{did:?}");
+}
+
+/// That `fault` is caught, on many seeds and for `why`.
+fn start_is_caught(fault: ActivateFault, why: &str) {
+    let failed = (0..seeds())
+        .filter_map(|seed| activations::run(seed, fault, &mut activations::Counts::new()).err());
+    let caught = failed.filter(|e| e.contains(why)).count();
+    eprintln!("{} seeds: {fault:?} caught on {caught}", seeds());
+    assert!(caught as u64 > seeds() / 20, "{fault:?}: {caught}");
+}
+
+#[test]
+fn an_actor_that_runs_before_its_anchor_is_caught() {
+    start_is_caught(ActivateFault::RunsFirst, "ran before its anchor");
+}
+
+#[test]
+fn a_hold_that_says_that_it_ran_before_its_anchor_is_answered_is_caught() {
+    start_is_caught(ActivateFault::SaysSoFirst, "ran nothing, and says");
+}
+
+#[test]
+fn a_hold_that_is_not_asked_after_its_anchor_is_caught() {
+    start_is_caught(ActivateFault::OpensUnasked, "may not act");
 }

@@ -15,6 +15,8 @@ mod runtime;
 mod settled;
 
 use gated::{Switch, Violation, caught, safe};
+use wasmkeep_cluster::tenure::ActivateFault;
+
 use settled::{Ending, Events, Rule, Setting, Step, Upload, Violation as Unsettled, run};
 
 /// The five checks hold on every seed, and every order that they are for occurred.
@@ -352,6 +354,21 @@ fn what_is_told_stays_on_every_seed() {
         let seeds = settled::seeds_that_find(rule, by);
         println!("{rule:?}: {by:?} on {seeds} seeds");
         assert!(seeds > 0, "{rule:?}: {by:?} on no seed");
+    }
+}
+
+/// The start of a hold, broken: the actor's code before the anchor takes a told history back,
+/// and a hold that says that it runs the actor before its anchor is answered, and then does
+/// not, puts its stamp on a history that it told nobody.
+#[test]
+fn a_start_in_another_order_is_caught() {
+    for (fault, by, least) in [
+        (ActivateFault::RunsFirst, Unsettled::ToldAndLost, 1),
+        (ActivateFault::SaysSoFirst, Unsettled::SaidMore, 1),
+    ] {
+        let seeds = settled::seeds_that_find_with(Rule::Designed, fault, by);
+        println!("{fault:?}: {by:?} on {seeds} seeds");
+        assert!(seeds >= least, "{fault:?}: {by:?} on {seeds} seeds");
     }
 }
 

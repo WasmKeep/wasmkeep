@@ -1,5 +1,8 @@
 use std::ops::Add;
+use std::pin::{Pin, pin};
 use std::time::Duration;
+
+use futures_util::future::{Either, select};
 
 /// The timer of the runtime that the code runs on: what an upload and its pauses are bounded
 /// by. Not [`Clock::steady_ms`](crate::lease::Clock::steady_ms), which a lease is held against:
@@ -31,6 +34,20 @@ pub trait Timer {
     }
 }
 
+/// The answer to `request`, if it comes before `until`. Pinned by the caller: moved in
+/// here, an upload would have room for it twice.
+pub(super) async fn within<T: Timer, R>(
+    timer: &T,
+    until: T::Moment,
+    request: Pin<&mut impl Future<Output = R>>,
+) -> Option<R> {
+    let over = pin!(timer.sleep_until(until));
+    match select(request, over).await {
+        Either::Left((answer, _)) => Some(answer),
+        Either::Right(_) => None,
+    }
+}
+
 /// The places that a simulation may pause at ([`Timer::stalls`]).
 #[cfg(madsim)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,4 +64,8 @@ pub enum Stall {
     Listed,
     /// A restore: before the hold is asked and told.
     BeforeVerify,
+    /// A hold's anchor: its attempt is recorded, and not sent yet.
+    BeforeAnchor,
+    /// Its answer is there: before the hold is asked whether it still lives.
+    Anchored,
 }

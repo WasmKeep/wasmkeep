@@ -1,6 +1,8 @@
 //! One actor's state, owned by its mailbox task: ownership, the instance,
 //! replication, and preparing and finishing each event.
 
+use wasmkeep_cluster::tenure;
+
 use super::*;
 
 /// The waits before each new try of a capture that failed reading a file
@@ -1650,40 +1652,6 @@ impl ActorState {
         Ok(db)
     }
 
-    /// Before the hold's first guest code: anchors what it restored, if that is not settled
-    /// (ADR 0068, section 3), and says that the hold goes on to run the actor. After the
-    /// first snapshot of an empty history, so that the record names what the bucket has.
-    ///
-    /// # Errors
-    /// Why nothing may run in this hold.
-    async fn anchor(&mut self) -> Result<(), String> {
-        let (Some(cluster), Some(slot)) = (self.cluster.clone(), self.replica().cloned()) else {
-            return Ok(());
-        };
-        let (lease, waits) = slot.lock().await.unanchored();
-        if !waits {
-            lease.activated();
-            return Ok(());
-        }
-        let anchored = cluster.anchor_hold(&self.address, &lease).await;
-        let outcome = if anchored.is_ok() {
-            "written"
-        } else {
-            "failed"
-        };
-        crate::metrics::anchored(&self.app_labels, outcome);
-        match &anchored {
-            Ok(()) => {
-                lease.activated();
-                tracing::info!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), "wrote the actor's ownership record again before it runs: a hold before this one was lost, and an upload of it may still land");
-            }
-            Err(why) => {
-                crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %why, "the actor's ownership record could not be written before it runs: the event is not run, and the actor is given up");
-            }
-        }
-        anchored
-    }
-
     /// After an event: uploads what it committed (and a periodic snapshot).
     /// If replication failed, here or during the event, the actor stops: the
     /// lease is released and the next event restores from the bucket.
@@ -2251,7 +2219,7 @@ impl ActorState {
     /// actor, or the next one after a delete) draws one too, and the files
     /// of any other incarnation of the address go; a class that imports no
     /// `blobs` writes nothing (it cannot reach files).
-    async fn blob_incarnation(
+    pub(super) async fn blob_incarnation(
         &mut self,
         db: &mut ResidentDb,
         blobs: Option<&crate::blobs::Blobs>,
@@ -2517,51 +2485,25 @@ impl ActorState {
                 self.db = Some(db);
                 return Err(e);
             }
-            let mut db = self.start_replication(db).await?;
-            if let Err(e) = self.count_put_back(&mut db).await {
-                self.db = Some(db);
-                return Err(e);
-            }
-            // The incarnation this hold's files are under (ADR 0030,
-            // section 2), from the restored database: never defaulted
-            // from a value that cannot be read.
-            let blobs = self.blobs();
-            let incarnation = match self.blob_incarnation(&mut db, blobs.as_deref()).await {
-                Ok(incarnation) => incarnation,
-                Err(e) => {
-                    self.db = Some(db);
-                    return Err(e);
+            let mut starting = super::activating::Starting::new(self, db);
+            let (db, blobs, incarnation) = match tenure::activate(&mut starting).await {
+                // From here on what was restored is told (ADR 0068, section 3).
+                Ok(activated) => starting
+                    .started(activated)
+                    .ok_or("the actor's database is not here")?,
+                Err(tenure::NotActivated::Failed(e)) => return Err(e),
+                Err(tenure::NotActivated::NotAnchored(why)) => {
+                    // Nothing ran: the event is not run, and another node may take the actor.
+                    let db = starting.not_started();
+                    self.drop_hold(Dropped::Failure);
+                    drop(db);
+                    self.activation_interrupted = true;
+                    if let Some(service) = self.service.get().and_then(std::sync::Weak::upgrade) {
+                        service.mailboxes.hibernate(&self.address);
+                    }
+                    return Err(format!("activation not anchored: {why}; retry"));
                 }
             };
-            // Read here, not per call (ADR 0049, amendment of 2026-12-22).
-            if let Err(e) = self.learn_incarnation(&mut db) {
-                self.db = Some(db);
-                return Err(e);
-            }
-            match self.wait_after_restore(&mut db) {
-                Ok(None) => {}
-                Ok(Some(left)) => {
-                    self.db = Some(db);
-                    self.waiting = Some(left);
-                    return Err(super::restore_wait::why(left));
-                }
-                Err(e) => {
-                    self.db = Some(db);
-                    return Err(e);
-                }
-            }
-            // Last before any guest code can run, start functions included: what was
-            // restored is told from here on (ADR 0068, section 3).
-            if let Err(why) = self.anchor().await {
-                // Nothing ran: the event is not run, and another node may take the actor.
-                self.drop_hold(Dropped::Failure);
-                drop(db);
-                self.activation_interrupted = true;
-                if let Some(service) = self.service.get().and_then(std::sync::Weak::upgrade) {
-                    service.mailboxes.hibernate(&self.address);
-                }
-                return Err(format!("activation not anchored: {why}; retry"));
-            }
             let mut host = ActorHost::new(
                 db,
                 Arc::clone(&self.sockets),

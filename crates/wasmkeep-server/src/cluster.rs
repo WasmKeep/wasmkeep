@@ -3771,6 +3771,8 @@ fn instance_id(random: Result<String, String>) -> Result<String, crate::Error> {
 }
 
 #[cfg(test)]
+mod anchor_traces;
+#[cfg(test)]
 mod hop_check_tests;
 #[cfg(test)]
 mod placing_tests;

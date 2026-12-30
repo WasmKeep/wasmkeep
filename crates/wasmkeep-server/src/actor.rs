@@ -44,6 +44,7 @@ use wasmkeep_wit::wasmkeep::actor::websockets::{
     self, Message as WsMessageWit, SendError as WsSendError,
 };
 
+mod activating;
 mod alarm_delivery;
 mod asked;
 mod blob_sweeps;

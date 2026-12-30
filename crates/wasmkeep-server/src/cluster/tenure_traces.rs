@@ -12,7 +12,7 @@ use super::*;
 
 /// Both clocks of a node, by the runtime's held clock.
 #[derive(Debug, Clone, Copy)]
-struct Held(tokio::time::Instant);
+pub(super) struct Held(pub(super) tokio::time::Instant);
 
 impl Clock for Held {
     fn now_ms(&self) -> u64 {
@@ -175,10 +175,10 @@ async fn run(
 }
 
 /// Numbers from a seed.
-struct Numbers(AtomicU64);
+pub(super) struct Numbers(pub(super) AtomicU64);
 
 impl Numbers {
-    fn below(&self, n: u64) -> u64 {
+    pub(super) fn below(&self, n: u64) -> u64 {
         let mut x = self.0.load(Ordering::Relaxed);
         x ^= x << 13;
         x ^= x >> 7;
@@ -189,7 +189,7 @@ impl Numbers {
 }
 
 /// A runtime whose clock stands still but for its timers.
-fn held<T>(run: impl AsyncFnOnce(Held) -> T) -> T {
+pub(super) fn held<T>(run: impl AsyncFnOnce(Held) -> T) -> T {
     tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .start_paused(true)

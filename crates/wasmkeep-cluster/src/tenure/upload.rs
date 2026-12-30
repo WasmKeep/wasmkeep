@@ -5,13 +5,12 @@
 //! state is encrypted: that one has the server's tests of sealed histories alone.
 
 use std::fmt::Display;
-use std::pin::{Pin, pin};
+use std::pin::pin;
 use std::time::Duration;
-
-use futures_util::future::{Either, select};
 
 #[cfg(madsim)]
 use super::Stall;
+use super::timer::within;
 use super::{LeaseView, Timer};
 use crate::lease::Clock;
 use crate::recorded_head::Position;
@@ -256,20 +255,6 @@ impl<'a, S: HistoryStore, C: Clock, T: Timer> Uploads<'a, S, C, T> {
         self.lease.validity.timer()
     }
 
-    /// The answer to `request`, if it comes before `until`. Pinned by the caller: moved in
-    /// here, an upload would have room for it twice.
-    async fn within<R>(
-        self,
-        until: T::Moment,
-        request: Pin<&mut impl Future<Output = R>>,
-    ) -> Option<R> {
-        let over = pin!(self.timer().sleep_until(until));
-        match select(request, over).await {
-            Either::Left((answer, _)) => Some(answer),
-            Either::Right(_) => None,
-        }
-    }
-
     /// Whether an attempt may follow.
     fn may_send_again(self) -> bool {
         #[cfg(madsim)]
@@ -314,7 +299,7 @@ impl<'a, S: HistoryStore, C: Clock, T: Timer> Uploads<'a, S, C, T> {
     /// app takes. One that it takes no more is not "already there": relied on,
     /// what it stands for would be deleted.
     async fn other(self, what: &'static str, key: &S::Key, until: T::Moment) -> Result<(), String> {
-        match self.within(until, pin!(self.store.taken(key))).await {
+        match within(self.timer(), until, pin!(self.store.taken(key))).await {
             Some(Ok(true)) => Ok(()),
             Some(Ok(false)) => {
                 self.store.note(what, key, Note::TakenNoMore);
@@ -357,7 +342,7 @@ impl<'a, S: HistoryStore, C: Clock, T: Timer> Uploads<'a, S, C, T> {
         }
         let sent = self.create(key, object).map_err(NotUploaded::Refused)?;
         self.lease.sending();
-        let reason = match self.within(until, pin!(sent)).await {
+        let reason = match within(self.timer(), until, pin!(sent)).await {
             // A snapshot at the head: a check, never an advance.
             Some(Ok(())) => return self.acknowledged(None).await,
             Some(Err(Failure::Exists)) => {
@@ -455,7 +440,7 @@ impl<'a, S: HistoryStore, C: Clock, T: Timer> Uploads<'a, S, C, T> {
             if !std::mem::replace(&mut counted, true) {
                 self.lease.sending();
             }
-            match self.within(until, pin!(sent)).await {
+            match within(self.timer(), until, pin!(sent)).await {
                 Some(Ok(())) => return self.acknowledged(advance).await,
                 Some(Err(Failure::Exists)) => {
                     match self.read_back(key, bytes, deadline).await {
@@ -573,7 +558,7 @@ impl<'a, S: HistoryStore, C: Clock, T: Timer> Uploads<'a, S, C, T> {
     /// `deadline`.
     async fn read_back(self, key: &S::Key, bytes: &[u8], deadline: T::Moment) -> ReadBack {
         let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        match self.within(deadline, pin!(self.store.size(key))).await {
+        match within(self.timer(), deadline, pin!(self.store.size(key))).await {
             None => return ReadBack::OutOfTime,
             Some(Err(Failure::Missing(_))) => return ReadBack::Missing,
             Some(Err(Failure::Definite(e))) => return ReadBack::Refused(e),
@@ -581,7 +566,7 @@ impl<'a, S: HistoryStore, C: Clock, T: Timer> Uploads<'a, S, C, T> {
             Some(Ok(size)) if size != len => return ReadBack::Other,
             Some(Ok(_)) => {}
         }
-        match self.within(deadline, pin!(self.store.read(key, len))).await {
+        match within(self.timer(), deadline, pin!(self.store.read(key, len))).await {
             None => ReadBack::OutOfTime,
             Some(Ok(Some(found))) if found.as_ref() == bytes => ReadBack::Ours,
             // Other bytes, or more of them than this upload sent.

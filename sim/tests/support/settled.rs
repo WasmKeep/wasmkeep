@@ -13,8 +13,9 @@
 //! ([`plan_restore`]), the keys, what the idle pass deletes ([`idle_collectable`]), whether a
 //! chain proves a recorded head ([`prove`]), and the one decision of ADR 0068
 //! ([`wasmkeep_cluster::ancestry`]): what is left out before anything is planned, whether a
-//! hold's history is settled, and what a tool may keep. The anchor (the record written once
-//! more, before the component is instantiated) is written here as the server does it.
+//! hold's history is settled, and what a tool may keep. And how a hold starts
+//! ([`tenure::activate`]) and anchors, and what its release says if it ran nothing
+//! (`anchored.rs`).
 //!
 //! Five servers run the same steps: the released one, the first repair (a row in the
 //! history), the repair tried for `0.26.1`, the design's second draft, and the design.
@@ -33,8 +34,13 @@ use wasmkeep_cluster::replication::{
     EMPTY, Listing, Plan, PlanError, Segment, SegmentId, idle_collectable, plan_restore,
     segment_key, snapshot_key,
 };
+use wasmkeep_cluster::tenure::{self, ActivateFault, LeaseView, NotActivated};
 use wasmkeep_sim::rng::Rng;
 
+use anchored::{Still, Verified, at_once};
+
+#[path = "anchored.rs"]
+mod anchored;
 #[path = "switched.rs"]
 pub(crate) mod switched;
 
@@ -79,6 +85,9 @@ pub(crate) enum Violation {
     /// A tool that reads the bucket (a backup, a restore to a point) kept or put back a
     /// history that the actor's does not continue, and did not say so.
     ToolOnAnotherBranch,
+    /// A hold that ran nothing, and wrote nothing of the history, said more of it in its
+    /// release than its record did.
+    SaidMore,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,6 +220,8 @@ pub(crate) struct Setting {
     /// A fault put into the design: a hold that believes that its anchor failed writes
     /// the stamp it inherited when it releases.
     pub(crate) takes_back: bool,
+    /// A fault in how a hold starts.
+    pub(crate) fault: ActivateFault,
 }
 
 #[derive(Debug, Default)]
@@ -240,6 +251,79 @@ struct Opened {
     rows: Vec<Row>,
 }
 
+/// A hold whose anchor is there, and which believes that it failed.
+struct Failing {
+    generation: u64,
+    before: Record,
+    hold: Verified,
+}
+
+/// The start of a hold that verified a history which ends at `head`.
+struct Starting<'a> {
+    world: &'a mut World,
+    generation: u64,
+    head: &'a mut SegmentId,
+    rows: &'a mut Vec<Row>,
+    hold: &'a Verified,
+    /// It must anchor what it restored.
+    waits: bool,
+    /// How its anchor ends.
+    how: Upload,
+}
+
+impl tenure::Activating for Starting<'_> {
+    type Clock = Still;
+    type Timer = Still;
+    /// What became of its first snapshot.
+    type Error = Upload;
+
+    /// The first snapshot of an empty history, a local database in it if there is one.
+    async fn replicate(&mut self) -> Result<(), Upload> {
+        if *self.head != EMPTY {
+            return Ok(());
+        }
+        if self.world.setting.local_database {
+            *self.rows = vec![Row::Init, Row::Write(0)];
+        }
+        let id = SegmentId {
+            generation: self.generation,
+            txid: 1,
+        };
+        let body = Body::Snapshot(self.rows.clone());
+        match self.world.put(snapshot_key(id), body, Upload::Answered) {
+            Upload::Answered => {
+                *self.head = id;
+                self.hold.lease.acknowledge(Some(known(id))).unwrap();
+                Ok(())
+            }
+            how => Err(how),
+        }
+    }
+
+    async fn learn(&mut self) -> Result<(), Upload> {
+        Ok(())
+    }
+
+    async fn hold(&mut self) -> Option<tenure::Verified<Still, Still>> {
+        Some(tenure::Verified {
+            lease: self.hold.lease.clone(),
+            waits: self.waits,
+        })
+    }
+
+    async fn anchor(&mut self, _lease: &LeaseView<Still, Still>) -> Result<(), String> {
+        let anchored = self.hold.anchor(self.how).await;
+        let own = |said: &(Requirement, ancestry::Stamp)| said.1.hold == self.generation;
+        if let Some((head, stamp)) = self.hold.said().filter(own) {
+            assert_eq!(stamp.end, *self.head, "an anchor of another end");
+            self.world.out.anchors += 1;
+            let record = self.world.record.as_mut().unwrap();
+            (record.head, record.word) = (Some(head), Some((stamp.hold, stamp.end)));
+        }
+        anchored
+    }
+}
+
 struct World {
     rule: Rule,
     setting: Setting,
@@ -250,7 +334,7 @@ struct World {
     opened: Option<Opened>,
     /// The hold whose anchor is there, and which believes that it failed: it has run
     /// nothing and has yet to release.
-    failing: Option<(u64, Record)>,
+    failing: Option<Failing>,
     told: Vec<Vec<Row>>,
     writes: bool,
     now_ms: u64,
@@ -645,45 +729,60 @@ impl World {
             Rule::SecondDraft => was_settled(head, generation, before.word, quiet_for),
             Rule::Designed => by_design,
         };
-        let mut is_settled_now = proven;
-        // The first snapshot of an empty history, a local database in it if there is one.
-        if head == EMPTY {
-            if self.setting.local_database {
-                rows = vec![Row::Init, Row::Write(0)];
-            }
-            let id = SegmentId {
-                generation,
-                txid: 1,
-            };
-            match self.put(
-                snapshot_key(id),
-                Body::Snapshot(rows.clone()),
-                Upload::Answered,
-            ) {
-                Upload::Answered => head = id,
-                Upload::OnItsWay | Upload::Lost => return self.dies(),
-                Upload::Refused => return self.release_as_it_was(generation, &before),
-            }
+        // The server's start of a hold: the first snapshot of an empty history, and the record
+        // written once more, for an actor that ended too, before the component is
+        // instantiated.
+        let fault = self.setting.fault;
+        let hold = Verified::new(
+            generation,
+            before.head,
+            before.tail,
+            had_record,
+            head,
+            fault,
+        );
+        let waits = self.rule.by_record() && !proven;
+        if self.rule == Rule::Designed {
+            assert_eq!(waits, hold.lease.must_anchor(head));
         }
-        // The record written once more, before the component is instantiated, and for an
-        // actor that ended too.
-        if self.rule.by_record() && !proven {
-            let how = self.setting.anchors.get(self.anchors_sent);
-            let how = how.copied().unwrap_or(Upload::Answered);
+        let mut how = Upload::Answered;
+        if waits {
+            let next = self.setting.anchors.get(self.anchors_sent);
+            how = next.copied().unwrap_or(Upload::Answered);
             self.anchors_sent += 1;
-            if matches!(how, Upload::Answered | Upload::OnItsWay) {
-                self.out.anchors += 1;
-                self.stamp(generation, head);
-            }
-            match how {
-                Upload::Answered => is_settled_now = true,
-                Upload::Lost => return self.dies(),
-                // Either way the hold runs nothing. If it is there, the hold has yet to
-                // release, and others can read the record meanwhile.
-                Upload::OnItsWay => return self.failing = Some((generation, before)),
-                Upload::Refused => return self.release_as_it_was(generation, &before),
-            }
         }
+        let mut starting = Starting {
+            world: self,
+            generation,
+            head: &mut head,
+            rows: &mut rows,
+            hold: &hold,
+            waits,
+            how,
+        };
+        let started = tenure::activate_with(&mut starting, fault);
+        match at_once(started) {
+            Ok(_) => {}
+            Err(NotActivated::Failed(Upload::Refused)) => {
+                return self.gives_up(generation, &before, hold);
+            }
+            Err(NotActivated::Failed(_)) => return self.dies(),
+            // The hold runs nothing. If its anchor is there, it has yet to release, and
+            // others can read the record meanwhile.
+            Err(NotActivated::NotAnchored(why)) => match how {
+                Upload::Answered => panic!("an anchor that was answered: {why}"),
+                Upload::Lost => return self.dies(),
+                Upload::Refused => return self.gives_up(generation, &before, hold),
+                Upload::OnItsWay => {
+                    return self.failing = Some(Failing {
+                        generation,
+                        before,
+                        hold,
+                    });
+                }
+            },
+        }
+        let mut is_settled_now = proven || waits;
         if self.setting.start_function {
             self.tell(&rows, head);
         }
@@ -811,9 +910,32 @@ impl World {
 
     /// The hold that believes that its anchor failed releases.
     fn give_up(&mut self) {
-        if let Some((generation, before)) = self.failing.take() {
-            self.release_as_it_was(generation, &before);
+        if let Some(failing) = self.failing.take() {
+            self.gives_up(failing.generation, &failing.before, failing.hold);
         }
+    }
+
+    /// A hold that verified a history, and ran nothing, releases: by the server's code in the
+    /// design. It says of the history what its record does by then, unless it brought a tail
+    /// to the bucket, or wrote the end itself.
+    fn gives_up(&mut self, generation: u64, before: &Record, hold: Verified) {
+        let was = self.record.clone().unwrap_or_default();
+        self.release_as_it_was(generation, before);
+        if self.rule != Rule::Designed || self.setting.takes_back {
+            return;
+        }
+        let said = at_once(hold.release());
+        let head = said.map(|(head, _)| head);
+        let word = said.map(|(_, stamp)| (stamp.hold, stamp.end));
+        let own = word.is_some_and(|(_, end)| end.generation == generation);
+        let now = head.map(|h| (h.head, h.set_at));
+        if now != was.head.map(|h| (h.head, h.set_at)) && !before.tail && !own {
+            self.found(
+                Violation::SaidMore,
+                format!("hold {generation} ran nothing, and says {word:?}"),
+            );
+        }
+        self.release(generation, head, word);
     }
 
     fn pass(&mut self) {
@@ -1057,6 +1179,7 @@ pub(crate) fn drawn(seed: u64) -> (Setting, Vec<Step>) {
             &[Upload::Lost, Upload::Answered, Upload::OnItsWay],
         ][rng.below(4) as usize],
         takes_back: false,
+        fault: ActivateFault::None,
     };
     let mut steps = Vec::new();
     if rng.chance(20) {
@@ -1122,12 +1245,18 @@ pub(crate) fn safe_on_every_seed() -> Outcome {
 
 /// How many seeds find `by` under `rule`, in an app whose records carry the head.
 pub(crate) fn seeds_that_find(rule: Rule, by: Violation) -> u64 {
+    seeds_that_find_with(rule, ActivateFault::None, by)
+}
+
+/// The same with a fault in how a hold starts.
+pub(crate) fn seeds_that_find_with(rule: Rule, fault: ActivateFault, by: Violation) -> u64 {
     // Some are rare in a draw: never fewer runs than find each.
     (0..wasmkeep_sim::seeds().max(5_000))
         .filter(|seed| {
             let (setting, steps) = drawn(*seed);
             let setting = Setting {
                 recorded: setting.recorded || rule.by_record(),
+                fault,
                 ..setting
             };
             run(rule, setting, &steps).violations.contains(&by)

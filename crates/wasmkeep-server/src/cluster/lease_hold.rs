@@ -1811,18 +1811,11 @@ impl Cluster {
         }
     }
 
-    /// Anchors what the hold `lease` restored (ADR 0068, section 3): writes its record once
-    /// more, with the head that it verified and its own generation as the stamp, or finds
-    /// that a second write of it that names a witness did so. Asked before any guest code
-    /// runs in the hold. Sent at most twice, each for a lease attempt: the same bytes on
-    /// the same version, so a first one that landed with its answer lost is found, or fails
-    /// the second.
+    /// Anchors what the hold `lease` restored ([`tenure::Anchors::anchor`]), alone with its
+    /// record: under the actor's lock, so that no other write of it is on its way from here.
     ///
     /// # Errors
-    /// Why the hold may run nothing. The write may have landed, or may still: the hold's
-    /// release is conditional on the version that the hold knows, and finds it
-    /// ([`Owners::release`]). It then stamps the same head with the same generation, so
-    /// what landed is never taken back.
+    /// Why the hold may run nothing.
     pub(crate) async fn anchor_hold(
         &self,
         address: &ActorAddress,
@@ -1830,46 +1823,9 @@ impl Cluster {
     ) -> Result<(), String> {
         let key = self.owner_key(address);
         let lock = self.pending.lock_of(&key);
-        let _locked = lock.lock().await;
-        let valid = || lease.validity.valid_in(lease.epoch);
-        let mut last = Rewritten::NotSent;
-        for _ in 0..2 {
-            // Under the lock, so that no other write of this record is on its way from
-            // here: one before this may have ended either way.
-            match lease.anchored() {
-                None => return Err("the hold ended".into()),
-                Some(true) => break,
-                Some(false) => {}
-            }
-            // One recorded and never sent, by a call cut before it, may name a store that
-            // was not asked: it goes. One that was sent stays.
-            hold_cell::rewrite_dropped(&lease.cell);
-            match self.owners.anchoring(&lease.cell, valid) {
-                // The attempt before, still without an answer: sent again as it is.
-                Ok(_) | Err(hold_cell::NoRewrite::Unresolved) => {}
-                Err(why) => return Err(format!("its record cannot be written now: {why:?}")),
-            }
-            let sent = self.owners.rewrite(&lease.cell, valid);
-            last = tokio::time::timeout(self.lease_attempt, sent)
-                .await
-                .unwrap_or(Rewritten::Unresolved);
-            match last {
-                Rewritten::Written | Rewritten::Unresolved => {}
-                Rewritten::Superseded => return Err("another node holds the actor".into()),
-                Rewritten::NotSent => {
-                    hold_cell::rewrite_dropped(&lease.cell);
-                    return Err("nothing was sent: this node may not write it now".into());
-                }
-            }
-        }
-        // After the answer, not before it: the hold may have ended, or this node's lease
-        // run out, while it was awaited.
-        if lease.anchored() != Some(true) {
-            return Err(format!("its record was not written: {last:?}"));
-        }
-        lease
-            .acknowledge(None)
-            .map_err(|_| "the hold ended while its record was written".to_owned())
+        let locked = lock.lock().await;
+        let anchors = tenure::Anchors::new(&self.owners, self.lease_attempt);
+        anchors.anchor(lease, tenure::Alone::by(&locked)).await
     }
 
     /// The hold's generation, and where the bucket is for it as an open
