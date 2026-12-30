@@ -14,9 +14,10 @@ name = "ledgerload"
 path = "src/main.rs"
 
 [dependencies]
-# All already workspace dependencies. Plain HTTP/1.1 over a TCP socket, one
-# connection per request, so a node that dies costs one request and nothing
-# else.
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "fs"] }
 clap.workspace = true
 

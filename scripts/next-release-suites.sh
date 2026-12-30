@@ -18,10 +18,11 @@
 # NEXT_RELEASE_VERSION=X.Y.Z overrides the version (default: the workspace
 # version's next minor, X.(Y+1).0). `after-next` is X.(Y+2).0: the release
 # commit of X.(Y+1).0 is the first that CI runs as that, so the nightly does it
-# before. Arguments go to nextest after the
-# suites' own: `--test cluster` alone runs one copy, `--lib --bins` alone the
-# unit tests, and `--partition
-# hash:1/3` or `--profile pr` work as in any run. WASMKEEP_TEST_THREADS=N
+# before. In that mode run the whole workspace, since integration
+# binaries outside the cluster suites also depend on the floor.
+# Arguments go to nextest after the defaults. `--test cluster` runs one
+# copy, `--lib --bins` the unit tests. `--partition hash:1/3` and
+# `--profile pr` work as in any run. WASMKEEP_TEST_THREADS=N
 # caps nextest's threads, as in scripts/check.sh.
 #
 # Usage: scripts/next-release-suites.sh [nextest arguments...]
@@ -33,10 +34,17 @@ version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Carg
 default_next=${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1)).0
 after_next=${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 2)).0
 next=${NEXT_RELEASE_VERSION:-$default_next}
-[ "$next" != after-next ] || next=$after_next
+packages=(-p wasmkeep-cluster -p wasmkeep-server -p wasmkeep-cli)
+suites=(--lib --bins --test cluster --test cluster_over_tls)
+scope="the cluster suites and unit tests"
+if [ "$next" = after-next ]; then
+  next=$after_next
+  packages=(--workspace)
+  suites=()
+  scope="the workspace"
+fi
 [[ $next =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
   echo "NEXT_RELEASE_VERSION '$next' is not X.Y.Z" >&2; exit 2; }
-suites=(--lib --bins --test cluster --test cluster_over_tls)
 for arg in "$@"; do
   # A target given (`--test NAME`, `--test=NAME`, `--lib`, `--bins`) chooses
   # what runs.
@@ -46,7 +54,7 @@ threads=()
 if [ -n "${WASMKEEP_TEST_THREADS:-}" ]; then
   threads=(--test-threads "$WASMKEEP_TEST_THREADS")
 fi
-echo "the cluster suites and unit tests as $next (this checkout is $version)"
+echo "$scope as $next (this checkout is $version)"
 WASMKEEP_TEST_VERSION=$next cargo nextest run --locked \
-  -p wasmkeep-cluster -p wasmkeep-server -p wasmkeep-cli \
+  "${packages[@]}" \
   --features wasmkeep-cluster/test-version "${suites[@]}" "${threads[@]}" "$@"

@@ -35,6 +35,7 @@
 #[path = "../../ledger/src/batch.rs"]
 mod batch;
 mod hot;
+mod measure;
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -58,6 +59,8 @@ enum Command {
     Run(RunArgs),
     /// Closed-loop writers on one warm ledger.
     Hot(hot::Options),
+    /// Fixed count over persistent HTTP connections.
+    Measure(measure::Options),
     /// Writes each actor's `seq id` lines to a file.
     Export(ExportArgs),
 }
@@ -322,6 +325,7 @@ fn main() {
         .build()
         .unwrap();
     match Cli::parse().command {
+        Command::Measure(args) => runtime.block_on(measure::run(args)),
         Command::Hot(args) => runtime.block_on(hot::run(args)),
         Command::Run(args) => runtime.block_on(run(args)),
         Command::Export(args) => runtime.block_on(export(args)),

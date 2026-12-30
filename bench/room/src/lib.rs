@@ -227,6 +227,27 @@ impl Actor for Room {
 impl http::Guest for Room {
     fn handle(request: IncomingRequest, out: ResponseOutparam) {
         match request.method() {
+            Method::Get
+                if request
+                    .path_with_query()
+                    .is_some_and(|p| p.rsplit('/').next() == Some("export")) =>
+            {
+                let Ok(rows) = storage::query("SELECT seq, body FROM messages ORDER BY seq", &[])
+                else {
+                    return http::respond(out, 500, "text/plain", b"export failed");
+                };
+                let mut text = String::new();
+                for i in 0..rows.len() {
+                    let seq = rows.get(i, "seq").and_then(Value::as_i64);
+                    let body = rows.get(i, "body").and_then(Value::as_str);
+                    if let (Some(seq), Some(body)) = (seq, body) {
+                        text.push_str(&format!("{seq} {body}\n"));
+                    } else {
+                        return http::respond(out, 500, "text/plain", b"bad message");
+                    }
+                }
+                http::respond(out, 200, "text/plain", text.as_bytes())
+            }
             Method::Get => http::respond(out, 200, "text/plain", counters().as_bytes()),
             Method::Post => {
                 match http::read_body(&request, 64 * 1024).and_then(|b| String::from_utf8(b).ok()) {

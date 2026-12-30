@@ -42,7 +42,7 @@ use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
@@ -116,6 +116,9 @@ struct RunArgs {
     /// receive on it): a full actor queue then answers 429.
     #[arg(long)]
     http_senders: bool,
+    /// One writer in a fresh room. Check every frame against the original bytes.
+    #[arg(long)]
+    verify_frames: bool,
     /// Also read the room's counters (`GET`) at the end; one process does.
     #[arg(long)]
     room_stats: bool,
@@ -287,7 +290,20 @@ fn parse_line(line: &str) -> Option<(u64, u32, usize, u64)> {
     Some((seq, proc_id, sender, sent))
 }
 
+// The writer fills each slot before sending. A count alone cannot tell
+// whether the room sent an earlier message again with a new number.
+type Frames = Vec<OnceLock<String>>;
+
+fn matches_frame(frames: &Frames, index: u64, text: &str) -> bool {
+    usize::try_from(index)
+        .ok()
+        .and_then(|i| frames.get(i))
+        .and_then(OnceLock::get)
+        .is_some_and(|expected| expected == text)
+}
+
 struct SocketTask {
+    frames: Option<Arc<Frames>>,
     index: usize,
     proc_id: u32,
     tables: Arc<Tables>,
@@ -309,6 +325,11 @@ impl SocketTask {
                 frame = stream.next() => match frame {
                     Some(Ok(Message::Text(text))) => {
                         let at = now_ns();
+                        if let Some(frames) = &self.frames
+                            && !matches_frame(frames, stats.unique, text.as_str())
+                        {
+                            stats.broken = true;
+                        }
                         for line in text.as_str().split('\n') {
                             self.receive(line, at, sender, &mut stats);
                         }
@@ -317,6 +338,7 @@ impl SocketTask {
                         stats.server_close = frame.map_or(1005, |f| u16::from(f.code));
                         break;
                     }
+                    Some(Ok(Message::Binary(_))) if self.frames.is_some() => stats.broken = true,
                     Some(Ok(_)) => {}
                     Some(Err(_)) | None => {
                         stats.broken = true;
@@ -463,6 +485,10 @@ async fn run(args: RunArgs) {
     let total_rate = args.rate * f64::from(args.procs);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let capacity = ((total_rate * args.duration * 2.0) as usize).max(10_000) + 1;
+    let frames = args.verify_frames.then(|| {
+        assert!(senders == 1 && args.procs == 1 && !args.http_senders);
+        Arc::new((0..capacity).map(|_| OnceLock::new()).collect::<Frames>())
+    });
     let tables = Arc::new(Tables::new(capacity));
     let outcomes = Arc::new(Mutex::new(Outcomes::default()));
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -508,6 +534,7 @@ async fn run(args: RunArgs) {
         let source = (!args.source_ip.is_empty()).then(|| args.source_ip[i % args.source_ip.len()]);
         let request = args.url.clone();
         let task = SocketTask {
+            frames: frames.clone(),
             index: i,
             proc_id: args.id,
             tables: tables.clone(),
@@ -583,7 +610,13 @@ async fn run(args: RunArgs) {
             let due = start + Duration::from_secs_f64(k as f64 / args.rate);
             tokio::time::sleep_until(due).await;
             let s = usize::try_from(k).unwrap() % senders;
-            match sender_tx[s].try_send(message(args.id, s, k, args.payload)) {
+            let text = message(args.id, s, k, args.payload);
+            if let Some(frames) = &frames {
+                frames[usize::try_from(k).unwrap()]
+                    .set(format!("{} {text}", k + 1))
+                    .unwrap();
+            }
+            match sender_tx[s].try_send(text) {
                 Ok(()) => sent += 1,
                 Err(_) => skipped += 1,
             }
@@ -1167,6 +1200,17 @@ fn ms(ns: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_frame_must_match_what_was_sent_at_that_position() {
+        let frames = vec![OnceLock::from("1 first".to_owned()), OnceLock::new()];
+        assert!(matches_frame(&frames, 0, "1 first"));
+        assert!(!matches_frame(&frames, 0, "1 changed"));
+        assert!(!matches_frame(&frames, 1, "1 first"));
+        frames[1].set("2 second".to_owned()).unwrap();
+        assert!(!matches_frame(&frames, 1, "2 first"));
+        assert!(!matches_frame(&frames, 2, "3 extra"));
+    }
 
     #[test]
     fn a_line_parses_back() {
