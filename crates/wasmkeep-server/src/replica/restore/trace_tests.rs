@@ -47,6 +47,8 @@ struct Scripted {
     seed: u64,
     /// It takes long to list.
     slow: bool,
+    /// Its second and third listing do not show the last hold's objects, which the first did.
+    forgets: bool,
     began: Instant,
     /// Nothing is slow or fails, and nothing is written down, until it is.
     on: AtomicBool,
@@ -147,7 +149,9 @@ impl ObjectStore for Scripted {
         if !self.on.load(Ordering::Relaxed) {
             return self.inner.list(prefix);
         }
-        let of = self.asks(format!("LIST {}", prefix.map_or("", |p| p.as_ref())));
+        let what = format!("LIST {}", prefix.map_or("", |p| p.as_ref()));
+        let of = self.asks(what.clone());
+        let forgets = self.forgets && (2..=3).contains(&self.asked.lock().unwrap()[&what]);
         let least = if self.slow { 2_500 } else { 1 };
         let (inner, began) = (Arc::clone(&self.inner), self.began);
         let (prefix, listed_from) = (prefix.cloned(), self.listed_from.clone());
@@ -159,6 +163,10 @@ impl ObjectStore for Scripted {
             let mut listed: Vec<_> = inner.list(prefix.as_ref()).collect().await;
             let since = began.elapsed();
             listed.retain(|meta| {
+                let of_the_last = |at: &StorePath| at.as_ref().contains("-0000000000000003");
+                if forgets && meta.as_ref().is_ok_and(|m| of_the_last(&m.location)) {
+                    return false;
+                }
                 let from = meta
                     .as_ref()
                     .ok()
@@ -484,10 +492,12 @@ fn trace(world: &World, seed: u64, old: bool) -> Trace {
 #[allow(clippy::too_many_lines)]
 async fn traced(world: &World, seed: u64, old: bool) -> Trace {
     let of = |n: u64, what: u64| mix([seed, 1_000, what]) % n;
-    // Two that little else comes to: a link of the history is never there, or a bucket
-    // that lists slowly never shows its end. Nothing else happens to these.
+    // Three that little else comes to: a link of the history is never there, a bucket that
+    // lists slowly never shows its end, or a listing is behind the one that a tail was
+    // resolved by. Nothing else happens to these.
     let (damaged, behind) = (of(12, 30) == 0, of(12, 30) == 1);
-    let quiet = damaged || behind;
+    let forgets = of(12, 30) == 2;
+    let quiet = damaged || behind || forgets;
     // Of the first, half end in the last pause before the tenth listing.
     let ends_late = damaged && of(2, 32) == 0;
     let link = segment_key(&Segment {
@@ -511,7 +521,7 @@ async fn traced(world: &World, seed: u64, old: bool) -> Trace {
                 !key.ends_with(&link) && (key.contains("/wal/") || key.contains("0001.ltx"))
             }
             (_, true) => key.contains("0001.ltx"),
-            _ => !none && (whole || of(9, n) > 0),
+            _ => forgets || !none && (whole || of(9, n) > 0),
         };
         if !there {
             continue;
@@ -527,6 +537,7 @@ async fn traced(world: &World, seed: u64, old: bool) -> Trace {
         inner,
         seed,
         slow: behind || of(9, 31) == 0,
+        forgets,
         began: Instant::now(),
         on: AtomicBool::new(false),
         asked: Mutex::default(),
@@ -564,7 +575,9 @@ async fn traced(world: &World, seed: u64, old: bool) -> Trace {
         head.recorded = of(8, 9) > 0;
         head.first_record = of(8, 10) == 0;
         if quiet || of(5, 11) > 0 {
-            let mut position = if quiet {
+            let mut position = if forgets {
+                world.states[0].0
+            } else if quiet {
                 world.states.last().unwrap().0
             } else {
                 state(12).0
@@ -575,7 +588,7 @@ async fn traced(world: &World, seed: u64, old: bool) -> Trace {
                 ..
             } = &mut position
             {
-                if !quiet && of(12, 13) == 0 {
+                if !quiet && of(6, 13) == 0 {
                     *checksum ^= 1;
                 }
                 let above = GENERATION - *generation;
@@ -590,11 +603,11 @@ async fn traced(world: &World, seed: u64, old: bool) -> Trace {
                 });
             }
         }
-        if !quiet && of(6, 16) == 0 {
+        if forgets || !quiet && of(6, 16) == 0 {
             head.peers.tail = Some(Tail {
                 node: NodeName::new("w").unwrap(),
                 store: StoreId([7; 16]),
-                generation: 1 + of(3, 17),
+                generation: if forgets { 1 } else { 1 + of(3, 17) },
             });
         }
     }
@@ -682,6 +695,9 @@ async fn traced(world: &World, seed: u64, old: bool) -> Trace {
     if let Some(hold) = &hold {
         let last = world.states.last().unwrap().0;
         trace.seen = went_through(&trace, opened, there.map(|(at, _)| *at), &hold.head, last);
+        if forgets && opened.is_some_and(|r| r.head.generation == 3) {
+            trace.seen.push("listed behind the tail");
+        }
     }
     trace
 }
@@ -691,7 +707,7 @@ fn a_restore_goes_as_it_did() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let worlds = [false, true].map(|sealed| runtime.block_on(world(sealed)));
     let mut ends = BTreeMap::<&str, u32>::new();
-    for seed in 0..2_000 {
+    for seed in 0..2_500 {
         let world = &worlds[usize::from(seed % 3 == 0)];
         let (mut old, new) = (trace(world, seed, true), trace(world, seed, false));
         // The one difference that is meant: a hold that ended before the tenth listing is
@@ -758,6 +774,7 @@ fn a_restore_goes_as_it_did() {
         "local file set aside",
         "local file over nothing",
         "local file differs",
+        "listed behind the tail",
         "late at the tenth listing",
     ] {
         assert!(seen(kind) >= 10, "{kind}: {ends:?}");
