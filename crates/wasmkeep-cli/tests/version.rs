@@ -15,8 +15,17 @@ fn version_names_the_build() {
     assert!(out.status.success(), "{out:?}");
     let printed = String::from_utf8(out.stdout).unwrap();
     assert_eq!(printed, format!("wasmkeep {}\n", wasmkeep_server::VERSION));
-    assert!(
-        wasmkeep_server::VERSION.starts_with(env!("CARGO_PKG_VERSION")),
-        "{printed}"
-    );
+    let (release, metadata) = wasmkeep_server::VERSION
+        .split_once('+')
+        .unwrap_or((wasmkeep_server::VERSION, ""));
+    if let Some(expected) = option_env!("WASMKEEP_TEST_VERSION") {
+        assert_eq!(release, expected);
+        assert!(
+            metadata == "test" || metadata.starts_with("test."),
+            "{printed}"
+        );
+    } else {
+        assert_eq!(release, env!("CARGO_PKG_VERSION"));
+        assert!(!metadata.starts_with("test"), "{printed}");
+    }
 }
