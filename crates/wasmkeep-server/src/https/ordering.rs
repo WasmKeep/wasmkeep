@@ -359,6 +359,17 @@ impl Orders {
             return Ok(Err(look));
         }
         let mut due_at = self.due_at(&order, current.as_ref(), now);
+        if let Some(theirs) = self.elsewhere(current.as_ref())
+            && due_at == NEVER
+        {
+            let ours = &self.authority.directory;
+            self.note(format!(
+                "nothing is ordered: its certificate is of {theirs}, and {ours}, which this \
+                 node is set to, is for trials. Set this node to the real authority too"
+            ));
+            // What `order` says may be of a node that renews it.
+            return Ok(Err(Look::new(Outcome::NotDue, HOUR)));
+        }
         if let Some(of) = current.as_ref().filter(|_| now < due_at) {
             let changed = || Ok(Err(Look::new(Outcome::Held, MINUTE)));
             if order.claim.is_some() || order.attempt.is_some() {
@@ -398,15 +409,6 @@ impl Orders {
             }
         }
         if now < due_at {
-            if let Some(theirs) = self.elsewhere(current.as_ref())
-                && due_at == NEVER
-            {
-                let ours = &self.authority.directory;
-                self.note(format!(
-                    "nothing is ordered: its certificate is of {theirs}, and {ours}, which this \
-                     node is set to, is for trials. Set this node to the real authority too"
-                ));
-            }
             self.tidy(now).await;
             return Ok(Err(Look::new(Outcome::NotDue, due_at - now)));
         }

@@ -854,6 +854,40 @@ async fn a_real_certificate_is_not_replaced_by_one_of_a_trial() {
     assert_eq!(said.matches(&replaced).count(), 1, "{said}");
 }
 
+/// A real certificate is due, and its renewal asked for but not there yet: a node that is
+/// set to a trial looks in between, and changes nothing of how that stands.
+#[tokio::test(start_paused = true)]
+async fn a_trial_changes_nothing_of_a_renewal_under_way() {
+    let world = World::new();
+    let real = world.node("a");
+    looks_until_served(&world, &real, "first").await;
+    looks_for(&real, 58 * DAY).await;
+    for _ in 0..3 {
+        world
+            .at
+            .fail(Step::Finalize, Fault::Refused("serverInternal"));
+    }
+    let before = loop {
+        let look = real.look().await;
+        let order = world.order().await;
+        if order.failures > 0 {
+            break order;
+        }
+        assert_eq!(look.outcome, Outcome::NotDue);
+        seconds(HOUR).await;
+    };
+    assert!(
+        before.attempt.as_ref().is_some_and(|a| a.asked),
+        "{before:?}"
+    );
+    let trial = world.another(STAGING);
+    let node = world.node_of("b", &trial, STAGING);
+    assert_eq!(node.look().await.outcome, Outcome::NotDue);
+    assert_eq!(world.order().await, before);
+    looks_for(&real, DAY).await;
+    assert_eq!((world.at.issued().len(), world.at.orders()), (2, 2));
+}
+
 /// Three were asked for in seven days: the log says until when nothing more is, once.
 #[tokio::test(start_paused = true)]
 async fn a_full_week_is_told() {
