@@ -371,11 +371,13 @@ async fn a_renewed_certificate_is_taken_under_load_and_closes_nothing() {
     let early = made(&[NAME], (2, 90));
     let stranger = made(&["other.example"], (-1, 90));
     let cut = &next.0[..next.0.len() / 2];
+    // The certificate is written before the key, and a look may come between the two: in this
+    // order no certificate is ever beside the key of the case before it that fits.
     let wrong = [
         ("another's key", next.0.as_str(), first.1.as_str()),
+        ("no key", &next.0, ""),
         ("another's certificate", &first.0, &next.1),
         ("a cut certificate", cut, &next.1),
-        ("no key", &next.0, ""),
         ("an expired one", &expired.0, &expired.1),
         ("one of tomorrow", &early.0, &early.1),
         ("another name's", &stranger.0, &stranger.1),

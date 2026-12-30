@@ -4,6 +4,7 @@ Ship HTML, scripts, styles and images with an app. Every node serves them
 without running a front or waking an actor. Assets belong to the app:
 with a [node file](reference/node-file.md), the hostname selects the app
 before any file lookup; an unknown hostname answers 421.
+For a first deploy, follow [A static site](build/static-site.md).
 
 ## A site in the project file
 
