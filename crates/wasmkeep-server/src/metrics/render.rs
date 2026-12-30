@@ -738,6 +738,12 @@ pub(super) fn render_page(
     );
     counter(
         &mut out,
+        "wasmkeep_log_lines_dropped_total",
+        "Log lines that did not fit in the queue or could not be written to stderr.",
+        m.log_lines_dropped.load(Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
         "wasmkeep_guest_log_lines_total",
         "Lines guests printed that reached the node's log.",
         m.guest_log_lines.load(Ordering::Relaxed),

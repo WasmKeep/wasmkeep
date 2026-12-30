@@ -178,7 +178,7 @@ pub(crate) fn finish(result: anyhow::Result<()>) -> anyhow::Result<()> {
         && failure_code(error) == 3
     {
         eprintln!("Error: {error}");
-        std::process::exit(3);
+        wasmkeep_cli::server_log::exit(3);
     }
     result
 }

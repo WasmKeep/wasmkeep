@@ -10,6 +10,7 @@ pub mod blob_links;
 mod bucket_http;
 pub mod changes;
 pub mod feed;
+pub mod server_log;
 pub mod test_kit;
 pub mod verify;
 pub mod waiting;

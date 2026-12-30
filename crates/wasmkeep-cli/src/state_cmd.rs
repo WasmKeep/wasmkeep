@@ -472,7 +472,7 @@ fn seal_files(
              is there, and write it back encrypted: each gets another ETag and time. `wasmkeep app \
              files` says how many there are.\nNothing is written. Run it again with --yes to go on."
         );
-        std::process::exit(2);
+        wasmkeep_cli::server_log::exit(2);
     }
     let change = change(Operation::StateSealFiles);
     let done = async { Ok(operator.seal_files(secrets, &copy, wait).await?) };
@@ -574,7 +574,7 @@ fn before(
     }
     if !again.yes {
         println!("Nothing is written. Run it again with --yes to go on.");
-        std::process::exit(2);
+        wasmkeep_cli::server_log::exit(2);
     }
     Ok(())
 }
@@ -736,7 +736,7 @@ fn was_restored(args: &WasRestoredArgs) -> anyhow::Result<()> {
     }
     if !args.yes {
         println!("Nothing is written. Run it again with --yes to go on.");
-        std::process::exit(2);
+        wasmkeep_cli::server_log::exit(2);
     }
     rt.block_on(
         change(Operation::StateWasRestored(found.actors))
@@ -771,7 +771,7 @@ fn give_up_sealing(args: &GiveUpArgs) -> anyhow::Result<()> {
             "{tenant}/{app}: nothing of it is encrypted, and its upgrade floor says that it was \
              about to be. Nothing is written. Run it again with --yes to take that off."
         );
-        std::process::exit(2);
+        wasmkeep_cli::server_log::exit(2);
     }
     println!(
         "{tenant}/{app} is not encrypted, as before. A node that refused it serves it again within \

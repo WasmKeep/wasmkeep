@@ -4,7 +4,7 @@ mod journal;
 mod merge;
 
 use anyhow::{Context, Result, ensure};
-pub(crate) use event::{Format, Json, set_nodes};
+pub(crate) use event::{Format, Json, Output, set_nodes};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;

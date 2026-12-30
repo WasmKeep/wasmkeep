@@ -198,7 +198,7 @@ pub(super) async fn run(args: &RepairArgs) -> anyhow::Result<bool> {
                         println!("Stopping. Once more to end at once, without the last words");
                         tokio::spawn(async {
                             let _ = tokio::signal::ctrl_c().await;
-                            std::process::exit(130);
+                            wasmkeep_cli::server_log::exit(130);
                         });
                     }
                     () = tokio::time::sleep(Duration::from_millis(50)), if asked_to => {}

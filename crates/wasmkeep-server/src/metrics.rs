@@ -718,6 +718,8 @@ pub(crate) struct Metrics {
     /// node, found free because that node's process was fenced, released or
     /// replaced (see `Hold::previous`, ADR 0020).
     pub(crate) failovers: AtomicU64,
+    /// Lines the process could not queue or write to stderr.
+    log_lines_dropped: AtomicU64,
     /// Lines guests printed that reached the node's log.
     pub(crate) guest_log_lines: AtomicU64,
     /// Lines guests printed that were dropped (over the line rate).
@@ -2176,6 +2178,11 @@ pub fn watch_bucket_pool(pool: Arc<dyn BucketPool>) {
         .unwrap_or_else(|e| e.into_inner());
     pools.retain(|p| p.strong_count() != 0);
     pools.push(Arc::downgrade(&pool));
+}
+
+/// A server log line did not fit or could not be written.
+pub fn log_line_dropped() {
+    inc(&METRICS.log_lines_dropped);
 }
 
 /// A slow bucket connection was retired.

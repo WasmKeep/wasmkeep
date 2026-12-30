@@ -191,7 +191,7 @@ pub(crate) fn run(command: UpgradeCommand) -> anyhow::Result<()> {
     if code != 0 {
         use std::io::Write as _;
         let _ = std::io::stdout().flush();
-        std::process::exit(i32::from(code));
+        wasmkeep_cli::server_log::exit(i32::from(code));
     }
     Ok(())
 }

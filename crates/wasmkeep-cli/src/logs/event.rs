@@ -28,6 +28,7 @@ pub(crate) enum Format {
     Json,
 }
 
+#[derive(Clone)]
 pub(crate) struct Json(pub Option<String>);
 
 #[derive(Default)]
@@ -52,11 +53,7 @@ fn unquote(s: &str) -> String {
 }
 
 impl Json {
-    fn record(&self, event: &Event<'_>) -> Value {
-        let mut fields = Fields::default();
-        event.record(&mut fields);
-        let mut fields = fields.0;
-        let target = event.metadata().target();
+    fn line(&self, target: &str, level: &str, mut fields: Map<String, Value>) -> String {
         let guest = target == "wasmkeep::guest";
         let app = fields.remove("app").filter(|_| {
             matches!(target, "wasmkeep" | "wasmkeep_server")
@@ -101,7 +98,7 @@ impl Json {
         let mut row = json!({
             "v": 1,
             "time": now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
-            "level": event.metadata().level().as_str().to_ascii_lowercase(),
+            "level": level.to_ascii_lowercase(),
             "app": app,
             "class": class,
             "actor": actor,
@@ -115,7 +112,21 @@ impl Json {
         if !fields.is_empty() {
             row["fields"] = Value::Object(fields);
         }
-        row
+        let line = encode(&row);
+        // Stay below the default journal stream line limit. A split could
+        // otherwise turn part of a long diagnostic into a separate entry.
+        if line.len() > 32 * 1024 {
+            row["fields"] = Value::Null;
+            row["text"] = json!("oversized event omitted");
+            if encode(&row).len() > 32 * 1024 {
+                row["actor"] = Value::Null;
+                row["class"] = Value::Null;
+                row["app"] = Value::Null;
+            }
+            encode(&row)
+        } else {
+            line
+        }
     }
 }
 
@@ -130,21 +141,56 @@ where
         mut writer: Writer<'_>,
         event: &Event<'_>,
     ) -> fmt::Result {
-        let mut row = self.record(event);
-        let line = encode(&row);
-        // Stay below the default journal stream line limit. A split could
-        // otherwise turn part of a long diagnostic into a separate entry.
-        if line.len() > 32 * 1024 {
-            row["fields"] = Value::Null;
-            row["text"] = json!("oversized event omitted");
-            if encode(&row).len() > 32 * 1024 {
-                row["actor"] = Value::Null;
-                row["class"] = Value::Null;
-                row["app"] = Value::Null;
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        let metadata = event.metadata();
+        let line = self.line(metadata.target(), metadata.level().as_str(), fields.0);
+        writeln!(writer, "{line}")
+    }
+}
+
+/// The writer cannot send its own warnings through tracing. A refusal to
+/// start or a panic must be visible even with RUST_LOG=off.
+#[derive(Clone)]
+pub(crate) enum Output {
+    Text,
+    Json(Json),
+}
+
+impl Output {
+    pub(crate) fn gap(&self, dropped: u64) -> String {
+        let text = format!("{dropped} log lines dropped");
+        match self {
+            Self::Text => {
+                let now = DateTime::<Utc>::from(SystemTime::now());
+                let time = now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+                format!("{time}  WARN wasmkeep::log: {text}\n")
             }
-            writeln!(writer, "{}", encode(&row))
-        } else {
-            writeln!(writer, "{line}")
+            Self::Json(json) => {
+                let mut fields = Map::new();
+                fields.insert("message".into(), text.into());
+                fields.insert("dropped".into(), dropped.into());
+                format!("{}\n", json.line("wasmkeep::log", "warn", fields))
+            }
+        }
+    }
+
+    /// As `main` would report it, or on one line of JSON.
+    pub(crate) fn error(&self, error: &anyhow::Error) -> String {
+        self.line(match self {
+            Self::Text => format!("Error: {error:?}"),
+            Self::Json(_) => format!("{error:#}"),
+        })
+    }
+
+    pub(crate) fn line(&self, text: String) -> String {
+        match self {
+            Self::Text => format!("{text}\n"),
+            Self::Json(json) => {
+                let mut fields = Map::new();
+                fields.insert("message".into(), text.into());
+                format!("{}\n", json.line("wasmkeep", "error", fields))
+            }
         }
     }
 }
@@ -171,6 +217,22 @@ pub(super) fn encode(value: &Value) -> String {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn a_gap_is_one_warning_for_the_node_in_either_format() {
+        let text = Output::Text.gap(42);
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.ends_with(" WARN wasmkeep::log: 42 log lines dropped\n"));
+
+        let line = Output::Json(Json(Some("node-a".into()))).gap(42);
+        assert_eq!(line.lines().count(), 1);
+        let row: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(row["v"], 1);
+        assert_eq!(row["node"], "node-a");
+        assert_eq!(row["level"], "warn");
+        assert_eq!(row["fields"]["dropped"], 42);
+        assert!(row["app"].is_null() && row["stream"].is_null());
+    }
 
     #[test]
     fn drop_counts_and_trace_ids_come_from_event_fields() {

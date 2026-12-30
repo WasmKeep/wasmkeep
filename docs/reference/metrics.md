@@ -60,6 +60,7 @@ See [Monitoring](../monitoring.md#live-app-usage) for the counting points and ex
 | `wasmkeep_allocator_trims_total` | counter | `released` | Actual `malloc_trim` calls, by whether they released memory. |
 | `wasmkeep_allocator_trim_seconds` | histogram | none | Time inside `malloc_trim`. |
 | `wasmkeep_cpu_budget_exceeded_total` | counter | none | Guest calls stopped for using their CPU budget. |
+| `wasmkeep_log_lines_dropped_total` | counter | none | Lines that did not fit in the server's log queue or could not be written to stderr. |
 | `wasmkeep_guest_log_lines_total` | counter | none | Lines guests printed that reached the node's log. |
 | `wasmkeep_guest_log_dropped_total` | counter | none | Lines guests printed that were dropped over the line rate. |
 

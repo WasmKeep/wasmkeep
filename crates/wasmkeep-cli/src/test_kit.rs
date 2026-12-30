@@ -83,7 +83,7 @@ impl KitBucket {
         std::thread::spawn(|| {
             let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
             // As the kit kills it: nothing is released.
-            std::process::exit(1);
+            crate::server_log::exit(1);
         });
         Ok(bucket)
     }

@@ -289,7 +289,7 @@ pub(crate) fn run(mut project: Project, options: Options) -> anyhow::Result<()> 
         .map(|assets| {
             let local = wasmkeep_server::assets::Local::new(&assets.dir, assets.rules.clone())?;
             let scan = dev_scan(&local, &assets.rules, &dev_never(&project))?;
-            scan.print();
+            scan.log();
             local.replace(scan.bundle.index);
             Ok::<_, anyhow::Error>(local)
         })
@@ -508,7 +508,7 @@ async fn watch(
                     dev_scan(local, &assets.rules, &dev_never(&project))
                 }) {
                     Ok(scan) => {
-                        scan.print();
+                        scan.log();
                         local.replace(scan.bundle.index);
                     }
                     Err(e) => {

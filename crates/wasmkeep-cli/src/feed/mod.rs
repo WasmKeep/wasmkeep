@@ -109,7 +109,7 @@ pub fn run(command: &CommandArgs) -> anyhow::Result<()> {
         Ok(())
     })?;
     if code != 0 {
-        std::process::exit(code);
+        crate::server_log::exit(code);
     }
     Ok(())
 }
