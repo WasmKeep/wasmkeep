@@ -426,7 +426,7 @@ fn a_delete_acked_after_its_hold_ended_can_bring_data_back() {
         ..SAFE_DELETING
     };
     // Once in some thousands of seeds: one that showed it first.
-    let seed = std::iter::once(3_689)
+    let seed = std::iter::once(316)
         .chain(0..seeds())
         .find(|&s| {
             check(&simulate(s, rules, Duration::from_secs(30)))

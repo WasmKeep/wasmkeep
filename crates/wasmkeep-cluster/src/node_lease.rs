@@ -1922,9 +1922,12 @@ impl Renewals {
 pub enum Fence {
     /// The fence landed.
     Fenced,
-    /// The node wrote since it was watched, or is not stale yet: alive.
+    /// The node wrote since it was watched, or is not stale yet: alive. Also
+    /// when the object changed under the fence's write into anything but an
+    /// end of the lease that was watched.
     Alive,
-    /// The object is already not live (fenced or released), or absent.
+    /// The object is already not live (fenced or released), or absent; or the
+    /// lease that was watched ended, or went, under the fence's write.
     NotLive,
     /// No answer.
     Unavailable,
@@ -1935,6 +1938,14 @@ pub enum Fence {
 /// The caller holds a valid node lease and has watched that object
 /// unchanged for a lease period plus one attempt timeout. The decision and
 /// the condition come from the same read.
+///
+/// A write whose condition fails says only that the object changed. Nodes
+/// that watch one dead node fence it in the same moment, and one write
+/// lands; the bucket's client may also send a write again whose first try
+/// landed. So the object is read once more: an end of the very lease that
+/// was watched, or no object, is [`Fence::NotLive`], and anything else is
+/// [`Fence::Alive`]. The caller bounds both reads and the write together by
+/// one attempt.
 pub async fn fence<B: Bucket, C: Clock>(
     bucket: &B,
     clock: &C,
@@ -1972,7 +1983,20 @@ pub async fn fence<B: Bucket, C: Clock>(
     .encode_with(tail(&body));
     match bucket.replace(key, fenced, &version).await {
         Ok(_) => Fence::Fenced,
-        Err(BucketError::Conflict) => Fence::Alive,
+        Err(BucketError::Conflict) => match bucket.get(key).await {
+            Ok(None) => Fence::NotLive,
+            Ok(Some((now, _))) => match NodeLeaseObject::decode(&now) {
+                Some(end)
+                    if end.state != NodeState::Live
+                        && end.instance.as_deref() == Some(watched_instance)
+                        && end.written_at_ms == watched_written_at_ms =>
+                {
+                    Fence::NotLive
+                }
+                _ => Fence::Alive,
+            },
+            Err(_) => Fence::Unavailable,
+        },
         Err(BucketError::Unavailable(_)) => Fence::Unavailable,
     }
 }
@@ -2292,6 +2316,12 @@ pub fn operator_clock_behind_ms(
 /// bucket outage every node renews before it judges the others. The fence
 /// itself is decided on one fresh read ([`fence`]); this only says when to
 /// make that read. Times are this node's, in ms; only differences matter.
+///
+/// A node stays watched, from when its lease was first seen, until a reading
+/// shows another lease of it or none: whatever became of an attempt. One that
+/// got no answer, or that the caller dropped, is so made again at the next
+/// reading that shows the lease unchanged, and not a whole watch later. If the
+/// node wrote, that reading shows it, and the watch begins again there.
 #[derive(Debug, Clone)]
 pub struct FenceWatch {
     /// By the steady clock, like every time here but a lease's own date.
@@ -2303,8 +2333,9 @@ pub struct FenceWatch {
     valid_since_ms: Option<u64>,
     /// The lease's validity as last told.
     valid_until: Option<Until>,
-    /// Per watched node: (instance, `written_at`, first seen at).
-    watching: std::collections::HashMap<String, (String, u64, u64)>,
+    /// Per watched node: (instance, `written_at`, first seen at, whether
+    /// [`Self::take_ripe`] gave it out since it was last seen).
+    watching: std::collections::HashMap<String, (String, u64, u64, bool)>,
 }
 
 impl FenceWatch {
@@ -2331,6 +2362,11 @@ impl FenceWatch {
             self.valid_since_ms = None;
         } else if !ahead(self.valid_until) || self.valid_since_ms.is_none() {
             self.valid_since_ms = Some(now.steady_ms);
+            // The wait begins again for every node: so does its one look
+            // between two readings.
+            for seen in self.watching.values_mut() {
+                seen.3 = false;
+            }
         }
         self.valid_until = valid_until;
     }
@@ -2338,24 +2374,26 @@ impl FenceWatch {
     /// `node`'s object was seen `live`, naming `instance`, written at
     /// `written_at_ms`. `true` once it may be fenced now (watched for the
     /// window, and older than ttl plus grace on this clock): the caller then
-    /// calls [`fence`] with these values, and the watch of that node starts
-    /// over whatever the outcome.
+    /// calls [`fence`] with these values. The node stays watched: each later
+    /// reading that shows this same lease says `true` again, so an attempt
+    /// without an answer is made again then, and [`Self::take_ripe`] has it
+    /// once more.
     pub fn observe(&mut self, node: &str, instance: &str, written_at_ms: u64, now: Now) -> bool {
         let Some(valid_since) = self.valid_since_ms else {
             return false;
         };
         match self.watching.get(node) {
-            Some((i, at, since)) if i == instance && *at == written_at_ms => {
+            Some((i, at, since, _)) if i == instance && *at == written_at_ms => {
                 let ready = self.ripe_in(valid_since, written_at_ms, *since, now) == 0;
-                if ready {
-                    self.watching.remove(node);
+                if ready && let Some(seen) = self.watching.get_mut(node) {
+                    seen.3 = false;
                 }
                 ready
             }
             _ => {
                 self.watching.insert(
                     node.to_owned(),
-                    (instance.to_owned(), written_at_ms, now.steady_ms),
+                    (instance.to_owned(), written_at_ms, now.steady_ms, false),
                 );
                 false
             }
@@ -2387,14 +2425,15 @@ impl FenceWatch {
     }
 
     /// How long until the first of the watched nodes may be fenced if none of them is seen again,
-    /// each `after` its own delay: then [`Self::take_ripe`] has it. Never later than
+    /// each `after` its own delay: then [`Self::take_ripe`] has it. One that it gave out
+    /// already waits for its next reading, and is not counted. Never later than
     /// what a node seen from now on needs at least, so that a caller who asks again then
     /// misses none. `None` while this node's own lease is not valid.
     pub fn next_ripe_in(&self, now: Now, after: impl Fn(&str) -> u64) -> Option<u64> {
         let valid_since = self.valid_since_ms?;
-        let watching = self.watching.iter();
+        let watching = self.watching.iter().filter(|(_, seen)| !seen.3);
         let ripe = watching
-            .map(|(node, (_, at, since))| {
+            .map(|(node, (_, at, since, _))| {
                 self.turn_in(valid_since, (*at, *since), after(node), now)
             })
             .min();
@@ -2405,7 +2444,9 @@ impl FenceWatch {
     /// were last seen: (id, instance, `written_at`). Not one of them was read at this
     /// moment. [`fence`] reads it, and leaves one alone that wrote since; so this asks
     /// for no read of its own, and is no weaker than [`Self::observe`], after which the
-    /// same read follows. The watch of each starts over, whatever the outcome.
+    /// same read follows. Each is given out once: it stays watched, and only a reading
+    /// that shows its lease unchanged ([`Self::observe`]) makes it due again, so an
+    /// attempt without an answer is made again no faster than the readings come.
     pub fn take_ripe(
         &mut self,
         now: Now,
@@ -2417,13 +2458,15 @@ impl FenceWatch {
         let ripe = |node: &str, at: u64, since: u64| {
             self.turn_in(valid_since, (at, since), after(node), now) == 0
         };
-        let watching = self.watching.iter();
+        let watching = self.watching.iter().filter(|(_, seen)| !seen.3);
         let due: Vec<_> = watching
-            .filter(|(node, (_, at, since))| ripe(node, *at, *since))
-            .map(|(node, (instance, at, _))| (node.clone(), instance.clone(), *at))
+            .filter(|(node, (_, at, since, _))| ripe(node, *at, *since))
+            .map(|(node, (instance, at, ..))| (node.clone(), instance.clone(), *at))
             .collect();
         for (node, ..) in &due {
-            self.watching.remove(node);
+            if let Some(seen) = self.watching.get_mut(node) {
+                seen.3 = true;
+            }
         }
         due
     }

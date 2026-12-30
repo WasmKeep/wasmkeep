@@ -2242,9 +2242,14 @@ impl Cluster {
     /// [`FENCE_CONCURRENCY`] at once. Each is asked right before it starts:
     /// a twin found since, a lapse since it was found due (the epoch moved:
     /// the watch's wait restarts, and the next listings bring it back), or
-    /// too little validity left for the whole fence (its read and its
+    /// too little validity left for the whole fence (its reads and its
     /// write, bounded by one attempt) to be sent while this node's lease is
     /// valid.
+    ///
+    /// One that is dropped here stays watched, like one whose fence got no
+    /// answer: the next reading that shows its lease unchanged finds it due
+    /// again, and it passes these checks again then. After a lapse that is a
+    /// whole watch after this node's lease came back.
     pub(super) async fn fence_due(&self, due: Vec<FenceDue>) {
         use futures_util::StreamExt as _;
         let attempt = u64::try_from(self.lease_attempt.as_millis()).unwrap_or(u64::MAX);
@@ -2275,6 +2280,10 @@ impl Cluster {
     /// One fence, decided on a fresh read and conditional on it: whether it landed. Only
     /// that proves that this lease ended. A read that shows another end may be an old one,
     /// of an instance before this one, and is no reason not to look again.
+    ///
+    /// When another node's fence lands first, this one's write is refused, and its second
+    /// read finds that end: the requests kept here for the node's actors ask again at
+    /// once, as after a fence of its own. They decide by a read of their own.
     async fn fence_one(&self, due: FenceDue) -> bool {
         let FenceDue {
             node,
@@ -2308,15 +2317,19 @@ impl Cluster {
                 self.failover.nudge(&node);
                 true
             }
-            // Fenced or released by another: requests kept for its actors
-            // need not wait for the next listing to ask.
+            // Fenced or released by another, before this look or under its
+            // write: requests kept for its actors need not wait for the next
+            // listing to ask.
             Fence::NotLive => {
                 self.failover.nudge(&node);
                 false
             }
             Fence::Alive => false,
             Fence::Unavailable => {
-                tracing::warn!(node = %node, "fencing a stale node failed; watching it again");
+                tracing::warn!(
+                    node = %node,
+                    "fencing a stale node got no answer; tried again at the next reading"
+                );
                 false
             }
         }

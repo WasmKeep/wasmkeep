@@ -143,9 +143,39 @@ const RETRY_MS: u64 = 300;
 /// a listing, the jitter and a retry, and the skew allowed.
 const WAIT_MS: u64 = 3_500;
 
-/// ttl 1 s, grace 500 ms, safety 200 ms: tolerates 350 ms of skew.
+/// The grace of the rule: with it, ttl 1 s and safety 200 ms tolerate 350 ms of skew.
+const GRACE_MS: u64 = 500;
+
+thread_local! {
+    /// The grace of this thread's runs: [`GRACE_MS`], or a broken one ([`ShortGrace`]).
+    static GRACE: std::cell::Cell<u64> = const { std::cell::Cell::new(GRACE_MS) };
+}
+
+/// ttl 1 s, grace 500 ms, safety 200 ms: tolerates 350 ms of skew. With a broken grace,
+/// the same without the check of `LeaseConfig::new`.
 fn config() -> LeaseConfig {
-    LeaseConfig::new(1_000, 500, 200, 300).unwrap()
+    match GRACE.get() {
+        GRACE_MS => LeaseConfig::new(1_000, GRACE_MS, 200, 300).unwrap(),
+        short => LeaseConfig::new_unchecked(1_000, short, 200, 300),
+    }
+}
+
+/// While it lives, the runs of this thread have a grace that is too short for the skew
+/// of their clocks: `grace + safety` below twice the skew, which `LeaseConfig::new` refuses.
+struct ShortGrace;
+
+impl ShortGrace {
+    fn of(grace_ms: u64) -> Self {
+        assert!(LeaseConfig::new(1_000, grace_ms, 200, 300).is_err());
+        GRACE.set(grace_ms);
+        Self
+    }
+}
+
+impl Drop for ShortGrace {
+    fn drop(&mut self) {
+        GRACE.set(GRACE_MS);
+    }
 }
 
 /// What the simulation deliberately breaks.
@@ -1771,6 +1801,26 @@ fn each_broken_variant_is_caught() {
     }
 }
 
+/// A grace too short for the clocks' skew gives two owners: the simulation sees the rule
+/// between ttl, safety, grace and skew, and not only the order of the steps. How coarsely:
+/// a grace 100 ms below the rule (a tenth of the ttl) passed 2,000 seeds, since a fence and
+/// an acquisition take about as long. The seeds that showed each first come first.
+#[test]
+fn a_grace_too_short_for_the_skew_is_caught() {
+    for (grace_ms, known) in [(0, [109, 1016]), (100, [1161, 1609])] {
+        let _short = ShortGrace::of(grace_ms);
+        let caught = known.into_iter().chain(0..seeds()).find(|&seed| {
+            let o = simulate(seed, Variant::Correct, Duration::from_secs(30));
+            double_ownership(&o.claims).is_some()
+        });
+        eprintln!("a grace of {grace_ms} ms: two owners at seed {caught:?}");
+        assert!(
+            caught.is_some(),
+            "a grace of {grace_ms} ms was never caught"
+        );
+    }
+}
+
 /// n1 dies, is fenced, comes back and dies for good soon after, so that its peers may still
 /// be served its first end; and its last write lands again after its lease was fenced and
 /// removed. Whether that lease is ended each time within two minutes. `None`: it was not
@@ -2047,6 +2097,37 @@ fn a_clock_set_back_gives_no_second_owner() {
     });
     eprintln!("the wall clock alone: two owners at seed {caught:?}");
     assert!(caught.is_some(), "the wall clock alone was never caught");
+}
+
+/// Between the last moment at which an owner that lost the bucket may act and the moment
+/// at which another node has its actor lie at least `grace + safety - 2 x skew`, on every
+/// seed: the rule is kept with its whole margin, not only without two owners. A clock that
+/// started late, or a takeover that came early by less than the margin, shows here first.
+/// And with a grace too short the takeover comes before the owner stopped.
+#[test]
+fn a_takeover_comes_a_margin_after_the_owner_stopped() {
+    let c = config();
+    let margin = c.grace_ms() + c.safety_ms() - 2 * c.max_skew_ms();
+    let mut least = u64::MAX;
+    for seed in 0..seeds() {
+        let (last, taken) = acts_for(seed, Interruption::Bucket);
+        assert!(
+            last + margin <= taken,
+            "seed {seed}: acted at {last}, taken at {taken}, less than {margin} ms apart"
+        );
+        least = least.min(taken - last);
+    }
+    eprintln!(
+        "{} seeds: at least {least} ms apart, the rule asks {margin}",
+        seeds()
+    );
+    let _short = ShortGrace::of(100);
+    let caught = (0..seeds()).find(|&seed| {
+        let (last, taken) = acts_for(seed, Interruption::Bucket);
+        last >= taken
+    });
+    eprintln!("a grace of 100 ms: taken before the owner stopped at seed {caught:?}");
+    assert!(caught.is_some(), "a grace too short was never caught");
 }
 
 #[test]
@@ -2718,8 +2799,9 @@ const KNOWN_GONE_DROPPED: u64 = 47_656;
 
 /// The unpin window counted across a gap with no reads is caught, under
 /// the plain stale reads, with no superseded instances kept. The case as first found (seed
-/// 10239, which shows nothing since nodes look between two rounds; the events of the seed
-/// below were not traced): n3 holds n1's `live` body of one instance and is served the `fenced`
+/// 10239, which shows nothing since nodes look between two rounds, as 125229 after it shows
+/// nothing since a fence without an answer keeps its watch; the events of the seed below
+/// were not traced; it is the first of 600,000 that the correct rules pass): n3 holds n1's `live` body of one instance and is served the `fenced`
 /// body of n1's earlier instance three times; it reads n1 no more for
 /// longer than ttl plus grace (its own renewals timing out); n1 restarts
 /// and acquires; the next judging read is served that `fenced` body
@@ -2741,7 +2823,7 @@ fn an_unpin_across_a_gap_is_caught() {
 }
 
 /// A seed where [`Variant::StaleUnpinAcrossGap`] gives two owners.
-const KNOWN_UNPIN_ACROSS_GAP: u64 = 125_229;
+const KNOWN_UNPIN_ACROSS_GAP: u64 = 598_008;
 
 /// Sticky stale reads ([`StickyPins`]), plain and with the hot operator:
 /// with the correct rules, a replica that keeps serving a body of what

@@ -34,3 +34,7 @@
 - A release that waited while its node's lease ran out, and was sent once the lease was back, could say in the actor's
   ownership record that this node took the actor's history as it was, though it had run nothing of it. It now leaves what
   the record said. No loss of data by this is known.
+- After a node died, a `GET` or a WebSocket upgrade that another node kept for one of its actors could wait up to 3 s
+  longer than needed: when two nodes fenced the dead one in the same moment, the second took its refused write for a sign
+  of life. And a fence that got no answer from the bucket was tried again 6 to 9 s later; it is now tried again at the
+  next round of reads ([Node leases](../protocols/leases.md#by-a-peer)).
