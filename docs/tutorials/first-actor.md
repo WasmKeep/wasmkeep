@@ -25,7 +25,7 @@ tested it.
 
 <!-- test: download -->
 ```bash
-v=0.27.0
+v=0.28.0
 f=wasmkeep-$v-$(uname -m)-unknown-linux-gnu.tar.gz
 for file in "$f" SHA256SUMS; do
   curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$file"
@@ -445,12 +445,12 @@ It checks the download's checksum, and its signature if you have cosign
 ([the script](../../scripts/install.sh)). One fixed version, with the script of that release:
 
 ```bash
-v=0.27.0
+v=0.28.0
 curl -fsSL "https://raw.githubusercontent.com/WasmKeep/wasmkeep/v$v/scripts/install.sh" | sh -s -- --version "$v"
 ```
 
 The [server image](../../deploy/compose/README.md#the-image-on-its-own)
-`ghcr.io/wasmkeep/wasmkeep:0.27.0` for linux/amd64 and linux/arm64 serves
+`ghcr.io/wasmkeep/wasmkeep:0.28.0` for linux/amd64 and linux/arm64 serves
 apps. Use the [toolchain image](../deploy/toolchain.md) to build them.
 
 ### Try the counter without a compiler
@@ -459,7 +459,7 @@ To try an actor with no toolchain at all, a release carries the counter example
 already built, in an archive with the ready classes that apps in every language use:
 
 ```bash
-v=0.27.0
+v=0.28.0
 c=wasmkeep-components-$v
 curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
   tar xz --strip-components=1 "$c/counter.wasm"

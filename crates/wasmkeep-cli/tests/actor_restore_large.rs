@@ -58,8 +58,9 @@ fn counter_wasm() -> PathBuf {
     prebuilt::guest("examples/counter", "counter")
 }
 
-/// The counter's history under `prod`: 9 MiB that do not compress.
-async fn seed(live: &S3, dir: &Path) {
+/// The counter's history under `prod`: 9 MiB that do not compress. Returns the checksum of
+/// the database.
+async fn seed(live: &S3, dir: &Path) -> u64 {
     let state = StateDir {
         dir: "actors".into(),
         scratch: "scratch".into(),
@@ -81,7 +82,9 @@ async fn seed(live: &S3, dir: &Path) {
             .unwrap();
     }
     db.start_capture().unwrap();
-    let ltx = db.snapshot().unwrap().to_ltx(1, 1, 100).unwrap();
+    let snapshot = db.snapshot().unwrap();
+    let checksum = snapshot.post_apply.value();
+    let ltx = snapshot.to_ltx(1, 1, 100).unwrap();
     assert!(ltx.len() > 8 << 20);
     let id = SegmentId {
         generation: 1,
@@ -100,6 +103,29 @@ async fn seed(live: &S3, dir: &Path) {
     };
     let key = Key::from("prod/state/acme/shop/generation-floor");
     live.store.put(&key, floor.encode().into()).await.unwrap();
+    checksum
+}
+
+/// The record that the hold of [`seed`] left when it let go of the actor. Without one, a
+/// backup of an app that goes by its records cannot be certain of the history.
+async fn let_go(live: &S3, checksum: u64) {
+    use wasmkeep_cluster::recorded_head::{Completeness, Position, RecordedHead};
+    let record = wasmkeep_cluster::node_lease::OwnerRecord {
+        holder: None,
+        generation: 1,
+        recorded: Some(RecordedHead {
+            head: Position::Known {
+                generation: 1,
+                txid: 1,
+                checksum,
+            },
+            set_at: 1,
+            completeness: Completeness::Complete,
+            ..RecordedHead::UNKNOWN
+        }),
+    };
+    let key = Key::from("prod/state/acme/shop/owners/counter/alice");
+    live.store.put(&key, record.encode().into()).await.unwrap();
 }
 
 fn outside(keys: Vec<String>) -> Vec<String> {
@@ -167,7 +193,8 @@ async fn an_actor_of_9_mib_is_restored_under_a_prefix() {
         .unwrap();
     assert!(deploy.status.success(), "{}", text(&deploy));
     // After the first deploy, which begins the app at this version.
-    seed(&live, &dir.path().join("seed")).await;
+    let checksum = seed(&live, &dir.path().join("seed")).await;
+    let_go(&live, checksum).await;
     let file = dir.path().join("archive.env");
     std::fs::write(&file, archive.env_file()).unwrap();
     let file = file.to_str().unwrap();

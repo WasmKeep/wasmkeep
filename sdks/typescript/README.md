@@ -57,7 +57,7 @@ interface it binds to, `wasmkeep:actor@0.2.0`, is versioned on its own.
 WasmKeep is alpha.
 
 In a clone of the repository, the
-[TypeScript examples](https://github.com/WasmKeep/wasmkeep/tree/v0.27.0/examples/ts-counter)
+[TypeScript examples](https://github.com/WasmKeep/wasmkeep/tree/v0.28.0/examples/ts-counter)
 depend on the SDK by path instead (`"@wasmkeep/sdk": "file:../../sdks/typescript"`,
 after `npm ci` in `sdks/typescript`).
 
@@ -72,23 +72,23 @@ after `npm ci` in `sdks/typescript`).
 | `storage.deleteSelfDurable()` | delete this actor now; returns once the delete is durable (throws `SqlError`) |
 | `storage.flush()` | returns once every write committed so far is durable (throws `SqlError`) |
 | `alarms.set(at)`, `alarms.get()`, `alarms.clear()` | the actor's alarm (ms since epoch or a `Date`) |
-| `env.get(name)` | the class's configuration value or secret (`deploy --config`, `secrets set`, `serve --env`; last wins; see [`env`](https://github.com/WasmKeep/wasmkeep/blob/v0.27.0/docs/reference/api.md#interface-env)), or `undefined` |
+| `env.get(name)` | the class's configuration value or secret (`deploy --config`, `secrets set`, `serve --env`; last wins; see [`env`](https://github.com/WasmKeep/wasmkeep/blob/v0.28.0/docs/reference/api.md#interface-env)), or `undefined` |
 | `actors.selfAddress()` | this actor's address: `{ tenant, class, name }` |
 | `actors.call("class/name", { method, path, headers, body })` | call another actor, wherever it runs |
-| `actors.callMany([["class/name", request], ...])` | up to 16 calls at once: one entry per call, in input order, a response or the `CallError` it failed with (returned, not thrown) ([ADR 0025](https://github.com/WasmKeep/wasmkeep/blob/v0.27.0/docs/adr/0025-calling-several-actors-at-once.md)) |
+| `actors.callMany([["class/name", request], ...])` | up to 16 calls at once: one entry per call, in input order, a response or the `CallError` it failed with (returned, not thrown) ([ADR 0025](https://github.com/WasmKeep/wasmkeep/blob/v0.28.0/docs/adr/0025-calling-several-actors-at-once.md)) |
 | `actorClient()`, `defineOperation`, `codec` | typed operation contracts and a typed client over `actors.call` and `actors.callMany`, with run-time checks and a structured error envelope (`problem(status, code, message)`) ([below](#typed-actor-clients)) |
 | `sockets.send(conn, data)`, `sockets.trySend(conn, data)` (`"ok"`, `"gone"` or `"backpressure"`), `sockets.broadcast(data, except?)`, `sockets.close(conn)`, `sockets.connections()` | WebSockets held by the host, open across hibernation |
 | `json(value, status?)` | a JSON response |
 | `caller(req)` | who sent the request: `{ kind: "front" }`, `{ kind: "actor", address }` or `{ kind: "outside" }` (see [Writing a front](#writing-a-front)) |
 | `host(req)`, `scheme(req)`, `unavailable(err)` | the request's authority, `"https"` or `"http"`, and the answer to a failed call (see [Writing a front](#writing-a-front)) |
-| `kv.Client.onMap(class, map)` | reshardable KV: exact bigint versions, shape/snapshot/directory routes, and `shard.Admin`; the class is a component of the release ([usage](https://github.com/WasmKeep/wasmkeep/blob/v0.27.0/docs/adr/0049-sharding-on-the-directory.md#10-the-api)) |
+| `kv.Client.onMap(class, map)` | reshardable KV: exact bigint versions, shape/snapshot/directory routes, and `shard.Admin`; the class is a component of the release ([usage](https://github.com/WasmKeep/wasmkeep/blob/v0.28.0/docs/adr/0049-sharding-on-the-directory.md#10-the-api)) |
 | `new kv.Client(class, shards)` | key-value over Rust shard actors: `get`, `getFresh`, `put`, `putWith`, `compareAndSet`, `delete`, `deleteIf`, `list`, `withReadCache` |
 | `new queue.Client("class/name")` | a Rust queue actor: `send`, `sendDelayed`, `sendBatch`, `lease`, `ack`, `retry`, `settle`, `stats`, `deadLetters`, `deadLettersAfter`, `deleteDeadLetters` |
 | `queue.isDelivery(req)`, `queue.handleDelivery(req, handle)` | answer a queue's push delivery, one outcome per message |
 | `http.fetch(url, { method, headers, body, timeoutMs, limit })` | outbound HTTP, synchronously: `{ status, headers, body, text(), json() }`; throws `http.FetchError` when there is no response, or when its body breaks before its end (`incomplete body`; a body longer than `limit`, 16 MiB by default, is cut to it without an error). Works on both engines (QuickJS has no `fetch`, and StarlingMonkey's is asynchronous) |
 | `http.fetchAll([{ url, ...options }, ...])` | several outbound requests at once, waited for together: one `{ ok: true, response }` or `{ ok: false, error }` per request, in input order ([below](#several-outbound-requests-at-once)) |
 | `new db.Client(address, { migrations })` | a database kept by one actor: the client of a release's `db.wasm` (`query`, `exec`, `batch`, `read`) ([below](#a-database-kept-by-one-actor)) |
-| `workflow.define(fn, config)`, `new workflow.Client(class)` | durable workflows: `wf.step`, `wf.sleep`, `wf.waitForEvent` ([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.27.0/docs/workflows.md#typescript)) |
+| `workflow.define(fn, config)`, `new workflow.Client(class)` | durable workflows: `wf.step`, `wf.sleep`, `wf.waitForEvent` ([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.28.0/docs/workflows.md#typescript)) |
 
 **The classes behind a sharded map, a counting tree, a big room and a database are components of the release,** in Rust:
 `sharded-kv.wasm`, `directory.wasm`, `map-operator.wasm`, `tree.wasm`, `big-room.wasm` and `db.wasm`. This SDK has their
@@ -178,7 +178,7 @@ rest start as earlier ones finish.
 ## Writing a front
 
 A front is an app's stateless `wasi:http` component
-([ADR 0023](https://github.com/WasmKeep/wasmkeep/blob/v0.27.0/docs/adr/0023-the-front.md)):
+([ADR 0023](https://github.com/WasmKeep/wasmkeep/blob/v0.28.0/docs/adr/0023-the-front.md)):
 it receives every request outside `/actor/` and `/_wasmkeep/`, routes,
 signs users in, and calls the app's actors with `actors.call` as an inside
 caller, so it reaches `internal` classes. It targets the
@@ -292,17 +292,17 @@ lobby.send("hello");
 A front's `fetch` that throws answers a generic 500, and the error goes to
 the log. Validate any name taken from a request before using it in an
 address: each new name is a new actor with its own database.
-[`examples/ts-todo-front`](https://github.com/WasmKeep/wasmkeep/tree/v0.27.0/examples/ts-todo-front)
+[`examples/ts-todo-front`](https://github.com/WasmKeep/wasmkeep/tree/v0.28.0/examples/ts-todo-front)
 is a front over the `todos` class of
-[`examples/todo-front`](https://github.com/WasmKeep/wasmkeep/tree/v0.27.0/examples/todo-front).
+[`examples/todo-front`](https://github.com/WasmKeep/wasmkeep/tree/v0.28.0/examples/todo-front).
 
 ## Key-value and queues
 
 `kv` and `queue` are the clients of the Rust SDK's key-value and queue
-patterns ([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.27.0/docs/kv-and-queues.md#typescript),
-[ADR 0015](https://github.com/WasmKeep/wasmkeep/blob/v0.27.0/docs/adr/0015-kv-and-queues-as-sdk-patterns.md)). Only
+patterns ([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.28.0/docs/kv-and-queues.md#typescript),
+[ADR 0015](https://github.com/WasmKeep/wasmkeep/blob/v0.28.0/docs/adr/0015-kv-and-queues-as-sdk-patterns.md)). Only
 the fixed-count client side is in TypeScript: the fixed-count shard and queue classes are deployed
-as the Rust components from [`examples/jobs`](https://github.com/WasmKeep/wasmkeep/tree/v0.27.0/examples/jobs)
+as the Rust components from [`examples/jobs`](https://github.com/WasmKeep/wasmkeep/tree/v0.28.0/examples/jobs)
 (`examples/jobs/kv` as class `kv`, `examples/jobs/queue` as class `queue`,
 which a release carries already built as `kv.wasm` and `queue.wasm`, or a
 Rust queue class of your own for other settings). The protocol and
@@ -336,9 +336,9 @@ export default defineActor({
 
 Versions, ids and times are `number`s; failures throw `kv.KvError` or
 `queue.QueueError` with a `kind` (`conflict`, `key-too-long`, `call`,
-`refused`, ...). [`examples/ts-jobs`](https://github.com/WasmKeep/wasmkeep/tree/v0.27.0/examples/ts-jobs) runs against
+`refused`, ...). [`examples/ts-jobs`](https://github.com/WasmKeep/wasmkeep/tree/v0.28.0/examples/ts-jobs) runs against
 the Rust classes; the differences from the Rust API are listed in the
-[guide](https://github.com/WasmKeep/wasmkeep/blob/v0.27.0/docs/kv-and-queues.md#typescript).
+[guide](https://github.com/WasmKeep/wasmkeep/blob/v0.28.0/docs/kv-and-queues.md#typescript).
 
 ## A database kept by one actor
 
@@ -560,39 +560,39 @@ engines, pre-initialized with your bundle:
   `crypto.randomUUID` and `crypto.getRandomValues`,
   UTF-8 `TextEncoder`/`TextDecoder` and a `console` writing to stdout and
   stderr, as on the other engine; the node logs both
-  ([what actors print](https://github.com/WasmKeep/wasmkeep/blob/v0.27.0/docs/monitoring.md#what-actors-print)).
+  ([what actors print](https://github.com/WasmKeep/wasmkeep/blob/v0.28.0/docs/monitoring.md#what-actors-print)).
 - **StarlingMonkey**, with `--engine starlingmonkey`
   ([ComponentizeJS](https://github.com/bytecodealliance/ComponentizeJS)):
   those Web APIs, and faster on JavaScript-heavy code, for components of
   about 13 MB and about 4.7× the memory per resident actor. Its engine,
   SpiderMonkey, is MPL-2.0: a component built this way contains it, so
   distributing the component requires making SpiderMonkey's source
-  available ([legal](https://github.com/WasmKeep/wasmkeep/blob/v0.27.0/docs/legal.md)).
+  available ([legal](https://github.com/WasmKeep/wasmkeep/blob/v0.28.0/docs/legal.md)).
 
 **Make ids, tokens and anything random in a handler,** not at the top of a module: that code runs
 once, at the build, and every actor and request would have its result. Use `crypto` for a secret,
 never `Math.random`
-([more](https://github.com/WasmKeep/wasmkeep/blob/v0.27.0/docs/languages.md)).
+([more](https://github.com/WasmKeep/wasmkeep/blob/v0.28.0/docs/languages.md)).
 
 Code that uses a global QuickJS lacks fails with an error that says to
 build with `--engine starlingmonkey`: at build time if module code uses
 it, otherwise from the handler that does. The first load of a component
 on a node compiles it (cached afterwards). See
-[TypeScript engines](https://github.com/WasmKeep/wasmkeep/blob/v0.27.0/docs/languages.md#typescript-on-quickjs) for the
+[TypeScript engines](https://github.com/WasmKeep/wasmkeep/blob/v0.28.0/docs/languages.md#typescript-on-quickjs) for the
 measurements and the full list.
 
 ## Tests in which a node dies
 
 `@wasmkeep/sdk/test-kit` runs your project on a real node, in Node's test runner or another, and
 kills the node before or after a save of an actor that you name: `TestApp.start`, `nodeDies`,
-`fetchUntilAnswered`, and `everyDeath`, which tries each. See [test what a death leaves](https://github.com/WasmKeep/wasmkeep/blob/v0.27.0/docs/build/testing.md).
+`fetchUntilAnswered`, and `everyDeath`, which tries each. See [test what a death leaves](https://github.com/WasmKeep/wasmkeep/blob/v0.28.0/docs/build/testing.md).
 
 ## Type-checking your actor
 
 The package ships its TypeScript sources and the declarations of the host
 interfaces, with no compiled `.d.ts`: `tsc` checks the SDK's sources with
 your project's options. The options the SDK is written for are in
-[`examples/ts-counter/tsconfig.json`](https://github.com/WasmKeep/wasmkeep/blob/v0.27.0/examples/ts-counter/tsconfig.json):
+[`examples/ts-counter/tsconfig.json`](https://github.com/WasmKeep/wasmkeep/blob/v0.28.0/examples/ts-counter/tsconfig.json):
 `"moduleResolution": "Bundler"`, the `ES2022` and `ESNext.Disposable`
 libraries, and `"types": []`. Copy that file, add `typescript` to your
 devDependencies (the SDK is checked with 7.0.2), and run
@@ -679,7 +679,7 @@ many **leaf** actors each take a share of the adds, keep a small sum and pass
 it up every couple of seconds to a **sum** actor, the root, which holds the
 total a little late. Deploy a release's `tree.wasm` as both classes and its
 `directory.wasm` as the directory's
-([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.27.0/docs/designing-for-hot-actors.md#add-into-an-aggregation-tree)).
+([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.28.0/docs/designing-for-hot-actors.md#add-into-an-aggregation-tree)).
 
 ```ts
 import { aggregate } from "@wasmkeep/sdk";
@@ -710,7 +710,7 @@ same vectors. `examples/ts-page-views` in the repository runs it.
 
 Deploy a release's `big-room.wasm` as the internal classes `room`, `pusher`, `edge` and `relay`, and its
 `directory.wasm`
-([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.27.0/docs/designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream)).
+([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.28.0/docs/designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream)).
 A stateless front imports `broadcast` from `@wasmkeep/sdk/front` and uses
 `new broadcast.Client("room/name")`. It authorizes HTTP publishes and
 `GET /history?after=e.n` requests before calling `publish` or `history`.
@@ -735,11 +735,11 @@ WebSocket, so `RoomClient` asks the history, twice, and then stops, with the sta
 as `disconnect` makes it, ends it too (`ended`). `connect()` starts again.
 
 `room.serve(req, { path: "/rooms/", who })` answers all three routes of a page for you
-([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.27.0/docs/designing-for-hot-actors.md#the-fronts-half)).
+([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.28.0/docs/designing-for-hot-actors.md#the-fronts-half)).
 
 In the page, `@wasmkeep/sdk/browser` has `live(url, load)`, which loads again after each change, and `openRoom(url)`,
 with the messages and `send`; `@wasmkeep/sdk/react` has them as the hooks `useLive` and `useRoom`
-([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.27.0/docs/designing-for-hot-actors.md#the-pages-half)). Both are over
+([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.28.0/docs/designing-for-hot-actors.md#the-pages-half)). Both are over
 `RoomClient`.
 
 `RoomClient` also sends, if you give it `publish`, the address of your front's route:

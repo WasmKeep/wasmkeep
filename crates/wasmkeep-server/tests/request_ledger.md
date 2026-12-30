@@ -25,6 +25,12 @@ there is no key) before it acquires anything, so none of them is in the lines be
 Before that look it lists all nodes, once in each lease epoch: that is among the
 heartbeats, which are not here.
 
+Whether the app goes by its ownership records (ADR 0068) is asked before a hold restores: the
+app's upgrade floor, one LIST of `nodes/`, then a GET of each at once, so three requests one
+after the other. The answer is used for 10 s, by every actor of the node. So the two lines
+that are the first hold of their node have them ("the first actor of an app", "wake, released,
+other node"), and so has any hold more than 10 s after the last question.
+
 A released actor's wake reads its ownership record twice: routing asks who holds
 it, and the acquisition asks again before it writes. Writing over the record that
 routing read was considered, built and left out on 2026-12-24. It saves that one
@@ -40,7 +46,7 @@ how often the actor's record is read meanwhile depends on the time.
 
 | Operation | In sequence | Before the answer | After the answer |
 | --- | --- | --- | --- |
-| create, the first actor of an app | 16 | 4 GET apps, 3 GET formats, 1 GET other, 2 GET owners, 1 LIST formats, 2 LIST history, 1 LIST other, 1 PUT other, 1 PUT owners, 1 PUT snapshot | 1 PUT wal |
+| create, the first actor of an app | 19 | 4 GET apps, 4 GET formats, 2 GET nodes, 1 GET other, 2 GET owners, 1 LIST formats, 2 LIST history, 1 LIST nodes, 1 LIST other, 1 PUT other, 1 PUT owners, 1 PUT snapshot | 1 PUT wal |
 | create | 7 | 1 GET other, 2 GET owners, 2 LIST history, 1 PUT owners, 1 PUT snapshot | 1 PUT wal |
 | read, resident | 0 | - | - |
 | read, forwarded, 2 s after the last | 1 | 1 GET owners | - |
@@ -58,7 +64,7 @@ how often the actor's record is read meanwhile depends on the time.
 | sleep, after a write | 3 | 1 LIST history, 1 PUT owners, 1 PUT snapshot | - |
 | wake, released, same node | 4 | 2 GET owners, 1 LIST history, 1 PUT owners | - |
 | sleep, nothing written | 1 | 1 PUT owners | - |
-| wake, released, other node | 5 | 2 GET owners, 1 GET snapshot, 1 LIST history, 1 PUT owners | - |
+| wake, released, other node | 8 | 1 GET formats, 2 GET nodes, 2 GET owners, 1 GET snapshot, 1 LIST history, 1 LIST nodes, 1 PUT owners | - |
 | sleep, a socket open (parked) | 2 | 1 LIST history, 1 PUT snapshot | - |
 | wake, parked | 3 | 1 GET owners, 1 LIST history, 1 PUT owners | - |
 | delete, asked by an operator, resident | 9 | 1 DELETE deletes, 1 DELETE snapshot, 1 DELETE wal, 1 LIST blobs, 1 LIST deletes, 1 LIST history, 2 PUT blobs, 1 PUT control, 1 PUT deletes, 1 PUT ended, 1 PUT owners, 1 PUT snapshot, 1 PUT wal | - |

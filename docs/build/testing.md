@@ -10,7 +10,7 @@ test speaks HTTP to it.
 
 ```toml
 [dev-dependencies]
-wasmkeep-sdk = { version = "0.27.0", features = ["test-kit"] }
+wasmkeep-sdk = { version = "0.28.0", features = ["test-kit"] }
 ```
 
 ```rust

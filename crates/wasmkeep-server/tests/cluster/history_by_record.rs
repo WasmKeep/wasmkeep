@@ -246,73 +246,77 @@ pub(crate) async fn anchors() -> (u64, u64) {
 ///
 /// With the gate shut that is so: the released behaviour. With it open, the third hold
 /// wrote its record once more before it ran anything, and the read stands.
+async fn a_late_upload_after_a_read(open: bool, floor: Minor) {
+    let mut order = Order::new(floor).await;
+    order.two_lost().await;
+    let first = order.lands(0).await;
+    let before = anchors().await;
+    let shared = Arc::clone(&order.shared);
+    let third = Arc::new(Flaky::new(shared, Arc::new(AtomicBool::new(false))));
+    let c = order.node_on("c", third.clone()).await;
+    assert_eq!(read_on(&c, "c").await, "2", "the first hold's late write");
+    let now = record(&order.shared).await.unwrap();
+    let held = now.generation;
+    assert!(now.holder.is_some());
+    if open {
+        // While it is held, and with nothing added to the history.
+        let (head, stamp, _) = stamped(&order.shared).await;
+        assert_eq!((head, stamp), (first.id, held));
+        assert_eq!(anchors().await, (before.0 + 1, before.1));
+    } else {
+        assert_ne!(now.recorded.unwrap().set_at, held);
+        assert_eq!(anchors().await, before);
+    }
+    let third_wrote = |l: &Listing| {
+        let ids = l.segments.iter().map(|s| s.id);
+        let mut all = ids.chain(l.snapshots.iter().copied());
+        all.any(|id| id.generation == held)
+    };
+    assert!(!third_wrote(&listed(&order.shared).await));
+    third.down.store(true, Ordering::SeqCst);
+    let second = order.lands(1).await;
+    assert!(second.id.generation > first.id.generation);
+    let plan = plan_restore(&listed(&order.shared).await).unwrap();
+    assert_eq!(plan.head(), second.id);
+
+    let d = order.node("d").await;
+    let told = if open { "2" } else { "1" };
+    assert_eq!(read_on(&d, "d").await, told, "open: {open}");
+    if open {
+        // The third hold stamped this end: nothing more to write for it.
+        assert_eq!(anchors().await, (before.0 + 1, before.1));
+        let r = send(d.addr, "POST", PATH, "").await;
+        assert_eq!((r.status, r.body.trim()), (200, "3"), "{}", r.body);
+    }
+    drop(c);
+    stop_listening(d).await;
+    if !open {
+        return;
+    }
+    // Clean hand-overs, after a write and after none: a record at the acquisition and
+    // one at the release, as ever.
+    for id in ["e", "f"] {
+        let shared = Arc::clone(&order.shared);
+        let counted = Arc::new(Flaky::new(shared, Arc::new(AtomicBool::new(false))));
+        let node = order.node_on(id, counted.clone()).await;
+        assert_eq!(read_on(&node, id).await, "3");
+        assert_eq!(counted.owner_puts.load(Ordering::SeqCst), 1);
+        released_by(&order.shared, node).await;
+        assert_eq!(counted.owner_puts.load(Ordering::SeqCst), 2);
+    }
+    assert_eq!(anchors().await, (before.0 + 1, before.1));
+}
+
+/// Two tests, not one: each waits for three leases to end, and together they pass the time a test has.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_of_a_restored_history_is_not_taken_back_by_a_late_upload() {
-    for open in [false, true] {
-        let floor = match open {
-            true => Some(new_minor()),
-            false => gate_shut(),
-        };
-        let Some(floor) = floor else { continue };
-        let mut order = Order::new(floor).await;
-        order.two_lost().await;
-        let first = order.lands(0).await;
-        let before = anchors().await;
-        let shared = Arc::clone(&order.shared);
-        let third = Arc::new(Flaky::new(shared, Arc::new(AtomicBool::new(false))));
-        let c = order.node_on("c", third.clone()).await;
-        assert_eq!(read_on(&c, "c").await, "2", "the first hold's late write");
-        let now = record(&order.shared).await.unwrap();
-        let held = now.generation;
-        assert!(now.holder.is_some());
-        if open {
-            // While it is held, and with nothing added to the history.
-            let (head, stamp, _) = stamped(&order.shared).await;
-            assert_eq!((head, stamp), (first.id, held));
-            assert_eq!(anchors().await, (before.0 + 1, before.1));
-        } else {
-            assert_ne!(now.recorded.unwrap().set_at, held);
-            assert_eq!(anchors().await, before);
-        }
-        let third_wrote = |l: &Listing| {
-            let ids = l.segments.iter().map(|s| s.id);
-            let mut all = ids.chain(l.snapshots.iter().copied());
-            all.any(|id| id.generation == held)
-        };
-        assert!(!third_wrote(&listed(&order.shared).await));
-        third.down.store(true, Ordering::SeqCst);
-        let second = order.lands(1).await;
-        assert!(second.id.generation > first.id.generation);
-        let plan = plan_restore(&listed(&order.shared).await).unwrap();
-        assert_eq!(plan.head(), second.id);
+    a_late_upload_after_a_read(true, new_minor()).await;
+}
 
-        let d = order.node("d").await;
-        let told = if open { "2" } else { "1" };
-        assert_eq!(read_on(&d, "d").await, told, "open: {open}");
-        if open {
-            // The third hold stamped this end: nothing more to write for it.
-            assert_eq!(anchors().await, (before.0 + 1, before.1));
-            let r = send(d.addr, "POST", PATH, "").await;
-            assert_eq!((r.status, r.body.trim()), (200, "3"), "{}", r.body);
-        }
-        drop(c);
-        stop_listening(d).await;
-        if !open {
-            continue;
-        }
-        // Clean hand-overs, after a write and after none: a record at the acquisition and
-        // one at the release, as ever.
-        for id in ["e", "f"] {
-            let shared = Arc::clone(&order.shared);
-            let counted = Arc::new(Flaky::new(shared, Arc::new(AtomicBool::new(false))));
-            let node = order.node_on(id, counted.clone()).await;
-            assert_eq!(read_on(&node, id).await, "3");
-            assert_eq!(counted.owner_puts.load(Ordering::SeqCst), 1);
-            released_by(&order.shared, node).await;
-            assert_eq!(counted.owner_puts.load(Ordering::SeqCst), 2);
-        }
-        assert_eq!(anchors().await, (before.0 + 1, before.1));
-    }
+#[tokio::test(flavor = "multi_thread")]
+async fn with_the_gate_shut_a_late_upload_takes_a_read_back() {
+    let Some(floor) = gate_shut() else { return };
+    a_late_upload_after_a_read(false, floor).await;
 }
 
 /// Writes to x on `node` until its anchor failed for one of them, once the lease of the node
