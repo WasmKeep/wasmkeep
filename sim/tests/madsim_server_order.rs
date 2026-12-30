@@ -897,7 +897,12 @@ async fn retry_pending(ctx: &Ctx, proc: &Arc<Proc>) {
     let entries = std::mem::take(&mut *proc.pending.lock().unwrap());
     for hold in entries {
         let before = ctx.mem.record();
-        let r = proc.owners.release(&hold).await;
+        // Of a hold whose lease is over (`tenure::Releases::one_try`).
+        let r = proc
+            .owners
+            .release_answer_if(&hold, || false)
+            .await
+            .released;
         let after = ctx.mem.record();
         if let (Some(b), Some(a)) = (&before, &after)
             && b.generation > hold.generation

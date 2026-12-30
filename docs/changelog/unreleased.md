@@ -31,3 +31,6 @@
 - An event that reached a node just as it lost the actor could be answered with "the history is incomplete" (500), as if
   the actor were damaged, when another node had taken it and collected old parts of its history. It is now told to try
   again.
+- A release that waited while its node's lease ran out, and was sent once the lease was back, could say in the actor's
+  ownership record that this node took the actor's history as it was, though it had run nothing of it. It now leaves what
+  the record said. No loss of data by this is known.

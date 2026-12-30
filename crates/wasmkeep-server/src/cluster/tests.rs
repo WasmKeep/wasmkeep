@@ -4307,6 +4307,57 @@ fn a_foreground_release_waits_at_most_a_second() {
     assert!(fast.release_attempt() < Duration::from_secs(1));
 }
 
+/// ADR 0068, section 4: a hold that ran nothing puts its own stamp on the head it restored
+/// only while its node's lease is the one it was acquired in. A release that waited, and is
+/// sent once the node's lease is back in a later epoch, leaves the head and the stamp as they
+/// were found. It ends all the same: the actor is free.
+#[tokio::test]
+async fn a_release_sent_after_a_lapse_leaves_the_stamp_it_found() {
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    use wasmkeep_cluster::recorded_head::{Completeness, Position, RecordedHead};
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let a = stall_tolerant_node("a", &store);
+    a.identity().await.unwrap();
+    wait_lease_valid(&a).await;
+    a.owners.set_recorded_head(true);
+    let end = Position::Known {
+        generation: 3,
+        txid: 2,
+        checksum: 7,
+    };
+    for (name, lapses, stamp) in [("kept", false, 6), ("lapsed", true, 5)] {
+        let x = ActorAddress::new("t", "c", name).unwrap();
+        let at = a.location(&a.owner_key(&x));
+        let found = OwnerRecord {
+            holder: None,
+            generation: 5,
+            recorded: Some(RecordedHead {
+                head: end,
+                set_at: 5,
+                completeness: Completeness::Complete,
+                ..RecordedHead::UNKNOWN
+            }),
+        };
+        store.put(&at, found.encode().into()).await.unwrap();
+        let hold = LeaseHold::acquire(&a, &x).await.unwrap();
+        let (mut hold, epoch) = hold.take_for_removal().unwrap();
+        hold.head.acknowledged = Some(end);
+        hold.head.by_record.since = Some(epoch);
+        a.pending.push(PendingEntry::Release(hold));
+        if lapses {
+            a.validity.bump_epoch();
+        }
+        assert!(a.node_lease_valid());
+        a.retry_pending().await;
+        assert!(a.nothing_pending(), "{name}: the release waits for good");
+        let body = store.get(&at).await.unwrap().bytes().await.unwrap();
+        let record = OwnerRecord::decode(&body).unwrap();
+        assert_eq!((record.holder, record.generation), (None, 6), "{name}");
+        let said = record.recorded.unwrap();
+        assert_eq!((said.head, said.set_at), (end, stamp), "{name}");
+    }
+}
+
 /// A bucket refusing every write: one pass over many pending releases
 /// stops starting new ones after a run of refusals, and puts the rest
 /// back, instead of sending them all.

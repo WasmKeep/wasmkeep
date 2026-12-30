@@ -2398,7 +2398,7 @@ impl Cluster {
                         }
                         let answer = tokio::time::timeout(
                             self.lease_attempt,
-                            self.owners.release_answer(&hold),
+                            self.releases().one_try(&hold),
                         )
                         .await
                         .unwrap_or(ReleaseAnswer::PENDING);
