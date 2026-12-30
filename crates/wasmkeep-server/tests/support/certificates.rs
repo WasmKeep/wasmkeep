@@ -29,7 +29,7 @@ pub(crate) fn made_for(names: &[&str], valid: (i64, i64)) -> (String, String) {
     )
 }
 
-fn pem(what: &str, der: &[u8]) -> String {
+pub(crate) fn pem(what: &str, der: &[u8]) -> String {
     let text = base64::engine::general_purpose::STANDARD.encode(der);
     let lines: Vec<&str> = text
         .as_bytes()
