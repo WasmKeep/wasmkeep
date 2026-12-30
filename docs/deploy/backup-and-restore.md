@@ -155,7 +155,7 @@ one in which no app has a floor is format 1. An unreadable floor record fails
 the backup. The recorded-head setting
 (`formats/<tenant>/<app>/recorded-head`) is not carried. A whole-app restore enables it
 at a resulting floor of 0.28 or higher, or for encryption. An unencrypted backup at
-floor 0.27 restored into an empty target keeps floor 0.27. If a manifest to restore
+a lower floor restored into an empty target keeps that floor. If a manifest to restore
 has a `peer-held` class and the target lacks the setting, the restore refuses.
 [Enable recorded heads](../cluster-upgrades.md#the-recorded-head-ownership-format)
 on the stopped target first, then restore. Run no backup during the switch.

@@ -9,8 +9,8 @@ the page that covers it in depth.
 
 This follows [From one node to three](one-node-to-three.md). A build from a
 git checkout reports the release it follows and its commit, such as
-`0.27.0+4f1c2a9e7b3d` (`wasmkeep --version`, and the VERSION column of
-`cluster status`); the release reports `0.27.0` alone.
+`0.29.0+4f1c2a9e7b3d` (`wasmkeep --version`, and the VERSION column of
+`cluster status`); the release reports `0.29.0` alone.
 
 > **Alpha.** The cluster is tested in simulation, with real processes
 > against an S3 API, and against real buckets with nodes killed under load
@@ -151,15 +151,15 @@ wasmkeep cluster status --bucket "$BUCKET"
 Cluster s3://demo (live: heartbeat within 10.0s)
 
 NODE  LIVE  AGE   STATE    ACTORS  SOCKETS  EV/MIN  FRONT/MIN  FILL  AWAY  VERSION  APP        ADDRESS                CLUSTER ADDRESS         TLS     WORDS
-a     yes   2.0s  serving  1       0        -       -          0.1%  0     0.27.0   demo/shop  http://127.0.0.1:8081  https://127.0.0.1:7481  pinned  take front handoff ends flush ...
-b     yes   2.0s  serving  0       0        -       -          0.0%  0     0.27.0   demo/shop  http://127.0.0.1:8082  https://127.0.0.1:7482  pinned  take front handoff ends flush ...
-c     yes   2.0s  serving  0       0        -       -          0.0%  0     0.27.0   demo/shop  http://127.0.0.1:8083  https://127.0.0.1:7483  pinned  take front handoff ends flush ...
+a     yes   2.0s  serving  1       0        -       -          0.1%  0     0.29.0   demo/shop  http://127.0.0.1:8081  https://127.0.0.1:7481  pinned  take front handoff ends flush ...
+b     yes   2.0s  serving  0       0        -       -          0.0%  0     0.29.0   demo/shop  http://127.0.0.1:8082  https://127.0.0.1:7482  pinned  take front handoff ends flush ...
+c     yes   2.0s  serving  0       0        -       -          0.0%  0     0.29.0   demo/shop  http://127.0.0.1:8083  https://127.0.0.1:7483  pinned  take front handoff ends flush ...
 
 APP        DEPLOYED VERSION  SEQ  ACTORS  FRONT  FORMAT  REBALANCE
 demo/shop  7973128b9d723db8  1    1       no     1       balanced
 
-3 of 3 nodes live; TLS: 3 with a cluster listener, 0 plain; version: 0.27.0
-upgrade of demo/shop: floor 0.27, one version: every live node runs 0.27
+3 of 3 nodes live; TLS: 3 with a cluster listener, 0 plain; version: 0.29.0
+upgrade of demo/shop: floor 0.29, one version: every live node runs 0.29
 ```
 
 Each node is live, has a `CLUSTER ADDRESS` and shows `pinned` under TLS;

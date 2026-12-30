@@ -16,7 +16,7 @@ release](../../docs/designing-for-hot-actors.md#add-into-an-aggregation-tree). T
 | `GET /counts` | the root's totals as JSON |
 | `POST /setup` | grows the tree to 8 leaves (once, or to grow it) |
 
-`$v` is the version of your `wasmkeep`, 0.27.0 or later:
+`$v` is the version of your `wasmkeep`:
 
 ```bash
 cd examples/go-page-views

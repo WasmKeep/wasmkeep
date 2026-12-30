@@ -24,14 +24,14 @@ floor](cluster-upgrades.md#versions-the-upgrade-floor-and-finalize).
 Cluster s3://wasmkeep-demo (live: heartbeat within 10.0s)
 
 NODE  LIVE  AGE    STATE    ACTORS  SOCKETS  EV/MIN  FRONT/MIN  FILL   AWAY  VERSION  APP        ADDRESS        CLUSTER ADDRESS  TLS     WORDS
-a     yes   979ms  serving  12      3        840     310        1.2%   0     0.27.0   acme/shop  http://a:8080  https://a:7443   pinned  place witness jobs
-b     yes   2.2s   serving  4       0        95      288        -      2     0.27.0   acme/shop  http://b:8080  -                plain   place
-c     no    14m    -        -       -        -       -          -      -     0.27.0   acme/shop  http://c:8080  https://c:7443   pinned  place
+a     yes   979ms  serving  12      3        840     310        1.2%   0     0.29.0   acme/shop  http://a:8080  https://a:7443   pinned  place witness jobs
+b     yes   2.2s   serving  4       0        95      288        -      2     0.29.0   acme/shop  http://b:8080  -                plain   place
+c     no    14m    -        -       -        -       -          -      -     0.29.0   acme/shop  http://c:8080  https://c:7443   pinned  place
 
 APP        DEPLOYED VERSION  SEQ  ACTORS  FRONT  FORMAT  REBALANCE
 acme/shop  9cf4de9152d8dd29  1    16      yes    3       rebalancing
 
-2 of 3 nodes live; TLS: 1 with a cluster listener, 1 plain; version: 0.27.0
+2 of 3 nodes live; TLS: 1 with a cluster listener, 1 plain; version: 0.29.0
 warning: mixed plain and TLS nodes: b still plain while a use the cluster listener; give every node a cluster listener, then drop --cluster-plaintext accept (ADR 0011)
 ```
 
@@ -145,7 +145,7 @@ Excerpt from `--app acme/shop --deep`:
 
 ```text
 Verifying s3://wasmkeep-demo, bodies read
-app acme/shop: deployed 7d551a82e742945e (deploy 2), recorded-head format, floor 0.27
+app acme/shop: deployed 7d551a82e742945e (deploy 2), recorded-head format, floor 0.29
   actors: 4 with history, 4 restorable (34 objects, 17 KiB); 4 ownership records, 4 read; 4 read whole
   alarms: 2 entries; lease markers left: 0
   generation floor: 1, markers none
@@ -457,10 +457,10 @@ release's upgrading page says what else applies.
   format --enable`, which switches the app while it runs
   ([enabling the recorded-head format](what-saved-means.md#enabling-the-recorded-head-format)).
   A first deploy into an empty app, including a recreate, enables recorded
-  heads at floor 0.28 or higher. In 0.29 a recreate raises a lower floor
-  to 0.28. For a new name, a live 0.27 node of another app under the
-  prefix can give a new app floor 0.27. At that floor an unencrypted app
-  needs the setting enabled separately before a `peer-held` deploy.
+  heads at floor 0.28 or higher. A recreate raises a lower floor
+  to 0.28. For a new name, a live node of another app under the prefix
+  that is older than 0.28 can give the new app a lower floor. An unencrypted
+  app then needs the setting enabled separately before a `peer-held` deploy.
   A live switch needs a floor of at least 0.28 and every live node on 0.28 or later.
   On exit code 3 repeat `--enable` and wait for exit code 0 before deploying.
   Every node with a cluster listener announces the word; check

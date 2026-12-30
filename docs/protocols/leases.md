@@ -86,7 +86,7 @@ live 5f0c1d2e3a4b5c6d
 1767000000000
 node-a
 http://10.0.0.1:8080
-0.27.0
+0.29.0
 default/default
 https://10.0.0.1:8443
 <pins>
@@ -163,10 +163,10 @@ app:
 
 ```text
 wasmkeep-floor 1
-0.27
+0.29
 ```
 
-An app with encrypted state has one more line, `state-sealed` with a counter once finalized at 0.27
+An app with encrypted state has one more line, `state-sealed`, with a counter unless an older release wrote it
 ([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)). Any other body
 stops the start. When the floor is written is in
 [ADR 0043](../adr/0043-rolling-upgrades.md).

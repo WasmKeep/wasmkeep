@@ -7,7 +7,7 @@ and its directory are ready components that a release carries: you need no Rust
 toolchain. The app's routes are listed at the top of [`main.go`](main.go).
 
 Build the app, and fetch the three components (`$v` is the version of your
-`wasmkeep`, 0.27.0 or later):
+`wasmkeep`):
 
 ```bash
 cd examples/go-sharded-kv

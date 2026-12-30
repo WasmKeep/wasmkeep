@@ -19,8 +19,7 @@ and these routes:
 
 The three classes behind the front are ready components of a release
 ([an aggregation tree](../../docs/designing-for-hot-actors.md#add-into-an-aggregation-tree)): you
-write the front alone. Build it, and fetch them (`$v` is the version of your `wasmkeep`, 0.27.0 or
-later):
+write the front alone. Build it, and fetch them (`$v` is the version of your `wasmkeep`):
 
 ```bash
 cd examples/ts-page-views
