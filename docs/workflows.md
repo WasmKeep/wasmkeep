@@ -116,7 +116,7 @@ the libraries compiled into them.
 from a clone instead.
 
 ```bash
-# $v: the version of your wasmkeep binary, 0.27.0 or later
+# $v: the version of your wasmkeep binary
 c=wasmkeep-components-$v
 curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
   tar xz --strip-components=1 "$c/workflows-orders.wasm" "$c/workflows-ledger.wasm"

@@ -25,7 +25,7 @@ From this directory, after `npm ci` in `sdks/typescript`:
 
 ```bash
 npm ci
-# The room's classes, of the version of your `wasmkeep`, 0.27.0 or later:
+# The room's classes, of the version of your `wasmkeep`:
 c=wasmkeep-components-$v
 curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
   tar xz --strip-components=1 "$c/big-room.wasm" "$c/directory.wasm"

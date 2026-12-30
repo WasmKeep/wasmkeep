@@ -20,13 +20,13 @@ a guarantee that every item will ship in the next version.
 
 ## Now
 
-**[0.28.0](CHANGELOG.md)** is about answers and backups to trust. What an actor answered stays true after the node that
-gave the answer is lost ([how](docs/protocols/hand-over.md#which-history-is-the-actors)), and
-[backups](docs/deploy/backup-and-restore.md#how-certain-a-backed-up-actor-is) say how certain they are of each actor.
-Projects [deploy from GitHub Actions](docs/deploy/from-github.md), and a node counts its
-[local copies that are not in use](docs/monitoring.md#local-copies-not-in-use).
-Before it came [encrypted apps](docs/deploy/encrypting-an-app.md), [scheduled jobs](docs/scheduled-jobs.md),
-[limits per app](docs/deploy/several-apps.md), [HTTPS](docs/deploy/https.md),
+**[0.29.0](CHANGELOG.md)** is about stability and speed, with no new features. The simulation runs the server's own
+code for who owns an actor and for its uploads. The [kill test](docs/benchmarks.md#three-nodes-against-a-real-bucket)
+also pauses a node, moves its clock, and kills both nodes of a machine at once. The first call to an actor after a quiet
+time needs fewer requests to the bucket, and some requests are answered sooner after a node dies.
+Before it came [answers that stay true](docs/protocols/hand-over.md#which-history-is-the-actors) after a node is lost,
+[deploys from GitHub Actions](docs/deploy/from-github.md), [encrypted apps](docs/deploy/encrypting-an-app.md),
+[scheduled jobs](docs/scheduled-jobs.md), [limits per app](docs/deploy/several-apps.md), [HTTPS](docs/deploy/https.md),
 [scheduled backups](docs/deploy/backup-and-restore.md#schedule-a-backup) and a cluster page in the
 [inspector](docs/inspector.md).
 
@@ -34,7 +34,6 @@ Before it came [encrypted apps](docs/deploy/encrypting-an-app.md), [scheduled jo
 
 | Release | Theme | Planned work |
 | --- | --- | --- |
-| **0.29** | Stability and speed | No new features. The simulation runs the server's own code for ownership and uploads. The kill test also pauses a node and moves its clock. A shorter pause when a node dies and fewer requests at rest. |
 | **0.30** | Comfortable to run | Certificates that a node orders and renews. One upload for several durable writes of a busy actor ([#816](https://github.com/WasmKeep/wasmkeep/issues/816), [designed](docs/adr/0067-answers-held-until-their-write-is-durable.md)). Drain a node or go back one deploy from the local web page, delete everything about one person, and try a copy of an app with its own data. Local copies that are not in use go by themselves ([#484](https://github.com/WasmKeep/wasmkeep/issues/484)). With these features in: new measurements beside `workerd`, celld and Rivet, with everything needed to repeat them. |
 
 Then Beta and 1.0, below. The [release gates](docs/releasing.md) apply to each release commit, with the checks of a
