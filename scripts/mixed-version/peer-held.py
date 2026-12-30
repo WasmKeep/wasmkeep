@@ -72,6 +72,11 @@ class Stop(Exception):
 
 
 # ------------------------------------------------------------------ pure parts
+def full(actor):
+    """`CLASS/NAME`: a bare name is of the class of this phase."""
+    return actor if '/' in actor else f'{CLASS}/{actor}'
+
+
 def record_of(body):
     """An ownership record as {holder, generation, witness}, `None` for what it
     does not name (crates/wasmkeep-cluster/src/recorded_head.rs)."""
@@ -254,7 +259,7 @@ class Writer(threading.Thread):
     def attempt(self, port, op):
         connection = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
         try:
-            connection.request('POST', f'/actor/{CLASS}/{self.actor}/op?id={op}')
+            connection.request('POST', f'/actor/{full(self.actor)}/op?id={op}')
             answer = connection.getresponse()
             body = answer.read().decode(errors='replace').strip()
             return (int(body), None) if answer.status == 200 and body.isdigit() else (None, f'http-{answer.status}')
@@ -271,7 +276,7 @@ class Writer(threading.Thread):
             self.between.clear()
             if self.stopping.is_set():
                 return
-            n, op = n + 1, f'{self.actor}-{n + 1}'
+            n, op = n + 1, f'{self.actor.replace("/", ".")}-{n + 1}'
             self.load.line('sent', self.actor, op)
             while True:
                 targets = self.targets
@@ -294,6 +299,8 @@ class Writer(threading.Thread):
 
 # ------------------------------------------------------------------ the cluster
 class Cluster:
+    app, nodes, key = APP, 'abc', ()  # `key`: what a command says for an encrypted app
+
     def __init__(self, args):
         self.args, self.dir = args, pathlib.Path(args.dir)
         self.binary = {'old': args.old, 'new': args.new}
@@ -390,7 +397,7 @@ class Cluster:
 
     def record(self, actor):
         bucket, _, prefix = self.args.bucket.removeprefix('s3://').partition('/')
-        key = f'{prefix}/state/{APP}/owners/{CLASS}/{actor}'
+        key = f'{prefix}/state/{self.app}/owners/{full(actor)}'
         env = self.args.env
         done = subprocess.run(
             ['curl', '-sf', '--aws-sigv4', f'aws:amz:{env["AWS_REGION"]}:s3', '--user',
@@ -589,16 +596,16 @@ def kill(c, name, owner, cases):
 
 def read_all(c, actors):
     """What each node, and the bucket alone, holds: {who: {actor: [(seq, id)]}}."""
-    quiet = until(lambda: not any(c.metric(n, 'wasmkeep_witness_backlog_bytes') for n in 'abc'), 60)
+    quiet = until(lambda: not any(c.metric(n, 'wasmkeep_witness_backlog_bytes') for n in c.nodes), 60)
     if not quiet:
         say('FAIL', 'a backlog of writes that the bucket does not hold is still there a minute after the last write')
     held = {}
-    for node in 'abc':
+    for node in c.nodes:
         got = held[f'node {c.label(node)}'] = {}
         for actor in actors:
             def ask(actor=actor, node=node, got=got):
                 try:
-                    status, body = c.get(c.port[node], f'/actor/{CLASS}/{actor}/export')
+                    status, body = c.get(c.port[node], f'/actor/{full(actor)}/export')
                 except OSError:
                     return False
                 if status == 200:
@@ -610,7 +617,7 @@ def read_all(c, actors):
     for actor in actors:
         database = c.dir / 'export.db'
         database.unlink(missing_ok=True)
-        code, text = c.cli('new', 'actor', 'export', APP, f'{CLASS}/{actor}', '--output', database, ok=False)
+        code, text = c.cli('new', 'actor', 'export', c.app, full(actor), '--output', database, *c.key, ok=False)
         if code != 0:
             say('FAIL', f'{actor} cannot be exported from the bucket: exit {code}: {text[-300:]}')
             break

@@ -312,14 +312,28 @@ says which on its first line and in the report:
 - **The next minor version**: the phases below that apply to this pair. It is the proof of
   [ADR 0043, section 8](adr/0043-rolling-upgrades.md#8-how-the-mixed-version-check-becomes-the-proof),
   and the old release must be the last of its minor version. A new side
-  two minor versions ahead is refused (exit 2): a cluster is upgraded one
-  minor version at a time.
+  two minor versions ahead is refused (exit 2): nodes serve beside each other
+  one minor version apart.
 - **The same minor version** (a patch): the upgrade
   under load, one node back and up again, the four paths at the end of
   this section and both CLIs on the mixed cluster. Nothing is gated
   between two patches, so the gate, the returning old node, the tracing
   phase, the old CLI on a finalized cluster and the side app are left
   out.
+
+A cluster whose nodes are all stopped may skip minor versions. That is a check of its own, about fifteen
+minutes for each pair, and it runs for these two before the tag of a minor version:
+
+```bash
+MIXED_VERSION_ONLY=stopped ./scripts/mixed-version.sh v0.27.0   # two minor versions below: and back
+MIXED_VERSION_ONLY=stopped ./scripts/mixed-version.sh v0.19.1   # the oldest that is taken over: forward
+```
+
+Each writes every kind of state with the old release, stops every node, starts this checkout over the floor as
+it was left, and compares each acknowledged write, alarm, file, room and secret, through each node and from the
+bucket. The first also goes back to the old release before the finalize, and starts an old and a new node at one
+moment. The second kills the old nodes instead of stopping them. `MIXED_VERSION_THROUGH=v0.28.0` adds a release in
+between that is never finalized.
 
 It starts three nodes of the old release (downloaded with `gh` and checked
 against its `SHA256SUMS` and a SHA-256 pinned in the script) on a local
