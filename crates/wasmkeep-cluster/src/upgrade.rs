@@ -77,31 +77,31 @@ pub fn skew<'a>(this: Minor, live: impl IntoIterator<Item = &'a NodeInfo>) -> Ve
 }
 
 /// Whether a floor (as read) is more than one minor version below `this`: a node of `this`
-/// then starts only while no node of another version runs ([`starts_over`]), and looks
-/// for one again once its own lease is there.
+/// then starts only while no node of another version runs ([`starts_over`]), and raises the
+/// floor to [`lowest_floor_of`] itself before it serves.
 pub fn far_below(found: Option<Minor>, this: Minor) -> bool {
     let floor = floor::in_force(found);
     floor < this && this.previous() != Some(floor)
 }
 
 /// Whether a node of minor version `this` may start over `floor` from
-/// below (section 3). Over a floor of N-1 or higher it may: the upgrade is a rolling one, and
-/// [`skew`] judges the live nodes. Over an older one, from [`floor::OLDEST`] on, it may once
-/// every node of another version has stopped for sure ([`NodeVersion::stopped`]).
+/// below (section 3), beside `others`: the registered nodes of the app, the asking node left
+/// out.
 ///
-/// What the bucket then holds is what a version from that floor on wrote, under that floor,
-/// and this version reads all of it. That holds too where a later version ran and nobody
-/// finalized it: it wrote nothing that the floor's version does not read. The danger of such
-/// a floor is a node of an old version that comes back beside this one, which the floor
-/// alone lets start. So a live one refuses this start, and so does one whose lease does not
-/// prove its end: it may still act, and an ownership record may name it. An ownership record
-/// names no other holder: each is a node with its lease. One that starts later finds this
-/// node live and refuses itself ([`skew`], in every version since 0.9), unless it is of the
-/// version right before or after: such a pair may serve together, whatever the floor.
+/// Over a floor of N-1 or higher it may: the upgrade is a rolling one, and [`skew`] judges the
+/// live nodes. What `skew` does not see is a node older than N-1 that is out of sight: over
+/// such a floor there is one only where it read the floor before that was raised, and it may
+/// come back. It has to have stopped for sure ([`NodeVersion::stopped`]).
+///
+/// Over an older floor, from [`floor::OLDEST`] on, it may once every node of another version
+/// has stopped for sure. What the bucket then holds is what a version from that floor on wrote,
+/// under that floor, and this version reads all of it. That holds too where a later version ran
+/// and nobody finalized it. The node raises the floor before it serves, so no node older than
+/// N-1 starts after that: this check is what keeps a floor from being raised under a node that
+/// serves.
 ///
 /// An app with no registered node passes: nothing ran it, and what
 /// is older than the forms this version reads is refused before ([`too_old`]).
-/// `others`: the registered nodes of the app, the asking node left out.
 ///
 /// # Errors
 /// Why not, naming the nodes, and what to do.
@@ -111,24 +111,45 @@ pub fn starts_over(
     registered: bool,
     others: &[NodeVersion],
 ) -> Result<(), String> {
-    if !registered || !far_below(floor, this) {
+    if !registered {
         return Ok(());
     }
+    if !far_below(floor, this) {
+        let before = this.previous().unwrap_or(this);
+        let gone: Vec<&NodeVersion> = (others.iter())
+            .filter(|n| n.minor.is_some_and(|v| v < before) && !n.live && !n.stopped())
+            .collect();
+        return if gone.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "nodes older than {before} are out of sight, and may still act: {}. {}",
+                named(&gone),
+                PROVE_THE_STOP
+            ))
+        };
+    }
     let floor = floor::in_force(floor);
-    let step = this.previous().map_or_else(
-        || "the version before this one".to_owned(),
-        |p| p.to_string(),
-    );
-    if floor < floor::OLDEST || floor.major != this.major {
+    if floor.major != this.major {
         return Err(format!(
-            "this app's upgrade floor is {floor}, and this binary is {this}. Bring every node to \
-             {step}, run `wasmkeep cluster upgrade finalize` with that version's `wasmkeep`, then \
-             install {this}"
+            "this app's upgrade floor is {floor}, and this binary is {this}: it takes over no app \
+             from another major version. Serve the app with a release of {}.x",
+            floor.major
+        ));
+    }
+    if floor < floor::OLDEST {
+        return Err(format!(
+            "this app's upgrade floor is {floor}, and this version takes over an app from {} on. \
+             Start it once on {}, run `wasmkeep cluster upgrade finalize` with that version's \
+             `wasmkeep`, stop every node, then start this one again",
+            floor::OLDEST,
+            floor::THROUGH
         ));
     }
     let other: Vec<&NodeVersion> = others.iter().filter(|n| n.minor != Some(this)).collect();
     let live: Vec<&NodeVersion> = other.iter().copied().filter(|n| n.live).collect();
     if !live.is_empty() {
+        let step = this.previous().unwrap_or(this);
         return Err(format!(
             "this app's upgrade floor is {floor}, more than one minor version below this binary \
              ({this}), and nodes of another version run: {}. Either stop every node, and start \
@@ -143,15 +164,18 @@ pub fn starts_over(
         return Err(format!(
             "this app's upgrade floor is {floor}, more than one minor version below this binary \
              ({this}), so no node of another version may run, and the lease of these was never \
-             released, nor fenced for longer than a lease's ttl plus grace: {}. A stale lease is \
-             not proof of a stop (the node may be cut off or slow, and still act): make sure \
-             that each has ended, run `wasmkeep cluster fence <id>` for it, wait 15 s, then \
-             start this node again",
-            named(&unproven)
+             released, nor fenced for longer than a lease's ttl plus grace: {}. {}",
+            named(&unproven),
+            PROVE_THE_STOP
         ));
     }
     Ok(())
 }
+
+/// What to do about a node whose lease does not say that it stopped.
+const PROVE_THE_STOP: &str = "A stale lease is not proof of a stop (the node may be cut off or \
+    slow, and still act): make sure that each has ended, run `wasmkeep cluster fence <id>` for \
+    it, wait 15 s, then start this node again";
 
 /// [`starts_over`] with every node of another version stopped for sure, for the simulation of
 /// two versions, whose nodes are live or gone and are judged by [`skew`].
@@ -1974,15 +1998,21 @@ pub enum Born {
 /// version, which is what an app that is created again gets: the minor version before this
 /// one, and never below [`floor::OLDEST`], which stays when a release removes no reader. Over
 /// a lower one, from the oldest on, a node starts too, once those have all stopped
-/// ([`starts_over`]). A major version has
+/// ([`starts_over`]), and raises it to this one. A major version has
 /// none before it ([`Minor::previous`]): before 1.0, `starts_over` and this have to
 /// say which 0.x comes before.
 ///
 /// # Errors
 /// This build has no minor version ([`this_minor`]).
 pub fn lowest_floor() -> Result<Minor, String> {
-    let before = this_minor()?.previous();
-    Ok(before.map_or(floor::OLDEST, |m| m.max(floor::OLDEST)))
+    this_minor().map(lowest_floor_of)
+}
+
+/// [`lowest_floor`] for a node of minor version `this`: also what a node that starts over an
+/// older floor raises it to.
+pub fn lowest_floor_of(this: Minor) -> Minor {
+    let before = this.previous();
+    before.map_or(floor::OLDEST, |m| m.max(floor::OLDEST))
 }
 
 /// The floor the first writer of an app that holds nothing gives it (ADR

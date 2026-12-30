@@ -85,14 +85,14 @@ pub(super) async fn node_lease_loop(cluster: std::sync::Weak<Cluster>) {
     );
     // A clean stop asked during the start check writes nothing; one asked
     // once the first write was sent releases it.
-    if !c.start_node_lease(&mut lease, &mut stop).await {
+    let Some(floor) = c.start_node_lease(&mut lease, &mut stop).await else {
         return;
-    }
+    };
     if *stop.borrow() {
         c.release_node_lease(&mut lease).await;
         return;
     }
-    let written = tokio::time::Instant::now();
+    let mut from_below = c.began_over(floor);
     let renewals = c.renewals;
     // A raised pool claim asks for a write now (ADR 0055, section 4).
     let claims_write = Arc::clone(&c.claims_write);
@@ -112,7 +112,7 @@ pub(super) async fn node_lease_loop(cluster: std::sync::Weak<Cluster>) {
     // stops it before it serves. Refused only on an answer; without one
     // the node stays checking (no acquisition waits less), its lease
     // renewed each period, and the floor is read again after each renewal.
-    // Over a floor far below, the nodes are listed again too, after a wait.
+    // A node that began over a floor far below raises it here first (`from_below`).
     let mut floor_read = false;
     // Whether the write before this one brought no newer date.
     let mut failed_before = false;
@@ -124,7 +124,7 @@ pub(super) async fn node_lease_loop(cluster: std::sync::Weak<Cluster>) {
             // Never past a renewal that is due: the read is dropped, made
             // again after the renewal.
             let read = tokio::select! {
-                read = c.floor_once_live(written) => Some(Some(read)),
+                read = c.floor_once_live(&mut from_below) => Some(Some(read)),
                 _ = stop.wait_for(|s| *s) => None,
                 () = tokio::time::sleep_until(next) => Some(None),
             };
@@ -168,7 +168,7 @@ pub(super) async fn node_lease_loop(cluster: std::sync::Weak<Cluster>) {
                         return;
                     }
                     super::identity::FloorRead::NoAnswer(e) => {
-                        tracing::warn!(error = %e, "reading the app's upgrade floor after the first lease write failed; renewing the lease and reading it again");
+                        tracing::warn!(error = %e, "reading the app's upgrade floor, or raising it, after the first lease write failed; renewing the lease and trying again");
                     }
                 },
             }
@@ -314,16 +314,17 @@ impl Cluster {
     /// replaced since), and so does a check that reads a fence of that
     /// instance: an instance never writes `live` after its own end while
     /// its fence stays (ADR 0020, amendment of 2026-11-29), and `wasmkeep
-    /// serve` exits, for a new process with a new instance. `false` if
+    /// serve` exits, for a new process with a new instance. The upgrade floor
+    /// that the checks went by; `None` if
     /// this node must not run (the verdict is published), or if `stop` was
     /// asked during the checks (nothing written). A stop asked once the
-    /// first write was sent does not cut it: `true` once it landed, and
+    /// first write was sent does not cut it: `Some` once it landed, and
     /// the caller releases it.
     async fn start_node_lease(
         &self,
         lease: &mut NodeLease<ObjectStoreBucket, SystemClock>,
         stop: &mut tokio::sync::watch::Receiver<bool>,
-    ) -> bool {
+    ) -> Option<Option<wasmkeep_cluster::app_format::floor::Minor>> {
         // A clean stop during the checks ends the start, nothing written.
         // The first write, once sent, is seen through rather than cut: an
         // answer cut short could leave a live lease that no stop releases.
@@ -364,9 +365,7 @@ impl Cluster {
             _ = stop.wait_for(|s| *s) => None,
             floor = checks => floor,
         };
-        let Some(floor) = floor else {
-            return false;
-        };
+        let floor = floor?;
         loop {
             let checks = async {
                 // The skew and identity checks watch unreadable objects too.
@@ -424,12 +423,10 @@ impl Cluster {
                 _ = stop.wait_for(|s| *s) => None,
                 expected = checks => expected,
             };
-            let Some(expected) = expected else {
-                return false;
-            };
+            let expected = expected?;
             match self.first_write(lease, expected.as_ref(), stop).await {
-                Ok(true) => return true,
-                Ok(false) => return false,
+                Ok(true) => return Some(floor),
+                Ok(false) => return None,
                 Err(None) => {}
                 // A try that got no answer may have landed, and the object
                 // changed after it: this instance never writes its lease
@@ -446,7 +443,7 @@ impl Cluster {
                         tracing::error!("{why}");
                     }
                     self.identity.send_replace(verdict);
-                    return false;
+                    return None;
                 }
             }
             tracing::warn!(

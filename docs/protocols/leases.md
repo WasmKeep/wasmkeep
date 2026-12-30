@@ -193,14 +193,15 @@ The steps, in this order:
 4. **Check the versions of the other nodes**
    ([ADR 0043](../adr/0043-rolling-upgrades.md)). Over an upgrade floor more than one
    minor version below, every node of another version must have released its lease, or be fenced for
-   ttl plus grace. Beside it, **check that nobody else uses this node id** (below).
+   ttl plus grace. Over a higher one that goes for a node older than the version before this one. Beside it, **check that nobody else uses this node id** (below).
 5. **Write the lease `live`** for the first time.
 6. **Read the upgrade floor again.** It may have been raised while no other node
    could see this one. A refusal here releases the lease. Without an answer, the
    node goes on renewing its lease and asks again after each renewal. It takes no
-   actor meanwhile. Over a floor more than one minor version below, it also waits ttl plus grace after
-   step 5 and lists the nodes again: one of another version may have started at the same moment. If
-   one is live, this node releases its lease and stops.
+   actor meanwhile. A node that began over a floor more than one minor version below lists the nodes,
+   raises the floor to the version before its own, reads it, and lists again. If either listing shows an older node
+   that is live, or stale without a release or a fence of ttl plus grace, this node releases its lease and stops. In the first one that
+   goes for a node of any other version.
 7. **Take actors.**
 
 A failed read is tried again. It never counts as a good answer.

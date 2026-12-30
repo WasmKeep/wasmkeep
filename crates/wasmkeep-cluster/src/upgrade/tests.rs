@@ -175,15 +175,38 @@ fn an_app_whose_nodes_all_stopped_starts_from_the_oldest_floor_on() {
         assert_eq!(starts_over(Some(v(0, minor)), this, true, &[]), Ok(()));
     }
     // Below the oldest, and over a major version, nothing is assumed.
-    for (floor, this) in [
-        (Some(v(0, 18)), this),
-        (None, this),
-        (Some(v(0, 29)), v(1, 0)),
+    for (floor, this, way) in [
+        (Some(v(0, 18)), this, "Start it once on 0.19"),
+        (None, this, "Start it once on 0.19"),
+        (Some(v(0, 29)), v(1, 0), "with a release of 0.x"),
     ] {
         let why = starts_over(floor, this, true, &stopped("0.18.0")).unwrap_err();
-        assert!(why.contains("finalize"), "{why}");
+        assert!(why.contains(way), "{why}");
         // No node ever registered: nothing ran the app.
         assert_eq!(starts_over(floor, this, false, &[]), Ok(()));
+    }
+}
+
+/// Section 3: over a floor of N-1 or N a node older than that is there only if it read the floor
+/// before the raise. Out of sight it may come back, and `skew` does not see it.
+#[test]
+fn a_node_older_than_the_floor_that_is_out_of_sight_refuses_a_start() {
+    let this = v(0, 29);
+    let gone = |version: &str, state: &str, floor: u32| {
+        let nodes = judged(&[node("gone", version, state, "take")], NOW + HORIZON + 1);
+        starts_over(Some(v(0, floor)), this, true, &nodes)
+    };
+    for floor in [28, 29] {
+        let why = gone("0.27.0", "live", floor).unwrap_err();
+        assert!(
+            why.contains("gone (0.27.0)") && why.contains("`wasmkeep cluster fence <id>`"),
+            "{why}"
+        );
+        assert_eq!(gone("0.27.0", "released", floor), Ok(()));
+        // The other node of a rolling upgrade.
+        for version in ["0.28.0", "0.29.0", "0.30.0"] {
+            assert_eq!(gone(version, "live", floor), Ok(()), "{version}");
+        }
     }
 }
 

@@ -537,6 +537,7 @@ async fn status_says_which_app_the_next_version_does_not_start_for() {
     for (app, floor, node, state) in [
         ("behind", 19, "0.20.1", "live"),
         ("cut-off", 19, "0.20.1", "stale"),
+        ("in-place", 19, "0.20.1", "stale"),
         ("stopped", 19, "0.20.1", "released"),
         ("ready", 20, "0.20.1", "live"),
         ("begun", 19, "0.21.0", "live"),
@@ -546,6 +547,8 @@ async fn status_says_which_app_the_next_version_does_not_start_for() {
         let floor = wasmkeep_cluster::app_format::floor::encode(v(0, floor));
         b.put_body(&at, floor).await.unwrap();
     }
+    // A second node of `cut-off`: neither starts before the other is fenced.
+    put(&b, "acme/cut-off", "cut-too", "0.20.1", "stale").await;
     let read = async |only: &str| {
         let now = crate::status::now_ms();
         upgrade::read_statuses(&b, Some(only), now, horizon_ms())
@@ -579,12 +582,23 @@ async fn status_says_which_app_the_next_version_does_not_start_for() {
         text.contains(
             "  every node is stopped, so nodes of 0.21 start for acme/stopped over its floor of \
              0.19: install 0.21 on every node, start them all, then run `wasmkeep cluster \
-             upgrade finalize` once\n"
+             upgrade finalize` once. The first one raises the floor to 0.20, and no older node \
+             starts after that\n"
         ) && !text.contains("warning"),
         "{text}"
     );
     let json = status_json(&apps, v(0, 21));
     assert_eq!(json["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(status_exit(&apps, v(0, 21)), 3);
+    // Its only node was killed: it starts under its own id, though another would not.
+    let apps = read("acme/in-place").await;
+    let text = status_text("s3://b", &apps, v(0, 21));
+    assert!(
+        text.contains("node `in-place` (0.20.1) starts for acme/in-place on 0.21 in its own place")
+            && text.contains("`wasmkeep cluster fence in-place`")
+            && !text.contains("warning"),
+        "{text}"
+    );
     assert_eq!(status_exit(&apps, v(0, 21)), 3);
     // One minor version up is any upgrade.
     assert!(!status_text("s3://b", &apps, v(0, 20)).contains("every node is stopped"));

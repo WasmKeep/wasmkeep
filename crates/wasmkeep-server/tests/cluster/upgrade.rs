@@ -66,7 +66,7 @@ fn batched() -> Changes {
 /// Several minor versions in one step (section 3): every node of the oldest version stops, and
 /// the app starts on this one over the floor as it was left. While one of the older nodes
 /// still serves, a new one writes no lease. What the older ones wrote is read, both new nodes
-/// serve, and one finalize raises the floor over everything between.
+/// serve once they raised the floor to the version before theirs, and one finalize does the rest.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stopped_app_goes_from_the_oldest_version_to_this_one_in_one_step() {
     let oldest = floor::OLDEST;
@@ -90,7 +90,7 @@ async fn a_stopped_app_goes_from_the_oldest_version_to_this_one_in_one_step() {
         let r = send(node.addr, "POST", &format!("/actor/counter/{actor}"), "").await;
         (r.status, r.body.trim().to_owned())
     };
-    let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let dirs = [(); 4].map(|()| tempfile::tempdir().unwrap());
     let old_a = start("a", dirs[0].path(), format!("{oldest}.0")).await;
     old_a.service.node_id_checked().await.unwrap();
     let old_b = start("b", dirs[1].path(), format!("{oldest}.0")).await;
@@ -118,11 +118,22 @@ async fn a_stopped_app_goes_from_the_oldest_version_to_this_one_in_one_step() {
     settle().await;
     assert_eq!(count(&b, "x").await, (200, "2".to_owned()));
     assert_eq!(count(&a, "y").await, (200, "2".to_owned()));
-    assert_eq!(floor_record(&store).await, Some(floor::encode(oldest)));
+    // They raised the floor to the version before theirs: the oldest does not come back, and
+    // that one does.
+    let before = this.previous().unwrap();
+    assert_eq!(floor_record(&store).await, Some(floor::encode(before)));
+    let back = start("c", dirs[2].path(), format!("{oldest}.0")).await;
+    let why = back.service.node_id_checked().await.unwrap_err();
+    assert!(why.contains("older than the floor"), "{why}");
+    let back = start("d", dirs[3].path(), format!("{before}.0")).await;
+    back.service.node_id_checked().await.unwrap();
+    assert_eq!(count(&back, "x").await, (200, "3".to_owned()));
+    back.service.shutdown(Duration::from_secs(2)).await;
+    stop_listening(back).await;
     let bucket = ObjectStoreBucket::new(Arc::clone(&store), "");
     assert_eq!(
         upgrade::finalize_write(&bucket, "default", "default", this, now_ms(), horizon()).await,
-        Ok(Finalize::Raise(Some(oldest), this))
+        Ok(Finalize::Raise(Some(before), this))
     );
 }
 

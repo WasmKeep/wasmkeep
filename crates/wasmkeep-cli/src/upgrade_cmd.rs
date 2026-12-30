@@ -270,33 +270,67 @@ pub(crate) fn too_old_text(old: &[(String, String)]) -> String {
 /// That a node of this version is refused by the app's floor, as its start says it
 /// ([`upgrade::starts_over`]), and what to do first: for who asks before the first
 /// node. Nothing where one of this version serves the app: the state says `finalize`
-/// then. An app from before the oldest floor is named by [`too_old_text`].
+/// then. Nor where one starts in its own place ([`in_its_place`]), which [`start_note`] says.
+/// An app from before the oldest floor is named by [`too_old_text`].
 pub(crate) fn start_warning(app: &AppUpgrade, this: Minor) -> Option<String> {
     let found = app.floor.ok()?;
     let serves = app.nodes.iter().any(|n| n.live && n.minor == Some(this));
-    if floor::in_force(found) < floor::OLDEST || serves {
+    if floor::in_force(found) < floor::OLDEST || serves || in_its_place(app, this).is_some() {
         return None;
     }
     let why = upgrade::starts_over(found, this, !app.nodes.is_empty(), &app.nodes).err()?;
     Some(format!("no node of {this} starts for {}: {why}", app.app))
 }
 
+/// With no live node: the one node whose lease does not say that it stopped, and that starts on
+/// this version under its own id. A start leaves its own lease out: that one is judged by the
+/// check of the node id.
+fn in_its_place(app: &AppUpgrade, this: Minor) -> Option<&upgrade::NodeVersion> {
+    let found = app.floor.ok()?;
+    if app.nodes.iter().any(|n| n.live) {
+        return None;
+    }
+    let starts =
+        |others: &[upgrade::NodeVersion]| upgrade::starts_over(found, this, true, others).is_ok();
+    if starts(&app.nodes) {
+        return None;
+    }
+    app.nodes.iter().find(|own| {
+        let others: Vec<_> = app
+            .nodes
+            .iter()
+            .filter(|n| n.id != own.id)
+            .cloned()
+            .collect();
+        starts(&others)
+    })
+}
+
 /// That a node of this version starts over the app's floor although it is more than one minor
-/// version below: every node of another version has stopped. For who asks before the first
-/// node, with the way on.
+/// version below, every node of another version having stopped, or that only one starts, in its
+/// own place. For who asks before the first node, with the way on.
 fn start_note(app: &AppUpgrade, this: Minor) -> Option<String> {
     let found = app.floor.ok()?;
-    let starts = floor::in_force(found) >= floor::OLDEST
-        && upgrade::far_below(found, this)
-        && app.nodes.iter().all(|n| !n.live)
-        && start_warning(app, this).is_none();
-    starts.then(|| {
+    let floor = floor::in_force(found);
+    if floor < floor::OLDEST || app.nodes.iter().any(|n| n.live) {
+        return None;
+    }
+    if let Some(own) = in_its_place(app, this) {
+        return Some(format!(
+            "node `{0}` ({1}) starts for {2} on {this} in its own place, and no other node before \
+             it does: its lease does not say that it stopped. If it does not come back, make sure \
+             that it has ended, run `wasmkeep cluster fence {0}` and wait 15 s",
+            own.id, own.version, app.app
+        ));
+    }
+    (upgrade::far_below(found, this) && start_warning(app, this).is_none()).then(|| {
         format!(
-            "every node is stopped, so nodes of {this} start for {} over its floor of {}: \
+            "every node is stopped, so nodes of {this} start for {} over its floor of {floor}: \
              install {this} on every node, start them all, then run `wasmkeep cluster upgrade \
-             finalize` once",
+             finalize` once. The first one raises the floor to {}, and no older node starts after \
+             that",
             app.app,
-            floor::in_force(found)
+            upgrade::lowest_floor_of(this)
         )
     })
 }

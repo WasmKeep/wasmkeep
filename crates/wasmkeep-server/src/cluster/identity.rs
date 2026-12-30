@@ -51,6 +51,18 @@ pub(super) enum Unborn {
     TooOld(String),
 }
 
+/// Where a node is that began over an upgrade floor more than one minor version below it
+/// ([`Cluster::floor_once_live`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FromBelow {
+    /// It did not: the floor is read again, and that is all.
+    No,
+    /// Its lease is there, and the nodes are to be listed before the floor is raised.
+    Look,
+    /// No node of another version was there: the floor is to be raised.
+    Raise,
+}
+
 /// What one read of the app's upgrade floor found ([`Cluster::read_floor`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum FloorRead {
@@ -432,36 +444,92 @@ impl Cluster {
         }
     }
 
-    /// The read of the app's upgrade floor once this node's first lease write is there, at
-    /// `written`: [`Self::read_floor`]. Over a floor more than one minor version below, the
-    /// nodes are listed once more too, a lease's ttl plus grace after that write; `Err(why)`
-    /// if one of another version is live then.
-    ///
-    /// Such a node may have listed the nodes before this one's lease was there and written its
-    /// own since. It does not look again, whatever its version, so this one does: the older
-    /// one serves, and this one gives its lease back, having held nothing. One that lists later
-    /// than this node's write finds it, and does not start. The time in between is a lease
-    /// write of the other one, whose every try is shorter than a lease, so the wait covers
-    /// several (ADR 0043, section 3).
-    pub(super) async fn floor_once_live(
+    /// How far a node is that began over `floor` ([`FromBelow`]).
+    pub(super) fn began_over(
         &self,
-        written: tokio::time::Instant,
-    ) -> Result<FloorRead, String> {
-        let read = self.read_floor().await;
-        let FloorRead::Allowed(found) = &read else {
-            return Ok(read);
+        floor: Option<wasmkeep_cluster::app_format::floor::Minor>,
+    ) -> FromBelow {
+        use wasmkeep_cluster::app_format::floor::{OLDEST, in_force};
+        // One below the oldest passes the checks for a deleted app alone, of which nothing is
+        // served or written: `deploy --recreate` raises its floor.
+        let far = |this: &_| {
+            in_force(floor) >= OLDEST && wasmkeep_cluster::upgrade::far_below(floor, *this)
         };
-        if !wasmkeep_cluster::upgrade::far_below(*found, self.own_minor.clone()?) {
-            return Ok(read);
+        if self.own_minor.as_ref().is_ok_and(far) {
+            FromBelow::Look
+        } else {
+            FromBelow::No
         }
-        tokio::time::sleep_until(written + self.alarm_overdue).await;
-        let list = wasmkeep_cluster::upgrade::list_nodes(&self.control_keys);
-        match tokio::time::timeout(self.lease_attempt, list).await {
-            Ok(Ok(listed)) => self.over_the_floor(*found, &listed).map(|()| read),
-            Ok(Err(e)) => Ok(FloorRead::NoAnswer(e.to_string())),
-            Err(_) => Ok(FloorRead::NoAnswer(
-                "no answer to the listing of nodes".into(),
-            )),
+    }
+
+    /// The read of the app's upgrade floor once this node's first lease write is there:
+    /// [`Self::read_floor`]. A node that began over a floor more than one minor version below
+    /// lets that floor decide who serves, as `finalize` does (ADR 0043, section 3, amendment of
+    /// 2026-12-30):
+    ///
+    /// 1. it lists the nodes: beside one of another version that runs, or may still run, it
+    ///    gives its lease back, with nothing changed;
+    /// 2. it raises the floor to the version before its own, and reads it;
+    /// 3. it lists the nodes again: `Err(why)` if one older than that floor runs, or may.
+    ///
+    /// Every node writes its lease, then reads the floor, and serves only if that allows it.
+    /// So one that read the floor before the raise had its lease there before the second
+    /// listing, which finds it, and one that reads it later stops, however long either was cut
+    /// off or slow. Nothing here goes by a clock. It holds for the raise of another node of
+    /// this version too: what counts is that the floor was read as raised before the listing.
+    ///
+    /// `at` keeps what is done, for a read that is dropped at a renewal and made again. A
+    /// dropped or unanswered raise may still land, and is asked again.
+    pub(super) async fn floor_once_live(&self, at: &mut FromBelow) -> Result<FloorRead, String> {
+        use wasmkeep_cluster::app_format::floor::{RaiseError, Raised, raise};
+        loop {
+            let read = self.read_floor().await;
+            let FloorRead::Allowed(found) = &read else {
+                return Ok(read);
+            };
+            let this = self.own_minor.clone()?;
+            let far = wasmkeep_cluster::upgrade::far_below(*found, this);
+            if *at == FromBelow::No {
+                return Ok(read);
+            }
+            if !far || *at == FromBelow::Look {
+                let list = wasmkeep_cluster::upgrade::list_nodes(&self.control_keys);
+                let listed = match tokio::time::timeout(self.lease_attempt, list).await {
+                    Ok(Ok(listed)) => listed,
+                    Ok(Err(e)) => return Ok(FloorRead::NoAnswer(e.to_string())),
+                    Err(_) => return Ok(FloorRead::NoAnswer("no answer to a listing".into())),
+                };
+                let beside = (self.skewed(&listed)).or(self.over_the_floor(*found, &listed).err());
+                match (beside, found) {
+                    (None, _) if far => *at = FromBelow::Raise,
+                    (None, _) => return Ok(read),
+                    (Some(why), Some(floor)) if !far => {
+                        return Err(format!(
+                            "this app's upgrade floor is now {floor}: a node of {this} raised it \
+                             as it started, and a node older than that had started meanwhile. This \
+                             node gave its lease back and served nothing: {why}. No node older \
+                             than {floor} starts again. Stop this node and the older ones, then \
+                             start every node on {this}, or on {floor}"
+                        ));
+                    }
+                    (Some(why), _) => return Err(why),
+                }
+            }
+            let to = wasmkeep_cluster::upgrade::lowest_floor_of(this);
+            let key = wasmkeep_cluster::app_format::floor::relative_key(
+                self.root.tenant(),
+                self.root.app(),
+            );
+            match raise(&self.control_keys, &key, to).await {
+                Ok(Raised::Kept(_)) => {}
+                Ok(_) => tracing::info!(
+                    floor = %to,
+                    "raised this app's upgrade floor, before this node serves: no node older than \
+                     that starts for it any more"
+                ),
+                Err(RaiseError::Bucket(e)) => return Ok(FloorRead::NoAnswer(e)),
+                Err(e) => return Ok(FloorRead::Refused(e.to_string())),
+            }
         }
     }
 
@@ -734,11 +802,9 @@ impl Cluster {
         if wasmkeep_cluster::upgrade::far_below(floor, self.own_minor.clone()?) {
             tracing::info!(
                 floor = %wasmkeep_cluster::app_format::floor::in_force(floor),
-                "this app's upgrade floor is more than one minor version below this binary: every \
-                 node of another version has stopped, and this one serves {} s after its first \
-                 lease write, if none started meanwhile. Until `wasmkeep cluster upgrade \
-                 finalize`, each start waits so",
-                self.alarm_overdue.as_secs()
+                "this app's upgrade floor is more than one minor version below this binary, and \
+                 every node of another version has stopped: this node raises the floor to the \
+                 version before its own, then serves"
             );
         }
         Ok((first, tokio::time::Instant::now()))
