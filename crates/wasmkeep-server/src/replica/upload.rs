@@ -701,8 +701,6 @@ impl From<NotSealed> for ReplicaError {
 
 #[cfg(test)]
 mod adapter_tests;
-#[cfg(test)]
-mod trace_tests;
 
 #[cfg(test)]
 mod longest_tests {

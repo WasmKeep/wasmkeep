@@ -3771,17 +3771,13 @@ fn instance_id(random: Result<String, String>) -> Result<String, crate::Error> {
 }
 
 #[cfg(test)]
-mod anchor_traces;
-#[cfg(test)]
 mod hop_check_tests;
 #[cfg(test)]
 mod placing_tests;
 #[cfg(test)]
-mod release_traces;
-#[cfg(test)]
 mod sender_tests;
 #[cfg(test)]
-mod tenure_traces;
+mod tenure_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

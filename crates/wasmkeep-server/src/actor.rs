@@ -2199,7 +2199,7 @@ mod idle_state_tests;
 #[cfg(test)]
 mod peer_state_tests;
 #[cfg(test)]
-mod start_traces;
+mod start_tests;
 
 #[cfg(test)]
 mod scheduler_tests;
