@@ -290,8 +290,8 @@ how nodes behave in a cluster (step 7 above), and it decides what the
 release's upgrade guide may say (below):
 
 ```bash
-./scripts/mixed-version.sh            # from v0.27.0 to this checkout's version
-./scripts/mixed-version.sh v0.27.0    # or OLD_VERSION=v0.27.0
+./scripts/mixed-version.sh            # from v0.28.0 to this checkout's version
+./scripts/mixed-version.sh v0.28.0    # or OLD_VERSION=v0.28.0
 ```
 
 The checkout must report a different version from the old release. Each
@@ -393,7 +393,7 @@ uses the release build and overrides nothing.
 Before the bump, the next-minor phases can still be run:
 
 ```bash
-MIXED_VERSION_NEW_VERSION=0.28.0 ./scripts/mixed-version.sh v0.27.0
+MIXED_VERSION_NEW_VERSION=0.29.0 ./scripts/mixed-version.sh v0.28.0
 ```
 
 That builds the new side with the cargo feature `test-version` of

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The mixed-version check (a gate before tagging a release, docs/releasing.md):
 # three nodes on this machine, against moto as the tutorials and the S3
-# suites run it, start on a published release (OLD_VERSION, v0.27.0 by
+# suites run it, start on a published release (OLD_VERSION, v0.28.0 by
 # default), then move one node at a time to the binary built from this
 # checkout (drain, stop, swap, start, wait for ready and `cluster status`).
 # After each step it checks, through every node: the durable counter keeps
@@ -113,7 +113,7 @@
 # or older than 0.17, or not the minor version before the new side).
 #
 # Usage: scripts/mixed-version.sh [OLD_VERSION]
-#   OLD_VERSION (argument or variable, default v0.27.0): the release the
+#   OLD_VERSION (argument or variable, default v0.28.0): the release the
 #   nodes start on. A version without a SHA-256 pinned below is refused
 #   unless OLD_SHA256 gives the hash of its Linux x86_64 archive (from the
 #   release's SHA256SUMS).
@@ -171,8 +171,9 @@ declare -A PINNED_SHA256=(
   [v0.26.0]=da87bd3cd7edaef1b8cd75601b7d05e0a5b74684f25a99780a8acfb1f89f7179
   [v0.26.1]=3a5c4e1fa9406f1b3a3b8a73faeef758b74f1cdfdec4ae15512f3b7994cf1c71
   [v0.27.0]=cd3d3c0cc53769459d9ee8d131dc1261331618d454b19da1c5ddd6b22d564ae3
+  [v0.28.0]=6dba5e6e4662296cf173e2aa6fc1e460bf77a73be421d1e19fc17cbaaa7263e4
 )
-OLD_VERSION=${1:-${OLD_VERSION:-v0.27.0}}
+OLD_VERSION=${1:-${OLD_VERSION:-v0.28.0}}
 [[ $OLD_VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "OLD_VERSION '$OLD_VERSION' is not vX.Y.Z" >&2; exit 2; }
 old_short=${OLD_VERSION#v}
 OLD_ASSET=wasmkeep-$old_short-x86_64-unknown-linux-gnu.tar.gz
@@ -698,7 +699,8 @@ check_status() {
         $1 == "NODE" { for (i = 1; i <= NF; i++) if ($i == "VERSION") col = i }
         col && $1 == n && $2 == "yes" { print $col }')
       local want; if [ "${bin[$n]}" = "$old_bin" ]; then want=$old_label; else want=$new_label; fi
-      if [ "$v" = "$want" ] && printf '%s\n' "$line" | grep -q ' serving '; then
+      # No `printf | grep -q`: grep stops at the first of two rows, and printf's SIGPIPE fails the pipe.
+      if [ "$v" = "$want" ] && [[ $line == *' serving '* ]]; then
         pass "status ($who): $n serving $(label "${bin[$n]}") ($v)"
       else fail "status ($who): $n: '$line' (want serving $want)"; fi
     done
@@ -2495,7 +2497,7 @@ else fail "node d wrote a live lease on the uncleaned $SIDE_APP"; fi
 if [ -n "$(s3obj "state/$SIDE_APP/leases/t/gone")" ]; then pass "nothing was cleaned at start"
 else fail "the marker of t/gone was removed by the refused start"; fi
 if kill -0 "${pid[d]}" 2>/dev/null; then stop_node d; else wait "${pid[d]}" 2>/dev/null; pid[d]=; fi
-if tail -n +"$log_from" "$run/d.log" | grep -F 'wasmkeep cluster markers clean' | grep -qF 'with a `wasmkeep` of 0.14'; then pass "node d (new) names the cleanup of 0.14"
+if tail -n +"$log_from" "$run/d.log" | grep -F 'wasmkeep cluster markers clean' | grep -F 'with a `wasmkeep` of 0.14' > /dev/null; then pass "node d (new) names the cleanup of 0.14"
 else fail "node d (new) on the uncleaned $SIDE_APP does not name the cleanup of 0.14: $said"; fi
 run_cli marks-gone new cluster markers clean --bucket "$BUCKET" --app "$SIDE_APP" --yes
 if [ "$RC" = 2 ] && grep -qi 'unrecognized subcommand' "$run/marks-gone.txt"; then pass "the new CLI has no cluster markers (exit 2, unrecognized subcommand)"

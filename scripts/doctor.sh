@@ -37,7 +37,7 @@ if [ "$mode" = --full ]; then
   msrv=$(sed -n 's/^rust-version = "\([^"]*\)"/\1/p' Cargo.toml)
   if [ -z "$msrv" ]; then
     need 'workspace rust-version in Cargo.toml.'
-  elif ! rustup toolchain list 2>/dev/null | grep -qE "^${msrv//./\\.}([.-]|[[:space:]])"; then
+  elif ! rustup toolchain list 2>/dev/null | grep -E "^${msrv//./\\.}([.-]|[[:space:]])" > /dev/null; then
     need "Rust $msrv; run rustup toolchain install $msrv --profile minimal."
   fi
   if ! cargo deny --version >/dev/null 2>&1; then need 'cargo-deny; install cargo-deny.'; fi
