@@ -147,6 +147,45 @@ upload come with each other.
 
 `bench/test_pairs_check.py` breaks each condition in turn.
 
+## What a read said stands: the gates
+
+Rounds `told` of `pairs.py`, judged by `pairs_check.py --told N`. An upload of a dead node can
+land after another node took the actor and answered a read. What that answer said must stay
+([which history is the actor's](../../docs/protocols/hand-over.md#which-history-is-the-actors)).
+
+**A round.** Twelve actors of a strict class in `kill/main` and four in `kill/held`, five
+acknowledged writes each. `uploads.py` holds the uploads of the first node; each actor gets one
+more write, and the node is killed with SIGKILL while they are held. The second node answers a
+read of each actor, without that write; then it goes the same way, with one write of its own to each.
+Now the first node's uploads land, and the third node, alone, answers a read of each actor: with the
+first node's write. Then the second node's uploads land: they are of a later hold, and were built
+without what the reader was told. The bucket alone is read. The two dead nodes start, the third
+one is killed (even rounds) or stopped (odd ones), everything is read and written to again, the third starts,
+everything is read again, the nodes stop, and the bucket is read alone.
+
+It is about the actors whose read said the first node's write, and whose other upload the bucket
+took after that answer. **Pass, each line exactly:**
+
+1. Every later reading, through whichever node or of the bucket alone, begins with what the third
+   node had answered, and nothing written before that read comes after it.
+2. Every acknowledged write is there, in every reading after it.
+3. Nothing is there twice: no id, no number, no hole, no id never sent, no other number than
+   was acknowledged.
+4. Every actor is opened by each node that is asked.
+5. Every actor takes a write before the third node is back.
+6. `cluster verify` ends with 0 for both apps once all nodes have stopped.
+7. The metrics say why: the third node wrote the ownership record of each of these actors before
+   it answered (`wasmkeep_ownership_anchors_total`), and the nodes after it left each late upload
+   out (`wasmkeep_restore_late_objects_total`).
+
+**Void,** and run again at most twice: fewer than four such actors.
+
+In every cell `rule.py` notes all along whether each app goes by its ownership records: its
+upgrade floor, its setting and the words of its nodes, and what the nodes count of it. At the
+end each app must, and no sleeping actor may be one whose restore failed. In many deaths some
+actors are only read after their first writes, so that a node dies that wrote nothing of them:
+each answer must be the same as the first, and the ownership record written again at least once.
+
 ## What a minor release needs again
 
 For a minor release that changes who may write or when a write is acknowledged,
@@ -155,7 +194,7 @@ run the following tests.
 1. **Many deaths, 2 h: again, always.** It is the only one with every write mode, alarms and rooms.
 2. **A node and its witness: again,** 12 rounds, 4 of each ending, if the witness, takeovers or
    `accept-loss` changed; all 30 only if a record or the witness's store has a new form.
-3. **Uploads that hang:** run six rounds whenever you run test 2.
+3. **Uploads that hang, and what a read said:** run six rounds `hung` and four `told` whenever you run test 2.
 4. **Starts:** repeat if the start check, node lease or clean stop changed.
    Stop each node twice in a row (`stop2`) and kill it once. Check that a
    stop within 40 s of startup completes (`--soon`).
@@ -163,7 +202,7 @@ run the following tests.
 6. **Old tenures, as shipped, 3 h: not again.** The short one shows the same with an option.
 7. **An upgrade under load** during test 1. Start each node on the previous release
    and restart it on the candidate after its first death (`node.py --later`,
-   `upgrade.sh`). Then finalize both apps.
+   `upgrade.sh`). Then finalize both apps, and switch the one whose records carry no head.
 8. The end of a cell, the tampered run and the trial on one machine: with every cell.
 9. All of it on **the candidate's own file,** the one that is then published.
 10. A patch release: only the cell whose part it changes.

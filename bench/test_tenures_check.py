@@ -57,6 +57,9 @@ def cell(run):
         for folder in ("bucket1", "nodes/a", "nodes/b", "nodes/c", "bucket2"):
             (run / "read" / folder / class_).mkdir()
             (run / "read" / folder / class_ / "f0.txt").write_text("durable 0\nplain 3\nfired 0\n")
+    listed = {folder.name: sorted(f.stem for f in folder.glob("*.txt")) for folder in (run / "read/bucket1").iterdir() if folder.is_dir()}
+    (run / "read/bucket1/actors.json").write_text(json.dumps(listed))
+    (run / "rule.jsonl").write_text(json.dumps({"at": 0, "nodes": {}, "apps": {app: {"floor": "0.28", "live": 3, "say": 3, "heads": True} for app in ("kill/main", "kill/held")}}) + "\n")
     (run / "node-a.log").write_text("2027-01-15T08:00:00Z WARN replication failed; giving the actor up app=kill/main actor=t/f0 reason=an upload was interrupted\n")
     # Node a is killed and follows itself 15.1 s after its last lease; b stops completely.
     ms = KILL * 1000
@@ -117,7 +120,7 @@ class TenuresCheck(unittest.TestCase):
 
     def test_an_actor_that_does_not_answer(self):
         failed, _ = self.judged(remove="read/nodes/c/hledgerb/a3.txt")
-        self.assertEqual(failed, ["hledgerb answers, nodes c", "whatever verify calls whole answered"])
+        self.assertEqual(failed, ["hledgerb answers, nodes c", "no actor that a node does not open", "whatever verify calls whole answered"])
 
     def test_a_write_acknowledged_too_late_or_never(self):
         late = f"ack {KILL + 18} a2 g-a2-3 3"

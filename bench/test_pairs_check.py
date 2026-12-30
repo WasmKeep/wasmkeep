@@ -9,7 +9,9 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "kill"))
+import check  # noqa: E402
 import pairs_check  # noqa: E402
+import rule  # noqa: E402
 
 BOTH, ONE = "ledgerh/r0-0", "ledgerh/r0-1"
 
@@ -236,6 +238,132 @@ class Hung(unittest.TestCase):
             problems, void, _ = pairs_check.judge(out)
             self.assertEqual(problems, [], how.__name__)
             self.assertIsNotNone(void, how.__name__)
+
+
+def told():
+    """Four actors. a died with `first` on its way, b with `second`; c told five writes and
+    `first`, then `second` landed, and a and b go on with what c had said."""
+    actors, ops, said, end = [f"ledger/r0-{k}" for k in range(4)], [], {}, {}
+    for k, actor in enumerate(actors):
+        ops += [{"actor": actor, "id": f"w0-{k}-{n}", "sent": 90 + n, "acked": 90.1 + n, "seq": n + 1} for n in range(5)]
+        ops += [{"actor": actor, "id": f"w0-{k}-{word}", "sent": at, "acked": None, "seq": None} for word, at in (("first", 100), ("second", 117))]
+        ops.append({"actor": actor, "id": f"w0-more-{k}-0", "sent": 160, "acked": 160.1, "seq": 7})
+        said[actor] = [[n + 1, f"w0-{k}-{n}"] for n in range(5)] + [[6, f"w0-{k}-first"]]
+        end[actor] = [*said[actor], [7, f"w0-more-{k}-0"]]
+    return json.loads(json.dumps({
+        "round": 0, "ending": "told", "how": "kill", "pair": "ab", "third": "c", "actors": actors, "ops": ops, "kills": [], "started": 170,
+        "between": {a: [115, 116, "b", rows[:5]] for a, rows in said.items()}, "told": {a: [130, 131, "c", rows] for a, rows in said.items()},
+        "late": {"b": [{"at": 135, "status": 200, "path": f"/b/x/state/kill/main/actors/{a}/wal/2-6-6.ltx"} for a in actors]},
+        "rule": {"before": {}, "after": {"ownership_anchors_total/written": 4}, "then": [{"restore_late_objects_total": 1}, {"restore_late_objects_total": 3}]},
+        "readings": {"after the late upload, node a": {"at": 150, "rows": said, "errors": []}, "bucket at the end": {"at": 200, "rows": end, "errors": []}},
+        "operator": [{"exit": 0}, {"exit": 0}]}))
+
+
+class Told(unittest.TestCase):
+    def test_what_should_happen_passes(self):
+        problems, void, numbers = pairs_check.judge(told())
+        self.assertEqual((problems, void), ([], None))
+        self.assertEqual(numbers, {"about": 4, "anchors": 4, "late_left_out": 4})
+
+    def test_an_answer_taken_back(self):
+        out = told()
+        out["readings"]["after the late upload, node a"]["rows"]["ledger/r0-1"][5] = [6, "w0-1-second"]
+        self.assertEqual(lines(out), [1])
+        out = told()
+        out["readings"]["after the late upload, node a"]["rows"]["ledger/r0-1"].append([7, "w0-1-second"])
+        self.assertEqual(lines(out), [1], "after it, though it was written before the read")
+
+    def test_an_acknowledged_write_that_is_missing(self):
+        out = told()
+        out["readings"]["bucket at the end"]["rows"]["ledger/r0-2"].pop()
+        self.assertEqual(lines(out), [2])
+
+    def test_a_number_twice(self):
+        out = told()
+        out["readings"]["bucket at the end"]["rows"]["ledger/r0-2"][6][0] = 6
+        self.assertEqual(lines(out), [3])
+
+    def test_an_actor_that_a_node_does_not_open(self):
+        out = told()
+        out["readings"]["after the late upload, node a"]["errors"].append("ledger/r0-0: 503")
+        self.assertEqual(lines(out), [4])
+        out = told()
+        out["between"]["ledger/r0-0"] = None
+        self.assertEqual(lines(out), [4])
+
+    def test_no_write_taken_and_a_verify_that_found_something(self):
+        out = told()
+        out["ops"][-1]["acked"] = 171
+        out["operator"][0]["exit"] = 3
+        self.assertEqual(lines(out), [5, 6])
+
+    def test_by_luck(self):
+        for where in ("after", "then"):
+            out = told()
+            out["rule"][where] = {} if where == "after" else [{}, {}]
+            self.assertEqual(lines(out), [7], where)
+
+    def test_void(self):
+        for path in ("told", "late"):
+            out = told()
+            if path == "told":
+                out["told"]["ledger/r0-0"][1] = 136  # answered once it had landed
+            else:
+                out["late"]["b"][0]["status"] = 412
+            problems, void, _ = pairs_check.judge(out)
+            self.assertEqual(problems, [], path)
+            self.assertIn("only 3 actors", void)
+
+
+class Rule(unittest.TestCase):
+    def rows(self):
+        anchors, stuck = 'ownership_anchors_total app="main",outcome="written"', 'unproven_actors app="main",state="stuck"'
+        on = {"floor": "0.28", "live": 3, "say": 3, "heads": True}
+        return [{"at": 0, "nodes": {"a": {anchors: 5, stuck: 1}, "b": None}, "apps": {"kill/main": {**on, "floor": "0.27", "say": 0}}},
+                {"at": 60, "nodes": {"a": {anchors: 2, stuck: 0}, "b": {}}, "apps": {"kill/main": on}},
+                {"at": 120, "nodes": {"a": {anchors: 3, stuck: 0}, "b": {}}, "apps": {"kill/main": {**on, "live": 2, "say": 2}}}]
+
+    def judge(self, rows, **how):
+        with tempfile.TemporaryDirectory() as run:
+            (pathlib.Path(run) / "rule.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+            return [good for _, good, _ in rule.judge(run, **how)]
+
+    def test_on_from_the_finalize(self):
+        self.assertEqual(rule.counted(self.rows())["ownership_anchors_total/written"], 8, "a node that began again counts from 0")
+        self.assertEqual(self.judge(self.rows(), anchors=True), [True, True, True])
+
+    def test_each_way_to_be_off(self):
+        for what in ({"floor": "0.27"}, {"floor": None}, {"heads": False}, {"say": 2}):
+            rows = self.rows()
+            rows[1]["apps"]["kill/main"] |= what
+            self.assertEqual(self.judge(rows)[0], False, what)
+        rows = self.rows()
+        rows[2]["nodes"]["a"]['unproven_actors app="main",state="stuck"'] = 1
+        for row in rows:
+            row["nodes"]["a"].pop('ownership_anchors_total app="main",outcome="written"')
+        self.assertEqual(self.judge(rows, anchors=True), [True, False, False])
+        self.assertEqual(self.judge([]), [False])
+
+
+class OnlyRead(unittest.TestCase):
+    def verdict(self, answer="1:q{n}-0,2:q{n}-1,3:q{n}-2,4:q{n}-3,5:q{n}-4", rows=5):
+        with tempfile.TemporaryDirectory() as folder:
+            run, out = pathlib.Path(folder), []
+            (run / "logs").mkdir()
+            (run / "read/ledger").mkdir(parents=True)
+            for n in range(6):
+                out += [f"ack 1 q{n} q{n}-{i} {i + 1}" for i in range(5)] + [f"told 2 q{n} 1:q{n}-0,2:q{n}-1,3:q{n}-2,4:q{n}-3,5:q{n}-4"]
+                (run / f"read/ledger/q{n}.txt").write_text("".join(f"{i + 1} q{n}-{i}\n" for i in range(rows)))
+            out.append("told 3 q0 " + answer.replace("{n}", "0"))
+            (run / "logs/reads-ledger.log").write_text("\n".join(out) + "\n")
+            verdict = check.Verdict()
+            check.judge_reads(verdict, run, "ledger", {"node a": run / "read"})
+            return bool(verdict.failed), bool(verdict.void)
+
+    def test_each_answer_is_the_same(self):
+        self.assertEqual(self.verdict(), (False, False))
+        self.assertEqual(self.verdict(answer="1:q{n}-0"), (True, False))
+        self.assertEqual(self.verdict(rows=4), (True, False))
 
 
 class TheEnd(unittest.TestCase):

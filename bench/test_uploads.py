@@ -98,7 +98,7 @@ class UploadsTest(unittest.TestCase):
             self.ask("PUT", SEGMENT, b"x", timeout=0.2)
         self.assertEqual(self.asked, [])
         seen = json.loads(self.ask("GET", "/", server=self.control)[1])
-        self.assertEqual(seen, {"how": "lost", "held": 1, "total": 1})
+        self.assertEqual(seen, {"how": "lost", "held": 1, "total": 1, "late": []})
 
     def test_one_whose_sender_waits_goes_on(self):
         for how in ("lost", "late"):
@@ -124,6 +124,8 @@ class UploadsTest(unittest.TestCase):
             # Whatever was let go has been sent by now: the next one is answered.
             self.ask("GET", "/b/after")
             self.assertEqual([a[2] for a in self.asked if a[0] == "PUT"], [b"z"] * lands, how)
+            seen = json.loads(self.ask("GET", "/", server=self.control)[1])["late"]
+            self.assertEqual([(late["path"], late["status"]) for late in seen], [(SEGMENT, 200)] * lands, how)
 
     def test_the_control_takes_only_what_it_knows(self):
         for path in ("/hold", "/hold?how=pass", "/hold?how=x", "/x?how=late"):

@@ -190,7 +190,8 @@ def judge_starts(verdict, run, actions, quick, soon=0):
         words = line.split()
         ready[words[words.index("id") + 1].rstrip(":")].append(moment(words[0]) * 1000)
     early, waited, blind, owed, free, waits = [], [], [], 0, 0, []
-    for s in successions(run):
+    every = list(successions(run))
+    for s in every:
         node, old, new = s["node"], s["old_ms"], s["new_ms"]
         # The earlier process said so of itself too, right after its first write: only what
         # comes after the next one's own check is the next one's.
@@ -198,9 +199,11 @@ def judge_starts(verdict, run, actions, quick, soon=0):
         took = min([new, *(t for t in ready[node] if began <= t <= new + 5000)])
         if s["complete"]:
             free += 1
+            # A process that was stopped at once: the check after that is the next one's.
+            until = min([new + 1000, *(t["old_ms"] for t in every if t["node"] == node and t["old_ms"] > old)])
             for at, wait in checks[node]:
                 # Up to 2 s after the earlier one's last write the clocks may differ.
-                if old < at <= new + 1000 and wait > max(0, old + 2 * SKEW - at) + 50:
+                if old < at <= until and wait > max(0, old + 2 * SKEW - at) + 50:
                     waited.append((node, wait))
         else:
             owed += 1
@@ -293,6 +296,8 @@ def judge(run, retention, deaths, quick, soon=0):
         metric(f"tenures/flush_{class_}/cut", cut)
 
     check.judge_restores(verdict, run)
+    check.judge_all_open(verdict, run)
+    check.judge_rule(verdict, run)
 
     verify = (run / "verify.log").read_text(encoding="utf-8").rstrip()
     whole = verify.endswith("verify-exit=0")

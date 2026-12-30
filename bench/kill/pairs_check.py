@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Judges the rounds of pairs.py by the gates of
-bench/results/2026-12-24-v0.18.3-two-nodes-lost/gates.md, and the rounds `hung` by
-those of PLAN.md, "Uploads that hang".
+bench/results/2026-12-24-v0.18.3-two-nodes-lost/gates.md, and the rounds `hung` and
+`told` by those of PLAN.md, "Uploads that hang" and "What a read said stands".
 
-    pairs_check.py DIR [--back 10 --gone 10 --late 10 --hung 0]
+    pairs_check.py DIR [--back 10 --gone 10 --late 10 --hung 0 --told 0]
 
 Prints each round, its failed lines (numbered as in the gates) and the totals.
 Exit 0: passed; 1: a gate failed; 3: none failed, but the test is void. Standard
@@ -17,6 +17,7 @@ import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import rule  # noqa: E402
 from pairs import HELD, both_lost, given_up  # noqa: E402
 
 AFTER = "after the loss was accepted"
@@ -24,6 +25,8 @@ HELD_THEN = "bucket after the kills"
 # A `hung` round: by when an actor answers once the bucket takes uploads again, and the
 # lease writes that a node may miss without its lease running out.
 SOON, MISSED = 60, 1
+# A `told` round is about at least so many actors.
+ENOUGH = 4
 
 
 def judge_hung(out):
@@ -99,8 +102,75 @@ def judge_hung(out):
     return problems, void, numbers
 
 
+def judge_told(out):
+    """A round in which an upload of a dead node lands after another one answered a read."""
+    problems, third = [], out["third"]
+    ops = collections.defaultdict(dict)
+    for op in out["ops"]:
+        # An id sent again is one write: its first sending, and the answer it got.
+        ops[op["actor"]][op["id"]] = {**ops[op["actor"]].get(op["id"], op), **{k: op[k] for k in ("acked", "seq")}}
+    landed = {}
+    for late in out["late"].get(out["pair"][1], []):
+        actor = "/".join(late["path"].partition("/actors/")[2].split("/")[:2])
+        if late["status"] == 200:
+            landed[actor] = late["at"]
+    # The actors that this is about: the third node told the first upload, and then the
+    # second landed, which was built without it.
+    about = {a for a, said in out["told"].items() if said and said[2] == third and any(i.endswith("-first") for _, i in said[3])
+             and landed.get(a, 0) > said[1]}
+
+    # 4. The third node opens each of them.
+    for actor in out["actors"]:
+        for word in ("between", "told"):
+            if not out[word].get(actor):
+                problems.append((4, f"{actor}: no answer from the node that was asked ({word})"))
+    for label, reading in out["readings"].items():
+        for error in reading["errors"]:
+            problems.append((4, f"{label}: {error.strip()}"))
+        for actor in out["actors"]:
+            held = reading["rows"].get(actor)
+            if held is None:
+                continue
+            ids, seqs = [i for _, i in held], [s for s, _ in held]
+            # 1. What a reader was told stands, and only later writes come after it.
+            told = (out["told"].get(actor) or [0, 0, "", []])[3]
+            if held[:len(told)] != told:
+                problems.append((1, f"{label}, {actor}: a read had said {[i for _, i in told][-2:]}, and now it is {ids[max(0, len(told) - 2):][:3]}"))
+            elif told and (more := [i for i in ids[len(told):] if "-more-" not in i]):
+                problems.append((1, f"{label}, {actor}: written before the read, and not in its answer: {more[:3]}"))
+            # 2. Every acknowledged write.
+            if missing := {i for i, o in ops[actor].items() if o["acked"] and o["acked"] < reading["at"]} - set(ids):
+                problems.append((2, f"{label}, {actor}: {len(missing)} acknowledged and missing: {sorted(missing)[:5]}"))
+            # 3. Once, and nothing else.
+            if len(set(ids)) != len(ids) or seqs != list(range(1, len(seqs) + 1)):
+                problems.append((3, f"{label}, {actor}: an id or a number twice, or a hole"))
+            if strange := [i for i in ids if i not in ops[actor]]:
+                problems.append((3, f"{label}, {actor}: never sent: {strange[:5]}"))
+            if wrong := [i for s, i in held if ops[actor].get(i, {}).get("acked") and ops[actor][i]["seq"] != s]:
+                problems.append((3, f"{label}, {actor}: another number than was acknowledged: {wrong[:5]}"))
+    # 5. Every actor takes writes again, before the third node is back.
+    for actor in out["actors"]:
+        if not any(o["acked"] and o["acked"] < out["started"] for i, o in ops[actor].items() if "-more-" in i):
+            problems.append((5, f"{actor}: no write accepted while the third node was gone"))
+    # 6. `verify` with everything stopped.
+    if not out["operator"] or any(o["exit"] for o in out["operator"]):
+        problems.append((6, "cluster verify at the end"))
+    # 7. By the ownership record, and not by luck.
+    counts = out["rule"]
+    wrote = counts["after"].get("ownership_anchors_total/written", 0) - counts["before"].get("ownership_anchors_total/written", 0)
+    left = sum(c.get("restore_late_objects_total", 0) for c in counts["then"])
+    if wrote < len(about):
+        problems.append((7, f"{len(about)} actors, and the third node wrote {wrote} records before it answered"))
+    if left < len(about):
+        problems.append((7, f"{len(about)} actors, and {left} late uploads were left out"))
+    void = None if len(about) >= ENOUGH else f"only {len(about)} actors had a late upload land after a read that it contradicts"
+    return problems, void, {"about": len(about), "anchors": wrote, "late_left_out": left}
+
+
 def judge(out):
     """One round: (problems as (line, text), why it is void or None, numbers)."""
+    if out["ending"] == "told":
+        return judge_told(out)
     if out["ending"] == "hung":
         return judge_hung(out)
     problems, void = [], None
@@ -225,6 +295,7 @@ def main():
     for ending in ("back", "gone", "late"):
         parser.add_argument(f"--{ending}", type=int, default=10)
     parser.add_argument("--hung", type=int, default=0)
+    parser.add_argument("--told", type=int, default=0)
     args = parser.parse_args()
     valid, hard, failed, total = collections.Counter(), 0, 0, collections.Counter()
     print("round,ending,pair,verdict,actors_that_lost_both,actors_that_lost_writes,writes_lost,oldest_lost_ms,widest_loss_ms,numbers_given_twice")
@@ -235,8 +306,8 @@ def main():
             continue
         problems, void, n = judge(out)
         verdict = "FAIL" if problems else f"VOID: {void}" if void else "PASS"
-        if out["ending"] == "hung":
-            print(f"{out['round']},hung-{out['how']},{out['pair']},{verdict}: " + ", ".join(f"{k} {v}" for k, v in n.items()))
+        if out["ending"] in ("hung", "told"):
+            print(f"{out['round']},{out['ending']}-{out['how']},{out['pair']},{verdict}: " + ", ".join(f"{k} {v}" for k, v in n.items()))
         else:
             print(f"{out['round']},{out['ending']},{out['pair']},{verdict},{n['both']},{n['actors_that_lost']},{n['lost']},{n['oldest_lost_ms']},{n['widest_loss_ms']},{n['numbers_given_twice']}")
         for line, text in problems[:12]:
@@ -250,6 +321,11 @@ def main():
     print("totals:", ", ".join(f"{k} {v}" for k, v in total.items()))
     # Rounds run by pairs.sh have the end that every cell has.
     ended = judge_end(args.dir) if (args.dir / "read").is_dir() else []
+    if (args.dir / "rule.jsonl").exists():
+        for name, good, detail in rule.judge(args.dir):
+            print(f"{name}: {'yes' if good else 'NO'}: {detail}")
+            if not good:
+                ended.append(f"{name}: {detail}")
     for problem in ended[:12]:
         print(f"  end: {problem}")
     if failed or ended:
@@ -258,7 +334,7 @@ def main():
     if (args.dir / "stopped").exists():
         print(f"RESULT VOID: {(args.dir / 'stopped').read_text(encoding='utf-8').strip()}")
         return 3
-    short = [e for e in ("back", "gone", "late", "hung") if valid[e] < getattr(args, e)]
+    short = [e for e in ("back", "gone", "late", "hung", "told") if valid[e] < getattr(args, e)]
     wanted = (args.gone + args.late) * 3 // 4
     if not valid or short or hard < wanted:
         print(f"RESULT VOID: valid rounds {dict(valid)}, {hard} lost an acknowledged write, {wanted} wanted")

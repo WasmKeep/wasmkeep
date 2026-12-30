@@ -168,6 +168,7 @@ def judge(run, wanted, rate, burst, cut):
     judge_sealed(verdict, run, files)
     judge_jobs(verdict, run, kills, cut)
     judge_limits(verdict, run, rate, burst)
+    check.judge_rule(verdict, run)
     for app in APPS:
         said = (run / f"verify-{app}.log").read_text(encoding="utf-8").rstrip()
         verdict.gate(f"{app}, cluster verify --deep", said.endswith("verify-exit=0"), said.splitlines()[-1])

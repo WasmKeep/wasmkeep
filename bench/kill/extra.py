@@ -8,6 +8,9 @@ durably before they are broadcast.
     extra.py rooms  --target IP:PORT [--target ...] --host NAME
                     --rooms 4 --clients 3 --rate 1 --duration SECS --log FILE
 
+    extra.py reads  --target IP:PORT [--target ...] --host NAME --class ledger
+                    --actors 6 --rate 0.2 --duration SECS --log FILE
+
     extra.py last   --target IP:PORT [--target ...] --host NAME --class ledger
                     --actors 10 --log FILE
 
@@ -23,6 +26,10 @@ acknowledged when any socket receives it back with its number: the room
 stores it with `exec-durable` before it broadcasts. It is sent once and never
 again. A socket that closes, or that hears nothing for 5 s, is opened again
 through the next node (`err ... - socket-...`).
+
+`reads` writes five ids to each actor q0, q1, ... and from then on only reads it, each time
+through the next node: `told TIME ACTOR SEQ:ID,...` for each answer. No later one may say
+anything else.
 
 `last` is the end of a cell: one more write with an id (`last-NODE-ACTOR`) to each
 ledger a0, a1, ... through each node, sent again for 120 s. Exit 1 if one was not
@@ -180,9 +187,44 @@ class RoomClient:
             await asyncio.sleep(0.25)
 
 
+async def reader(args, log, index, end):
+    from pairs import Client  # which imports from this folder too
+    actor, turn = f"q{index}", index
+
+    async def ask(method, path):
+        """Until an answer 200, each try through the next node."""
+        nonlocal turn
+        while time.monotonic() < end:
+            client = Client(args.target[turn % len(args.target)])
+            turn += 1
+            status, _, body = await client.ask(method, args.class_, f"{actor}/{path}", 30)
+            client.close()
+            if status == 200:
+                return body
+            log.line("err", actor, "-", f"http-{status}" if status else body)
+            await asyncio.sleep(0.5)
+        return None
+
+    for n in range(5):
+        op = f"{actor}-{n}"
+        log.line("sent", actor, op)
+        if (body := await ask("POST", f"op?id={op}")) is not None:
+            log.line("ack", actor, op, body.strip())
+    due = time.monotonic() + index / args.rate / args.actors
+    while due < end:
+        await asyncio.sleep(max(0, due - time.monotonic()))
+        due = max(due + 1 / args.rate, time.monotonic())
+        if (body := await ask("GET", "export")) is not None:
+            log.line("told", actor, ",".join(":".join(line.split(" ", 1)) for line in body.splitlines()) or "-")
+
+
 async def run(args):
     log = Log(args.log)
     end = time.monotonic() + args.duration
+    if args.what == "reads":
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+        await asyncio.gather(*(reader(args, log, i, end) for i in range(args.actors)))
+        return
     if args.what == "tokens":
         await asyncio.gather(*(token_actor(args, log, i, end) for i in range(args.actors)))
         return
@@ -220,7 +262,7 @@ async def last(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("what", choices=("tokens", "rooms", "last"))
+    parser.add_argument("what", choices=("tokens", "rooms", "reads", "last"))
     parser.add_argument("--target", action="append", required=True)
     parser.add_argument("--host", required=True)
     parser.add_argument("--class", dest="class_", default="ledger")

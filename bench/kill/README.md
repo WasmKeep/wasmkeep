@@ -22,7 +22,10 @@ and [results for 0.27.0 on 2026-12-29](../results/2026-12-29-v0.27.0-kill-test/R
   ([gates](../results/2026-12-29-v0.26.0-kill-test/gates.md)).
   Its rounds `hung` need `uploads.py` before each node's bucket: a relay that reads the
   requests, signs them again and holds only the uploads of segments
-  ([gates](PLAN.md#uploads-that-hang-the-gates)).
+  ([gates](PLAN.md#uploads-that-hang-the-gates)). So do its rounds `told`, in which an upload of a
+  dead node lands after another node answered a read ([gates](PLAN.md#what-a-read-said-stands-the-gates)).
+- `rule.py` notes all through a cell whether the apps go by their ownership records, and what
+  the nodes count of it.
 - `tenures.sh` runs the cells in which nodes hold their actors for long, and the one
   about starts: `tenures.py` makes the load, the deaths, the clean stops and the
   starts, and `tenures_check.py` judges. `pairs.sh` runs the rounds of `pairs.py` as
