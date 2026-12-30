@@ -312,14 +312,37 @@ says which on its first line and in the report:
 - **The next minor version**: the phases below that apply to this pair. It is the proof of
   [ADR 0043, section 8](adr/0043-rolling-upgrades.md#8-how-the-mixed-version-check-becomes-the-proof),
   and the old release must be the last of its minor version. A new side
-  two minor versions ahead is refused (exit 2): a cluster is upgraded one
-  minor version at a time.
+  two minor versions ahead is refused (exit 2): nodes serve beside each other
+  one minor version apart.
 - **The same minor version** (a patch): the upgrade
   under load, one node back and up again, the four paths at the end of
   this section and both CLIs on the mixed cluster. Nothing is gated
   between two patches, so the gate, the returning old node, the tracing
   phase, the old CLI on a finalized cluster and the side app are left
   out.
+
+A cluster whose nodes are all stopped may skip minor versions. That is a check of its own, fifteen to
+twenty-five minutes for each run. All three run before the tag of a minor version:
+
+```bash
+export MIXED_VERSION_ONLY=stopped
+./scripts/mixed-version.sh v0.27.0                                 # two minor versions below
+./scripts/mixed-version.sh v0.19.1                                 # the oldest that is taken over
+MIXED_VERSION_THROUGH=v0.28.0 ./scripts/mixed-version.sh v0.27.0   # the one between never finalized
+```
+
+Each writes every kind of state with the old release, stops every node, starts this checkout over the floor as
+it was left, and reads everything back after each start:
+
+- the acknowledged writes of the ledger, each once: through each node, and from the bucket alone;
+- counters, files, secrets and the configuration: through each node;
+- the messages of a room: by a client on each node;
+- alarms, each run once, and deleted actors: through one node.
+
+The old release must then refuse to start and change nothing, since this checkout raised the floor. The first and
+the third run go back to the minor version before this checkout, then on to this checkout, before the finalize. The first also starts an old and a
+new node together, in each order of their writes that matters. The second kills the old nodes instead of
+stopping them.
 
 It starts three nodes of the old release (downloaded with `gh` and checked
 against its `SHA256SUMS` and a SHA-256 pinned in the script) on a local

@@ -141,57 +141,136 @@ fn a_version_runs_beside_the_one_before_and_the_one_after() {
     assert_eq!(
         why,
         "node `n1` runs `0.7.3`; this version (0.9) runs only beside 0.8 to 0.10. Upgrade one \
-         minor version at a time"
+         minor version at a time, or stop every node and start them all on one version"
     );
 }
 
-/// Section 3: a node of N refuses an app with registered nodes whose
-/// floor is below N-1. With no record, that stops 0.10 and passes 0.9.
-#[test]
-fn a_floor_below_the_previous_version_stops_a_start() {
-    assert!(floor_from_below(None, v(0, 8), true, &[]).is_ok());
-    assert!(floor_from_below(None, v(0, 9), true, &[]).is_ok());
-    let why = floor_from_below(None, v(0, 10), true, &[]).unwrap_err();
-    assert!(
-        why.contains("0.8") && why.contains("0.9") && why.contains("0.10"),
-        "{why}"
-    );
-    assert!(why.contains("finalize"), "{why}");
-    assert!(floor_from_below(Some(v(0, 9)), v(0, 10), true, &[]).is_ok());
-    assert!(floor_from_below(Some(v(0, 10)), v(0, 10), true, &[]).is_ok());
-    assert!(floor_from_below(Some(v(0, 9)), v(0, 11), true, &[]).is_err());
-    // Above the binary: the floor's own check answers (`floor::allows`).
-    assert!(floor_from_below(Some(v(0, 12)), v(0, 10), true, &[]).is_ok());
-    // No node ever registered: nothing ran the app.
-    assert!(floor_from_below(None, v(0, 10), false, &[]).is_ok());
-    // Another major version below.
-    assert!(floor_from_below(Some(v(0, 12)), v(1, 0), true, &[]).is_err());
+/// The registered nodes of `acme/shop` as a start or a command judges them.
+fn judged(nodes: &[NodeInfo], now_ms: u64) -> Vec<NodeVersion> {
+    assess("acme/shop", Ok(None), nodes, now_ms, HORIZON).nodes
 }
 
-/// Section 3, an app with state, no floor record and no registered node:
-/// its first node of 0.10 starts, and the next one is refused while a node
-/// of 0.10 is live. The way out is `finalize` with 0.10, which the
-/// refusal names, not the way down through 0.9.
+/// Section 3: with every other node stopped for sure, a node starts over any floor from the
+/// oldest on, whatever its nodes last ran: also over an upgrade that was never finalized (a
+/// floor of 0.27, nodes that last ran 0.28).
 #[test]
-fn a_refusal_beside_a_live_node_of_this_version_names_finalize() {
-    let why = floor_from_below(None, v(0, 10), true, &["a", "b"]).unwrap_err();
+fn an_app_whose_nodes_all_stopped_starts_from_the_oldest_floor_on() {
+    let this = v(0, 29);
+    let later = NOW + 60_000;
+    let stopped = |version: &str| {
+        judged(
+            &[
+                node("a", version, "released", "take"),
+                node("b", version, "fenced", "take"),
+            ],
+            later,
+        )
+    };
+    for minor in floor::OLDEST.minor..=30 {
+        for ran in ["0.19.1", "0.27.0", "0.28.0", "0.29.0"] {
+            let got = starts_over(Some(v(0, minor)), this, true, &stopped(ran));
+            assert_eq!(got, Ok(()), "floor 0.{minor}, last ran {ran}");
+        }
+        // The only node, started again in its place.
+        assert_eq!(starts_over(Some(v(0, minor)), this, true, &[]), Ok(()));
+    }
+    // Below the oldest, and over a major version, nothing is assumed.
+    for (floor, this, way) in [
+        (Some(v(0, 18)), this, "Start it once on 0.19"),
+        (None, this, "Start it once on 0.19"),
+        (Some(v(0, 29)), v(1, 0), "with a release of 0.x"),
+    ] {
+        let why = starts_over(floor, this, true, &stopped("0.18.0")).unwrap_err();
+        assert!(why.contains(way), "{why}");
+        // No node ever registered: nothing ran the app.
+        assert_eq!(starts_over(floor, this, false, &[]), Ok(()));
+    }
+}
+
+/// Section 3: over a floor of N-1 or N a node older than that is there only if it read the floor
+/// before the raise. Out of sight it may come back, and `skew` does not see it.
+#[test]
+fn a_node_older_than_the_floor_that_is_out_of_sight_refuses_a_start() {
+    let this = v(0, 29);
+    let gone = |version: &str, state: &str, floor: u32| {
+        let nodes = judged(&[node("gone", version, state, "take")], NOW + HORIZON + 1);
+        starts_over(Some(v(0, floor)), this, true, &nodes)
+    };
+    for floor in [28, 29] {
+        let why = gone("0.27.0", "live", floor).unwrap_err();
+        assert!(
+            why.contains("gone (0.27.0)") && why.contains("`wasmkeep cluster fence <id>`"),
+            "{why}"
+        );
+        assert_eq!(gone("0.27.0", "released", floor), Ok(()));
+        // The other node of a rolling upgrade.
+        for version in ["0.28.0", "0.29.0", "0.30.0"] {
+            assert_eq!(gone(version, "live", floor), Ok(()), "{version}");
+        }
+    }
+}
+
+/// Section 3: a floor more than one minor version below, and a node that runs: only nodes of
+/// this version may. Each other one is named, with both ways on.
+#[test]
+fn a_floor_far_below_is_no_start_beside_a_node_of_another_version() {
+    let this = v(0, 29);
+    let beside = |version: &str, floor: u32| {
+        let nodes = judged(
+            &[
+                node("same", "0.29.1", "live", "take"),
+                node("other", version, "live", "take"),
+            ],
+            NOW,
+        );
+        starts_over(Some(v(0, floor)), this, true, &nodes)
+    };
+    assert_eq!(beside("0.29.0", 27), Ok(()));
+    for version in ["0.27.0", "0.28.0", "0.30.0", "nine"] {
+        let why = beside(version, 27).unwrap_err();
+        assert!(
+            why.contains("upgrade floor is 0.27")
+                && why.contains(&format!("other ({version})"))
+                && !why.contains("same")
+                && why.contains("stop every node"),
+            "{why}"
+        );
+        // One below: the skew check alone answers.
+        assert_eq!(beside(version, 28), Ok(()), "{version}");
+    }
+    let why = beside("0.28.0", 27).unwrap_err();
     assert!(
-        why.contains("no upgrade floor record")
-            && why.contains("`a`, `b`")
-            && why.contains("`wasmkeep cluster upgrade finalize` with this version's")
-            && why.contains("record the floor at 0.10"),
+        why.contains("`wasmkeep cluster upgrade finalize` with the `wasmkeep` of 0.28"),
         "{why}"
     );
-    assert!(
-        !why.contains("bring every node to") && !why.contains("never finalized"),
-        "{why}"
-    );
-    // A record below the previous version says so.
-    let why = floor_from_below(Some(v(0, 8)), v(0, 10), true, &["a"]).unwrap_err();
-    assert!(why.contains("upgrade floor at 0.8"), "{why}");
-    // Where the start passes, it still passes.
-    assert!(floor_from_below(Some(v(0, 9)), v(0, 10), true, &["a"]).is_ok());
-    assert!(floor_from_below(None, v(0, 10), false, &["a"]).is_ok());
+}
+
+/// Section 3: stale is not stopped. A node of another version whose lease was neither released
+/// nor fenced for long enough may still act, and may come back: named, with the fence.
+#[test]
+fn a_floor_far_below_is_no_start_while_an_older_node_may_still_act() {
+    let (this, floor) = (v(0, 29), Some(v(0, 27)));
+    let at = |version: &str, state: &str, after_ms: u64| {
+        let nodes = judged(&[node("gone", version, state, "take")], NOW + after_ms);
+        starts_over(floor, this, true, &nodes)
+    };
+    for (version, state, after) in [
+        ("0.27.0", "live", HORIZON + 1),
+        ("0.27.0", "live", 86_400_000),
+        ("0.28.0", "live", 86_400_000),
+        ("0.27.0", "fenced", 1_000),
+    ] {
+        let why = at(version, state, after).unwrap_err();
+        assert!(
+            why.contains(&format!("gone ({version})"))
+                && why.contains("`wasmkeep cluster fence <id>`"),
+            "{why}"
+        );
+    }
+    assert_eq!(at("0.27.0", "fenced", 15_000), Ok(()));
+    assert_eq!(at("0.27.0", "released", 0), Ok(()));
+    // One of this version that crashed is any crashed node: its actors wait for its lease.
+    assert_eq!(at("0.29.0", "live", 86_400_000), Ok(()));
 }
 
 /// Section 2: a gated format needs both halves, the floor and every live

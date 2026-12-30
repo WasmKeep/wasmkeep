@@ -131,6 +131,14 @@
 #   short so that a room and its pusher leave memory within a minute.
 #   MIXED_VERSION_ONLY=peer-held, sealed-files or restore-counts: that phase alone, about five
 #   minutes. It is no pass of the check.
+#   MIXED_VERSION_ONLY=stopped: the check of a pair whose nodes are all stopped in between
+#   (scripts/mixed-version/stopped-pair.py), about fifteen minutes. OLD_VERSION is 0.19 or later,
+#   and may be several minor versions below the new side. The old release is then shut out once the
+#   new side has served. From one or two below, the app also goes back to the minor version before
+#   the new side, and an old and a new node are started at once; from an older one the old nodes
+#   are killed.
+#   MIXED_VERSION_THROUGH (unset, with `stopped`): a pinned release that serves the app
+#   in between and is never finalized.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -214,8 +222,8 @@ moto_port=$((base + 50))
 sink_port=$((base + 70))
 held_base=$((base + 80))
 only=${MIXED_VERSION_ONLY:-}
-case $only in ''|peer-held|sealed-files|restore-counts) ;;
-  *) echo "MIXED_VERSION_ONLY is peer-held, sealed-files, restore-counts or unset, not '$only'" >&2; exit 2 ;; esac
+case $only in ''|peer-held|sealed-files|restore-counts|stopped) ;;
+  *) echo "MIXED_VERSION_ONLY is peer-held, sealed-files, restore-counts, stopped or unset, not '$only'" >&2; exit 2 ;; esac
 for p in "${port[@]}" "${cport[@]}" "${mport[@]}" "$moto_port" $((base + 60)) "$sink_port" \
   $(seq $((held_base + 1)) $((held_base + 9))); do
   if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
@@ -307,12 +315,17 @@ else
   gated=1
   mode="next minor version ($old_minor -> $new_minor): every phase"
 fi
+if [ "$only" = stopped ]; then mode="every node stopped between $old_minor and $new_minor"; fi
 echo "mixed-version: $OLD_VERSION -> $new_label, $mode"
 # Whether minor version A is B or later.
 minor_ge() { [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$2" ]; }
 # A rolling upgrade is one minor version (ADR 0043, section 5): a node
-# refuses to start beside a live node two minor versions away.
-if [ $gated = 1 ]; then
+# refuses to start beside a live node two minor versions away. With every node
+# stopped in between, any two from the oldest floor on.
+if [ "$only" = stopped ]; then
+  { [ $gated = 1 ] && minor_ge "$new_minor" "$old_minor" && minor_ge "$old_minor" 0.19; } || {
+    echo "stopped is checked from 0.19 or later to a later minor version, not from $old_minor to $new_minor" >&2; exit 2; }
+elif [ $gated = 1 ]; then
   old_next=${old_minor%.*}.$(( ${old_minor#*.} + 1 ))
   [ "$new_minor" = "$old_next" ] || {
     echo "the new side is $new_minor, not the minor version after $old_minor ($old_next):" \
@@ -405,6 +418,7 @@ guest "$old_src/crates/wasmkeep-server/tests/guests/room-scaling-front"
 guest "$old_src/crates/wasmkeep-server/tests/guests/test-actor"
 guest crates/wasmkeep-server/tests/guests/room-scaling
 guest bench/ledger
+[ "$only" != stopped ] || guest crates/wasmkeep-server/tests/guests/blob-actor
 rel=target/wasm32-wasip2/release
 old_room=$old_src/crates/wasmkeep-server/tests/guests/room-scaling/$rel/room_scaling_guest.wasm
 old_front=$old_src/crates/wasmkeep-server/tests/guests/room-scaling-front/$rel/room_scaling_front.wasm
@@ -1722,6 +1736,60 @@ only_ends() {
   [ "$fails" -eq 0 ]; exit
 }
 if [ "$only" = restore-counts ]; then restore_counts_step; only_ends; fi
+
+# ---------------------------------------------------------------- every node stopped
+# Its lines are counted here; one that ends without `END` was cut short.
+stopped_pair() {
+  local args=() through=${MIXED_VERSION_THROUGH:-} rc previous before
+  before=${new_minor%.*}.$(( ${new_minor#*.} - 1 ))
+  # Before the finalize the way back is the minor version before the new side: the old
+  # release itself, or the last pinned one of that minor version. An older one is shut out.
+  if [ "$old_minor" = "$before" ]; then args+=(--previous "$old_bin" --previous-label "$old_short")
+  else
+    args+=(--shut-out)
+    if minor_ge "$old_minor" "${before%.*}.$(( ${before#*.} - 1 ))"; then
+      previous=$(printf '%s\n' "${!PINNED_SHA256[@]}" | grep -F "v$before." | sort -V | tail -n 1) \
+        || { echo "no release of $before is pinned" >&2; exit 2; }
+      fetch_release "$previous" "${PINNED_SHA256[$previous]}"
+      args+=(--previous "$RELEASE_BIN" --previous-label "${previous#v}")
+      # The orders of a start are the same whatever ran in between.
+      [ -n "$through" ] || args+=(--race)
+    else args+=(--kill); fi
+  fi
+  if minor_ge "$old_minor" 0.26; then args+=(--seal); fi
+  if [ -n "$through" ]; then
+    [ -n "${PINNED_SHA256[$through]:-}" ] || { echo "no SHA-256 pinned for MIXED_VERSION_THROUGH $through" >&2; exit 2; }
+    fetch_release "$through" "${PINNED_SHA256[$through]}"
+    args+=(--through "$RELEASE_BIN" --through-label "${through#v}")
+  fi
+  mkdir -m 700 "$run/stopped"
+  : > "$run/stopped.txt"
+  python3 -I scripts/mixed-version/stopped-pair.py --old "$old_bin" --old-label "$old_short" --new "$new_bin" \
+    --endpoint "$AWS_ENDPOINT" --bucket "$BUCKET/stopped" --secrets-key "$run/etc/secrets.key" \
+    --port-base "$base" --dir "$run/stopped" --ledger "$ledger" --test-actor "$test_actor" \
+    --blob-actor "$root/crates/wasmkeep-server/tests/guests/blob-actor/$rel/blob_actor.wasm" \
+    --room "$old_room" --front "$old_front" "${args[@]}" > "$run/stopped.txt" 2>&1 &
+  held_pid=$!
+  local line ended=0
+  while IFS= read -r line; do
+    case $line in
+      'STEP '*) begin "${line#STEP }" ;;
+      'PASS '*) pass "${line#PASS }" ;;
+      'FAIL '*) fail "${line#FAIL }" ;;
+      'NOTE '*) note "${line#NOTE }" ;;
+      END) ended=1 ;;
+      *) note "$line" ;;
+    esac
+  done < <(tail -n +1 -f --pid="$held_pid" "$run/stopped.txt")
+  wait "$held_pid"; rc=$?; held_pid=
+  [ $ended = 1 ] || fail "stopped-pair.py ended before its end (exit $rc)"
+}
+if [ "$only" = stopped ]; then
+  phase=stopped
+  stopped_pair
+  log "$OLD_VERSION -> $new_label, every node stopped in between: $fails checks failed"
+  [ "$fails" -eq 0 ]; exit
+fi
 
 # Before the three nodes start, use the first two ports of the peer check.
 if [ "$old_minor" = 0.25 ] && [ "$only" != peer-held ]; then

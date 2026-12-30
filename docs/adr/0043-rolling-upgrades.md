@@ -464,7 +464,8 @@ away.
 A serving node reads the floor only when it sees a newer live node, so
 an idle cluster on one version adds no bucket request.
 
-**A node also checks the floor from below**, from `0.9` on. A node of
+**A node also checks the floor from below**, from `0.9` on. *(Since 0.29 only
+while a node of another version runs or may still run: amendment of 2026-12-30.)* A node of
 minor version N refuses to start when the app has registered nodes and
 the floor is below N-1: the previous upgrade was never finalized. With
 an absent floor, that stops `0.10` and passes `0.9`.
@@ -1592,6 +1593,73 @@ a node that forwards, moves, sweeps or tells a witness where the bucket is.
   No heartbeat of a node that can serve the app lacks it. The 30 s within which a call may start, and
   the 31 s that a restored actor waits, stay: they are about calls on their way.
 - **The lease of a stopped node from before 0.19 holds no restore up.** It cannot start again.
+
+## Amendment of 2026-12-30: several minor versions in one step, with every node stopped (0.29)
+
+**The rule.** A node starts over any floor from `floor::OLDEST` on, finalized last or not, when
+every other registered node of the app that names another version has stopped for sure: its lease
+is `released`, or `fenced` for longer than a lease's ttl plus grace (`upgrade::starts_over`). It then raises the
+floor to N-1 itself, before it serves. It replaces "refuses to start when the floor is below N-1" (section 3)
+for that case alone.
+
+| Floor | Another node of the app | A node of N |
+|---|---|---|
+| N-1 or N | live | judged by the skew check alone, as before |
+| N-1 or N | older than N-1, neither released nor fenced long enough | refused, naming it and `cluster fence` |
+| `OLDEST` to N-2 | every one of another version released, or fenced long enough; those of N in any state | raises the floor to N-1, then serves |
+| `OLDEST` to N-2 | live, of another version, N-1 included | refused, naming it |
+| `OLDEST` to N-2 | of another version, neither released nor fenced long enough | refused, naming it and `cluster fence` |
+| below `OLDEST`, none, or of another major version | any | refused, as before |
+
+A rolling upgrade is unchanged: one minor version apart, and finalized before the next.
+
+**What the old rule was for.** A floor of N-2 with nodes that last ran N-1: an upgrade that nobody
+finalized. The rule never protected the data that is there. What N-1 wrote under that floor, a node of N-2 reads: that is
+what "before finalize" means (section 4). And N reads every form from `OLDEST` on, which rises only with a
+release that removes a reader. What it protected from is a node of N-2 beside one of N, which that floor alone
+lets start.
+
+**The floor decides who serves, not a clock.** Every node, of every version from `OLDEST` on, writes its first
+lease, then reads the floor, and takes actors only when that read allows it. Without an answer it goes on asking, and
+takes none. So a node of N, over a floor below N-1:
+
+1. makes the checks before its first lease write (section 5), and the rule above;
+2. writes its lease, and lists the nodes. Beside one of another version that is live or not stopped for sure it gives its
+   lease back. Nothing has changed;
+3. raises the floor to N-1, by the conditional write of `finalize`, and reads it;
+4. lists the nodes again. Beside one older than N-1 that is live or not stopped for sure it gives its lease back,
+   and says that the floor is N-1 now, that this node is to be stopped, and what to start;
+5. serves. `finalize`, to N, stays the operator's.
+
+An older node whose read of the floor came before the raise had its lease there before the second listing, so
+the listing finds it, live or stale. One that reads later stops. However long a lease write was
+under way, however long either node was suspended or out of sight, it is one or the other. The one time that counts is that
+of a fence, as everywhere: a fenced node writes its lease no more, and acts for no longer than that lease lasts. A first version of this
+amendment waited 15 s after the lease write and listed once: a lease write of the older node that got through later was
+not seen, and neither was an older node that started while the new one was out of sight.
+
+- **The raise got no answer,** or was dropped at a renewal of the lease. It may have landed, or land later. The node goes by the
+  read after it alone, and raises again until the floor reads N-1.
+- **Two nodes of N at once.** What counts is that a node lists after it read the floor as raised, by whom it does not
+  matter. A node that begins over a raised floor makes its first listing after that read.
+- **An older node that serves under the raised floor** (step 4 found it) may go out of sight. That is the second row of
+  the table: no node of N starts before it is fenced. In a rolling upgrade there is no such node, since
+  `finalize` refuses beside it.
+- **Both may stop.** An older node that finds the floor raised, and a new one that lists in the moment before that one gave its
+  lease back. Started again, the new one serves.
+
+**No ownership record is read for it.** A record names its holder by node and instance, and is valid as long
+as that node's lease. A holder that may still act is a registered node that did not stop for sure, and no command
+removes such a lease: `cluster forget` takes released ones only.
+
+**What it costs: the way back.** Once a node of N has served, a node of N-1 starts, before the `finalize`, and an older one
+does not: its data comes back from a backup, under another prefix. So no version has to read what one two or more
+minor versions later wrote, which nothing checked for longer distances. The raise opens the formats that wait for a floor of
+N-1 or lower, as the `finalize` of N-1 would have.
+
+**Proof.** `MIXED_VERSION_ONLY=stopped` of `scripts/mixed-version.sh`: N-2 to N, then N-2 refused, N-1 and N
+again; `OLDEST` to N; and N-2 to N through an N-1 that was never finalized. The orders of the steps are tests of
+`cluster/upgrade_tests.rs`.
 
 ## Not settled
 

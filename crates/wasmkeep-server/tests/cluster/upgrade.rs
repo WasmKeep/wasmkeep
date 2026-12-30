@@ -63,6 +63,80 @@ fn batched() -> Changes {
     }
 }
 
+/// Several minor versions in one step (section 3): every node of the oldest version stops, and
+/// the app starts on this one over the floor as it was left. While one of the older nodes
+/// still serves, a new one writes no lease. What the older ones wrote is read, both new nodes
+/// serve once they raised the floor to the version before theirs, and one finalize does the rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_app_goes_from_the_oldest_version_to_this_one_in_one_step() {
+    let oldest = floor::OLDEST;
+    let this = (upgrade::this_minor().unwrap()).max(oldest.next().next());
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let start = async |id: &str, dir: &Path, version: String| {
+        node_configured(
+            id,
+            dir,
+            &store,
+            Duration::from_secs(60),
+            &["counter"],
+            counter_wasm(),
+            Duration::from_secs(30),
+            "",
+            |config| config.cluster.as_mut().unwrap().version = Some(version),
+        )
+        .await
+    };
+    let count = async |node: &Node, actor: &str| {
+        let r = send(node.addr, "POST", &format!("/actor/counter/{actor}"), "").await;
+        (r.status, r.body.trim().to_owned())
+    };
+    let dirs = [(); 4].map(|()| tempfile::tempdir().unwrap());
+    let old_a = start("a", dirs[0].path(), format!("{oldest}.0")).await;
+    old_a.service.node_id_checked().await.unwrap();
+    let old_b = start("b", dirs[1].path(), format!("{oldest}.0")).await;
+    old_b.service.node_id_checked().await.unwrap();
+    settle().await;
+    assert_eq!(floor_record(&store).await, Some(floor::encode(oldest)));
+    assert_eq!(count(&old_a, "x").await, (200, "1".to_owned()));
+    assert_eq!(count(&old_b, "y").await, (200, "1".to_owned()));
+
+    old_a.service.shutdown(Duration::from_secs(2)).await;
+    stop_listening(old_a).await;
+    let early = start("c", dirs[2].path(), format!("{this}.0")).await;
+    let why = early.service.node_id_checked().await.unwrap_err();
+    assert!(why.contains("node `b` runs"), "{why}");
+    assert!(store.head(&"nodes/c".into()).await.is_err(), "no lease");
+    old_b.service.shutdown(Duration::from_secs(2)).await;
+    stop_listening(old_b).await;
+
+    let (a, b) = tokio::join!(
+        start("a", dirs[0].path(), format!("{this}.0")),
+        start("b", dirs[1].path(), format!("{this}.0"))
+    );
+    a.service.node_id_checked().await.unwrap();
+    b.service.node_id_checked().await.unwrap();
+    settle().await;
+    assert_eq!(count(&b, "x").await, (200, "2".to_owned()));
+    assert_eq!(count(&a, "y").await, (200, "2".to_owned()));
+    // They raised the floor to the version before theirs: the oldest does not come back, and
+    // that one does.
+    let before = this.previous().unwrap();
+    assert_eq!(floor_record(&store).await, Some(floor::encode(before)));
+    let back = start("c", dirs[2].path(), format!("{oldest}.0")).await;
+    let why = back.service.node_id_checked().await.unwrap_err();
+    assert!(why.contains("older than the floor"), "{why}");
+    let back = start("d", dirs[3].path(), format!("{before}.0")).await;
+    back.service.node_id_checked().await.unwrap();
+    assert_eq!(count(&back, "x").await, (200, "3".to_owned()));
+    back.service.shutdown(Duration::from_secs(2)).await;
+    stop_listening(back).await;
+    let bucket = ObjectStoreBucket::new(Arc::clone(&store), "");
+    assert_eq!(
+        upgrade::finalize_write(&bucket, "default", "default", this, now_ms(), horizon()).await,
+        Ok(Finalize::Raise(Some(before), this))
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_older_node_holds_back_the_finalize_and_a_gated_deploy() {
     // This build's version, or the first with an older one that it takes an

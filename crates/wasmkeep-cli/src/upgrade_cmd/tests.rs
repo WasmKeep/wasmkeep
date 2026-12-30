@@ -12,9 +12,15 @@ fn bucket() -> ObjectStoreBucket {
 }
 
 async fn put(bucket: &ObjectStoreBucket, app: &str, id: &str, version: &str, state: &str) {
+    // A `stale` one is of a node that went away without a release.
+    let (state, ago) = if state == "stale" {
+        ("live", 60_000)
+    } else {
+        (state, 0)
+    };
     let body = format!(
         "wasmkeep-node 3\n{state} i-{id}\n{}\n{id}\nhttp://{id}\n{version}\n{app}\n\n\nserving\n\ntake front\n",
-        crate::status::now_ms()
+        crate::status::now_ms() - ago
     );
     bucket
         .put_body(&format!("nodes/{id}"), body.into_bytes())
@@ -520,14 +526,18 @@ async fn status_names_every_app_too_old_for_this_version() {
     assert_eq!(too_old_text(&one), "");
 }
 
-/// Asked before the first node of the next version: an app whose last upgrade was never
-/// finalized is named, with what to do first, and the exit code is 1. One that was
-/// finalized is not, nor one that a node of this version serves already.
+/// Asked before the first node of a version that is more than one minor version above the
+/// floor: an app where a node of another version runs, or may still run, is named, with what
+/// to do first, and the exit code is 1. One whose nodes all stopped starts, and the way on is
+/// said. One that was finalized in between is not named, nor one that a node of this version
+/// serves already.
 #[tokio::test]
 async fn status_says_which_app_the_next_version_does_not_start_for() {
     let b = bucket();
     for (app, floor, node, state) in [
         ("behind", 19, "0.20.1", "live"),
+        ("cut-off", 19, "0.20.1", "stale"),
+        ("in-place", 19, "0.20.1", "stale"),
         ("stopped", 19, "0.20.1", "released"),
         ("ready", 20, "0.20.1", "live"),
         ("begun", 19, "0.21.0", "live"),
@@ -537,29 +547,61 @@ async fn status_says_which_app_the_next_version_does_not_start_for() {
         let floor = wasmkeep_cluster::app_format::floor::encode(v(0, floor));
         b.put_body(&at, floor).await.unwrap();
     }
+    // A second node of `cut-off`: neither starts before the other is fenced.
+    put(&b, "acme/cut-off", "cut-too", "0.20.1", "stale").await;
     let read = async |only: &str| {
         let now = crate::status::now_ms();
         upgrade::read_statuses(&b, Some(only), now, horizon_ms())
             .await
             .unwrap()
     };
-    for app in ["behind", "stopped"] {
+    for (app, says) in [
+        ("behind", "finalize` with the `wasmkeep` of 0.20"),
+        ("cut-off", "`wasmkeep cluster fence <id>`"),
+    ] {
         let apps = read(&format!("acme/{app}")).await;
         let text = status_text("s3://b", &apps, v(0, 21));
-        let want = format!(
-            "  warning: no node of 0.21 starts for acme/{app}: its floor is 0.19, so its upgrade \
-             to 0.20 was never finalized. First bring every node of it to 0.20 (start one, if \
-             none runs), and run `wasmkeep cluster upgrade finalize` with that version's \
-             `wasmkeep`\n"
+        let begins = format!("  warning: no node of 0.21 starts for acme/{app}: ");
+        let warning = text.lines().find(|l| l.starts_with(&begins));
+        let warning = warning.unwrap_or_else(|| panic!("{text}"));
+        assert!(
+            warning.contains(&format!("{app} (0.20.1)")) && warning.contains(says),
+            "{warning}"
         );
-        assert!(text.contains(&want), "{text}");
         let json = status_json(&apps, v(0, 21));
         assert_eq!(json["exit_code"], 1, "{app}");
         assert_eq!(json["warnings"].as_array().unwrap().len(), 1, "{app}");
+        assert_eq!(json["notes"].as_array().unwrap().len(), 0, "{app}");
         // 0.20 starts for it.
         assert_eq!(start_warning(&apps[0], v(0, 20)), None, "{app}");
         assert_eq!(status_exit(&apps, v(0, 20)), 3, "{app}");
     }
+    let apps = read("acme/stopped").await;
+    let text = status_text("s3://b", &apps, v(0, 21));
+    assert!(
+        text.contains(
+            "  every node is stopped, so nodes of 0.21 start for acme/stopped over its floor of \
+             0.19: install 0.21 on every node, start them all, then run `wasmkeep cluster \
+             upgrade finalize` once. The first one raises the floor to 0.20, and no older node \
+             starts after that\n"
+        ) && !text.contains("warning"),
+        "{text}"
+    );
+    let json = status_json(&apps, v(0, 21));
+    assert_eq!(json["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(status_exit(&apps, v(0, 21)), 3);
+    // Its only node was killed: it starts under its own id, though another would not.
+    let apps = read("acme/in-place").await;
+    let text = status_text("s3://b", &apps, v(0, 21));
+    assert!(
+        text.contains("node `in-place` (0.20.1) starts for acme/in-place on 0.21 in its own place")
+            && text.contains("`wasmkeep cluster fence in-place`")
+            && !text.contains("warning"),
+        "{text}"
+    );
+    assert_eq!(status_exit(&apps, v(0, 21)), 3);
+    // One minor version up is any upgrade.
+    assert!(!status_text("s3://b", &apps, v(0, 20)).contains("every node is stopped"));
     for (app, code) in [("ready", 0), ("begun", 3)] {
         let apps = read(&format!("acme/{app}")).await;
         assert_eq!(start_warning(&apps[0], v(0, 21)), None, "{app}");

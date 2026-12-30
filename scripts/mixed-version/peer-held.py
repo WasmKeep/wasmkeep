@@ -72,6 +72,11 @@ class Stop(Exception):
 
 
 # ------------------------------------------------------------------ pure parts
+def full(actor):
+    """`CLASS/NAME`: a bare name is of the class of this phase."""
+    return actor if '/' in actor else f'{CLASS}/{actor}'
+
+
 def record_of(body):
     """An ownership record as {holder, generation, witness}, `None` for what it
     does not name (crates/wasmkeep-cluster/src/recorded_head.rs)."""
@@ -115,11 +120,12 @@ def missing(sent, acked, exports):
 # ------------------------------------------------------------------ the bucket, through a proxy a node
 class Proxy(ThreadingHTTPServer):
     """What a node calls its S3 endpoint. While `holding`, a write of an actor's
-    history is kept back until its sender is gone, and then dropped."""
+    history is kept back until its sender is gone, and then dropped. So is one of a key
+    with a part of `shut` in it."""
     daemon_threads = True
 
     def __init__(self, upstream):
-        self.upstream, self.holding = upstream, False
+        self.upstream, self.holding, self.shut = upstream, False, ()
         self.lock, self.kept, self.dropped, self.passed = threading.Lock(), 0, 0, 0
         self.reads = []  # of actors' history: (when, path)
         super().__init__(('127.0.0.1', 0), Pass)
@@ -146,13 +152,13 @@ class Pass(BaseHTTPRequestHandler):
             pass
         return b''.join(parts)
 
-    def kept_back(self):
-        """Waits for the sender to go away. True if it did: nothing is sent on."""
+    def kept_back(self, held):
+        """Waits while `held()` for the sender to go away. True if it did: nothing is sent on."""
         proxy = self.server
         with proxy.lock:
             proxy.kept += 1
         try:
-            while proxy.holding:
+            while held():
                 if select.select([self.connection], [], [], 0.05)[0]:
                     try:
                         gone = not self.connection.recv(1, socket.MSG_PEEK)
@@ -171,8 +177,13 @@ class Pass(BaseHTTPRequestHandler):
     def forward(self):
         proxy = self.server
         body = self.body()
+        def shut():
+            return self.command == 'PUT' and any(part in urllib.parse.unquote(self.path) for part in proxy.shut)
+        if shut() and self.kept_back(shut):
+            self.close_connection = True
+            return
         if self.command == 'PUT' and '/actors/' in urllib.parse.unquote(self.path):
-            if proxy.holding and self.kept_back():
+            if proxy.holding and self.kept_back(lambda: proxy.holding):
                 self.close_connection = True
                 return
             with proxy.lock:
@@ -254,7 +265,7 @@ class Writer(threading.Thread):
     def attempt(self, port, op):
         connection = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
         try:
-            connection.request('POST', f'/actor/{CLASS}/{self.actor}/op?id={op}')
+            connection.request('POST', f'/actor/{full(self.actor)}/op?id={op}')
             answer = connection.getresponse()
             body = answer.read().decode(errors='replace').strip()
             return (int(body), None) if answer.status == 200 and body.isdigit() else (None, f'http-{answer.status}')
@@ -271,7 +282,7 @@ class Writer(threading.Thread):
             self.between.clear()
             if self.stopping.is_set():
                 return
-            n, op = n + 1, f'{self.actor}-{n + 1}'
+            n, op = n + 1, f'{self.actor.replace("/", ".")}-{n + 1}'
             self.load.line('sent', self.actor, op)
             while True:
                 targets = self.targets
@@ -294,6 +305,8 @@ class Writer(threading.Thread):
 
 # ------------------------------------------------------------------ the cluster
 class Cluster:
+    app, nodes, key = APP, 'abc', ()  # `key`: what a command says for an encrypted app
+
     def __init__(self, args):
         self.args, self.dir = args, pathlib.Path(args.dir)
         self.binary = {'old': args.old, 'new': args.new}
@@ -390,7 +403,7 @@ class Cluster:
 
     def record(self, actor):
         bucket, _, prefix = self.args.bucket.removeprefix('s3://').partition('/')
-        key = f'{prefix}/state/{APP}/owners/{CLASS}/{actor}'
+        key = f'{prefix}/state/{self.app}/owners/{full(actor)}'
         env = self.args.env
         done = subprocess.run(
             ['curl', '-sf', '--aws-sigv4', f'aws:amz:{env["AWS_REGION"]}:s3', '--user',
@@ -589,16 +602,16 @@ def kill(c, name, owner, cases):
 
 def read_all(c, actors):
     """What each node, and the bucket alone, holds: {who: {actor: [(seq, id)]}}."""
-    quiet = until(lambda: not any(c.metric(n, 'wasmkeep_witness_backlog_bytes') for n in 'abc'), 60)
+    quiet = until(lambda: not any(c.metric(n, 'wasmkeep_witness_backlog_bytes') for n in c.nodes), 60)
     if not quiet:
         say('FAIL', 'a backlog of writes that the bucket does not hold is still there a minute after the last write')
     held = {}
-    for node in 'abc':
+    for node in c.nodes:
         got = held[f'node {c.label(node)}'] = {}
         for actor in actors:
             def ask(actor=actor, node=node, got=got):
                 try:
-                    status, body = c.get(c.port[node], f'/actor/{CLASS}/{actor}/export')
+                    status, body = c.get(c.port[node], f'/actor/{full(actor)}/export')
                 except OSError:
                     return False
                 if status == 200:
@@ -610,7 +623,7 @@ def read_all(c, actors):
     for actor in actors:
         database = c.dir / 'export.db'
         database.unlink(missing_ok=True)
-        code, text = c.cli('new', 'actor', 'export', APP, f'{CLASS}/{actor}', '--output', database, ok=False)
+        code, text = c.cli('new', 'actor', 'export', c.app, full(actor), '--output', database, *c.key, ok=False)
         if code != 0:
             say('FAIL', f'{actor} cannot be exported from the bucket: exit {code}: {text[-300:]}')
             break

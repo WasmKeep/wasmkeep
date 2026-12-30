@@ -2337,15 +2337,18 @@ async fn old_files_end_to_end(store: Arc<dyn ObjectStore>) {
     let app = StateKeys::new(whole(&store), PREFIX, "default", "shop");
     // The app's floor is this build's version, also once that is a later one.
     let this = wasmkeep_cluster::upgrade::this_minor().unwrap();
-    let operator = Operator::new(whole(&store), PREFIX, "default", "shop")
-        .with_built(this.max(wasmkeep_cluster::upgrade::FILES_SEALING_RELEASE))
-        .beside_this_version()
-        .with_pace(
-            super::node_lease(),
-            Duration::from_millis(300),
-            Duration::from_millis(50),
-        )
-        .with_files_quiet(hour);
+    let operator_after = |hour| {
+        Operator::new(whole(&store), PREFIX, "default", "shop")
+            .with_built(this.max(wasmkeep_cluster::upgrade::FILES_SEALING_RELEASE))
+            .beside_this_version()
+            .with_pace(
+                super::node_lease(),
+                Duration::from_millis(300),
+                Duration::from_millis(50),
+            )
+            .with_files_quiet(hour)
+    };
+    let operator = operator_after(hour);
     // It ends as soon as the nodes have said so: 30 s were not enough on a slow machine.
     let wait = |secs| Wait {
         most: Duration::from_secs(secs),
@@ -2370,7 +2373,9 @@ async fn old_files_end_to_end(store: Arc<dyn ObjectStore>) {
     assert!(!stands(&app).await.contains("files="));
 
     operator.links(keys, wait(120)).await.unwrap();
-    let early = operator.seal_files(keys, &key, wait(0)).await;
+    // Of a whole hour: the short one may be over by now on a slow machine.
+    let patient = operator_after(Duration::from_secs(3_600));
+    let early = patient.seal_files(keys, &key, wait(0)).await;
     assert!(
         matches!(early, Err(OperateError::FilesTooEarly(_))),
         "{early:?}"

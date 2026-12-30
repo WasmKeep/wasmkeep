@@ -2331,8 +2331,8 @@ impl Cluster {
             }
             Identity::VersionSkew(_) => {
                 return Some(
-                    "a node of a WasmKeep version this one cannot run beside is live, or the \
-                     app's last upgrade was not finalized",
+                    "a node of a WasmKeep version this one cannot run beside is live, or did not \
+                     stop for sure",
                 );
             }
             Identity::Unique => {}

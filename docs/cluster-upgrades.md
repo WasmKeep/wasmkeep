@@ -5,9 +5,10 @@ This page covers the `wasmkeep` binary. To roll out application code, see
 
 ## From 0.27 to 0.28
 
-**One node at a time, while the cluster serves.** From an older version, move up one
-minor version at a time, by the guide in the Git tag of each release you move to. Between
-any other two versions, [stop every node](#with-every-node-stopped).
+**One node at a time, while the cluster serves.** From an older version (0.19 and newer),
+[stop every node](#with-every-node-stopped) and start them all on the new one: one step, however
+many minor versions lie between. To keep serving, move up one minor version at a time, by the
+guide in the Git tag of each release you move to.
 
 **Nodes of 0.27 and 0.28 may serve one app side by side.** Until step 5, a node of 0.28
 writes nothing that one of 0.27 does not read, and takes over an actor by the same rules.
@@ -90,11 +91,13 @@ upgrade leaves the floor unchanged. Never lower or delete the floor.
 - **A node refuses to start beside a version it cannot run with.** A node
   of minor version N starts only while every live node of its app runs
   N-1, N or N+1. Otherwise it writes no lease, logs the node and its
-  version, and reports not ready. Upgrade one minor version at a time.
-  With every node stopped it reads the node leases they left: an app
-  with no floor whose leases all name a version below N-1 is refused
-  too, and so is a node stopped cleanly and restarted under its own id
-  over a minor version.
+  version, and reports not ready. While nodes serve, upgrade one minor
+  version at a time.
+- **A node starts over an older floor once every other version has stopped.**
+  The app's floor, below, may be any, 0.19 and newer. If it is more than one
+  minor version below the node, no node of another version may run, or
+  possibly still run: the node names each such one, says what to do, and
+  does not start. Before it serves it raises the floor to the version before its own.
 - **Each app has an upgrade floor**, `formats/<tenant>/<app>/floor` in
   the bucket: the lowest minor version allowed to serve it. A node below
   the floor does not start. A new app gets its floor at the version that creates it:
@@ -118,7 +121,8 @@ upgrade leaves the floor unchanged. Never lower or delete the floor.
   the nodes that block a finalize. Exit code 0 for `one version`, 3 while
   an upgrade is under way, 1 when something needs attention. It also says
   for which app no node of the version that you ask with would start, and
-  what to do first: ask with the new `wasmkeep` before the first node.
+  what to do first, or that every node is stopped and they start although the
+  floor is several minor versions below: ask with the new `wasmkeep` before the first node.
   `wasmkeep cluster status` prints the same floor and state in one line
   per app.
 - **`wasmkeep cluster upgrade finalize --yes`** ends the upgrade: it
@@ -178,10 +182,9 @@ lease timings: the lease does not record a node's own. After the write,
 the second listing also reports any object under `nodes/` that does not
 decode, with exit code 1; the floor stays.
 
-Finalize before you stop the last node of the previous version for the
-next upgrade. A node refuses to start two minor versions above an app's
-floor when it has registered nodes, even if none are live. Finish the
-previous upgrade first.
+Finalize each upgrade before the next one if you upgrade while nodes serve: beside a
+node of the version before, a new node starts only over a floor of that version. With every node
+stopped it does not matter whether the last upgrade was finalized.
 
 `node below the floor` means a node of an older version is live under a
 floor above it. Either it started while the floor was being written, or
@@ -191,20 +194,53 @@ Stop it.
 
 ## With every node stopped
 
-1. `wasmkeep cluster status --bucket ...`: note the nodes it lists as live.
+**From any older version (0.19 and newer) to this one in one step,** whatever lies between, and whether or not
+the last upgrade was finalized. The app is away from the first stop to the last start.
+
+1. With the new binary, on any machine, run `wasmkeep cluster upgrade status --bucket ...`. While the
+   old nodes serve it warns that no node of the new version starts, and exits with 1. That is
+   expected: it changes once they are stopped. An app that it names as too old goes
+   [another way](cluster-operations.md#generation-floor-and-upgrade-refusals).
+   [Make a backup](deploy/backup-and-restore.md) with the version that runs now: once step 5 is done
+   it is the only way back to a version two or more minor versions older. No backup may be running at step 5.
 2. Stop every node cleanly (`systemctl stop wasmkeep`, `SIGTERM`). Each
    finishes its requests and releases its actors; a clean stop usually
    ends within about 31 s, more on a node with `peer-held` classes
    ([stop timeouts](deploy/three-nodes.md#operating-it)).
 3. Wait until `cluster status` exits with 1 (no live node), about 10 s after
    the last stop. A node still listed as live is still running the old
-   binary: stop it first. This check does not depend on version strings.
-4. Install the same new binary on every node.
+   binary: stop it first. This check does not depend on version strings. `cluster upgrade status` then
+   shows each as `no (released)`, and says that the new version starts. For one that is `no (stale, not fenced)`, because it was killed or
+   its machine went away, make sure that it has ended, run `wasmkeep cluster fence ID` and wait 15 s.
+4. Install the same new binary on every node, and on every machine that runs commands.
 5. Start every node, then run `cluster status` again: every node live, one
-   version in the summary, no warning.
+   version in the summary, no warning. The first node raises each app's floor to the version before its
+   own.
+6. **When you will no longer go back,** finalize once, with the new version. The versions
+   between need none. Then make [the switch](#the-recorded-head-ownership-format) for each app whose
+   records carry no head.
 
-Going back to the previous binary is the same procedure, until the app is
-finalized at the new version. Builds made from
+   ```sh
+   wasmkeep cluster upgrade finalize --bucket s3://BUCKET/PREFIX --yes
+   ```
+
+| The app's floor | Nodes of another version | A node of this version |
+|---|---|---|
+| One minor version below, or this one | live, at most one minor version away | starts: a rolling upgrade |
+| Two or more minor versions below (0.19 and newer) | all `released`, or `fenced` for 15 s | raises the floor to the version before its own, then serves |
+| Two or more minor versions below (0.19 and newer) | one is live | refuses, and names it |
+| Two or more minor versions below (0.19 and newer) | one is stale: neither released nor fenced | refuses, and names it: `cluster fence` |
+| One minor version below, or this one | one is older than that, and stale | refuses, and names it: `cluster fence` |
+| Below 0.19, or none, and the app has actors or nodes | any | refuses |
+
+**Going back before the finalize** is the same procedure, to the minor version before this one, whichever
+ran before. A node of an older version refuses to start: the floor is above it. To return to that version,
+[restore the backup](deploy/backup-and-restore.md) into another prefix; what was written since is not in it.
+
+Do not start an old node and a new one together. They never both serve, but the new one may already have raised the floor
+when it finds the old one. It then stops, and its log says that the floor is raised: stop both, and start the new version.
+
+Builds made from
 a git checkout report the release they follow and their commit
 (`0.27.0+4f1c2a9e7b3d`), a release's tag the release alone, so the version
 column tells two builds of `main` apart. A build without git (a source

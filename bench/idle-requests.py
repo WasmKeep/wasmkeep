@@ -40,6 +40,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import own_port  # noqa: E402
 
 
+def fixture_env(endpoint):
+    return {'AWS_ACCESS_KEY_ID': 'test', 'AWS_SECRET_ACCESS_KEY': 'test',
+            'AWS_REGION': 'us-east-1', 'AWS_ALLOW_HTTP': 'true', 'AWS_ENDPOINT': endpoint,
+            'TOKIO_WORKER_THREADS': '2'}
+
+
+def stop(children, timeout=10):
+    for child in children:
+        child.terminate()
+    for child in children:
+        try:
+            child.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+
 def http(url, method='GET', host=None):
     request = urllib.request.Request(url, method=method,
                                      headers={'Host': host} if host else {})
@@ -49,9 +66,13 @@ def http(url, method='GET', host=None):
 
 def metrics(addr):
     """The node's bucket requests by (operation, family, status)."""
+    return bucket_requests(http(f'http://{addr}/metrics'))
+
+
+def bucket_requests(page):
     result = Counter()
     for labels, value in re.findall(r'^wasmkeep_bucket_requests_total\{([^}]*)\} (\d+)$',
-                                    http(f'http://{addr}/metrics'), re.M):
+                                    page, re.M):
         label = dict(re.findall(r'(\w+)="([^"]*)"', labels))
         result[label['operation'], label['family'], label['status']] += int(value)
     if not result:
@@ -293,9 +314,7 @@ def main():
     if args.seconds < 60 or args.seconds % 60 or args.warmup < 30 or args.seconds + args.warmup >= 3500:
         p.error('use whole-minute windows and at least 30 seconds warmup; total must be below 3500 seconds (hourly maintenance excluded)')
     binary, wasm = str(Path(args.binary).resolve()), str(Path(args.wasm).resolve())
-    env = {**os.environ, 'AWS_ACCESS_KEY_ID': 'test', 'AWS_SECRET_ACCESS_KEY': 'test',
-           'AWS_REGION': 'us-east-1', 'AWS_ALLOW_HTTP': 'true', 'AWS_ENDPOINT': args.endpoint,
-           'TOKIO_WORKER_THREADS': '2'}
+    env = {**os.environ, **fixture_env(args.endpoint)}
     env.pop('AWS_SESSION_TOKEN', None)
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
     grown = {}
@@ -390,14 +409,7 @@ def main():
                         print(log.read()[-6000:])
                     raise
                 finally:
-                    for child in children.values():
-                        child.terminate()
-                    for child in children.values():
-                        try:
-                            child.wait(timeout=10)
-                        except subprocess.TimeoutExpired:
-                            child.kill()
-                            child.wait()
+                    stop(children.values())
                     for proxy in proxies:
                         proxy.shutdown()
                         proxy.server_close()
