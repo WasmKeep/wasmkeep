@@ -470,6 +470,14 @@ class PublicationPaths(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(name + ":1: cannot be decompressed", result.stderr)
 
+    def test_a_checksum_in_a_lock_file_is_no_path(self):
+        name = "bench/example/package-lock.json"
+        self.stage(name, '"integrity": "sha512-k2ENnm+/3+/home/x/FM3VLz+/A=="\n')
+        self.assertEqual(self.check().returncode, 0)
+        for line in ('"integrity": "sha512-ab", "from": "/home/example/x"', '"resolved": "/mnt/private/x.tgz"'):
+            self.stage(name, line + "\n")
+            self.assertEqual(self.check().returncode, 1, line)
+
     def test_revision_reads_that_tree_instead_of_the_index(self):
         self.stage("bench/results/example.log", "/home/example/private\n")
         unsafe_tree = self.git("write-tree")

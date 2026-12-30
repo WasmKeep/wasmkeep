@@ -65,6 +65,9 @@ PATH = re.compile(
     r"|(?<![\w\\])(?P<unc>\\{2,}[A-Za-z0-9][A-Za-z0-9._-]*\\+[^\\\s`\"'<>\[\]()|,:;]+[^\s`\"'<>\[\]()|,:;]*)"
 )
 
+# A checksum in an npm lock file: base64, whose slashes start no path.
+INTEGRITY = re.compile(r'(?<="integrity": ")sha(?:256|384|512)-[A-Za-z0-9+/]+={0,2}(?=")')
+
 # These are WasmKeep HTTP namespaces wherever they appear in documentation,
 # rather than private directories. Other roots still require a reviewed example.
 PUBLIC_DOC_ROUTE_PREFIXES = ("/actor/", "/_wasmkeep/")
@@ -91,6 +94,17 @@ REVIEWED_PATHS = {
         "/actor/ledger/{name}", "/ledger/{name}",
     },
     "bench/room/src/lib.rs": {"/actor/room/{name}"},
+    # The routes that the comparison of runtimes asks for, and workerd's own schema.
+    "bench/ledgerload/src/measure.rs": {
+        "/gateway/ledger/action/{action}?rvt-namespace=default&rvt-method=get&rvt-key={actor}",
+        "/actor/ledger/actor/op?id={id}", "/actor/ledger/actor/probe",
+        "/actor/ledger/a{}/op?id=w{i}",
+    },
+    "bench/measure/worker.capnp": {"/workerd/workerd.capnp"},
+    "bench/measure_load.py": {
+        "/gateway/ledger/action/{endpoint}?rvt-namespace=default&rvt-method=getOrCreate",
+    },
+    "bench/measure_nodes.py": {"/pools/default/nodes?namespace=default"},
     # The channels bench app's HTTP routes (bench/channels-room/README.md).
     # What bench/kill/node.py answers: start, kill or stop its own node.
     "bench/kill/README.md": {"/start"},
@@ -341,6 +355,8 @@ def problem_line(path, line, root):
         return "Windows absolute path"
     for literal in REVIEWED_LITERALS.get(path, ()):
         line = line.replace(literal, " ")
+    if path.endswith("package-lock.json"):
+        line = INTEGRITY.sub(" ", line)
     line = IPV6_CIDR.sub(mask_ipv6_cidr, line)
     line = REGEX_NOTATION.sub(" ", line)
     # Formatting escapes are ambiguous with one-letter UNC hosts; exempt them

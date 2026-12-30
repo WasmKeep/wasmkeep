@@ -21,6 +21,12 @@ use wasmkeep_sdk::{Actor, params, storage};
 mod batch;
 use batch::{parse_ids, valid_id};
 
+// A probe sets a mark that survives requests but never hibernation.
+// Its export checks the saved state in the same request that wakes the actor.
+thread_local! {
+    static PROBED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 struct Ledger;
 
 impl Actor for Ledger {
@@ -49,7 +55,11 @@ impl http::Guest for Ledger {
             .unwrap_or_default()
             .trim_end_matches('/');
         match request.method() {
-            Method::Get if last_segment(path) == "export" => export(out),
+            Method::Get if last_segment(path) == "export" => export(out, ""),
+            Method::Get if last_segment(path) == "probe" => {
+                let warm = PROBED.with(|seen| seen.replace(true));
+                export(out, if warm { "warm\n" } else { "cold\n" });
+            }
             Method::Post if last_segment(path) == "op" => operation(&target, out),
             Method::Post if last_segment(path) == "batch" => batch(&target, out),
             Method::Get if last_segment(path) == "head" => {
@@ -93,10 +103,10 @@ impl http::Guest for Ledger {
 }
 
 /// `GET ACTOR/export`: every `seq id` pair in sequence order.
-fn export(out: ResponseOutparam) {
+fn export(out: ResponseOutparam, prefix: &str) {
     match storage::query("SELECT seq, id FROM ops ORDER BY seq", &[]) {
         Ok(rows) => {
-            let mut body = String::new();
+            let mut body = prefix.to_owned();
             for row in 0..rows.len() {
                 let seq = rows.get(row, "seq").and_then(|v| v.as_i64());
                 let id = rows.get(row, "id").and_then(|v| v.as_str());

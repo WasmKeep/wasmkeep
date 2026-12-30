@@ -6,6 +6,7 @@ from a file there.
 
 | Harness | What it measures |
 | --- | --- |
+| [`measure.py`](#release-comparison) | Four workloads for a tagged release |
 | `run.sh`, `bucket.sh`, `cluster.sh` ([below](#reproduce)) | The suites on one machine, and the comparisons with workerd and celld |
 | `soak.sh` | Three nodes on a real bucket, killed in turn ([what it does](../docs/benchmarks.md#three-nodes-against-a-real-bucket)) |
 | [`kill/`](kill/README.md), [`ledger/`](ledger/README.md) | The kill test, and writes that each carry an id |
@@ -15,6 +16,125 @@ from a file there.
 | [`restart.py`](restart.py) | How long a restarted node of three takes to be ready (`--down-s 0`: right after its stop), and what its peers get from it right after |
 | [`fronts.py`](fronts.py) | What a front costs for each request, in each language |
 | [`channelsload/`](channelsload/README.md), [`aggload/`](aggload/README.md), [`shardload/`](shardload/README.md) | Channels, aggregation trees, sharded maps |
+
+## Release comparison
+
+Run from the repository root on a quiet Linux x86-64 machine. Use Python
+3.11 or later, Node, npm, esbuild and the workspace Rust toolchain.
+Keep the same disk, CPU allowance and loopback bucket for every product.
+The [settings](measure/settings.json) give the load, order and write policy.
+
+Fetch these dependencies before going offline. Keep the npm lock files.
+The celld fetch needs a signed-in GitHub CLI. It verifies the release attestation.
+
+```bash
+npm ci --prefix bench/workerd
+npm ci --prefix bench/rivet
+bash bench/celld/fetch.sh v0.6.3
+uvx --from 'moto[server]==5.2.5' moto_server --help
+```
+
+The pins are [workerd](workerd/package.json) 1.20261227.1, celld 0.6.3,
+[RivetKit](rivet/package.json) and its engine 3.1.7, and ws 8.23.4.
+The native engine comes with the RivetKit install. Keep optional packages.
+One of them, `@rivet-dev/services`, has no open licence. Nothing here uses it.
+Use the cached Moto server for smoke only. The driver also accepts
+`moto_server` on PATH. Smoke builds debug binaries and release guests.
+It reports checks and saves no timings. Run the products in sequence.
+On a machine with CPUs 0 to 3 available, use this loop.
+
+```bash
+for product in wasmkeep workerd celld rivet; do
+  taskset -c 0-3 env CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=4 UV_OFFLINE=1 \
+    python3 -I bench/measure.py smoke --product "$product"
+done
+```
+
+### Record on the release commit
+
+Use a clean checkout. HEAD must carry the tag `v` followed by the version
+in `[workspace.package]` in the root Cargo.toml. Only `bench/results` is
+excluded from the clean check. Use a disposable local S3 bucket.
+The [Compose example](../deploy/compose/compose.yaml) pins a MinIO image.
+Set `WASMKEEP_COMPARE_BUCKET`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY` and `AWS_ENDPOINT` in the environment. Only a loopback
+endpoint such as `http://127.0.0.1:9000` is accepted. A fresh prefix per
+trial keeps writes separate. Remove the disposable bucket after the run.
+
+Choose the same machine class each time. The choices are `dedicated-disk`,
+`dedicated-tmpfs`, `vm-disk` and `vm-tmpfs`. Run one workload at a time.
+The counter command includes both cases.
+
+```bash
+python3 -I bench/measure.py counter --machine dedicated-disk
+python3 -I bench/measure.py room --machine dedicated-disk
+python3 -I bench/measure.py wake --machine dedicated-disk
+python3 -I bench/measure.py failover --machine dedicated-disk
+python3 -I bench/measure.py table bench/results/*-"$(git rev-parse --short=12 HEAD)"-measure-*.csv
+```
+
+Pass only one CSV per workload to the table command. It prints Markdown.
+Each raw row records a run, including failures. The table checks all five
+rounds and their order. It rejects mixed inputs and repeated suites.
+One failed run replaces that row's median and range with a failure.
+An interrupted run leaves a partial file. Never use it as evidence.
+
+### What a run checks
+
+- **Counters.** Warm each actor with a write. Then write for a fixed
+  time to one actor or to many. Check every ID and sequence number against
+  the final export. Include the warm writes in the audit only.
+- **Room.** Open 50 sockets a second. Then one of them sends at a fixed rate. Check every frame on every
+  socket, including the writer. Check the stored messages too. Report the
+  longest time from send to last receipt.
+- **Wake.** Save one ID per actor. Set a mark in memory and read it back.
+  After the idle wait, the first read must find the saved ID and a cold
+  mark on every actor. Never retry a warm result. Keep the wait outside
+  the timer. The settings list the idle options for this case only.
+- **Failover.** Give the first node sole ownership of the seed actors.
+  Require both peers to see their warm marks. Write through the peers.
+  Kill the owner after the replies. Poll through the survivors until every
+  actor answers cold. Time ends at the last such read. Audit all IDs,
+  write again and check both peers. This tests process loss between writes.
+
+[ledgerload](ledgerload/src/measure.rs) opens one HTTP connection per client.
+Each client waits for its answer before sending the next request. Counters
+and wake report requests per second and the median and 99th percentile of
+individual request times. The client keeps replies in memory for the
+[Python audit](measure_load.py). Python also handles setup and recovery polls.
+
+For each of these HTTP cases in each release round, run the same client
+against an empty loopback server. Use the slower of the plain and Rivet
+JSON checks. It must reach three times the fastest audited rate in that
+case and round. Otherwise mark every successful run in that group
+“limited by the client”. The table checks this again. It shows no summary
+for a row with a failed or limited round.
+
+### Storage and deployment
+
+Each local mode must keep an acknowledged write across a kill and restart.
+Run that check once before each single-node suite, in separate storage.
+
+- WasmKeep uses the [ledger](ledger/src/lib.rs) and [room](room/src/lib.rs).
+  It waits for a local flush or the bucket. The cluster uses mutual TLS.
+- [workerd](measure/worker.capnp) and [celld](measure/wrangler.jsonc) run
+  the same [SQLite Durable Objects](measure/objects.mjs). Both wait for
+  storage before sending. workerd runs on local disk and in its experimental
+  bucket cluster. The latter uses one node or three and waits for upload.
+  celld runs in bucket mode on one or three nodes. Its separate fleet test
+  uses three nodes. Only the first skips the fleet readiness wait.
+- [RivetKit](rivet/server.mjs) uses SQLite. One engine uses file system
+  storage for a single-machine trial. Ledger requests go straight to the
+  engine's HTTP actions. Wait until a new engine has split its storage
+  into partitions: it can refuse a write while it does. Only the room includes a WebSocket bridge.
+  The cluster test uses three engines and a shared bucket. Start the first
+  application alone to seed its actors. Start one application beside each
+  remaining engine before the kill. Kill the first application and engine
+  together.
+
+“Not measured by us” marks a configuration we have not validated. It says
+nothing about what a product supports. A missing binary or a failed audit
+is an error. Resolve failures before publishing.
 
 ## Reproduce
 

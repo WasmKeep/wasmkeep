@@ -1,0 +1,9 @@
+{
+  "name": "wasmkeep-bench-rivet",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "rivetkit": "3.1.7",
+    "ws": "8.23.4"
+  }
+}

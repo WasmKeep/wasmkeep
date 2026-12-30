@@ -3,6 +3,6 @@
   "private": true,
   "description": "Pins the workerd release the comparison benchmark runs against.",
   "dependencies": {
-    "workerd": "1.20261016.1"
+    "workerd": "1.20261227.1"
   }
 }

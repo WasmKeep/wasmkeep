@@ -1,0 +1,46 @@
+{
+  "rounds": 5,
+  "load": {
+    "hot": {"clients": 8, "actors": 1, "seconds": 5},
+    "many": {"clients": 8, "actors": 100, "seconds": 5},
+    "room": {"sockets": 100, "rate": 20, "seconds": 10, "ramp": 50},
+    "wake": {"clients": 8, "actors": 300, "idle": 11},
+    "failover": {"clients": 8, "actors": 8}
+  },
+  "smoke": {
+    "hot": {"clients": 2, "actors": 1, "seconds": 0.5},
+    "many": {"clients": 2, "actors": 2, "seconds": 0.5},
+    "room": {"sockets": 3, "rate": 2, "seconds": 1, "ramp": 50},
+    "wake": {"clients": 2, "actors": 2, "idle": 11},
+    "failover": {"clients": 2, "actors": 2}
+  },
+  "wake_options": {
+    "wasmkeep": {"--idle-timeout-secs": 10},
+    "workerd": {"preventEviction": false},
+    "celld": {"CELLD_IDLE_EVICT_S": 10},
+    "rivet": {"sleepTimeout": 10000}
+  },
+  "modes": {
+    "wasmkeep-local": "Local SQLite flushed to disk before reply",
+    "wasmkeep-bucket": "Bucket holds the write before reply",
+    "workerd-local": "Local SQLite commit on one node only",
+    "workerd-bucket": "Experimental cluster. Bucket upload before reply",
+    "celld-bucket": "Bucket holds the write before reply",
+    "celld-fleet": "Every follower disk or bucket before reply, whichever comes first",
+    "rivet-local": "SQLite on one engine with file system storage",
+    "rivet-bucket": "SQLite on three engines. Majority of volume holders on disk"
+  },
+  "profiles": {
+    "wasmkeep-local": "exec-durable, standalone",
+    "wasmkeep-bucket": "exec-durable, mutual TLS, default lease",
+    "workerd-local": "SQLite Durable Objects, localDisk, storage.sync",
+    "workerd-bucket": "Experimental cluster, SQLite Durable Objects, storage.sync, default lease",
+    "celld-bucket": "SQLite Durable Objects, CELLD_DURABILITY=bucket",
+    "celld-fleet": "SQLite Durable Objects, CELLD_DURABILITY=fleet",
+    "rivet-local": "One engine, auto_provision_partitions=1, SQLite, HTTP actions, room bridge",
+    "rivet-bucket": "Three engines, shared S3 prefix, one application per engine"
+  },
+  "single": ["wasmkeep-local", "workerd-local", "celld-bucket", "rivet-local", "wasmkeep-bucket", "workerd-bucket"],
+  "cluster": ["wasmkeep-bucket", "workerd-bucket", "celld-fleet", "rivet-bucket", "celld-bucket"],
+  "celld": "0.6.3"
+}

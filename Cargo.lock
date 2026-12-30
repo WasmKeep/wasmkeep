@@ -3998,6 +3998,10 @@ name = "wasmkeep-ledgerload"
 version = "0.28.0"
 dependencies = [
  "clap",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde_json",
  "tokio",
 ]
 
