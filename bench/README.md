@@ -13,6 +13,7 @@ from a file there.
 | `room.sh` ([below](#one-big-room)) | One room actor and its sockets |
 | `room-group.mjs` ([below](#reconnecting-room-harness)) | A room past one actor, through the SDK's client |
 | `idle-requests.py` ([below](#bucket-requests-at-rest)) | What an idle cluster asks of its bucket |
+| [`nodes.py`](nodes.py) | With the release CLI, `(cd bench/ledger && cargo build --release --target wasm32-wasip2 --features durable --target-dir target/durable)` and local Moto, run `python3 -I bench/nodes.py --endpoint http://127.0.0.1:5055 --output nodes.csv` for 3, 6 and 9 nodes. Add `--smoke` for a short run. |
 | [`restart.py`](restart.py) | How long a restarted node of three takes to be ready (`--down-s 0`: right after its stop), and what its peers get from it right after |
 | [`fronts.py`](fronts.py) | What a front costs for each request, in each language |
 | [`channelsload/`](channelsload/README.md), [`aggload/`](aggload/README.md), [`shardload/`](shardload/README.md) | Channels, aggregation trees, sharded maps |
