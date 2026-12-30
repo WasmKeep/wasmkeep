@@ -25,11 +25,13 @@ there is no key) before it acquires anything, so none of them is in the lines be
 Before that look it lists all nodes, once in each lease epoch: that is among the
 heartbeats, which are not here.
 
-Whether the app goes by its ownership records (ADR 0068) is asked before a hold restores: the
-app's upgrade floor, one LIST of `nodes/`, then a GET of each at once, so three requests one
-after the other. The answer is used for 10 s, by every actor of the node. So the two lines
-that are the first hold of their node have them ("the first actor of an app", "wake, released,
-other node"), and so has any hold more than 10 s after the last question.
+Whether the app goes by its ownership records (ADR 0068) is known before a hold restores: the
+app's upgrade floor and one LIST of `nodes/`, sent together, then a GET of each node at once.
+An acquisition sends them beside the read and the write of the actor's record, so no line
+waits for them. The answer is used by every actor of the node for 10 s, or for one heartbeat
+horizon if that is shorter: here it is 1.6 s, since the nodes beat every half second. So each
+line below that acquires an actor has these requests (1 GET formats, 1 LIST nodes and 2 GET nodes)
+unless the operation before it asked a moment ago.
 
 A released actor's wake reads its ownership record twice: routing asks who holds
 it, and the acquisition asks again before it writes. Writing over the record that
@@ -46,8 +48,8 @@ how often the actor's record is read meanwhile depends on the time.
 
 | Operation | In sequence | Before the answer | After the answer |
 | --- | --- | --- | --- |
-| create, the first actor of an app | 19 | 4 GET apps, 4 GET formats, 2 GET nodes, 1 GET other, 2 GET owners, 1 LIST formats, 2 LIST history, 1 LIST nodes, 1 LIST other, 1 PUT other, 1 PUT owners, 1 PUT snapshot | 1 PUT wal |
-| create | 7 | 1 GET other, 2 GET owners, 2 LIST history, 1 PUT owners, 1 PUT snapshot | 1 PUT wal |
+| create, the first actor of an app | 16 | 4 GET apps, 4 GET formats, 2 GET nodes, 1 GET other, 2 GET owners, 1 LIST formats, 2 LIST history, 1 LIST nodes, 1 LIST other, 1 PUT other, 1 PUT owners, 1 PUT snapshot | 1 PUT wal |
+| create | 7 | 1 GET formats, 2 GET nodes, 1 GET other, 2 GET owners, 2 LIST history, 1 LIST nodes, 1 PUT owners, 1 PUT snapshot | 1 PUT wal |
 | read, resident | 0 | - | - |
 | read, forwarded, 2 s after the last | 1 | 1 GET owners | - |
 | read, forwarded, under 1 s after the last | 0 | - | - |
@@ -62,11 +64,11 @@ how often the actor's record is read meanwhile depends on the time.
 | flush, strict, alarm set again | 2 | 1 PUT alarms, 1 PUT wal | 1 DELETE alarms |
 | sweep, an alarm entry with nothing left | 3 | 2 GET owners, 1 LIST history | - |
 | sleep, after a write | 3 | 1 LIST history, 1 PUT owners, 1 PUT snapshot | - |
-| wake, released, same node | 4 | 2 GET owners, 1 LIST history, 1 PUT owners | - |
+| wake, released, same node | 4 | 1 GET formats, 2 GET nodes, 2 GET owners, 1 LIST history, 1 LIST nodes, 1 PUT owners | - |
 | sleep, nothing written | 1 | 1 PUT owners | - |
-| wake, released, other node | 8 | 1 GET formats, 2 GET nodes, 2 GET owners, 1 GET snapshot, 1 LIST history, 1 LIST nodes, 1 PUT owners | - |
+| wake, released, other node | 5 | 1 GET formats, 2 GET nodes, 2 GET owners, 1 GET snapshot, 1 LIST history, 1 LIST nodes, 1 PUT owners | - |
 | sleep, a socket open (parked) | 2 | 1 LIST history, 1 PUT snapshot | - |
-| wake, parked | 3 | 1 GET owners, 1 LIST history, 1 PUT owners | - |
+| wake, parked | 3 | 1 GET formats, 2 GET nodes, 1 GET owners, 1 LIST history, 1 LIST nodes, 1 PUT owners | - |
 | delete, asked by an operator, resident | 9 | 1 DELETE deletes, 1 DELETE snapshot, 1 DELETE wal, 1 LIST blobs, 1 LIST deletes, 1 LIST history, 2 PUT blobs, 1 PUT control, 1 PUT deletes, 1 PUT ended, 1 PUT owners, 1 PUT snapshot, 1 PUT wal | - |
 | restore, asked by an operator, resident | 12 | 2 DELETE restores, 3 GET restores, 8 HEAD apps, 1 LIST ended, 1 LIST history, 2 LIST restores, 1 PUT control, 1 PUT owners, 2 PUT restores, 1 PUT snapshot, 1 PUT wal | - |
-| takeover, its node fenced | 6 | 1 GET nodes, 2 GET owners, 1 GET snapshot, 1 GET wal, 1 LIST history, 1 PUT owners | - |
+| takeover, its node fenced | 6 | 1 GET formats, 3 GET nodes, 2 GET owners, 1 GET snapshot, 1 GET wal, 1 LIST history, 1 LIST nodes, 1 PUT owners | - |

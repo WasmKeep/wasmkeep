@@ -892,6 +892,8 @@ impl LeaseHold {
                 left.as_secs().max(1)
             )));
         }
+        // The restore needs it: asked beside the record's read and its write, not after them.
+        cluster.history_gate_ahead();
         // ADR 0046: for a class that acknowledges on a witness, the gate of
         // version 3 is read here (a strict one reads nothing more). No witness
         // is named yet: the view may still list a node that stopped, and a

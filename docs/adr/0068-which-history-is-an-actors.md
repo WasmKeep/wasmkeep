@@ -148,11 +148,26 @@ its upgrade floor is at this release **and** every live node of it has said that
 all of it is the released behaviour. To wait until each node has said so keeps every actor reachable, since a node that
 writes no head serves no record that has one; what was told does not depend on it (the model, below).
 
-A node uses what it read of the gate for 10 s. A hold in that time could take "shut" for an answer after the gate opened,
+A node uses what it read of the gate for 10 s, and an "open" for one heartbeat horizon at most (10 s with the defaults),
+both from the moment before the first request of the read. The acquisition of an actor has it read, if the last answer is
+near its end, and does not wait: the read runs beside the read and the write of the actor's record, and the restore waits
+for what is left of it. A listing that fails or is not complete is no answer.
+
+The floor and the nodes are read at different times, and one order is safe: the nodes are listed after an answer that
+showed the floor at this release. A node below the floor that serves wrote its lease, read the floor once more, and found
+it lower. So its lease was there before the floor was written, and a listing sent after the floor was seen shows it. In the
+other order it can come between the two and be missed. Once the floor was seen it is read again beside the listing: that
+costs no order, and finds an app that was deleted and begun again under a lower one. A node at this release that does not
+say the word yet can come at any time. It shuts the gate for the others once their answer is over, at most one horizon
+later.
+
+The scheduled listing of the nodes does not give the answer: it is made every 30 s, three horizons apart.
+
+A hold in the time of an answer could take "shut" for an answer after the gate opened,
 and go on from what a restore, an accepted loss or an anchor has just left out. So before it restores, a hold reads the
 gate again if it knows it as shut and its record can be of an open one: it has `in-bucket` or `loss-accepted`, or its stamp
 is of a later hold than its head. Without an answer the event is not run. While an app is not finalized at this release that
-is one read of its upgrade floor, at a wake after a hold that wrote nothing.
+is one more read of its upgrade floor, which a wake after a hold that wrote nothing waits for.
 
 **7. Every app has the recorded head.** A new app is born with it: whoever gives it an upgrade floor at this release or
 later, its first deploy or its first node, writes the setting before that floor. So does a restore of a whole app to such a floor, before
@@ -195,9 +210,11 @@ lists the history where the record does not settle it. For each that it takes th
 a restore reads; a thousand of them take about an hour, once. While the bucket refuses history objects only, readers are
 still served.
 
-The gate of section 6 is read before a hold restores, if the node's last answer is more than 10 s old: the app's floor,
-one LIST of the nodes and a GET of each, three requests one after the other. On a node where actors wake seldom, most
-wakes wait for them. A node lists the nodes every 30 s anyway: taking the answer from there is still to be done.
+The gate of section 6 is read for an acquisition if the node's last answer is near its end: the app's floor and one LIST
+of the nodes together, then a GET of each. On a node where actors wake seldom, most wakes send these. They wait for none
+of them, since two requests one after the other fit beside the read and the write of the actor's record. Two cases do
+wait: the first wake after the floor was raised, one request longer, and a record that can be of an open gate where the
+node knows it as shut. A node at rest sends nothing for it.
 
 ## The order of the code
 
