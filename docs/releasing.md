@@ -393,12 +393,12 @@ uses the release build and overrides nothing.
 Before the bump, the next-minor phases can still be run:
 
 ```bash
-MIXED_VERSION_NEW_VERSION=0.27.0 ./scripts/mixed-version.sh v0.26.1
+MIXED_VERSION_NEW_VERSION=0.28.0 ./scripts/mixed-version.sh v0.27.0
 ```
 
 That builds the new side with the cargo feature `test-version` of
 `wasmkeep-cluster` and `WASMKEEP_TEST_VERSION` in the build's environment,
-read by its `build.rs` alone. The binary reports `0.27.0+test.<commit>`,
+read by its `build.rs` alone. The binary reports `0.28.0+test.<commit>`,
 warns at every `serve`, and is built into `target/mixed-version/build`,
 never `target/release`. No release build sets the feature, without it the
 variable is ignored, and nothing changes the version of a built binary;
