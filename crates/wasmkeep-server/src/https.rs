@@ -18,8 +18,10 @@ use zeroize::Zeroizing;
 use crate::cluster_tls::pinning::der_element;
 
 pub mod bucket;
+mod challenge;
 mod followed;
 pub mod ordering;
+pub(crate) use challenge::Answer;
 use followed::Followed;
 
 /// How often the files are looked at.
@@ -118,6 +120,7 @@ pub struct Certificates {
     pairs: Vec<Pair>,
     /// Those in the bucket. For a name that one of `pairs` is for, that one is served.
     followed: Vec<Followed>,
+    challenges: challenge::Challenges,
     /// The hostnames of the process's apps, where it has a table of them.
     hostnames: Vec<String>,
     look_every: Duration,
@@ -183,6 +186,7 @@ impl Certificates {
         let all = Self {
             pairs,
             followed,
+            challenges: challenge::Challenges::default(),
             hostnames,
             look_every: LOOK_EVERY,
         };
@@ -224,6 +228,19 @@ impl Certificates {
 
     fn a_file_covers(&self, host: &str) -> bool {
         self.pairs.iter().any(|p| p.now().covers(host))
+    }
+
+    /// Whether `host` is to have a certificate that is ordered here, and has none yet.
+    pub(crate) fn waits(&self, host: &str) -> bool {
+        self.in_bucket(host).is_some() && !self.covers(host)
+    }
+
+    /// What an authority is answered that asks `host` for `token` from the address `from`;
+    /// `None`: no certificate is ordered here for that name.
+    pub(crate) async fn answer(&self, host: &str, token: &str, from: IpAddr) -> Option<Answer> {
+        let of = self.in_bucket(host)?;
+        let answer = self.challenges.answer(&of.store, host, token, from);
+        Some(answer.await)
     }
 
     fn in_bucket(&self, host: &str) -> Option<&Followed> {
@@ -663,5 +680,8 @@ fn parse(
     })
 }
 
+#[cfg(test)]
+#[path = "../tests/support/hooked_bucket.rs"]
+mod hooked_bucket;
 #[cfg(test)]
 mod tests;

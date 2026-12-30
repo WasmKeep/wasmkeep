@@ -629,6 +629,101 @@ async fn sends_on(https_port: Option<u16>) {
     }
 }
 
+/// A name whose certificate is ordered here: port 80 answers the authority from the bucket,
+/// then from the folder, and nobody is sent on before there is a certificate.
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_http_answers_the_authority_from_the_bucket() {
+    use wasmkeep_server::https::bucket::{Certificate, CertificateStore, PrivateKey};
+    use wasmkeep_server::secrets::SecretsKey;
+    let bucket: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let key = SecretsKey::generate().unwrap();
+    let keys = vec![key.clone()];
+    let store = CertificateStore::new(Arc::clone(&bucket), "p", "acme", "shop", keys);
+    let token = "a-token_of-the-authority";
+    let stored = store.create_challenge(NAME, token, "the answer").await;
+    assert!(stored.unwrap());
+    let webroot = tempfile::tempdir().unwrap();
+    let folder = webroot.path().join(".well-known/acme-challenge");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("a-token-of-certbot"), "from the folder").unwrap();
+    std::fs::write(folder.join(token), "not this one").unwrap();
+
+    for with_folder in [true, false] {
+        let data = tempfile::tempdir().unwrap();
+        let bind = || wasmkeep_server::bind_port("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (https, http) = (bind(), bind());
+        let at = http.local_addr().unwrap();
+        let followed = vec![(store.clone(), NAME.to_owned())];
+        let certificates = Certificates::load_and_follow(vec![], vec![], followed).unwrap();
+        let edge = Edge {
+            https: Some((https, Arc::new(certificates))),
+            http: Some(wasmkeep_server::HttpPort {
+                socket: http,
+                acme_webroot: with_folder.then(|| webroot.path().to_owned()),
+                https_port: Some(443),
+            }),
+        };
+        let limits = (edge, ServeLimits::default());
+        let wasm = test_actor_wasm();
+        let node = super::blobs::class_node_on(None, data.path(), "t", wasm, limits, |_| {}).await;
+        eventually("the port listens", async || {
+            TcpStream::connect(at).await.is_ok()
+        })
+        .await;
+        let ask = async |method: &str, path: &str, host: &str| {
+            let mut tcp = TcpStream::connect(at).await.unwrap();
+            let req =
+                format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+            tcp.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = String::new();
+            tcp.read_to_string(&mut raw).await.unwrap();
+            let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head.split(' ').nth(1).unwrap().parse().unwrap();
+            (status, body.to_owned(), head.to_lowercase())
+        };
+        let of = |token: &str| format!("/.well-known/acme-challenge/{token}");
+        let (status, text, _) = ask("GET", &of(token), "Shop.Example.:80").await;
+        assert_eq!((status, text.as_str()), (200, "the answer"));
+        let (status, text, _) = ask("HEAD", &of(token), NAME).await;
+        assert_eq!((status, text.as_str()), (200, ""));
+        assert_eq!(ask("GET", &of("a-token-of-a-stranger"), NAME).await.0, 404);
+        let (status, text, _) = ask("GET", &of("a-token-of-certbot"), NAME).await;
+        let want = if with_folder { 200 } else { 404 };
+        assert_eq!(status, want, "{text}");
+        // Another name, and what is no question, are not looked for in the bucket.
+        let other = ask("GET", &of("another-token-than-that"), "other.example").await;
+        assert_eq!(other.0, if with_folder { 404 } else { 421 });
+        assert_ne!(ask("POST", &of(token), NAME).await.1, "the answer");
+
+        // No certificate yet: come again, rather than a port that cannot answer.
+        let first = store.current(NAME).await.unwrap().is_none();
+        if first {
+            let (status, _, head) = ask("GET", "/actor/t/a", NAME).await;
+            assert_eq!(status, 503);
+            assert!(head.contains("retry-after: 10"), "{head}");
+            assert_eq!(ask("GET", "/_wasmkeep/health", NAME).await.0, 200);
+            let (chain, pem) = made(&[NAME], (-1, 90));
+            let der = pem.lines().filter(|l| !l.starts_with("-----"));
+            let der = base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                der.collect::<String>(),
+            );
+            let certificate = Certificate {
+                directory: "https://authority.example".into(),
+                chain,
+                key: PrivateKey::new(zeroize::Zeroizing::new(der.unwrap())),
+            };
+            let seq = store.add_certificate(&key, NAME, &certificate).await;
+            let made = store.make_current(NAME, seq.unwrap(), None).await;
+            assert!(made.unwrap().is_some());
+        } else {
+            let (status, _, head) = ask("GET", "/actor/t/a", NAME).await;
+            assert_eq!(status, 308, "{head}");
+        }
+        drop(node);
+    }
+}
+
 /// Strangers from forty addresses take all that they can of the HTTPS port. The plain port
 /// still answers whoever looks after the node.
 #[tokio::test(flavor = "multi_thread")]

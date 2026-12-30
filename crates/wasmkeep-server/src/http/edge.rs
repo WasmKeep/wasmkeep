@@ -12,14 +12,14 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use hyper::header::{HeaderName, HeaderValue};
-use hyper::{HeaderMap, Request, Response, StatusCode};
+use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
 
 use super::{Arrival, ServeLimits, Served, serve_connection, stall, text_response};
-use crate::https::Certificates;
+use crate::https::{Answer, Certificates};
 
 /// The ports for clients that come from the internet, beside the plain one.
 #[derive(Debug, Default)]
@@ -56,23 +56,53 @@ pub(crate) struct ToHttps {
 
 impl ToHttps {
     /// The answer to `req`, if it is not one for the process itself (its health).
-    pub(super) async fn answer<B>(&self, req: &Request<B>) -> Option<Response<HyperOutgoingBody>> {
+    pub(super) async fn answer<B>(
+        &self,
+        req: &Request<B>,
+        from: IpAddr,
+    ) -> Option<Response<HyperOutgoingBody>> {
         let path = req.uri().path();
         if matches!(path, super::HEALTH_PATH | super::READY_PATH) {
             return None;
         }
-        let mut response = match path.strip_prefix(CHALLENGES).zip(self.webroot.as_ref()) {
-            Some((token, webroot)) => match challenge(webroot.clone(), token.to_owned()).await {
-                Some(text) => text_response(StatusCode::OK, &text),
-                None => text_response(StatusCode::NOT_FOUND, "no such challenge\n"),
-            },
-            None => self.sent_on(req),
+        let challenge = match path.strip_prefix(CHALLENGES) {
+            Some(token) => self.challenge(req, token, from).await,
+            None => None,
         };
+        let mut response = challenge.unwrap_or_else(|| self.sent_on(req));
         let close = HeaderValue::from_static("close");
         response
             .headers_mut()
             .insert(hyper::header::CONNECTION, close);
         Some(response)
+    }
+
+    /// The answer to a certificate authority that asks for `token`: of a certificate that is
+    /// ordered here, else from the folder. `None`: neither is set up for this name.
+    async fn challenge<B>(
+        &self,
+        req: &Request<B>,
+        token: &str,
+        from: IpAddr,
+    ) -> Option<Response<HyperOutgoingBody>> {
+        let read = matches!(*req.method(), Method::GET | Method::HEAD);
+        let ordered = match super::apps::authority(req) {
+            Ok(host) if read => self.certificates.answer(&host, token, client(from)).await,
+            _ => None,
+        };
+        if let Some(Answer::Text(text)) = &ordered {
+            return Some(text_response(StatusCode::OK, text));
+        }
+        if let Some(webroot) = &self.webroot
+            && let Some(text) = in_folder(webroot.clone(), token.to_owned()).await
+        {
+            return Some(text_response(StatusCode::OK, &text));
+        }
+        match ordered {
+            Some(Answer::Later) => Some(later("the answer could not be read\n")),
+            None if self.webroot.is_none() => None,
+            _ => Some(text_response(StatusCode::NOT_FOUND, "no such challenge\n")),
+        }
     }
 
     /// The same request at the HTTPS port: for a host that a certificate is for, so that
@@ -82,6 +112,10 @@ impl ToHttps {
             Ok(host) => host,
             Err(status) => return text_response(status, NO_HOST),
         };
+        if self.certificates.waits(&host) {
+            // The port it would be sent to cannot answer for this name yet.
+            return later("this name has no certificate yet: it is being ordered\n");
+        }
         if !self.certificates.covers(&host) {
             return not_ours();
         }
@@ -105,7 +139,7 @@ impl ToHttps {
 
 /// The text of the challenge `token` under `webroot`: of a small file of that very name,
 /// not a link.
-async fn challenge(webroot: PathBuf, token: String) -> Option<String> {
+async fn in_folder(webroot: PathBuf, token: String) -> Option<String> {
     let named = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
     if token.is_empty() || token.len() > 128 || !token.bytes().all(named) {
         return None;
@@ -262,6 +296,17 @@ pub(super) fn wrong_host<B>(
 }
 
 const NO_HOST: &str = "a request needs its Host, once\n";
+
+/// Seconds after which a client may try again that was told [`later`].
+const LATER: &str = "10";
+
+fn later(text: &str) -> Response<HyperOutgoingBody> {
+    let mut response = text_response(StatusCode::SERVICE_UNAVAILABLE, text);
+    let after = HeaderValue::from_static(LATER);
+    let headers = response.headers_mut();
+    headers.insert(hyper::header::RETRY_AFTER, after);
+    response
+}
 
 fn not_ours() -> Response<HyperOutgoingBody> {
     let text = "no certificate here is for this host\n";

@@ -13,7 +13,7 @@ const LOOK_WITHIN: Duration = Duration::from_secs(30);
 /// A hostname whose certificate is in the bucket.
 #[derive(Debug)]
 pub(super) struct Followed {
-    store: CertificateStore,
+    pub(super) store: CertificateStore,
     pub(super) host: String,
     served: RwLock<Option<Arc<Loaded>>>,
     looked: Mutex<Looked>,
