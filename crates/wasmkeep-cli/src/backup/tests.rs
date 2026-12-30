@@ -1665,6 +1665,31 @@ fn restore_args(id: &str, in_place: bool) -> Restore {
     }
 }
 
+/// Certificates that nodes ordered, and the account they ordered them with, are ordered anew
+/// after a restore: no copy of their keys is kept with the backups.
+#[tokio::test]
+async fn a_backup_holds_nothing_of_the_certificates() {
+    let f = Fixture::new().await;
+    for name in ["account", "a.test/current", "a.test/cert/0000000000000001"] {
+        let key = format!("apps/acme/shop/tls/{name}");
+        put(&f.source, &key, b"a certificate's".to_vec(), false)
+            .await
+            .unwrap();
+    }
+    f.create().await;
+    let copied = list_bounded(&f.dest, "").await.unwrap();
+    assert!(!copied.is_empty());
+    for (at, _) in copied {
+        assert!(!at.contains("tls"), "{at}");
+        let body = read(&f.dest, &at, MAX).await.unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            !body.contains("/tls/") && !body.contains("a certificate's"),
+            "{at}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn restore_empty_refuses_nonempty_and_tombstone() {
     let f = Fixture::new().await;

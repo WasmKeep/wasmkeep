@@ -19,6 +19,16 @@ fn set() -> SecretSet {
     s
 }
 
+fn seal_with_nonce(
+    key: &SecretsKey,
+    place: &Place<'_>,
+    seq: u64,
+    set: &SecretSet,
+    nonce: [u8; NONCE_LEN],
+) -> Result<Vec<u8>, SecretsError> {
+    SECRETS.seal_with_nonce(key, place, &object_name(seq), &set.encode(), nonce)
+}
+
 /// The sealed bytes of an object (its fourth line, unhexed).
 fn sealed_bytes(object: &[u8]) -> Vec<u8> {
     let text = std::str::from_utf8(object).unwrap();

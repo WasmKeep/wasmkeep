@@ -16,16 +16,19 @@ use ring::rand::SystemRandom;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-/// The first line of a sealed object, and the start of the associated
-/// data and of the key derivation's info.
-const FORMAT: &str = "wasmkeep-secrets 1";
+/// The sealed sets.
+const SECRETS: Kind = Kind {
+    salt: b"wasmkeep-secrets",
+    format: "wasmkeep-secrets 1",
+    most: MAX_PLAINTEXT,
+};
 /// Bytes in a secrets key.
 pub const KEY_LEN: usize = 32;
 /// Largest plaintext accepted (the same limit as an `--env` file).
 pub const MAX_PLAINTEXT: usize = crate::env::MAX_FILE as usize;
 /// Largest sealed object a node reads: the plaintext in hex, its tag and
 /// the header.
-pub const MAX_OBJECT: usize = MAX_PLAINTEXT * 2 + 256;
+pub const MAX_OBJECT: usize = SECRETS.largest();
 
 /// Why secrets could not be loaded, sealed or opened. Never holds a value.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -206,11 +209,6 @@ impl SecretsKey {
         Ok(())
     }
 
-    /// The key for one app's objects.
-    fn app_key(&self, place: &Place<'_>) -> Result<LessSafeKey, SecretsError> {
-        self.derive(b"wasmkeep-secrets", FORMAT, place, &CHACHA20_POLY1305)
-    }
-
     /// The key of `algorithm` for one use of this one at `place`: `salt` and
     /// `label` are that use's own, so that no derived key serves two.
     pub(crate) fn derive(
@@ -291,19 +289,141 @@ pub fn parse_object_name(name: &str) -> Option<u64> {
         .flatten()
 }
 
-fn associated_data(place: &Place<'_>, seq: u64, key_id: &str) -> Vec<u8> {
-    let mut ad = Vec::new();
-    for field in [
-        FORMAT,
-        place.prefix,
-        place.tenant,
-        place.app,
-        &object_name(seq),
-        key_id,
-    ] {
-        push_field(&mut ad, field.as_bytes());
+/// One kind of sealed object in the form of ADR 0016. Each derives keys of its own.
+pub(crate) struct Kind {
+    /// The salt of the key derivation.
+    pub(crate) salt: &'static [u8],
+    /// The first line of an object, and the start of the associated data and of the key
+    /// derivation's info.
+    pub(crate) format: &'static str,
+    /// The largest plaintext.
+    pub(crate) most: usize,
+}
+
+impl Kind {
+    /// The largest object: the plaintext in hex, its tag and the header.
+    pub(crate) const fn largest(&self) -> usize {
+        self.most * 2 + 256
     }
-    ad
+
+    fn key(&self, key: &SecretsKey, place: &Place<'_>) -> Result<LessSafeKey, SecretsError> {
+        key.derive(self.salt, self.format, place, &CHACHA20_POLY1305)
+    }
+
+    fn associated_data(&self, place: &Place<'_>, name: &str, key_id: &str) -> Vec<u8> {
+        let mut ad = Vec::new();
+        push_field(&mut ad, self.format.as_bytes());
+        for field in place.fields().into_iter().chain([name, key_id]) {
+            push_field(&mut ad, field.as_bytes());
+        }
+        ad
+    }
+
+    /// Seals `plain` as the object `name` of the app at `place`: it opens under no other name.
+    pub(crate) fn seal(
+        &self,
+        key: &SecretsKey,
+        place: &Place<'_>,
+        name: &str,
+        plain: &[u8],
+    ) -> Result<Vec<u8>, SecretsError> {
+        let nonce = ring::rand::generate::<[u8; NONCE_LEN]>(&SystemRandom::new())
+            .map_err(|_| SecretsError::Random)?
+            .expose();
+        self.seal_with_nonce(key, place, name, plain, nonce)
+    }
+
+    /// [`Self::seal`] with a given nonce, for tests of the format: two objects sealed with one
+    /// nonce would both be lost.
+    pub(crate) fn seal_with_nonce(
+        &self,
+        key: &SecretsKey,
+        place: &Place<'_>,
+        name: &str,
+        plain: &[u8],
+        nonce: [u8; NONCE_LEN],
+    ) -> Result<Vec<u8>, SecretsError> {
+        if plain.len() > self.most {
+            return Err(SecretsError::TooLarge);
+        }
+        // Room for the tag from the start: a buffer that grows leaves a copy behind.
+        let room = plain.len() + CHACHA20_POLY1305.tag_len();
+        let mut data = Zeroizing::new(Vec::with_capacity(room));
+        data.extend_from_slice(plain);
+        let ad = self.associated_data(place, name, key.id());
+        self.key(key, place)?
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(ad),
+                &mut *data,
+            )
+            .map_err(|_| SecretsError::TooLarge)?;
+        let (format, id) = (self.format, key.id());
+        Ok(format!("{format}\n{id}\n{}\n{}\n", hex(&nonce), hex(&data)).into_bytes())
+    }
+
+    /// The plaintext of the object `name` of the app at `place`, opened with whichever of
+    /// `keys` it was sealed with.
+    pub(crate) fn open(
+        &self,
+        keys: &[SecretsKey],
+        place: &Place<'_>,
+        name: &str,
+        object: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, SecretsError> {
+        let (key_id, nonce, sealed) = self.parse(object)?;
+        let key = keys
+            .iter()
+            .find(|k| k.id() == key_id)
+            .ok_or_else(|| SecretsError::UnknownKey(key_id.to_owned()))?;
+        let ad = self.associated_data(place, name, key_id);
+        // It becomes the plaintext where it is.
+        let mut data = Zeroizing::new(sealed);
+        let opened = self
+            .key(key, place)?
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(ad),
+                data.as_mut_slice(),
+            )
+            .map_err(|_| SecretsError::Tampered)?
+            .len();
+        data.truncate(opened);
+        Ok(data)
+    }
+
+    /// The key id, the nonce, and the ciphertext with its tag.
+    fn parse<'a>(
+        &self,
+        object: &'a [u8],
+    ) -> Result<(&'a str, [u8; NONCE_LEN], Vec<u8>), SecretsError> {
+        if object.len() > self.largest() {
+            return Err(SecretsError::TooLarge);
+        }
+        let text = std::str::from_utf8(object).map_err(|_| SecretsError::Malformed)?;
+        let body = text.strip_suffix('\n').ok_or(SecretsError::Malformed)?;
+        let mut lines = body.split('\n');
+        let (Some(format), Some(key_id), Some(nonce), Some(sealed), None) = (
+            lines.next(),
+            lines.next(),
+            lines.next(),
+            lines.next(),
+            lines.next(),
+        ) else {
+            return Err(SecretsError::Malformed);
+        };
+        if format != self.format || key_id.len() != 16 || unhex(key_id).is_none() {
+            return Err(SecretsError::Malformed);
+        }
+        let nonce = unhex(nonce)
+            .and_then(|v| <[u8; NONCE_LEN]>::try_from(v).ok())
+            .ok_or(SecretsError::Malformed)?;
+        let sealed = unhex(sealed).ok_or(SecretsError::Malformed)?;
+        if sealed.len() < CHACHA20_POLY1305.tag_len() {
+            return Err(SecretsError::Malformed);
+        }
+        Ok((key_id, nonce, sealed))
+    }
 }
 
 /// Seals `set` as object `seq` of the app at `place`.
@@ -313,66 +433,13 @@ pub fn seal(
     seq: u64,
     set: &SecretSet,
 ) -> Result<Vec<u8>, SecretsError> {
-    let nonce = ring::rand::generate::<[u8; NONCE_LEN]>(&SystemRandom::new())
-        .map_err(|_| SecretsError::Random)?
-        .expose();
-    seal_with_nonce(key, place, seq, set, nonce)
-}
-
-fn seal_with_nonce(
-    key: &SecretsKey,
-    place: &Place<'_>,
-    seq: u64,
-    set: &SecretSet,
-    nonce: [u8; NONCE_LEN],
-) -> Result<Vec<u8>, SecretsError> {
-    let mut data = set.encode();
-    if data.len() > MAX_PLAINTEXT {
-        return Err(SecretsError::TooLarge);
-    }
-    let ad = associated_data(place, seq, key.id());
-    key.app_key(place)?
-        .seal_in_place_append_tag(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::from(ad),
-            &mut data,
-        )
-        .map_err(|_| SecretsError::TooLarge)?;
-    Ok(format!("{FORMAT}\n{}\n{}\n{}\n", key.id(), hex(&nonce), hex(&data)).into_bytes())
+    let plain = Zeroizing::new(set.encode());
+    SECRETS.seal(key, place, &object_name(seq), &plain)
 }
 
 /// The key id an object was sealed with, without opening it.
 pub fn sealed_with(object: &[u8]) -> Result<String, SecretsError> {
-    Ok(parse_object(object)?.0.to_owned())
-}
-
-fn parse_object(object: &[u8]) -> Result<(&str, [u8; NONCE_LEN], Vec<u8>), SecretsError> {
-    if object.len() > MAX_OBJECT {
-        return Err(SecretsError::TooLarge);
-    }
-    let text = std::str::from_utf8(object).map_err(|_| SecretsError::Malformed)?;
-    let body = text.strip_suffix('\n').ok_or(SecretsError::Malformed)?;
-    let mut lines = body.split('\n');
-    let (Some(format), Some(key_id), Some(nonce), Some(sealed), None) = (
-        lines.next(),
-        lines.next(),
-        lines.next(),
-        lines.next(),
-        lines.next(),
-    ) else {
-        return Err(SecretsError::Malformed);
-    };
-    if format != FORMAT || key_id.len() != 16 || unhex(key_id).is_none() {
-        return Err(SecretsError::Malformed);
-    }
-    let nonce = unhex(nonce)
-        .and_then(|v| <[u8; NONCE_LEN]>::try_from(v).ok())
-        .ok_or(SecretsError::Malformed)?;
-    let sealed = unhex(sealed).ok_or(SecretsError::Malformed)?;
-    if sealed.len() < CHACHA20_POLY1305.tag_len() {
-        return Err(SecretsError::Malformed);
-    }
-    Ok((key_id, nonce, sealed))
+    Ok(SECRETS.parse(object)?.0.to_owned())
 }
 
 /// Opens object `seq` of the app at `place` with whichever of `keys` it
@@ -383,21 +450,8 @@ pub fn open(
     seq: u64,
     object: &[u8],
 ) -> Result<SecretSet, SecretsError> {
-    let (key_id, nonce, mut sealed) = parse_object(object)?;
-    let key = keys
-        .iter()
-        .find(|k| k.id() == key_id)
-        .ok_or_else(|| SecretsError::UnknownKey(key_id.to_owned()))?;
-    let ad = associated_data(place, seq, key_id);
-    let plain = key
-        .app_key(place)?
-        .open_in_place(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::from(ad),
-            &mut sealed,
-        )
-        .map_err(|_| SecretsError::Tampered)?;
-    SecretSet::decode(plain)
+    let plain = SECRETS.open(keys, place, &object_name(seq), object)?;
+    SecretSet::decode(&plain)
 }
 
 /// An app's secrets: each class's names and values. `Debug` shows how many

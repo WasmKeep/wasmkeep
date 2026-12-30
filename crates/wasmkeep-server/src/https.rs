@@ -14,6 +14,8 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use zeroize::Zeroizing;
 
+pub mod bucket;
+
 /// How often the files are looked at.
 const LOOK_EVERY: Duration = Duration::from_secs(15);
 /// The largest file of certificates or of a key.

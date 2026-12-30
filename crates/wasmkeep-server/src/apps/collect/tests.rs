@@ -263,6 +263,7 @@ fn only_plain_ids_are_followed() {
     assert!(is_version_id("a6d0b3dd3883b630") && is_version_id("v7"));
     for bad in [
         "secrets",
+        "tls",
         "current",
         "changed",
         "",
