@@ -163,7 +163,8 @@ impl Cluster {
     /// floor for the last time, and read it before it was written: a listing sent after such
     /// an answer shows it, one sent before need not. So the first time the nodes are listed
     /// after the floor's read, and beside it from then on. The floor is read each time all
-    /// the same: the app may have been deleted and begun again under a lower one.
+    /// the same: should it be lower again, the gate is shut. Nothing here lowers the floor of an
+    /// app under a node that serves it; a deleted app's node acquires nothing any more.
     async fn read_history_gate(&self) -> Result<bool, String> {
         let list = || {
             let listing = wasmkeep_cluster::upgrade::list_nodes(&self.control_keys);
