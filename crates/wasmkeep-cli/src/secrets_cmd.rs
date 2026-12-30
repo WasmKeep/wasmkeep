@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use clap::{Args, Subcommand};
 use wasmkeep_cli::changes::{Change, Operation, Recording};
+use wasmkeep_server::https::bucket::{self as certificates, CertificateStore, SealedAgain};
 use wasmkeep_server::operator::{Recorder, Step, Target};
 use wasmkeep_server::secret_store::{self, SecretStore};
 use wasmkeep_server::secrets::{SecretSet, SecretsKey};
@@ -31,8 +32,9 @@ pub(crate) enum SecretsCommand {
     /// List classes (and the front's scope, `_front`) and names (never
     /// values) and the current seq.
     List(AppArgs),
-    /// Re-seal an app's secrets under a new key, and wrap its data keys (ADR
-    /// 0051) under it too (`--all`: every app under the prefix). Nodes need
+    /// Re-seal an app's secrets under a new key, and the certificates that its
+    /// nodes ordered, and wrap its data keys (ADR 0051) under it too (`--all`:
+    /// every app under the prefix). Nodes need
     /// the new key first (`--secrets-key` twice). `--finish`, run with this
     /// same version of wasmkeep, then deletes what the old key sealed.
     RotateKey(RotateArgs),
@@ -136,8 +138,8 @@ pub(crate) struct RotateArgs {
     /// The app, as TENANT/APP (or `--all`).
     #[arg(long, value_parser = crate::parse_app, required_unless_present = "all", conflicts_with = "all")]
     app: Option<(String, String)>,
-    /// Every app under the prefix that has secrets or data keys, deleted apps
-    /// that still have data keys included.
+    /// Every app under the prefix that has secrets, data keys or certificates,
+    /// deleted apps that still have data keys included.
     #[arg(long)]
     all: bool,
     /// The key the secrets are sealed with now. Optional with `--finish`: the
@@ -158,7 +160,8 @@ pub(crate) struct RotateArgs {
     /// The last step, once the old key is removed from every node: delete
     /// every sealed object another key sealed, so the old key opens nothing
     /// left in the bucket. Refused for an app whose current set, or one of
-    /// whose data keys, does not open with `--new-key`. Run it with the version
+    /// whose data keys, does not open with `--new-key`, or with a certificate
+    /// that neither this nor `--key` opens. Run it with the version
     /// of wasmkeep that ran the step before: an older one does not look at data
     /// keys, and can say that the old key is not needed when it is.
     #[arg(long)]
@@ -402,7 +405,8 @@ struct Visited {
     data_keys: bool,
 }
 
-/// `app` alone, or every app under the prefix that has secrets or data keys. A
+/// `app` alone, or every app under the prefix that has secrets, data keys or
+/// certificates (of one with neither of the first two only these are left). A
 /// sealed app may have no secrets, and one that was deleted may still have data
 /// keys: passed over, it would lose its state, or its backups, with the old key.
 async fn visited(
@@ -427,6 +431,10 @@ async fn visited(
     }
     for app in state_keys::apps_with_data_keys(store, prefix).await? {
         found.entry(app).or_default().1 = true;
+    }
+    let known = |tenant: &str, app: &str| found.contains_key(&(tenant.into(), app.into()));
+    for app in certificates::other_apps_with_certificates(store, prefix, known).await? {
+        found.insert(app, (false, false));
     }
     let visited = |((tenant, app), (secrets, data_keys))| Visited {
         tenant,
@@ -488,6 +496,34 @@ async fn wrap_data_keys(
         new.id()
     );
     Ok(())
+}
+
+/// Seals what the app's certificates have sealed again with `new`, each opened with `keys`,
+/// and says so if there is any. `change` begins before the first write. What no key opens
+/// is in what this returns.
+async fn certificates_again(
+    store: &Arc<dyn object_store::ObjectStore>,
+    prefix: &str,
+    (tenant, app): (&str, &str),
+    keys: &[SecretsKey],
+    new: &SecretsKey,
+    change: Option<&Change>,
+) -> anyhow::Result<Option<SealedAgain>> {
+    let certificates = CertificateStore::new(Arc::clone(store), prefix, tenant, app, keys.to_vec());
+    if certificates.sealed().await?.is_empty() {
+        return Ok(None);
+    }
+    if let Some(change) = change {
+        change.begin().await?;
+    }
+    let done = certificates.seal_again(new).await?;
+    println!(
+        "{tenant}/{app}: {} object(s) of its certificates sealed with key {} ({} already were).",
+        done.again + done.already,
+        new.id(),
+        done.already
+    );
+    Ok(Some(done))
 }
 
 /// What to do about a data key that is not under `key`, where it is not plain:
@@ -601,14 +637,17 @@ async fn finish(
     };
     change.finish(&result).await;
     result?;
+    let others = apps.iter().any(|one| !one.secrets && !one.data_keys);
     match app {
         Some((tenant, app)) => println!(
             "Only {tenant}/{app} was looked at. Before you destroy the old key, run --finish \
              --all: another app may still need it."
         ),
         None => println!(
-            "{} app(s) were looked at, all that have secrets or data keys under this prefix.",
-            apps.len()
+            "{} app(s) were looked at, all that have secrets{} data keys{} under this prefix.",
+            apps.len(),
+            if others { "," } else { " or" },
+            if others { " or certificates" } else { "" },
         ),
     }
     if apps.iter().any(|one| one.data_keys) {
@@ -674,8 +713,24 @@ async fn retire(
     keys: StateKeys,
 ) -> anyhow::Result<()> {
     let (tenant, app) = (&one.tenant, &one.app);
+    // Before anything is deleted: a node that still sealed with the old key may have
+    // written since the step before.
+    let opens = [old, std::slice::from_ref(key)].concat();
+    let at = (tenant.as_str(), app.as_str());
+    let certificates = certificates_again(store, prefix, at, &opens, key, None).await?;
+    if let Some(done) = certificates.as_ref().filter(|done| !done.left.is_empty()) {
+        let left: Vec<_> = done.left.iter().map(ToString::to_string).collect();
+        anyhow::bail!(
+            "KEEP THE OLD KEY: {} object(s) of the app's certificates do not open with key {}: {}. \
+             Pass the old key too, with --key, and run this again. One that no key opens can be \
+             deleted by hand: the nodes order another certificate",
+            left.len(),
+            key.id(),
+            left.join("; ")
+        );
+    }
     let mut finished = true;
-    if one.secrets || !one.data_keys {
+    if one.secrets || !(one.data_keys || certificates.is_some()) {
         let secrets = SecretStore::new(Arc::clone(store), prefix, tenant, app);
         let now_ms = secrets.bucket_now().await?.saturating_add(ahead_ms);
         let retired = secrets
@@ -1026,7 +1081,21 @@ fn execute(command: SecretsCommand, recording: Recording<'_>) -> anyhow::Result<
                     } else {
                         Ok(())
                     };
-                    if one.data_keys && !one.secrets {
+                    let change_of_one = scope.map(|_| change.as_ref());
+                    let at = (tenant, app);
+                    let sealed =
+                        certificates_again(&store, &prefix, at, &keys, &new, change_of_one).await;
+                    if let Ok(Some(done)) = &sealed {
+                        for why in &done.left {
+                            eprintln!(
+                                "warning: {tenant}/{app}: {why}. It stays as it is, and --finish \
+                                 will refuse until it opens or is deleted"
+                            );
+                        }
+                    }
+                    let no_secrets = one.data_keys || !matches!(sealed, Ok(None));
+                    let wrapped = wrapped.and(sealed.map(drop));
+                    if no_secrets && !one.secrets {
                         return wrapped;
                     }
                     crate::refuse_deleted_async(&store, &prefix, tenant, app).await?;

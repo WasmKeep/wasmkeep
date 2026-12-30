@@ -783,7 +783,7 @@ Usage: `wasmkeep secrets list [OPTIONS] --bucket <BUCKET> --app <APP> --key <KEY
 
 #### `wasmkeep secrets rotate-key`
 
-Re-seal an app's secrets under a new key, and wrap its data keys (ADR 0051) under it too (`--all`: every app under the prefix).
+Re-seal an app's secrets under a new key, and the certificates that its nodes ordered, and wrap its data keys (ADR 0051) under it too (`--all`: every app under the prefix).
 
 Usage: `wasmkeep secrets rotate-key [OPTIONS] --bucket <BUCKET> --new-key <NEW_KEY>`
 
@@ -792,7 +792,7 @@ Usage: `wasmkeep secrets rotate-key [OPTIONS] --bucket <BUCKET> --new-key <NEW_K
 | `--allow-unrecorded` |  | In an emergency, continue if the bucket cannot save the intent. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] |
 | `--app <APP>` |  | The app, as TENANT/APP (or `--all`) |
-| `--all` |  | Every app under the prefix that has secrets or data keys, deleted apps that still have data keys included |
+| `--all` |  | Every app under the prefix that has secrets, data keys or certificates, deleted apps that still have data keys included |
 | `--key <KEY>` |  | The key the secrets are sealed with now. |
 | `--new-key <NEW_KEY>` |  | The key to seal them with (with `--finish`: the key to keep) |
 | `--nodes-have-new-key` |  | Every node of the app already has the new key (`serve --secrets-key`, given twice during the change). |

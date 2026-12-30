@@ -940,6 +940,21 @@ pub async fn apps_with_secrets(
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
 ) -> Result<Vec<(String, String)>, SecretStoreError> {
+    let mut out = Vec::new();
+    for (t, a) in apps_under(store, prefix).await.map_err(bucket)? {
+        let found = SecretStore::new(Arc::clone(store), prefix, &t, &a);
+        if found.current().await?.is_some() {
+            out.push((t, a));
+        }
+    }
+    Ok(out)
+}
+
+/// Every app under `prefix` (`tenant/app`) that has anything in its folder, in order.
+pub(crate) async fn apps_under(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+) -> object_store::Result<Vec<(String, String)>> {
     let prefix = prefix.trim_matches('/');
     let root = if prefix.is_empty() {
         StorePath::from("apps")
@@ -947,21 +962,14 @@ pub async fn apps_with_secrets(
         StorePath::from(format!("{prefix}/apps"))
     };
     let mut out = Vec::new();
-    let tenants = store
+    for tenant in store
         .list_with_delimiter(Some(&root))
-        .await
-        .map_err(bucket)?;
-    for tenant in tenants.common_prefixes {
-        let apps = store
-            .list_with_delimiter(Some(&tenant))
-            .await
-            .map_err(bucket)?;
+        .await?
+        .common_prefixes
+    {
+        let apps = store.list_with_delimiter(Some(&tenant)).await?;
         for app in apps.common_prefixes {
-            let (Some(t), Some(a)) = (tenant.filename(), app.filename()) else {
-                continue;
-            };
-            let found = SecretStore::new(Arc::clone(store), prefix, t, a);
-            if found.current().await?.is_some() {
+            if let (Some(t), Some(a)) = (tenant.filename(), app.filename()) {
                 out.push((t.to_owned(), a.to_owned()));
             }
         }

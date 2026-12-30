@@ -385,7 +385,9 @@ wasmkeep secrets list --bucket s3://acme-wasmkeep/prod --app acme/shop --key sec
   Anything it leaves (those, and objects it cannot parse or that are too
   large) is counted: it warns and exits with an error, and a later run
   finishes. With `--all`, an app refused or left unfinished does not stop
-  the others; the run fails at the end. On a bucket with object
+  the others; the run fails at the end. Certificates that nodes ordered are
+  sealed with the same key: `rotate-key` seals them again, and `--finish` refuses an app
+  while one of them is under another key, unless `--key old.key` opens it. On a bucket with object
   versioning, the deleted objects stay as noncurrent versions until a
   lifecycle rule removes them.
 - **Finish with the version that rotated, never with an older one.** The

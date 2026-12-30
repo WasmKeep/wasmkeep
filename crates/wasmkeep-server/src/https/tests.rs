@@ -7,9 +7,12 @@ mod certificates;
 use certificates::{made, made_for};
 #[path = "../../tests/support/acme.rs"]
 mod acme;
+#[path = "../../tests/support/hooked_bucket.rs"]
+mod hooked_bucket;
 
 mod authority;
 mod in_bucket;
+mod new_secrets_key;
 
 struct Files {
     _dir: tempfile::TempDir,

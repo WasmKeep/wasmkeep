@@ -392,6 +392,11 @@ impl Kind {
         Ok(data)
     }
 
+    /// The id of the key that `object` was sealed with, without opening it.
+    pub(crate) fn sealed_with<'a>(&self, object: &'a [u8]) -> Result<&'a str, SecretsError> {
+        Ok(self.parse(object)?.0)
+    }
+
     /// The key id, the nonce, and the ciphertext with its tag.
     fn parse<'a>(
         &self,
@@ -439,7 +444,7 @@ pub fn seal(
 
 /// The key id an object was sealed with, without opening it.
 pub fn sealed_with(object: &[u8]) -> Result<String, SecretsError> {
-    Ok(SECRETS.parse(object)?.0.to_owned())
+    SECRETS.sealed_with(object).map(str::to_owned)
 }
 
 /// Opens object `seq` of the app at `place` with whichever of `keys` it

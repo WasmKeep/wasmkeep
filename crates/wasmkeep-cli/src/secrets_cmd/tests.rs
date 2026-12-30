@@ -30,8 +30,8 @@ mod finish {
     use wasmkeep_server::secrets::{SecretSet, SecretsKey};
 
     use super::super::{
-        Finish, StateKeyError, StateKeys, Visited, all_kept, finish, finish_one, finish_with_this,
-        told, visited, wrap_data_keys,
+        CertificateStore, Finish, StateKeyError, StateKeys, Visited, all_kept, certificates_again,
+        finish, finish_one, finish_with_this, told, visited, wrap_data_keys,
     };
 
     async fn seal(store: &Arc<dyn ObjectStore>, app: &str, keys: &[SecretsKey]) {
@@ -171,6 +171,88 @@ mod finish {
             let app = (want.tenant.clone(), want.app.clone());
             assert_eq!(visited(&store, "p", Some(&app)).await.unwrap(), [want]);
         }
+    }
+
+    /// Certificates of `app`, their account sealed with `with`.
+    async fn certificates(store: &Arc<dyn ObjectStore>, app: &str, with: &SecretsKey) {
+        use wasmkeep_server::https::bucket::{Account, PrivateKey};
+        let account = Account {
+            directory: "https://authority.test/directory".into(),
+            key: PrivateKey::new(b"a key".to_vec().into()),
+        };
+        let of = CertificateStore::new(Arc::clone(store), "p", "acme", app, vec![with.clone()]);
+        let there = of.account().await.unwrap().map(|(_, version)| version);
+        let put = of.write_account(with, &account, there).await.unwrap();
+        assert!(put.is_some());
+    }
+
+    async fn opens(store: &Arc<dyn ObjectStore>, app: &str, with: &SecretsKey) -> bool {
+        let keys = vec![with.clone()];
+        let of = CertificateStore::new(Arc::clone(store), "p", "acme", app, keys);
+        matches!(of.account().await, Ok(Some(_)))
+    }
+
+    /// An app with certificates and no secrets, which `--all` looks at too; and a node that
+    /// sealed with the old key after `rotate-key`: `--finish` refuses, with nothing deleted
+    /// and the object's name, and seals it again once it is given that key.
+    #[tokio::test]
+    async fn a_certificate_under_the_old_key_stops_the_finish() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let [old, new] = [(); 2].map(|()| SecretsKey::generate().unwrap());
+        let both = [old.clone(), new.clone()];
+        seal(&store, "shop", &both).await;
+        certificates(&store, "shop", &old).await;
+        certificates(&store, "bare", &old).await;
+        let named = |all: Vec<Visited>| -> Vec<_> { all.into_iter().map(|v| v.app).collect() };
+        let apps = named(visited(&store, "p", None).await.unwrap());
+        assert_eq!(apps, ["bare", "shop"]);
+        for app in ["bare", "shop"] {
+            let done = certificates_again(&store, "p", ("acme", app), &both, &new, None).await;
+            assert_eq!(done.unwrap().unwrap().again, 1);
+        }
+        assert!(opens(&store, "shop", &new).await);
+
+        let node =
+            CertificateStore::new(Arc::clone(&store), "p", "acme", "shop", vec![new.clone()]);
+        let (account, version) = node.account().await.unwrap().unwrap();
+        let put = node.write_account(&old, &account, Some(version)).await;
+        assert!(put.unwrap().is_some());
+        let before = all(&store).await;
+        let one = &visited(&store, "p", Some(&("acme".into(), "shop".into())))
+            .await
+            .unwrap()[0];
+        let e = finish_one(&store, "p", one, keeping(&new), now(), None).await;
+        let e = e.unwrap_err().to_string();
+        for part in ["KEEP THE OLD KEY", "tls/account", old.id(), "--key"] {
+            assert!(e.contains(part), "{part}: {e}");
+        }
+        assert_eq!(all(&store).await, before);
+        let e = finish(&store, "p", None, keeping(&new), now()).await;
+        assert!(e.unwrap_err().to_string().contains("1 of 2"));
+
+        let with_old = Finish {
+            old: std::slice::from_ref(&old),
+            ..keeping(&new)
+        };
+        finish(&store, "p", None, with_old, now()).await.unwrap();
+        for app in ["bare", "shop"] {
+            assert!(opens(&store, app, &new).await && !opens(&store, app, &old).await);
+        }
+        assert_eq!(ids(&store, "shop").await, [new.id()]);
+        // Nor were secrets made for the app that has none.
+        assert!(ids(&store, "bare").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_app_without_certificates_has_nothing_sealed_again() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let key = SecretsKey::generate().unwrap();
+        seal(&store, "shop", std::slice::from_ref(&key)).await;
+        let before = all(&store).await;
+        let keys = std::slice::from_ref(&key);
+        let done = certificates_again(&store, "p", ("acme", "shop"), keys, &key, None).await;
+        assert_eq!(done.unwrap(), None);
+        assert_eq!(all(&store).await, before);
     }
 
     /// `--finish` on what an older `rotate-key` left, which wraps no data

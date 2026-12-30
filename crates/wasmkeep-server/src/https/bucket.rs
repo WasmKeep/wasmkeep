@@ -221,6 +221,41 @@ impl Order {
     }
 }
 
+/// What became of an app's sealed objects when its secrets key was changed.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SealedAgain {
+    /// Now under the new key.
+    pub again: usize,
+    /// Under it before.
+    pub already: usize,
+    /// Those that no key at hand opens, each with its name.
+    pub left: Vec<TlsError>,
+}
+
+/// Every app under `prefix` (`tenant/app`) that has anything of a certificate, but those in
+/// `known`, which are not looked at.
+///
+/// # Errors
+/// The bucket's.
+pub async fn other_apps_with_certificates(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+    known: impl Fn(&str, &str) -> bool,
+) -> Result<Vec<(String, String)>, TlsError> {
+    let mut found = Vec::new();
+    for (tenant, app) in crate::secret_store::apps_under(store, prefix)
+        .await
+        .map_err(bucket)?
+    {
+        let of =
+            |t: &str, a: &str| CertificateStore::new(Arc::clone(store), prefix, t, a, Vec::new());
+        if !known(&tenant, &app) && of(&tenant, &app).any().await? {
+            found.push((tenant, app));
+        }
+    }
+    Ok(found)
+}
+
 /// The certificates of one app in the bucket, and what orders them.
 #[derive(Debug, Clone)]
 pub struct CertificateStore {
@@ -486,6 +521,112 @@ impl CertificateStore {
             return Err(TlsError::Unknown(name));
         }
         Ok(self.put(&name, body, None).await?.is_some())
+    }
+
+    /// Whether anything of a certificate is there.
+    ///
+    /// # Errors
+    /// The bucket's.
+    pub async fn any(&self) -> Result<bool, TlsError> {
+        let folder = self.path("tls");
+        let mut there = self.store.list(Some(&folder));
+        Ok(there.try_next().await.map_err(bucket)?.is_some())
+    }
+
+    /// Every object that can be sealed, by its name: all that are not known as text, so that
+    /// none is passed over.
+    ///
+    /// # Errors
+    /// The bucket's: a listing that is not whole is none.
+    pub async fn sealed(&self) -> Result<Vec<String>, TlsError> {
+        let names = self.names("tls").await?;
+        let text = |name: &str| {
+            let parts: Vec<_> = name.split('/').collect();
+            matches!(
+                parts[..],
+                ["tls", _, "order" | "current"] | ["tls", _, "challenge", _]
+            )
+        };
+        Ok(names.into_iter().filter(|n| !text(n)).collect())
+    }
+
+    /// Seals every sealed object again with `new`: the same, under the same name, each in
+    /// place of the version that was opened. One that changes meanwhile is read again, and
+    /// so is the listing, until all it holds is under `new` or [`SealedAgain::left`]: a node
+    /// whose first key is another may write while this runs.
+    ///
+    /// # Errors
+    /// The bucket's, or a node kept writing under another key. What was sealed again stays
+    /// so, and a later run goes on from there.
+    pub async fn seal_again(&self, new: &SecretsKey) -> Result<SealedAgain, TlsError> {
+        let mut keys = self.keys.clone();
+        keys.push(new.clone());
+        let mut again = 0;
+        for _ in 0..ATTEMPTS {
+            let mut done = SealedAgain::default();
+            for name in self.sealed().await? {
+                match self.seal_one_again(&keys, new, &name).await {
+                    // Deleted meanwhile.
+                    Ok(None) => {}
+                    Ok(Some(true)) => done.again += 1,
+                    Ok(Some(false)) => done.already += 1,
+                    Err(e @ (TlsError::Bucket(_) | TlsError::Busy(_))) => return Err(e),
+                    Err(e) => done.left.push(e),
+                }
+            }
+            again += done.again;
+            if done.again == 0 {
+                return Ok(SealedAgain {
+                    again,
+                    already: done.already.saturating_sub(again),
+                    ..done
+                });
+            }
+        }
+        Err(TlsError::Busy("tls".into()))
+    }
+
+    /// Whether it had to be; `None`: it is gone.
+    async fn seal_one_again(
+        &self,
+        keys: &[SecretsKey],
+        new: &SecretsKey,
+        name: &str,
+    ) -> Result<Option<bool>, TlsError> {
+        let of_it = |e| TlsError::Sealed(name.to_owned(), e);
+        for _ in 0..ATTEMPTS {
+            let Some((sealed, version)) = self.get(name, SEALED.largest()).await? else {
+                return Ok(None);
+            };
+            // Under `new` already, it is opened all the same: that is what is told of it.
+            let plain = SEALED.open(keys, &self.place(), name, &sealed);
+            let plain = plain.map_err(of_it)?;
+            if SEALED.sealed_with(&sealed).map_err(of_it)? == new.id() {
+                return Ok(Some(false));
+            }
+            if self.seal(name, new, &plain, Some(version)).await?.is_some() {
+                return Ok(Some(true));
+            }
+        }
+        Err(TlsError::Busy(name.to_owned()))
+    }
+
+    /// The names of the objects under `folder`, sorted.
+    async fn names(&self, folder: &str) -> Result<Vec<String>, TlsError> {
+        let listed: Vec<_> = self
+            .store
+            .list(Some(&self.path(folder)))
+            .try_collect()
+            .await
+            .map_err(bucket)?;
+        let app = self.path("");
+        let name = |at: &StorePath| {
+            let name = at.as_ref().strip_prefix(app.as_ref())?;
+            Some(name.trim_start_matches('/').to_owned())
+        };
+        let mut names: Vec<_> = listed.iter().filter_map(|m| name(&m.location)).collect();
+        names.sort_unstable();
+        Ok(names)
     }
 
     fn place(&self) -> Place<'_> {
