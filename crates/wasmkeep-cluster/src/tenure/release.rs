@@ -9,6 +9,7 @@ use super::Stall;
 use super::timer::within;
 use super::{NodeValidity, Timer};
 use crate::lease::{Bucket, Clock, Version};
+use crate::local_heads::Requirement;
 use crate::node_lease::{Hold, Owners, ReleaseAnswer, Released};
 
 /// How long a release is tried before it is left to the background.
@@ -139,9 +140,28 @@ where
     /// It waits for the write, and for what is read if that conflicts. Dropped there, the
     /// write may land.
     pub async fn one_try(&self, hold: &Hold) -> ReleaseAnswer {
-        let since = hold.head.by_record.since;
-        let stands = || since.is_none_or(|epoch| self.validity.valid_in(epoch));
+        let stands = || self.stands(hold);
         self.owners.release_answer_if(hold, stands).await
+    }
+
+    /// Whether a release of `hold` sent now keeps a tail (ADR 0046, rules 3 and 5): only then
+    /// is the gate read for it. By what [`Self::one_try`] writes: a tail that was resolved
+    /// stays too, if the release does not say how far its writes reach
+    /// ([`HoldHead::released_tail`](crate::hold_cell::HoldHead::released_tail)).
+    ///
+    /// The lease may end between this and the write. The release then stays pending, and the
+    /// next pass asks again.
+    pub fn keeps_tail(&self, hold: &Hold) -> bool {
+        let says = Requirement::released(hold, self.stands(hold));
+        let kept = hold.head.released_tail(says.as_ref(), hold.generation);
+        matches!(kept, Ok(Some(_)))
+    }
+
+    /// Whether this node's lease is the one that `hold` was acquired in, as far as its
+    /// release goes by that.
+    fn stands(&self, hold: &Hold) -> bool {
+        let since = hold.head.by_record.since;
+        since.is_none_or(|epoch| self.validity.valid_in(epoch))
     }
 
     /// One release, bounded by [`Releasing::attempt`]. One sent while

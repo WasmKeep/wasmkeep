@@ -1542,15 +1542,7 @@ impl Cluster {
     /// version 3 or stays pending, never on a stale "open". A release that
     /// keeps none reads nothing.
     async fn gate_for_release(&self, hold: &Hold) {
-        if !self.owners.witness_format()
-            && hold
-                .head
-                .peers
-                .released_tail(hold.generation)
-                .ok()
-                .flatten()
-                .is_some()
-        {
+        if !self.owners.witness_format() && self.releases().keeps_tail(hold) {
             self.witness_gate(false).await;
         }
     }
@@ -1996,7 +1988,7 @@ impl Cluster {
     }
 
     /// This node's releases, sent and judged by the shared code.
-    fn releases(
+    pub(super) fn releases(
         &self,
     ) -> Releases<'_, Self, ObjectStoreBucket, SystemClock, SystemClock, RuntimeTimer> {
         Releases::new(self, &self.owners, &self.validity)
@@ -2355,12 +2347,10 @@ impl Cluster {
         // (ADR 0046, rule 7): with the gate as last read closed, it is read
         // again (bounded) before such a release is tried. Never for a
         // release that keeps none, so no other app reads anything more.
-        if !self.owners.witness_format()
-            && entries.iter().any(|e| {
-                matches!(e, PendingEntry::Release(h)
-                    if h.head.peers.released_tail(h.generation).ok().flatten().is_some())
-            })
-        {
+        let releases = self.releases();
+        let keeps =
+            |e: &PendingEntry| matches!(e, PendingEntry::Release(h) if releases.keeps_tail(h));
+        if !self.owners.witness_format() && entries.iter().any(keeps) {
             self.witness_gate(false).await;
         }
         // Up to PENDING_CONCURRENCY entries at once: after a lapse a node
