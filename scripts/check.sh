@@ -134,7 +134,8 @@ channels_room=false; shard_check=false; agg_check=false; metrics_delta=false
 packages=(); sdk_ts=false; sdk_py=false; sdk_go=false; sdk_c=false; sdk_zig=false; sdk_d=false; sdk_moonbit=false
 for path in "${changed[@]}"; do
   case "$path" in
-    vendor/*.md) ;;
+    # Text, as scripts/ci-changes.sh has it: no Rust test reads these.
+    vendor/*.md|sdks/*/README.md|examples/*/README.md) ;;
     Cargo.toml|Cargo.lock|vendor/*|rust-toolchain.toml|.cargo/*|examples/*|sdks/*|wit/*|crates/wasmkeep-wit/*)
       rust=true; everything=true ;;
     crates/*/*|bench/compare/*|bench/roomload/*|bench/ledgerload/*|bench/shardload/*|bench/aggload/*)
