@@ -13,7 +13,7 @@
   },
   "overrides": {
     "@bytecodealliance/jco-std": {
-      "minimatch": "11.0.10"
+      "minimatch": "11.0.25"
     }
   }
 }
