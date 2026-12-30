@@ -22,6 +22,7 @@ import http.client
 import json
 import pathlib
 import sqlite3
+import string
 import subprocess
 import sys
 import tempfile
@@ -146,7 +147,7 @@ def from_nodes(args):
 
     good = True
     for index, target in enumerate(args.target):
-        out = pathlib.Path(args.out) / "abc"[index]
+        out = pathlib.Path(args.out) / string.ascii_lowercase[index]
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
             jobs = [pool.submit(one, out, c, n, target) for c, ns in found.items() for n in ns]
             good &= all([j.result() for j in jobs])

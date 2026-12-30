@@ -41,6 +41,7 @@ import asyncio
 import base64
 import os
 import pathlib
+import string
 import struct
 import sys
 import time
@@ -257,7 +258,7 @@ async def last(args):
                 return False
             await asyncio.sleep(0.5)
 
-    return all(await asyncio.gather(*(one(i, "abc"[n], t) for n, t in enumerate(args.target) for i in range(args.actors))))
+    return all(await asyncio.gather(*(one(i, string.ascii_lowercase[n], t) for n, t in enumerate(args.target) for i in range(args.actors))))
 
 
 def main():

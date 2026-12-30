@@ -6,6 +6,8 @@ import contextlib
 import io
 import json
 import pathlib
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -217,6 +219,57 @@ class TenuresCheck(unittest.TestCase):
         _, void = self.judged(("node-a.log", "interrupted", "fine"))
         self.assertEqual(void, ["flush in t: answers, and flushes cut"])
 
+    def test_a_fresh_answer_after_each_fault(self):
+        faults = [("a", 1000, 1100), ("cd", 51000, 51100)]
+        # No request at all for one actor. Another gets an old answer,
+        # then a new one only after the second death.
+        took = [(1, "a0", 1, 2), (1, "a0", 52, 53), (1, "a1", 2, 3), (1, "a1", 171, 172)]
+        verdict = tenures_check.check.Verdict()
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            tenures_check.again(verdict, faults, "ledgerh", {"a0", "a1", "a2"}, took)
+        self.assertEqual(len(verdict.failed), 2)
+        self.assertIn("missing: ['a0', 'a2']", output.getvalue())
+        self.assertIn("missing: ['a1', 'a2']", output.getvalue())
+
+
+def controls(run):
+    """Break copies of a passing six-node run. Require the intended failure each time."""
+    command = [sys.executable, "-I", tenures_check.__file__, "--six"]
+    subprocess.run([*command, run], check=True, stdout=subprocess.DEVNULL)
+    for fault in ("lost", "metrics", "silent"):
+        with tempfile.TemporaryDirectory(dir=run.parent) as folder:
+            copy = pathlib.Path(folder)
+            for name in ("read", "logs"):
+                shutil.copytree(run / name, copy / name)
+            for name in ("actions.jsonl", "rule.jsonl", "verify.log", *(f"events-{n}.jsonl" for n in "abcdef")):
+                shutil.copyfile(run / name, copy / name)
+            if fault == "lost":
+                look = [a for a in tenures_check.rows(copy / "actions.jsonl") if a["what"] == "before"][-1]
+                actor = next(a for a, pair in look["records"].items() if set(pair) == {"c", "d"})
+                path = copy / "read/nodes/f" / f"{actor}.txt"
+                path.write_text("".join(path.read_text().splitlines(True)[:-1]))
+                gate = "ledgerh, nodes f"
+            elif fault == "metrics":
+                path = copy / "rule.jsonl"
+                rows = tenures_check.rows(path)
+                del rows[-1]["nodes"]["e"]
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                gate = "final metrics from every node"
+            else:
+                at = max(a["at_ms"] for a in tenures_check.rows(copy / "actions.jsonl") if a["what"] == "kill")
+                path = copy / "logs/hledgerb.log"
+                lines = path.read_text().splitlines(True)
+                path.write_text("".join(line for line in lines if not (
+                    line.startswith("ack ") and line.split()[2] == "a2" and float(line.split()[1]) * 1000 > at)))
+                gate = "hledgerb, every actor acknowledges within 120 s after cd"
+            result = subprocess.run([*command, copy], capture_output=True, text=True)
+            if result.returncode != 1 or f"gate {gate}: FAIL" not in result.stdout:
+                sys.exit(result.stdout + result.stderr)
+            print(f"{fault}: rejected by {gate}")
+
 
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:2] == ["--six"]:
+        controls(pathlib.Path(sys.argv[2]))
+    else:
+        unittest.main()

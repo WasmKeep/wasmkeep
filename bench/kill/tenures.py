@@ -6,6 +6,9 @@ one node for long, and for the one about starts.
                --metrics PORT --binary BINARY --bucket s3://BUCKET/PREFIX --seconds S --every E
                --do "900 kill a" --do "6300 stop2 b" ...
 
+For six nodes, --node ID=ADDR:HTTP:CTL:METRICS per node. Only ledgers,
+all steady. "600 kill cd 60" kills c and d together for 60 seconds.
+
 The three nodes run under node.py with the two apps of README.md. The load is one
 write a second to each of 144 ledgers, 48 for each write mode, each write with an id
 of its own and sent again with it until acknowledged (logs/CLASS.log, the lines of
@@ -42,6 +45,7 @@ AWS_*. Standard library only.
 import argparse
 import asyncio
 import concurrent.futures
+import dataclasses
 import http.client
 import json
 import pathlib
@@ -55,13 +59,26 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import collect  # noqa: E402
 import pages  # noqa: E402
 from extra import Log  # noqa: E402
-from pairs import Client  # noqa: E402
+from pairs import Client, record_of  # noqa: E402
 
 # (class, how many actors): 48 for each write mode, over both record formats.
 LEDGERS = (("ledger", 24), ("hledger", 24), ("ledgerb", 24), ("hledgerb", 24), ("ledgerh", 48))
+SIX = {"ledger": 6, "hledger": 6, "ledgerb": 6, "hledgerb": 6, "ledgerh": 48}
 FLUSH, FLUSHERS = 12, ("t", "tb")
 # The wall clock of an event is 30 s: a flush asked for this long into it is cut.
 CUT_MS = 29_950
+
+
+@dataclasses.dataclass
+class Node:
+    addr: str
+    http: str
+    ctl: str
+    metrics: str
+
+    @property
+    def target(self):
+        return f"{self.addr}:{self.http}"
 
 
 def request(method, path, host="localhost"):
@@ -73,16 +90,20 @@ def request(method, path, host="localhost"):
 class Load:
     def __init__(self, args, logs):
         self.args, self.begun, self.end = args, time.monotonic(), time.monotonic() + args.seconds
-        self.targets = [f"{args.nodes[n]}:{args.http}" for n in "abc"]
+        self.targets = [node.target for node in args.nodes.values()]
+        self.ledgers = SIX.items() if args.six else LEDGERS
+        self.flushers = () if args.six else FLUSHERS
         # When clean stops are due that such an event would spoil.
         self.stops = [float(at) for at, what, *_ in (d.split() for d in args.do) if what[0] in "sa" and not at.endswith("!")]
-        self.logs = {c: Log(logs / f"{c}.log") for c, _ in LEDGERS}
-        self.logs.update({c: Log(logs / f"{c}.log") for c in FLUSHERS})
+        self.logs = {c: Log(logs / f"{c}.log") for c, _ in self.ledgers}
+        self.logs.update({c: Log(logs / f"{c}.log") for c in self.flushers})
 
     async def ledger(self, class_, index):
         name, log = f"a{index}", self.logs[class_]
         pattern, late = index % 3, index // 9 % 2 == 1
-        node, n, due = index // 3 % 3, 0, self.begun + index / 48
+        node, n, due = index // 3 % len(self.targets), 0, self.begun + index / 48
+        if self.args.six:
+            node, pattern, late = index * len(self.targets) // SIX[class_], 0, False
         client = Client(self.targets[node])
         while True:
             since = time.monotonic() - self.begun
@@ -108,14 +129,14 @@ class Load:
                     log.line("err", name, op, "gave-up")
                     break
                 client.close()
-                node = (node + 1) % 3
+                node = (node + 1) % len(self.targets)
                 client = Client(self.targets[node])
                 await asyncio.sleep(0.25)
                 if late:
                     # Its next tenure begins with a read, and the write comes 10 s later.
                     while time.monotonic() - tries < 300 and (await client.ask("GET", class_, name, 10))[0] != 200:
                         client.close()
-                        node = (node + 1) % 3
+                        node = (node + 1) % len(self.targets)
                         client = Client(self.targets[node])
                         await asyncio.sleep(0.25)
                     log.line("err", name, op, "waited-10-s")
@@ -127,7 +148,7 @@ class Load:
         durable. Once in two and a half minutes the event is cut in the middle of its flush, and
         the next one writes nothing itself: what it says is about the cut one's write."""
         name, log = f"f{index}", self.logs[class_]
-        node, n, due, look = index % 3, 0, False, False
+        node, n, due, look = index % len(self.targets), 0, False, False
         client = Client(self.targets[node])
         await asyncio.sleep(index)
         while time.monotonic() < self.end - 35:
@@ -145,13 +166,13 @@ class Load:
             else:
                 log.line("err", name, op, re.sub(r"\s+", "_", f"http-{status}:{body[:60]}" if status else body))
                 client.close()
-                node = (node + 1) % 3
+                node = (node + 1) % len(self.targets)
                 client = Client(self.targets[node])
             await asyncio.sleep(1)
         client.close()
 
     async def run(self):
-        await asyncio.gather(*(self.ledger(c, i) for c, many in LEDGERS for i in range(many)), *(self.flusher(c, i) for c in FLUSHERS for i in range(FLUSH)))
+        await asyncio.gather(*(self.ledger(c, i) for c, many in self.ledgers for i in range(many)), *(self.flusher(c, i) for c in self.flushers for i in range(FLUSH)))
 
 
 class Leases(threading.Thread):
@@ -199,7 +220,7 @@ class Deaths:
         print(time.strftime("%H:%M:%S", time.gmtime()), what, more, flush=True)
 
     async def control(self, node, what):
-        reader, writer = await asyncio.open_connection(self.args.nodes[node], int(self.args.ctl), limit=1 << 16)
+        reader, writer = await asyncio.open_connection(self.args.nodes[node].addr, int(self.args.nodes[node].ctl), limit=1 << 16)
         self.note(what, node=node)
         writer.write(request("POST", what))
         said = (await asyncio.wait_for(reader.read(), 70)).decode().splitlines()[-1]
@@ -216,7 +237,7 @@ class Deaths:
             while True:
                 try:
                     async with asyncio.timeout(3):
-                        reader, writer = await asyncio.open_connection(self.args.nodes[node], int(self.args.http))
+                        reader, writer = await asyncio.open_connection(self.args.nodes[node].addr, int(self.args.nodes[node].http))
                         writer.write(request("GET", "_wasmkeep/ready", collect.HOST[class_]))
                         status = (await reader.read(12)).split()[1:2]
                         writer.close()
@@ -237,10 +258,10 @@ class Deaths:
     async def early(self):
         """What each node read early for a takeover so far (its metrics)."""
         out = {}
-        for node, ip in self.args.nodes.items():
+        for node, spec in self.args.nodes.items():
             try:
                 async with asyncio.timeout(10):
-                    reader, writer = await asyncio.open_connection(ip, int(self.args.metrics))
+                    reader, writer = await asyncio.open_connection(spec.addr, int(spec.metrics))
                     writer.write(request("GET", "metrics"))
                     text = (await reader.read()).decode()
                     writer.close()
@@ -254,9 +275,9 @@ class Deaths:
     async def callers(self, nodes):
         """One actor on each other node, before anything happens to `nodes`."""
         self.round += 1
-        self.calling = [n for n in "abc" if n not in nodes] or list("abc")
+        self.calling = [n for n in self.args.nodes if n not in nodes] or list(self.args.nodes)
         for n in self.calling:
-            client = Client(f"{self.args.nodes[n]}:{self.args.http}")
+            client = Client(self.args.nodes[n].target)
             await client.ask("GET", "t", f"caller-{self.round}-{n}/fired", 20)
             client.close()
 
@@ -272,7 +293,7 @@ class Deaths:
     async def calls(self, node, moment):
         """Calls between actors to a node that starts: `after` says whether one was sent
         once the node had said that it is ready."""
-        target, called, lines = f"{self.args.nodes[node]}:{self.args.http}", f"called-{self.round}-{node}", []
+        target, called, lines = self.args.nodes[node].target, f"called-{self.round}-{node}", []
         give_up = time.monotonic() + 130
 
         def over():
@@ -296,7 +317,7 @@ class Deaths:
         asked = urllib.parse.urlencode({"to": f"t/{called}", "path": "/" + "durable"}, safe="/")
 
         async def one(origin):
-            client = Client(f"{self.args.nodes[origin]}:{self.args.http}")
+            client = Client(self.args.nodes[origin].target)
             while not over():
                 sent = time.monotonic()
                 status, _, body = await client.ask("POST", "t", f"caller-{self.round}-{origin}/call?{asked}", 10)
@@ -347,10 +368,34 @@ class Deaths:
         many = await asyncio.to_thread(go)
         self.note("looked", nodes=nodes, actors=many)
 
+    def records(self):
+        def read(actor):
+            app = collect.APP[actor.split("/")[0]]
+            store = pages.Bucket(self.bucket)
+            try:
+                status, body = store.get(f"{self.prefix}/state/{app}/owners/{actor}")
+                if status != 200:
+                    raise RuntimeError(f"{actor}: owner http {status}")
+                return actor, record_of(body)
+            finally:
+                store.con.close()
+
+        actors = (f"{c}/a{i}" for c, many in SIX.items() for i in range(many))
+        return dict(self.pool.map(read, actors))
+
+    async def down(self, nodes, seconds):
+        self.note("before", records=await asyncio.to_thread(self.records))
+        await asyncio.gather(*(self.control(n, "kill") for n in nodes))
+        await asyncio.sleep(seconds)
+        if len(nodes) == 1:
+            self.note("survivors", records=await asyncio.to_thread(self.records))
+        await asyncio.gather(*(self.control(n, "start") for n in nodes))
+        await asyncio.gather(*(self.ready(n) for n in nodes))
+
     async def one(self, words):
         what, node = words[0], words[1] if len(words) > 1 else None
-        await self.callers(node or "abc")
-        await self.look(node or "abc")
+        await self.callers(node or "".join(self.args.nodes))
+        await self.look(node or "".join(self.args.nodes))
         if what in ("kill", "kill0"):
             await self.control(node, "kill")
             await asyncio.sleep(75 if what == "kill" else 0)
@@ -365,9 +410,9 @@ class Deaths:
             await self.control(node, "kill" if what == "stopkill" else "stop")
             await self.started(node)
         elif what in ("all", "allkill"):
-            await asyncio.gather(*(self.control(n, "stop") for n in "abc"))
-            await asyncio.gather(*(self.control(n, "start") for n in "abc"))
-            await asyncio.gather(*(self.ready(n) for n in "abc"))
+            await asyncio.gather(*(self.control(n, "stop") for n in self.args.nodes))
+            await asyncio.gather(*(self.control(n, "start") for n in self.args.nodes))
+            await asyncio.gather(*(self.ready(n) for n in self.args.nodes))
             if what == "allkill":
                 await asyncio.sleep(1)
                 await self.control(node, "kill")
@@ -380,28 +425,40 @@ class Deaths:
             at, *words = asked.split()
             await asyncio.sleep(max(0, self.begun + float(at.rstrip("!")) - time.monotonic()))
             self.note("begin", action=" ".join(words))
-            await self.one(words)
+            if self.args.six:
+                await self.down(words[1], int(words[2]))
+            else:
+                await self.one(words)
             self.note("end", action=" ".join(words))
-            # The takeovers are over by then: what they used is counted.
-            await asyncio.sleep(30)
-            await self.early()
+            if not self.args.six:
+                # The takeovers are over by then: what they used is counted.
+                await asyncio.sleep(30)
+                await self.early()
 
 
 async def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--out", type=pathlib.Path, required=True)
     parser.add_argument("--node", action="append", required=True)
-    for name in ("--http", "--ctl", "--metrics", "--binary", "--bucket"):
+    for name in ("--http", "--ctl", "--metrics"):
+        parser.add_argument(name)
+    for name in ("--binary", "--bucket"):
         parser.add_argument(name, required=True)
     parser.add_argument("--seconds", type=float, required=True)
     parser.add_argument("--every", type=float, required=True, help="the time between two deaths")
     parser.add_argument("--do", action="append", default=[])
     args = parser.parse_args()
-    args.nodes = dict(n.split("=") for n in args.node)
+    args.nodes = {}
+    for spec in sorted(args.node):
+        name, value = spec.split("=")
+        args.nodes[name] = Node(*value.split(":")) if ":" in value else Node(value, args.http, args.ctl, args.metrics)
+    args.six = len(args.nodes) == 6
     (args.out / "logs").mkdir(parents=True, exist_ok=True)
-    writing = threading.Lock()
-    for node in ("a", "b", "c", "held-a", "held-b", "held-c"):
-        Leases(args, node, writing).start()
+    if not args.six:
+        writing = threading.Lock()
+        for node in args.nodes:
+            Leases(args, node, writing).start()
+            Leases(args, "held-" + node, writing).start()
     load = Load(args, args.out / "logs")
     deaths = asyncio.create_task(Deaths(args, load.begun).run())
     writing = asyncio.create_task(load.run())

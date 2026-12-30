@@ -25,7 +25,7 @@ and [results for 0.28.0 on 2026-12-30](../results/2026-12-30-v0.28.0-kill-test/R
   ([gates](PLAN.md#uploads-that-hang-the-gates)). So do its rounds `told`, in which an upload of a
   dead node lands after another node answered a read ([gates](PLAN.md#what-a-read-said-stands-the-gates)).
 - `rule.py` records app status and metrics in `rule.jsonl`. It takes a final
-  sample before shutdown. Both apps must have three live nodes advertising
+  sample before shutdown. Both apps must have every live node advertising
   `history-by-record`, and each node must return readable metrics for the check.
 - `tenures.sh` runs the cells in which nodes hold their actors for long, and the one
   about starts: `tenures.py` makes the load, the deaths, the clean stops and the
@@ -66,6 +66,38 @@ and [results for 0.28.0 on 2026-12-30](../results/2026-12-30-v0.28.0-kill-test/R
 5. `run.sh`, then copy each node's events file beside its results as
    `events-a.jsonl`, `events-b.jsonl`, `events-c.jsonl` and its log as `node-a.log`
    and so on, and run `check.py`.
+
+## Six nodes on three machines
+
+Run [the cell](PLAN.md#six-nodes-the-gates) once with the released binary
+and a fresh prefix in a real bucket. It needs only the ledger guest. Enable
+recorded heads for **both** apps before deploy. Deploy `kill/main` with
+`ledger` and `ledgerb` (batched), `kill/held` with `hledger`, `hledgerb`
+(batched) and `ledgerh` (peer-held), all open. Start six processes under
+`node.py` as above, a/b together, c/d together, e/f together. Each serves
+both apps, with ids `a` and `held-a` and so on. Give each its own data and
+cache directories and listeners, including the TLS cluster port. Finalize
+both apps with all six up.
+
+Set `KILL_BIN` to the absolute path of the same binary on the driver,
+`KILL_BUCKET` to the shared prefix and `AWS_ENDPOINT` (path style),
+`AWS_REGION`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` as for
+`pages.py`. Each entry below is `ID=ADDR:HTTP:CTL:METRICS`, where CTL is
+the private control port of `node.py`. Only allow the driver there.
+
+```sh
+export KILL_NODES="a=$A b=$B c=$C d=$D e=$E f=$F"
+bench/kill/tenures.sh "$run" six
+# Copy events-a.jsonl through events-f.jsonl and the six node logs into "$run".
+python3 -I bench/kill/tenures_check.py "$run" --six
+python3 -I bench/test_tenures_check.py --six "$run"
+```
+
+The last command checks that damaged copies fail. For the loopback trial
+use `six --short` with six separate addresses, the local binary and Moto.
+It kills at 35 and 110 s, restarts after 40 s and ends load at 195 s.
+The usual three-node commands still take `KILL_A`, `KILL_B`, `KILL_C`
+and the three shared ports when `KILL_NODES` is unset.
 
 ## Paused owners and moving clocks
 

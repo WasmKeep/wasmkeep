@@ -231,9 +231,9 @@ def upgraded(lines):
     return lines[-1:] == ["upgraded"] and not waiting
 
 
-def judge_rule(verdict, run, anchors=False, apps=rule.APPS):
+def judge_rule(verdict, run, anchors=False, apps=rule.APPS, ids="abc"):
     """Whether the apps went by their ownership records (rule.py)."""
-    for name, good, detail in rule.judge(run, anchors, apps):
+    for name, good, detail in rule.judge(run, anchors, apps, ids):
         verdict.gate(name, good, detail)
 
 
@@ -261,11 +261,11 @@ def judge_reads(verdict, run, class_, folders):
     metric(f"kill/{mode}/read_answers", answers)
 
 
-def judge_all_open(verdict, run):
+def judge_all_open(verdict, run, ids="abc"):
     """Every actor that the bucket lists, whatever wrote it, opened by each node."""
     listed = json.loads((run / "read/bucket1/actors.json").read_text(encoding="utf-8"))
     every = [(c, n) for c, names in listed.items() for n in names]
-    shut = [f"{c}/{n} on {node}" for node in "abc" for c, n in every if lines_of(run / "read/nodes" / node, c, n) is None]
+    shut = [f"{c}/{n} on {node}" for node in ids for c, n in every if lines_of(run / "read/nodes" / node, c, n) is None]
     verdict.gate("no actor that a node does not open", bool(every) and not shut, "; ".join(shut[:5]) or f"{len(every)} actors through each node")
 
 
