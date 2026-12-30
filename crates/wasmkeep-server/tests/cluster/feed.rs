@@ -7,6 +7,8 @@ use object_store::{ObjectStoreExt, path::Path as StorePath};
 enum Op {
     List,
     Get,
+    /// A read of whether the app's ownership records carry a head.
+    Setting,
     Put,
     Delete,
 }
@@ -38,11 +40,10 @@ impl Counted {
     }
 
     fn note(&self, op: Op, key: &str) {
-        // One more in an app finalized at a version that goes by the ownership records (ADR
-        // 0068), which these tests run as and before it: not counted.
-        if op == Op::Get && key.ends_with("/recorded-head") {
-            return;
-        }
+        // Counted apart ([`settings`]): only a version that goes by the ownership records (ADR
+        // 0068) asks it, and these tests run as one from before too.
+        let setting = op == Op::Get && key.ends_with("/recorded-head");
+        let op = if setting { Op::Setting } else { op };
         self.log.lock().unwrap().push(Logged {
             op,
             key: key.to_owned(),
@@ -142,6 +143,12 @@ impl ObjectStore for Counted {
     }
 }
 
+/// One poll asks at most once whether the app's records carry a head.
+fn settings(poll: &[Logged]) {
+    let asked = poll.iter().filter(|e| e.op == Op::Setting).count();
+    assert!(asked <= 1, "{asked} reads of the setting: {poll:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn feed_one_poll_projection_cost_and_read_only() {
     feed_one_poll_projection_cost_and_read_only_on(Arc::new(InMemory::new())).await;
@@ -197,6 +204,7 @@ async fn feed_one_poll_projection_cost_and_read_only_on(store: Arc<dyn ObjectSto
     let (reader, log) = Counted::over(&store);
     assert_eq!(poll(&args, &reader, "").await.unwrap(), 0);
     let first = log.lock().unwrap().clone();
+    settings(&first);
     assert_eq!(first.iter().filter(|e| e.op == Op::List).count(), 1);
     assert!(first.iter().filter(|e| e.op == Op::Get).all(|e| {
         e.key.starts_with("state/default/default/actors/")
@@ -229,6 +237,7 @@ async fn feed_one_poll_projection_cost_and_read_only_on(store: Arc<dyn ObjectSto
     log.lock().unwrap().clear();
     assert_eq!(poll(&args, &reader, "").await.unwrap(), 0);
     let second = log.lock().unwrap().clone();
+    settings(&second);
     assert_eq!(second.iter().filter(|e| e.op == Op::List).count(), 1);
     // Four markers, the app's upgrade floor, and whether the app is sealed.
     assert_eq!(second.iter().filter(|e| e.op == Op::Get).count(), 6);
@@ -258,6 +267,7 @@ async fn feed_one_poll_projection_cost_and_read_only_on(store: Arc<dyn ObjectSto
         vec![("a".into(), 3), ("b".into(), 3)]
     );
     let third = log.lock().unwrap().clone();
+    settings(&third);
     assert_eq!(third.iter().filter(|e| e.op == Op::List).count(), 1);
     assert!(
         third
@@ -506,6 +516,7 @@ async fn feed_snapshot_head_preserves_commit_stamp() {
     let (reader, log) = Counted::over(&store);
     assert_eq!(poll(&args, &reader, "").await.unwrap(), 0);
     let log = log.lock().unwrap();
+    settings(&log);
     assert_eq!(log.iter().filter(|e| e.op == Op::List).count(), 1);
     assert_eq!(log.iter().filter(|e| e.op == Op::Get).count(), 8);
     use parquet::file::reader::{FileReader, SerializedFileReader};
@@ -678,6 +689,7 @@ async fn feed_f4_delete_restore_and_absent() {
     );
     log.lock().unwrap().clear();
     assert_eq!(poll(&args, &reader, "").await.unwrap(), 0);
+    settings(&log.lock().unwrap());
     assert_eq!(
         log.lock()
             .unwrap()

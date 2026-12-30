@@ -869,9 +869,17 @@ fn an_accepted_loss_by_record_keeps_only_a_head_that_the_bucket_has() {
     let (loss, after) = accept(&own_tail, failed);
     assert!(matches!(loss, Err(BucketError::Unavailable(_))), "{loss:?}");
     assert_eq!(after, own_tail);
-    let (loss, after) = accept(&own_tail, Some(Ok(up_to(4, 3))));
-    assert!(matches!(loss, Ok(Loss::NotWhole(_))), "{loss:?}");
-    assert_eq!(after, own_tail);
+    // Neither of two heads can leave out what breaks off: what the first said stands.
+    for (r, listing) in [
+        (&own_tail, Some(Ok(up_to(4, 3)))),
+        (&own_tail, left_out(2)),
+        (&behind, left_out(1)),
+        (&behind, Some(Ok(up_to(4, 2)))),
+    ] {
+        let (loss, after) = accept(r, listing);
+        assert!(matches!(loss, Ok(Loss::NotWhole(_))), "{r:?}: {loss:?}");
+        assert_eq!(&after, r);
+    }
 }
 
 /// A hold that begins while the history is listed: nothing is given up of what it carries.
