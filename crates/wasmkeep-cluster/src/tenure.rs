@@ -6,16 +6,25 @@
 //! - [`LeaseView`]: what a hold's own work asks of it, above all whether it may still act.
 //! - [`Uploads`]: an object of its own to the history, and what is acknowledged, against a
 //!   [`HistoryStore`].
+//! - [`Restores`]: what comes before all of it: the actor's history, found and proven, against
+//!   a [`Restoring`].
 //!
 //! No future here is said to be `Send`: it is if the caller's types are, as a server's, and
 //! need not be in a simulation. Nothing here blocks: in a simulation that would stop the time.
 
+mod restore;
 mod signal;
 mod timer;
 mod upload;
 mod validity;
 mod view;
 
+#[cfg(madsim)]
+pub use restore::RestoreFault;
+pub use restore::{
+    Asked, Chain, DISCOVERY, Discovery, Judged, Listings, NotRestored, RestoreNote, Restored,
+    Restores, Restoring, Without, judge,
+};
 pub use signal::{Changes, Closed, Signal};
 #[cfg(madsim)]
 pub use timer::Stall;

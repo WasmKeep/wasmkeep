@@ -18,9 +18,7 @@ use object_store::path::Path as StorePath;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
 use wasmkeep_cluster::actor_restore::Origin;
 use wasmkeep_cluster::ancestry;
-use wasmkeep_cluster::local_heads::{
-    Proof, Requirement, collected_by_its_holder, linked_back, prove,
-};
+use wasmkeep_cluster::local_heads::Requirement;
 use wasmkeep_cluster::recorded_head::Position;
 use wasmkeep_cluster::replication::{
     EMPTY, Listing, Plan, Segment, SegmentId, collectable, idle_collectable, plan_restore,
@@ -90,13 +88,6 @@ pub(crate) enum ReplicaError {
     /// activated, retryable (503).
     #[error("the actor's recorded head is not visible yet: {0}")]
     Visibility(String),
-    /// A link of the chain is missing while a recorded floor is to be
-    /// reached: a listing behind its writes, listed again like
-    /// [`Self::Visibility`]; still missing once the discovery bound is
-    /// spent, it is reported as [`Self::Restore`] (ADR 0035, S6). Never
-    /// returned by [`Replica::restore`].
-    #[error("restore: {0}")]
-    MissingLink(String),
     /// An object of the plan is one that the app takes no more (ADR 0051, section 7):
     /// planned once more without it. Never returned by [`Replica::restore`].
     #[error("restore: {0}")]
@@ -113,11 +104,19 @@ pub(crate) enum ReplicaError {
     Keys(String),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What [`jittered`] takes for the clock, in a test that compares times.
+    static JITTER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 /// `d` plus a uniform 0 to 20 percent (ADR 0035, section 3).
 pub(crate) fn jittered(d: std::time::Duration) -> std::time::Duration {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |t| t.subsec_nanos());
+    #[cfg(test)]
+    let nanos = JITTER.get().unwrap_or(nanos);
     d + d.mul_f64(f64::from(nanos % 1_000) / 5_000.0)
 }
 

@@ -43,4 +43,8 @@ pub enum Stall {
     Began,
     /// The bucket has it: before it is acknowledged.
     Answered,
+    /// A restore: the history was listed, and nothing is made of it yet.
+    Listed,
+    /// A restore: before the hold is asked and told.
+    BeforeVerify,
 }

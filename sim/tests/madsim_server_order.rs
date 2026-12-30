@@ -10,18 +10,11 @@
 //!   the real `Owners::acquire_prepared` with the recorded-head format
 //!   enabled, the node's `LocalHeads::prepare` as its preparation hook,
 //!   `transferred` on success and `finished` on failure.
-//! - **Discovery** (`replica.rs`, `Replica::restore`): the floor read once
-//!   from the hold (`LeaseHold::floor`), at most ten listings with the
-//!   server's pauses and jitter inside one 15 s deadline, the hold's
-//!   validity checked before each pause.
-//! - **The gate** (`Replica::restore_within`): list, `plan_restore`,
-//!   `prove` on the plan's chain, `linked_back` only on `Missing` with a
-//!   snapshot base (the floor then dropped), refusal, the empty-plan
-//!   return, the local file at the plan's head (proving an exact floor
-//!   only there), else the replay (`Replica::download`: pre-apply
-//!   checksums checked, then `prove` again on the replayed sums).
-//! - **Activation**: `hold_cell::verify` with the verified head before
-//!   any upload; a hold that lapsed meanwhile is late.
+//! - **The restore**: the server's own code (`tenure::Restores`), over a
+//!   bucket and a disk of the simulation's: at most ten listings within the
+//!   deadline, what each proves of the floor, the local file, the replay, and
+//!   the hold that takes the head that was found or is late. A process is
+//!   paused in it now and then, and some are given up in the middle.
 //! - **Uploads**: the server's own code (`tenure::Uploads`), paused where a
 //!   process may be, to a bucket that now and then loses an answer or fails:
 //!   create-only segments acknowledged into the cell, a periodic snapshot
@@ -56,17 +49,18 @@
 //! it restored and crashes). Releases' objects are listed out of order
 //! within their lag, so missing links are relisted.
 //!
-//! Broken orderings (each must be caught): using the local file at the
-//! plan's head before the floor is proven, taking a snapshot base as
-//! proof without `linked_back`, and labelling a snapshot at the head over
-//! another database (caught on the `linked_back` route, where the base is
-//! trusted on its label alone). And the upload itself, broken: one that is
-//! acknowledged without a look at the hold loses a write here, for the
-//! record of a hold that was let go meanwhile does not ask for it.
+//! Broken in the server's restore (each must be caught): using the local file at
+//! the plan's head before the floor is proven, taking a snapshot base as
+//! proof without `linked_back`, listing again for a hold that ended, and opening
+//! the actor though the hold did not take what was found. In the simulation: a
+//! snapshot at the head labelled over another database (caught on the
+//! `linked_back` route, where the base is trusted on its label alone). And the
+//! upload itself, broken: one that is acknowledged without a look at the hold
+//! loses a write here, for the record of a hold that was let go meanwhile does
+//! not ask for it.
 //!
-//! The rest of the order is transcribed by hand: reordering `replica.rs`
-//! would not fail this simulation. Moving the gate's ordering into the cluster crate
-//! so the server and this case share it is the follow-up.
+//! Not here: an app whose nodes go by the ownership record alone, and a tail to
+//! resolve. The rest of a hold, its acquisition and its end, is transcribed.
 //!
 //! `RUSTFLAGS="--cfg madsim" cargo test -p wasmkeep-sim --target-dir target/madsim`
 
@@ -74,6 +68,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use std::collections::{BTreeMap, HashMap};
+use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -82,19 +77,17 @@ use madsim::runtime::Runtime;
 use madsim::time::{Instant, sleep};
 use wasmkeep_cluster::hold_cell;
 use wasmkeep_cluster::lease::{Bucket, BucketError, Clock, LeaseConfig, Version};
-use wasmkeep_cluster::local_heads::{
-    LocalHeads, Proof, Requirement, collected_by_its_holder, linked_back, prove,
-};
+use wasmkeep_cluster::local_heads::{LocalHeads, Requirement};
 use wasmkeep_cluster::node_lease::{
     AcquireError, Hold, NodeLeaseObject, NodeState, OwnerRecord, Owners, Released,
 };
 use wasmkeep_cluster::recorded_head::Position;
 use wasmkeep_cluster::replication::{
-    EMPTY, Listing, PlanError, Segment, SegmentId, collectable, plan_restore, segment_key,
-    snapshot_key,
+    EMPTY, Listing, Plan, Segment, SegmentId, collectable, segment_key, snapshot_key,
 };
 use wasmkeep_cluster::tenure::{
-    Cell, Failure, HistoryStore, LeaseView, NodeValidity, Note, UploadFault, Uploads,
+    Cell, Chain, Discovery, Failure, HistoryStore, LeaseView, NodeValidity, NotRestored, Note,
+    RestoreFault, RestoreNote, Restored, Restores, Restoring, UploadFault, Uploads, Without,
 };
 use wasmkeep_sim::driver::{SimTimer, stall_by};
 use wasmkeep_sim::rng::Rng;
@@ -102,10 +95,6 @@ use wasmkeep_sim::rng::Rng;
 const KEY: &str = "owners/t/c/a";
 const EPOCH_MS: u64 = 1_000_000;
 const NODES: [&str; 3] = ["a", "b", "c"];
-
-/// `replica.rs`: `DISCOVERY` and `RELIST_MS`.
-const DISCOVERY: Duration = Duration::from_secs(15);
-const RELIST_MS: [u64; 9] = [100, 200, 400, 800, 1_600, 1_600, 1_600, 1_600, 1_600];
 
 fn seeds() -> u64 {
     wasmkeep_sim::seeds()
@@ -198,7 +187,7 @@ impl HistoryStore for MemHistory<'_> {
     type Key = String;
     type Object = Sent;
     type Bytes = Sent;
-    type Refused = std::convert::Infallible;
+    type Refused = Infallible;
 
     fn bytes(object: &Sent) -> &[u8] {
         object
@@ -478,6 +467,10 @@ enum Breaks {
     Mislabel,
     /// An upload acknowledged without asking whether the hold may still act.
     Unchecked,
+    /// The history is listed again whether the hold still lives or not.
+    PausesUnasked,
+    /// The actor is opened whether the hold takes what was found or not.
+    OpensUnverified,
 }
 
 impl Breaks {
@@ -487,14 +480,16 @@ impl Breaks {
             _ => UploadFault::None,
         }
     }
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Fail {
-    Visibility,
-    MissingLink,
-    Restore,
-    Late,
+    fn restore(self) -> RestoreFault {
+        match self {
+            Self::LocalFirst => RestoreFault::LocalFirst,
+            Self::SnapshotProves => RestoreFault::SnapshotProves,
+            Self::PausesUnasked => RestoreFault::PausesUnasked,
+            Self::OpensUnverified => RestoreFault::OpensUnverified,
+            Self::None | Self::Mislabel | Self::Unchecked => RestoreFault::None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -510,6 +505,8 @@ enum Counter {
     FirstCycle,
     MissingLinks,
     Late,
+    /// Restores given up in the middle.
+    Cuts,
     Refusals,
     Relists,
     LinkedBack,
@@ -554,160 +551,211 @@ impl Ctx {
     }
 }
 
-/// `Replica::restore_within`, step by step.
-async fn restore_within(
-    ctx: &Ctx,
-    node: &Node,
-    rng: &Mutex<Rng>,
-    floor: Option<&Requirement>,
-) -> Result<(SegmentId, u64, Via), Fail> {
-    ctx.linked.store(false, Ordering::SeqCst);
-    let latency = rng.lock().unwrap().below(20);
-    sleep(Duration::from_millis(1 + latency)).await;
-    // `list_listed`, then `Listing::from_keys` (`restore_within`).
-    let keys = ctx.mem.list();
-    let listing = Listing::from_keys(keys.iter().map(String::as_str));
-    // `plan_restore`; a missing link with a known floor is relisted.
-    let plan = plan_restore(&listing).map_err(|e| match e {
-        PlanError::Missing { .. }
-            if floor.is_some_and(|f| matches!(f.head, Position::Known { .. })) =>
-        {
-            Fail::MissingLink
-        }
-        _ => Fail::Restore,
-    })?;
-    let file = *node.file.lock().unwrap();
-    if ctx.breaks == Breaks::LocalFirst
-        && plan.head() != EMPTY
-        && let Some((at, sum)) = file
-        && at == plan.head()
-    {
-        // Broken: the local file before the floor is proven.
-        return Ok((at, sum, Via::Local));
-    }
-    // What the listing alone proves.
-    let chain: Vec<(SegmentId, Option<u64>)> = plan
-        .snapshot
-        .into_iter()
-        .chain(plan.segments.iter().copied())
-        .map(|id| (id, None))
-        .collect();
-    let mut structural = prove(floor, &chain);
-    // Review M1: `linked_back`, the floor then dropped.
-    let mut floor = floor;
-    if structural == Proof::Missing
-        && let Some(base) = plan.snapshot
-        && (ctx.breaks == Breaks::SnapshotProves
-            || linked_back(floor, base, &listing)
-            || collected_by_its_holder(floor, base, &listing))
-    {
-        structural = Proof::Proven;
-        floor = None;
-        ctx.count(Counter::LinkedBack);
-        let body = ctx.mem.get(&snapshot_key(base)).map(|body| body.post);
-        if body.is_some_and(|sum| !ctx.lineage.lock().unwrap().contains_key(&sum)) {
-            ctx.count(Counter::TookAMislabel);
-        }
-        ctx.linked.store(true, Ordering::SeqCst);
-    }
-    if structural == Proof::Missing {
-        return Err(Fail::Visibility);
-    }
-    // The empty plan: the local database becomes the
-    // first snapshot. Modelled as the empty database.
-    if plan.head() == EMPTY {
-        return Ok((EMPTY, 0, Via::Empty));
-    }
-    // The local file at the plan's head (`local_is_at`).
-    if let Some((at, sum)) = file
-        && at == plan.head()
-    {
-        let at_head = [(at, Some(sum))];
-        let usable = match structural {
-            Proof::NeedsReplay => prove(floor, &at_head) == Proof::Proven,
-            _ => true,
-        };
-        if usable {
-            return Ok((at, sum, Via::Local));
-        }
-    }
-    // `Replica::download`: each object applied in
-    // order, its pre-apply checksum checked, then the floor proven on the
-    // replayed sums before anything is installed.
-    let mut chain = chain;
-    let mut state = 0u64;
-    for slot in &mut chain {
-        let id = slot.0;
-        let key = if Some(id) == plan.snapshot {
-            snapshot_key(id)
-        } else {
-            let s = listing.segments.iter().find(|s| s.id == id).unwrap();
-            segment_key(s)
-        };
-        let latency = rng.lock().unwrap().below(5);
-        sleep(Duration::from_millis(1 + latency)).await;
-        let Some(body) = ctx.mem.get(&key) else {
-            return Err(Fail::Restore); // vanished
-        };
-        if Some(id) != plan.snapshot && body.pre != state {
-            return Err(Fail::Restore);
-        }
-        state = body.post;
-        slot.1 = Some(state);
-    }
-    match prove(floor, &chain) {
-        Proof::Proven => {}
-        Proof::Conflict => return Err(Fail::Restore),
-        Proof::Missing | Proof::NeedsReplay => return Err(Fail::Visibility),
-    }
-    *node.file.lock().unwrap() = Some((plan.head(), state));
-    Ok((plan.head(), state, Via::Replay))
+/// A node's disk and the bucket, as the server's restore has them.
+struct NodeRestore<'a> {
+    ctx: &'a Ctx,
+    node: &'a Node,
+    rng: &'a Mutex<Rng>,
+    view: &'a View,
+    /// The plan was found to be built on the floor.
+    built_on_it: bool,
+    /// Listings that began after the hold had ended.
+    after_the_end: u64,
 }
 
-/// `Replica::restore`: the discovery loop, then `verify` into the cell.
+/// An actor's database, once restored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Opened {
+    head: SegmentId,
+    sum: u64,
+    via: Via,
+}
+
+type Fail = NotRestored<Infallible>;
+
+impl NodeRestore<'_> {
+    async fn takes(&self, up_to: u64) {
+        let latency = self.rng.lock().unwrap().below(up_to);
+        sleep(Duration::from_millis(1 + latency)).await;
+    }
+}
+
+impl Restoring for NodeRestore<'_> {
+    type Actor = Opened;
+    type Built = u64;
+    type Error = Infallible;
+
+    async fn by_record(&mut self, _now: bool) -> Result<bool, Fail> {
+        Ok(false)
+    }
+
+    async fn resolve_tail(
+        &mut self,
+        _recorded: Option<Requirement>,
+    ) -> Result<Option<wasmkeep_cluster::witness::Position>, Fail> {
+        Ok(None)
+    }
+
+    async fn list(&mut self) -> Result<Listing, Fail> {
+        self.ctx.linked.store(false, Ordering::SeqCst);
+        self.built_on_it = false;
+        self.after_the_end += u64::from(!self.view.is_valid());
+        self.takes(20).await;
+        let keys = self.ctx.mem.list();
+        Ok(Listing::from_keys(keys.iter().map(String::as_str)))
+    }
+
+    fn leave_out(&mut self, _kept: &Listing) {}
+
+    fn looks_first(&self) -> bool {
+        false
+    }
+
+    async fn again_without(&mut self, _listing: &mut Listing) -> Result<Without, Fail> {
+        Ok(Without::default())
+    }
+
+    fn planned(&mut self, plan: &Plan) -> Opened {
+        if self.built_on_it {
+            let base = plan.snapshot.expect("a base that is built on it");
+            let body = self.ctx.mem.get(&snapshot_key(base)).map(|body| body.post);
+            if body.is_some_and(|sum| !self.ctx.lineage.lock().unwrap().contains_key(&sum)) {
+                self.ctx.count(Counter::TookAMislabel);
+            }
+        }
+        Opened {
+            head: plan.head(),
+            sum: 0,
+            via: Via::Empty,
+        }
+    }
+
+    /// Modelled as the empty database.
+    async fn adopt_empty(&mut self, _actor: &mut Opened) -> Result<(), Fail> {
+        Ok(())
+    }
+
+    async fn local_sum(&mut self, actor: &mut Opened, plan: &Plan) -> Option<u64> {
+        let (at, sum) = (*self.node.file.lock().unwrap())?;
+        (actor.sum, actor.via) = (sum, Via::Local);
+        (at == plan.head()).then_some(sum)
+    }
+
+    /// Each object applied in order, its pre-apply checksum checked.
+    async fn replay(
+        &mut self,
+        _actor: &mut Opened,
+        plan: &Plan,
+        listing: &Listing,
+    ) -> Result<(u64, Chain), Fail> {
+        let mut state = 0u64;
+        let mut chain = Chain::new();
+        for id in plan.snapshot.iter().chain(&plan.segments).copied() {
+            let snapshot = Some(id) == plan.snapshot;
+            let key = if snapshot {
+                snapshot_key(id)
+            } else {
+                segment_key(listing.segments.iter().find(|s| s.id == id).unwrap())
+            };
+            self.takes(5).await;
+            let Some(body) = self.ctx.mem.get(&key) else {
+                return Err(NotRestored::Incomplete(format!("{key} is gone")));
+            };
+            if !snapshot && body.pre != state {
+                return Err(NotRestored::Incomplete(format!(
+                    "{key} is of another state"
+                )));
+            }
+            state = body.post;
+            chain.push((id, Some(state)));
+        }
+        Ok((state, chain))
+    }
+
+    async fn install(
+        &mut self,
+        actor: &mut Opened,
+        plan: &Plan,
+        built: u64,
+        _chain: Chain,
+    ) -> Result<u64, Fail> {
+        self.takes(3).await;
+        *self.node.file.lock().unwrap() = Some((plan.head(), built));
+        (actor.sum, actor.via) = (built, Via::Replay);
+        Ok(built)
+    }
+
+    fn jittered(&mut self, pause: Duration) -> Duration {
+        let base = u64::try_from(pause.as_millis()).unwrap();
+        let jitter = self.rng.lock().unwrap().below(base / 5 + 1);
+        Duration::from_millis(base + jitter)
+    }
+
+    fn found(&mut self, _actor: &Opened, _discovery: &Discovery<'_>) {}
+
+    fn not_found(&mut self, why: Fail, _discovery: &Discovery<'_>) -> Fail {
+        why
+    }
+
+    fn note(&mut self, note: RestoreNote) {
+        match note {
+            RestoreNote::MissingLink => self.ctx.count(Counter::MissingLinks),
+            RestoreNote::Again(_) => self.ctx.count(Counter::Relists),
+            RestoreNote::BuiltOnIt => {
+                self.ctx.count(Counter::LinkedBack);
+                self.ctx.linked.store(true, Ordering::SeqCst);
+                self.built_on_it = true;
+            }
+            RestoreNote::LocalIsCurrent | RestoreNote::LocalDiffers => {}
+        }
+    }
+}
+
+/// The server's restore of the hold behind `view`, given up after `cut` as an event is; `None`
+/// if it was.
 async fn restore(
     ctx: &Ctx,
     node: &Node,
     rng: &Mutex<Rng>,
-    cell: &Cell,
-    valid: &Validity,
-) -> Result<(SegmentId, u64, Via), Fail> {
-    // `LeaseHold::floor`, read once.
-    let floor = cell
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|h| h.head.inherited.filter(|_| h.head.recorded));
-    let deadline = Instant::now() + DISCOVERY;
-    let mut attempt = 0;
-    let restored = loop {
-        let tried = restore_within(ctx, node, rng, floor.as_ref()).await;
-        if tried == Err(Fail::MissingLink) {
-            ctx.count(Counter::MissingLinks);
-        }
-        match tried {
-            Err(Fail::Visibility | Fail::MissingLink) if attempt < RELIST_MS.len() => {
-                if !valid.valid_in(0) || cell.lock().unwrap().is_none() {
-                    break Err(Fail::Late);
-                }
-                let base = RELIST_MS[attempt];
-                let jitter = rng.lock().unwrap().below(base / 5 + 1);
-                let pause = Duration::from_millis(base + jitter);
-                if Instant::now() + pause >= deadline {
-                    break Err(Fail::Visibility);
-                }
-                attempt += 1;
-                ctx.count(Counter::Relists);
-                sleep(pause).await;
-            }
-            Err(Fail::MissingLink) => break Err(Fail::Restore),
-            other => break other,
+    view: &View,
+    cut: Option<Duration>,
+) -> Option<Result<Opened, Fail>> {
+    let mut on = NodeRestore {
+        ctx,
+        node,
+        rng,
+        view,
+        built_on_it: false,
+        after_the_end: 0,
+    };
+    let restored = {
+        let whole = Restores::of(view).with_fault(ctx.breaks.restore());
+        let whole = whole.restore(&mut on);
+        match cut {
+            Some(after) => madsim::time::timeout(after, whole).await.ok(),
+            None => Some(whole.await),
         }
     };
-    let (head, sum, via) = restored?;
-    hold_cell::verify(cell, || valid.valid_in(0), position_of(head, sum))
-        .map_err(|_| Fail::Late)?;
-    Ok((head, sum, via))
+    // Nothing waits between the hold's answer and here.
+    let knows = view.acknowledged_head();
+    match &restored {
+        Some(Ok(Restored { actor, .. })) => {
+            if knows != Some(position_of(actor.head, actor.sum)) {
+                ctx.fail(format!(
+                    "{actor:?} was opened by a hold that did not take it ({knows:?})"
+                ));
+            }
+        }
+        _ if knows.is_some() => ctx.fail("a hold knows a head that it did not restore".into()),
+        _ => {}
+    }
+    if on.after_the_end > 1 {
+        ctx.fail(format!(
+            "{} listings for a hold that had ended",
+            on.after_the_end
+        ));
+    }
+    restored.map(|restored| restored.map(|restored| restored.actor))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -802,6 +850,8 @@ struct Shape {
     /// Review M1's shape: a read-only holder snapshots at the head it
     /// restored, then crashes.
     m1: bool,
+    /// Its first restore is given up after this long.
+    cut: Option<Duration>,
 }
 
 /// A pending release retried (`Pending` in lease_hold.rs); a stale one
@@ -878,7 +928,7 @@ async fn hand_over(
     // armed before the restore, on the first cycle.
     let mut early = None;
     let mut late_cycle = false;
-    let (cell, valid, proc, head, sum) = loop {
+    let (view, proc, head, sum) = loop {
         cycles += 1;
         if cycles > 12 {
             ctx.fail(format!("node {} never activated", node.name));
@@ -903,18 +953,35 @@ async fn hand_over(
             ctx.fail("an unverified hold acknowledged an upload".into());
         }
         if cycles == 1 && shape.early {
-            let end_at = rng.lock().unwrap().below(400);
+            let within = if rng.lock().unwrap().chance(50) {
+                60
+            } else {
+                400
+            };
+            let end_at = rng.lock().unwrap().below(within);
             early = Some(spawn_end(
                 ctx, node, &proc, &cell, &valid, ending, end_at, 0,
             ));
         }
-        let restored = restore(ctx, node, rng, &cell, &valid).await;
+        let view = LeaseView {
+            cell: Arc::clone(&cell),
+            epoch: 0,
+            validity: Arc::clone(&valid),
+        };
+        let cut = shape.cut.filter(|_| cycles == 1);
+        let Some(restored) = restore(ctx, node, rng, &view, cut).await else {
+            // Its event was given up: the hold is released as it was acquired.
+            ctx.count(Counter::Cuts);
+            end_hold(ctx, node, &proc, &cell, &valid, Ending::Release, 0).await;
+            late_cycle = true;
+            continue;
+        };
         if restored.is_err()
             && let Some(ender) = early.take()
         {
             // Ended during discovery: late (or refused) with nothing
             // uploaded; a new cycle, its end drawn after activation.
-            if restored == Err(Fail::Late) {
+            if restored == Err(NotRestored::Late) {
                 ctx.count(Counter::Late);
             }
             ender.await.unwrap();
@@ -924,7 +991,7 @@ async fn hand_over(
             continue;
         }
         match restored {
-            Ok((head, sum, via)) => {
+            Ok(Opened { head, sum, via }) => {
                 let (last, last_sum) = *ctx.acked.lock().unwrap();
                 if !descends(&ctx.lineage, sum, last_sum) {
                     if ctx.out.lock().unwrap().violation.is_none() {
@@ -950,7 +1017,7 @@ async fn hand_over(
                         "generation {generation}: a lag within the bound took {cycles} cycles"
                     ));
                 }
-                break (cell, valid, proc, head, sum);
+                break (view, proc, head, sum);
             }
             Err(_) => {
                 ctx.count(Counter::Refusals);
@@ -962,7 +1029,14 @@ async fn hand_over(
             }
         }
     };
-    let generation = cell.lock().unwrap().as_ref().unwrap().generation;
+    let (cell, valid) = (Arc::clone(&view.cell), Arc::clone(&view.validity));
+    let Some(generation) = cell.lock().unwrap().as_ref().map(|hold| hold.generation) else {
+        // Opened by a hold that had ended: said already.
+        if let Some(ender) = early.take() {
+            ender.await.unwrap();
+        }
+        return;
+    };
 
     // The end, concurrent with uploads: armed during discovery, or now
     // (after a read-only holder's snapshot in the M1 shape).
@@ -977,11 +1051,6 @@ async fn hand_over(
         None => spawn_end(ctx, node, &proc, &cell, &valid, ending, end_at, delay),
     };
 
-    let view = LeaseView {
-        cell: Arc::clone(&cell),
-        epoch: 0,
-        validity: Arc::clone(&valid),
-    };
     let (mut head, mut sum) = (head, sum);
 
     // A periodic snapshot due right after restore (review M1: labelled at
@@ -1179,11 +1248,15 @@ fn simulate(seed: u64, breaks: Breaks) -> Outcome {
                 let shape = match r.below(10) {
                     0 => Shape {
                         early: true,
-                        m1: false,
+                        ..Shape::default()
                     },
                     1..=2 => Shape {
-                        early: false,
                         m1: true,
+                        ..Shape::default()
+                    },
+                    3 => Shape {
+                        cut: Some(Duration::from_millis(r.below(60))),
+                        ..Shape::default()
                     },
                     _ => Shape::default(),
                 };
@@ -1246,6 +1319,7 @@ fn hand_overs_in_the_server_order_keep_every_acknowledged_write() {
         Counter::FirstCycle,
         Counter::MissingLinks,
         Counter::Late,
+        Counter::Cuts,
         Counter::Refusals,
         Counter::Relists,
         Counter::LinkedBack,
@@ -1272,6 +1346,8 @@ fn broken_orderings_are_caught() {
         Breaks::SnapshotProves,
         Breaks::Mislabel,
         Breaks::Unchecked,
+        Breaks::PausesUnasked,
+        Breaks::OpensUnverified,
     ] {
         let mut mislabelled = 0;
         let caught = (0..seeds())

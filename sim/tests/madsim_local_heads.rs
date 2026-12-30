@@ -75,7 +75,13 @@ use wasmkeep_cluster::node_lease::{
     AcquireError, Hold, NodeLeaseObject, NodeState, OwnerRecord, Owners, OwnersFault, Released,
 };
 use wasmkeep_cluster::recorded_head::Position;
+use wasmkeep_cluster::replication::SegmentId;
+use wasmkeep_cluster::tenure::Restores;
 use wasmkeep_sim::rng::Rng;
+
+#[path = "support/restores.rs"]
+mod restores;
+use restores::{Names, held};
 
 const KEY: &str = "owners/t/c/a";
 const EPOCH_MS: u64 = 1_000_000;
@@ -1265,13 +1271,26 @@ fn format_survives_rollback_replacement_and_recreate() {
     }
 }
 
+/// The head at which the server's restore opens the actor for `hold`, `keys` being listed.
+async fn restored(hold: &Hold, keys: &[String]) -> Option<Position> {
+    let view = held(hold.clone(), SimClock);
+    let mut on = Names {
+        lists: async || keys.to_vec(),
+        // As `h_at`.
+        sum: |id: SegmentId| id.txid * 31,
+        rng: Rng::new(0),
+        listings: 0,
+    };
+    Restores::of(&view).restore(&mut on).await.ok()?;
+    view.acknowledged_head()
+}
+
 /// Case 14: demonstrate the boundary, including the unsupported lag case.
 /// A parked process's in-memory H is intentionally lost on crash.
 #[test]
 fn writing_and_parked_crashes_do_not_turn_lower_bounds_into_complete_heads() {
-    use wasmkeep_cluster::local_heads::{Proof, prove};
     use wasmkeep_cluster::recorded_head::Completeness;
-    use wasmkeep_cluster::replication::SegmentId;
+    use wasmkeep_cluster::replication::{Segment, segment_key, snapshot_key};
     for seed in 0..seeds() {
         Runtime::with_seed_and_config(seed, Default::default()).block_on(async {
             START.with(|s| s.set(Some(madsim::time::Instant::now())));
@@ -1306,35 +1325,26 @@ fn writing_and_parked_crashes_do_not_turn_lower_bounds_into_complete_heads() {
                 let next = b.acquire(KEY, || true, async || Ok(1)).await.unwrap();
                 let floor = next.head.inherited.unwrap();
                 assert_eq!(floor.completeness, Completeness::LowerBound);
-                let strong = [
-                    (
-                        SegmentId {
-                            generation: 1,
-                            txid: 1,
-                        },
-                        Some(31),
-                    ),
-                    (
-                        SegmentId {
-                            generation: g,
-                            txid: 2,
-                        },
-                        Some(62),
-                    ),
-                ];
-                assert_eq!(prove(Some(&floor), &strong), Proof::Proven);
+                let first = SegmentId {
+                    generation: 1,
+                    txid: 1,
+                };
+                let second = Segment {
+                    id: SegmentId {
+                        generation: g,
+                        txid: 2,
+                    },
+                    parent_generation: 1,
+                };
+                let strong = [snapshot_key(first), segment_key(&second)];
+                assert_eq!(restored(&next, &strong).await, Some(h));
                 // Known inconsistent storage is an external admission policy;
-                // prove alone cannot detect a missing acknowledgement.
-                let lagging = &strong[..1];
+                // the restore alone cannot detect a missing acknowledgement.
                 assert_eq!(
-                    prove(Some(&floor), lagging),
-                    Proof::Proven,
-                    "undetected crash LIST lag is outside the guarantee"
-                );
-                assert_ne!(
-                    lagging.last(),
-                    strong.last(),
-                    "safety mutant: treating floor as complete loses H"
+                    restored(&next, &strong[..1]).await,
+                    Some(h_at(1)),
+                    "undetected crash LIST lag is outside the guarantee: \
+                     treating the floor as complete loses H"
                 );
                 let admit = |known_bad: bool, bypass: bool| !known_bad || bypass;
                 assert!(!admit(true, false));

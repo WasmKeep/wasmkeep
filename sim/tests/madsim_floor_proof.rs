@@ -7,7 +7,9 @@
 //! The listing then hides a seeded subset of keys (pages out of order or
 //! late, the latest snapshot, links). The real planner
 //! (`replication::plan_restore`) selects a chain, the real `prove` judges
-//! it with the checksums a replay would find.
+//! it with the checksums a replay would find. Where the rule is right, that is
+//! the server's own judgement (`tenure::judge`, `Judged::replayed`), and the
+//! discovery below is the server's too (`tenure::Restores`).
 //!
 //! Also the interleaving of review M1: an upload that landed after H
 //! froze and a snapshot at it hide H from the plan; the listing's links
@@ -43,15 +45,24 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 
+use wasmkeep_cluster::hold_cell::HoldHead;
+use wasmkeep_cluster::lease::{Clock, Version};
 use wasmkeep_cluster::local_heads::{
     Proof, Requirement, collected_by_its_holder, linked_back, prove,
 };
+use wasmkeep_cluster::node_lease::Hold;
 use wasmkeep_cluster::recorded_head::{Completeness, Position};
 use wasmkeep_cluster::replication::{
     Listing, Segment, SegmentId, collectable, plan_restore, segment_key, snapshot_key,
 };
+use wasmkeep_cluster::tenure::{self, Asked, NotRestored, RestoreFault, Restores};
 use wasmkeep_sim::rng::Rng;
+
+#[path = "support/restores.rs"]
+mod restores;
+use restores::{Names, held};
 
 fn seeds() -> u64 {
     wasmkeep_sim::seeds()
@@ -105,7 +116,35 @@ fn collected(breaks: Breaks, floor: &Requirement, base: SegmentId, listing: &Lis
     }
 }
 
-/// The rule under test, or a broken one.
+impl Breaks {
+    /// The rule itself is right: the server's own code decides.
+    fn as_the_server(self) -> bool {
+        matches!(
+            self,
+            Self::None | Self::SecondWriter | Self::GenerationReused
+        )
+    }
+}
+
+/// What the server's restore makes of `listing` and of what it replays.
+fn judged(
+    floor: &Requirement,
+    listing: &Listing,
+    replayed: impl Fn(SegmentId) -> u64,
+) -> Result<(), NotRestored<Infallible>> {
+    let judged = tenure::judge(listing, Some(floor), Asked::default())?;
+    if judged.floor.is_none()
+        && let Some(base) = judged.plan.snapshot
+    {
+        let linked = linked_back(Some(floor), base, listing);
+        let by = if linked { &LINKED } else { &COLLECTED };
+        by.with(|n| n.set(n.get() + 1));
+    }
+    let ids = judged.chain.iter().map(|(id, _)| *id);
+    judged.replayed(&ids.map(|id| (id, Some(replayed(id)))).collect())
+}
+
+/// A broken rule.
 fn judge(breaks: Breaks, floor: &Requirement, chain: &[(SegmentId, Option<u64>)]) -> Proof {
     match breaks {
         Breaks::None
@@ -378,7 +417,16 @@ fn run(seed: u64, breaks: Breaks) -> Option<String> {
         let reaches = on_truth
             && !conflict
             && (ids.contains(&h) || ids.iter().any(|id| w.above.contains(id)) || base_past_h);
-        let mut verdict = judge(breaks, &w.floor, &replayed);
+        let of = |id| sum(id, branch_of(&id));
+        let mut verdict = if breaks.as_the_server() {
+            match judged(&w.floor, &listing, of) {
+                Ok(()) => Proof::Proven,
+                Err(NotRestored::Incomplete(_)) => Proof::Conflict,
+                Err(_) => Proof::Missing,
+            }
+        } else {
+            judge(breaks, &w.floor, &replayed)
+        };
         if conflict && verdict == Proof::Conflict {
             CONFLICTS.with(|n| n.set(n.get() + 1));
         }
@@ -394,18 +442,15 @@ fn run(seed: u64, breaks: Breaks) -> Option<String> {
         if asked && ids.iter().any(past) {
             verdict = Proof::Proven;
         }
-        // The server's fallback (replica.rs): the base links back to a
+        // The server's fallback, for a broken rule: the base links back to a
         // listed floor.
-        if verdict == Proof::Missing
+        if !breaks.as_the_server()
+            && verdict == Proof::Missing
             && let Some(base) = plan.snapshot
+            && (linked_back(Some(&w.floor), base, &listing)
+                || collected(breaks, &w.floor, base, &listing))
         {
-            if linked_back(Some(&w.floor), base, &listing) {
-                verdict = Proof::Proven;
-                LINKED.with(|n| n.set(n.get() + 1));
-            } else if collected(breaks, &w.floor, base, &listing) {
-                verdict = Proof::Proven;
-                COLLECTED.with(|n| n.set(n.get() + 1));
-            }
+            verdict = Proof::Proven;
         }
         if verdict == Proof::Proven && !reaches {
             return Some(format!("proved {h:?} from {ids:?} (hidden: {hide})"));
@@ -477,19 +522,9 @@ fn broken_floor_rules_are_caught() {
     }
 }
 
-// Cases 1, 9 and 19. The planner/proof below is production code; the
-// server-private discovery/cooldown scheduler is a model of replica.rs and
+// Cases 1, 9 and 19. The discovery is the server's; its cooldown is a model of
 // cluster/lease_hold.rs. In particular it DOES NOT invent an outer timeout:
 // a stream with pages below the idle limit can exceed 15 s (as-built (c)).
-const RETRIES: [u64; 9] = [100, 200, 400, 800, 1600, 1600, 1600, 1600, 1600];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DiscoveryFault {
-    None,
-    SkipFloor,
-    RestartBudget,
-    BrokenInsteadOfVisibility,
-}
 
 #[derive(Debug, PartialEq, Eq)]
 enum DiscoveryResult {
@@ -499,18 +534,30 @@ enum DiscoveryResult {
     Cancelled,
 }
 
+#[derive(Clone, Copy)]
+struct SimClock;
+
+impl Clock for SimClock {
+    fn now_ms(&self) -> u64 {
+        1_000_000
+    }
+
+    fn steady_ms(&self) -> u64 {
+        1_000_000
+    }
+}
+
 async fn discover(
     seed: u64,
     visible_at: u64,
     page_ms: u64,
     cancel_at: Option<u64>,
-    fault: DiscoveryFault,
+    fault: RestoreFault,
 ) -> (DiscoveryResult, usize, u64) {
-    use madsim::time::{Instant, sleep};
+    use madsim::time::{Instant, sleep, timeout};
     use std::time::Duration;
     let start = Instant::now();
     let elapsed = || u64::try_from(start.elapsed().as_millis()).unwrap();
-    let mut rng = Rng::new(seed);
     let h = SegmentId {
         generation: 3,
         txid: 20,
@@ -525,53 +572,56 @@ async fn discover(
         completeness: Completeness::Complete,
         in_bucket: None,
     };
-    let mut attempts = 0;
-    loop {
-        attempts += 1;
-        // Two streamed pages, each within the 5 s idle rule. Replay can
-        // return Visibility too; it consumes this same attempt/budget.
-        for _ in 0..2 {
-            sleep(Duration::from_millis(page_ms)).await;
-            if cancel_at.is_some_and(|at| elapsed() >= at) {
-                return (DiscoveryResult::Cancelled, attempts, elapsed());
+    let hold = Hold {
+        key: "owners/t/c/a".into(),
+        generation: 5,
+        version: Version(String::new()),
+        previous: None,
+        died_at_ms: None,
+        head: HoldHead {
+            recorded: true,
+            inherited: Some(floor),
+            ..HoldHead::default()
+        },
+    };
+    let view = held(hold, SimClock);
+    let mut on = Names {
+        lists: async || {
+            // Two streamed pages, each within the 5 s idle rule.
+            for _ in 0..2 {
+                sleep(Duration::from_millis(page_ms)).await;
             }
+            if elapsed() >= visible_at {
+                vec![snapshot_key(h)]
+            } else if seed.is_multiple_of(2) {
+                Vec::new() // apparently empty, including snapshots
+            } else {
+                vec![snapshot_key(SegmentId {
+                    generation: 3,
+                    txid: 19,
+                })]
+            }
+        },
+        sum: |id| sum(id, 0),
+        rng: Rng::new(seed),
+        listings: 0,
+    };
+    let result = {
+        let restores = Restores::of(&view).with_fault(fault);
+        let bound = Duration::from_millis(cancel_at.unwrap_or(1_000_000));
+        match timeout(bound, restores.restore(&mut on)).await {
+            Ok(Ok(_)) => DiscoveryResult::Active,
+            Ok(Err(NotRestored::NotVisible(_))) => DiscoveryResult::Visibility,
+            Ok(Err(why)) => {
+                assert!(matches!(why, NotRestored::Incomplete(_)), "{why:?}");
+                DiscoveryResult::Broken
+            }
+            Err(_) => DiscoveryResult::Cancelled,
         }
-        let keys = if elapsed() >= visible_at {
-            vec![snapshot_key(h)]
-        } else if seed.is_multiple_of(2) {
-            Vec::new() // apparently empty, including snapshots
-        } else {
-            vec![snapshot_key(SegmentId {
-                generation: 3,
-                txid: 19,
-            })]
-        };
-        let plan = plan_restore(&Listing::from_keys(keys.iter().map(String::as_str))).unwrap();
-        let chain: Vec<_> = plan
-            .snapshot
-            .into_iter()
-            .chain(plan.segments)
-            .map(|id| (id, Some(sum(id, 0))))
-            .collect();
-        if fault == DiscoveryFault::SkipFloor || prove(Some(&floor), &chain) == Proof::Proven {
-            return (DiscoveryResult::Active, attempts, elapsed());
-        }
-        if fault == DiscoveryFault::BrokenInsteadOfVisibility {
-            return (DiscoveryResult::Broken, attempts, elapsed());
-        }
-        if attempts == 10 {
-            return (DiscoveryResult::Visibility, attempts, elapsed());
-        }
-        let pause = RETRIES[attempts - 1];
-        let pause = pause + rng.below(pause / 5 + 1);
-        if fault != DiscoveryFault::RestartBudget && elapsed() + pause >= 15_000 {
-            return (DiscoveryResult::Visibility, attempts, elapsed());
-        }
-        sleep(Duration::from_millis(pause)).await;
-        if cancel_at.is_some_and(|at| elapsed() >= at) {
-            return (DiscoveryResult::Cancelled, attempts, elapsed());
-        }
-    }
+    };
+    let knows = view.acknowledged_head().is_some();
+    assert_eq!(knows, result == DiscoveryResult::Active, "{result:?}");
+    (result, on.listings, elapsed())
 }
 
 #[test]
@@ -581,50 +631,44 @@ fn delayed_handover_discovery_and_broken_variants() {
             // Each release site has the same frozen bucket requirement.
             for site in ["move", "hibernate", "drain", "stop"] {
                 let (result, attempts, ms) =
-                    discover(seed, 5000, 1, None, DiscoveryFault::None).await;
+                    discover(seed, 5000, 1, None, RestoreFault::None).await;
                 assert_eq!(result, DiscoveryResult::Active, "{site} seed {seed}");
                 assert!((2..=10).contains(&attempts) && (5000..15000).contains(&ms));
                 let (result, attempts, _) =
-                    discover(seed, u64::MAX, 1, None, DiscoveryFault::None).await;
+                    discover(seed, u64::MAX, 1, None, RestoreFault::None).await;
                 assert_eq!(result, DiscoveryResult::Visibility, "{site}");
                 assert_eq!(attempts, 10, "all nine delays exercised");
             }
             assert_eq!(
-                discover(seed, 5000, 1, None, DiscoveryFault::SkipFloor)
+                discover(seed, 5000, 1, None, RestoreFault::SkipsFloor)
                     .await
                     .0,
                 DiscoveryResult::Active,
                 "mutant activates before H is visible"
             );
-            let slow = discover(seed, u64::MAX, 4000, None, DiscoveryFault::None).await;
+            let slow = discover(seed, u64::MAX, 4000, None, RestoreFault::None).await;
             assert_eq!(slow.0, DiscoveryResult::Visibility);
             assert_eq!(slow.1, 2);
             assert!(
                 slow.2 > 15000,
                 "documented stream deadline deviation exercised"
             );
-            let broken = discover(seed, u64::MAX, 4000, None, DiscoveryFault::RestartBudget).await;
+            let broken = discover(seed, u64::MAX, 4000, None, RestoreFault::BudgetAnew).await;
             assert_eq!(
                 broken.1, 10,
                 "resetting retry budget is caught by the two-attempt oracle"
             );
             assert!(broken.2 > slow.2);
             assert_eq!(
-                discover(
-                    seed,
-                    u64::MAX,
-                    1,
-                    None,
-                    DiscoveryFault::BrokenInsteadOfVisibility
-                )
-                .await
-                .0,
+                discover(seed, u64::MAX, 1, None, RestoreFault::NotVisibleIsDamage)
+                    .await
+                    .0,
                 DiscoveryResult::Broken,
                 "mutant misclassifies visibility refusal"
             );
             for cancellation in [1, 150, 700, 3000] {
                 assert_eq!(
-                    discover(seed, u64::MAX, 1, Some(cancellation), DiscoveryFault::None)
+                    discover(seed, u64::MAX, 1, Some(cancellation), RestoreFault::None)
                         .await
                         .0,
                     DiscoveryResult::Cancelled

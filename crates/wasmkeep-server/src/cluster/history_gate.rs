@@ -140,6 +140,13 @@ impl Cluster {
         self.own_minor.as_ref().is_ok_and(|this| *this >= release) && self.owners.recorded_head()
     }
 
+    /// The gate was just read as `open`, in an app whose records carry a head (tests).
+    #[cfg(test)]
+    pub(crate) async fn goes_by_record(&self, open: bool) {
+        self.owners.set_recorded_head(true);
+        self.history_gate.lock().await.read = Some((tokio::time::Instant::now(), open));
+    }
+
     async fn renew_history_gate(&self, gate: &mut HistoryGate) {
         // Before the first request of the read: what it answers was true no later than this.
         let before = tokio::time::Instant::now();
