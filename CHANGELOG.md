@@ -6,12 +6,16 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+[Full notes](docs/changelog/unreleased.md)
+
+## 0.29.0 (2026-12-30)
+
 - **Stability and speed, no new features.** The simulation now runs the server's own code for who owns an actor and for its uploads. The test that kills nodes also pauses one, moves its clock, and kills both nodes of a machine at once.
 - **Upgrade in one step from 0.19 or later,** with every node stopped. A rolling upgrade still goes one minor version at a time.
 - **Shorter waits:** the first call to an actor after a quiet time needs up to three fewer requests to the bucket, and after a node dies some requests are answered up to 3 seconds sooner.
 - **Commands that say what is so:** a new app with `writes = "peer-held"` deploys at once, `cluster upgrade status` no longer leaves out an app that it cannot read, and `app format --enable` says which nodes it waits for.
 
-[Full notes](docs/changelog/unreleased.md)
+[Full notes](docs/changelog/0.29.0.md)
 
 ## 0.28.0 (2026-12-30)
 
@@ -174,17 +178,9 @@ Tagged, and never published: all of it comes with 0.20.1.
 
 [Full notes](docs/changelog/0.18.7.md)
 
-## 0.18.6 (2026-12-25)
-
-- Upgrade soon: this version closes a group of faults that could lose data in rare moments, such as a node that dies or an answer of the bucket that is lost at one exact point. Found by reading; we know of no case outside our tests.
-- An actor created again just as its last traces were removed, a file written again just after its delete, and the alarm of an actor that deletes itself are safe now, and an idle limit never comes early.
-- `wasmkeep actor restore` and `actor delete` are carried out once only, and "refused" means it, as far as 0.18 can: the notes name what 0.19 closes.
-- A backup beside an in-place restore of the same app is refused: it could lack actors and still verify. And if you use sharded maps, build the app that calls `Admin::repair` again: one that stopped half way could cost rows.
-
-[Full notes](docs/changelog/0.18.6.md)
-
 ## Older versions
 
+- [0.18.6](docs/changelog/0.18.6.md) (2026-12-25): Upgrade soon: this version closes a group of faults that could lose data in rare moments, such as a node that dies or an answer of the bucket that is lost at one exact point. Found by reading; we know of no case outside our tests.
 - [0.18.5](docs/changelog/0.18.5.md) (2026-12-24): Upgrade soon if a class has `writes = "peer-held"`: since 0.13, an actor that one node held for over an hour could answer `503` for good after that node was lost. No write was lost, and an actor that is stuck answers again once a node runs this version.
 - [0.18.4](docs/changelog/0.18.4.md) (2026-12-24): Act now if a class of an aggregation tree or of a large room has `expire-after-idle`: that limit deletes their parts one by one, and with them totals and messages. Take the limit off with a deploy, then upgrade.
 - [0.18.3](docs/changelog/0.18.3.md) (2026-12-24): Act now if a class of a sharded map has `expire-after-idle`: since 0.12.0, that limit deletes parts of the map that nobody used for a while, with their rows and without an error. Take the limit off with a deploy, then upgrade.

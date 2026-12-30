@@ -18,14 +18,14 @@ that holds your data. A single server needs no bucket.
 
 ## Start here
 
-Install WasmKeep 0.28.0 on Linux (x86_64 or aarch64, glibc 2.28 or newer).
+Install WasmKeep 0.29.0 on Linux (x86_64 or aarch64, glibc 2.28 or newer).
 You need `curl`. For this Rust example, install [rustup](https://rustup.rs)
 with Rust 1.97 or later and a C linker (`sudo apt install build-essential`
 on Debian or Ubuntu, `sudo dnf install gcc` on Fedora).
 
 <!-- test: download -->
 ```bash
-v=0.28.0
+v=0.29.0
 f=wasmkeep-$v-$(uname -m)-unknown-linux-gnu.tar.gz
 for file in "$f" SHA256SUMS; do
   curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$file"

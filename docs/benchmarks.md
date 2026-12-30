@@ -1,7 +1,7 @@
 # Benchmarks
 
 These measurements describe the builds, workloads and machines listed here.
-They are not performance estimates for WasmKeep 0.28.0. The short hashes
+They are not performance estimates for WasmKeep 0.29.0. The short hashes
 identify the builds in the [raw results](../bench/results). Some predate
 the public repository and cannot be checked out here.
 
