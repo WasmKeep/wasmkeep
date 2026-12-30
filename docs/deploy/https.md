@@ -154,7 +154,8 @@ have not tried certbot itself or a real authority yet: if something differs, ple
   (`--key-type ecdsa`): a handshake with RSA costs the node far more.
 - **No `Strict-Transport-Security`.** Send it from your app once HTTPS has worked
   for a while: browsers remember it, and then nobody can click a wrong
-  certificate away.
+  certificate away. A site of files alone needs a
+  [proxy](../build/static-site.md#4-caching-and-headers) to send this header.
 
 ## Several names, several apps
 

@@ -9,6 +9,8 @@
 
 - [Your first hour](tutorials/first-actor.md)
 - [Your first app](tutorials/first-app.md)
+- [A static site](build/static-site.md)
+- [Use WasmKeep with your Node app](build/beside-node.md)
 - [A React app](build/react.md)
 - [Test what a death leaves](build/testing.md)
 - [From one node to three](tutorials/one-node-to-three.md)
