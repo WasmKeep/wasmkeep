@@ -313,8 +313,9 @@ impl Proving {
                 // Its record is another now: the next round looks at it once more.
                 Proved::Stamped | Proved::Elsewhere => waiting -= 1,
                 // Of this node, or the job of this one goes on: nobody is taken beside it.
+                // The next round goes on after this one, which may never end in time.
                 Proved::Later(_) => {
-                    self.cursor = done_to;
+                    self.cursor = Some(c.order);
                     break;
                 }
                 Proved::Failed(why) => {
@@ -783,6 +784,9 @@ mod tests {
         assert_eq!(generation(&cluster, "x").await, 3, "it goes on");
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(generation(&cluster, "y").await, 2, "left to the next round");
+        // Which does not begin with x again: one that never ends in time would keep the rest.
+        let at = proving.cursor.as_ref().map(|(_, key)| key.as_str());
+        assert!(at.is_some_and(|key| key.ends_with("/x")), "{at:?}");
     }
 
     /// The app's setting cannot be read from the middle of a round on: that is of the app. The
