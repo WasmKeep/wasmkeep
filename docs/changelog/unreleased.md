@@ -16,3 +16,7 @@
   linearly with the number of apps.
 
 ### Fixed
+
+- The first deploy of a new app may bring a class with `writes = "peer-held"`. It was refused with the advice to run
+  `wasmkeep app format --enable`, though a new app records heads from the start. So were `deploy --recreate`, which also
+  removed the app's tombstone before it refused, and a `backup restore` of such an app into a new place.

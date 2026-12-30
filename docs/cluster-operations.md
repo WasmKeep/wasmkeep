@@ -446,8 +446,9 @@ release's upgrading page says what else applies.
   While a node lacks the `witness` word, the
   deploy is refused naming the node, and while the app
   writes version 1 ownership records it is refused naming `wasmkeep app
-  format --enable`, which needs every node of the app stopped
+  format --enable`, which switches the app while it runs
   ([enabling the recorded-head format](what-saved-means.md#enabling-the-recorded-head-format)).
+  A new app has the format from its first deploy, so that deploy may bring such a class.
   Every node with a cluster listener announces the word; check
   `cluster status` shows each live node with it before such a deploy.
 

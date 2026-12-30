@@ -409,8 +409,7 @@ impl AppRef {
     /// # Errors
     /// The bucket did not answer, or the floor is unreadable.
     pub async fn may_go_by_records(&self) -> Result<bool, DeployError> {
-        let since = upgrade::HISTORY_BY_RECORD_RELEASE;
-        if self.this_minor().map_err(DeployError::Refused)? < since {
+        if !self.goes_by_records()? {
             return Ok(false);
         }
         // The floor alone: no node is looked for, so the bucket's clock is not asked.
@@ -426,7 +425,21 @@ impl AppRef {
             let why = format!("the app's upgrade floor is unreadable ({} bytes)", e.len);
             DeployError::Refused(format!("{}: {why}", self.name()))
         })?;
-        Ok(floor::in_force(floor) >= since)
+        Ok(floor::in_force(floor) >= upgrade::HISTORY_BY_RECORD_RELEASE)
+    }
+
+    /// The same of an app whose floor is, or will be, the one in `readers`. An unreadable one
+    /// is refused by whoever judges it.
+    pub(super) fn may_go_by_records_at(&self, readers: &Readers) -> Result<bool, DeployError> {
+        let floor = readers.floor().clone().map(floor::in_force);
+        let since = upgrade::HISTORY_BY_RECORD_RELEASE;
+        Ok(self.goes_by_records()? && floor.is_ok_and(|floor| floor >= since))
+    }
+
+    /// This version goes by an app's ownership records alone.
+    fn goes_by_records(&self) -> Result<bool, DeployError> {
+        let this = self.this_minor().map_err(DeployError::Refused)?;
+        Ok(this >= upgrade::HISTORY_BY_RECORD_RELEASE)
     }
 
     /// The app's floor and live nodes, live by this machine's clock
@@ -475,7 +488,8 @@ impl AppRef {
     /// format ([`upgrade::peer_held`]). Then the writer itself: refused
     /// under a floor above this build's version, beside a live node outside
     /// its range, or in an app too old to be taken over. An app that holds
-    /// nothing is judged on the floor the deploy gives it.
+    /// nothing is judged on the floor and the ownership-format setting the
+    /// deploy gives it ([`Self::begins_with_heads`]).
     pub(super) async fn check_readers(&self, manifest: &Manifest) -> Result<(), DeployError> {
         let refused = |why: String| DeployError::Refused(format!("{}: {why}", self.name()));
         let this = self.this_minor().map_err(refused)?;
@@ -483,8 +497,9 @@ impl AppRef {
         if let Some(why) = &readers.too_old {
             return Err(refused(why.clone()));
         }
-        let format = self.format_for(manifest).await?;
-        self.judge(&readers.as_first_deploy(this), manifest, format)
+        let readers = readers.as_first_deploy(this);
+        let format = self.format_at_first(manifest, &readers).await?;
+        self.judge(&readers, manifest, format)
     }
 
     /// Check the destination that recreation will leave before its first
@@ -501,8 +516,23 @@ impl AppRef {
             *found = Some(floor::in_force(*found).max(lowest));
             readers.too_old = None;
         }
-        let format = self.format_for(manifest).await?;
+        let format = self.format_at_first(manifest, &readers).await?;
         self.judge(&readers, manifest, format)
+    }
+
+    /// [`Self::format_for`], of an app that this deploy may be the first of: it then has the
+    /// recorded-head format once the deploy is accepted.
+    async fn format_at_first(
+        &self,
+        manifest: &Manifest,
+        readers: &Readers,
+    ) -> Result<Option<Result<AppFormat, app_format::Unknown>>, DeployError> {
+        Ok(match self.format_for(manifest).await? {
+            Some(Ok(AppFormat::Version1)) if self.begins_with_heads(readers).await? => {
+                Some(Ok(AppFormat::RecordedHead))
+            }
+            format => format,
+        })
     }
 
     /// The app's ownership-format setting (ADR 0035, section 5), read only
@@ -690,8 +720,13 @@ impl AppRef {
             }
             None => readers,
         };
+        // At such a floor the restore enables the recorded-head format, before a node may start.
+        let heads = self.may_go_by_records_at(&readers)?;
         for manifest in manifests {
-            let format = self.format_for(manifest).await?;
+            let format = match self.format_for(manifest).await? {
+                Some(Ok(AppFormat::Version1)) if heads => Some(Ok(AppFormat::RecordedHead)),
+                format => format,
+            };
             self.judge(&readers, manifest, format)?;
         }
         readers.writer(this).map_err(refused)?;
