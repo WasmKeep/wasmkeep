@@ -2,12 +2,13 @@
 
 [All versions](../../CHANGELOG.md)
 
-### Breaking changes
+Easier to run: nodes that take care of their own HTTPS certificates, the most needed changes from the local page, a copy
+of an app to try things on, and an answer to "is this person's data gone?".
+
+**Upgrade one node at a time, as ever.** Two things wait for the end of it: turn `[certificates]` on once every node runs
+this version, and deploy a site's files again once the upgrade is finalized, for its headers and redirects.
 
 ### Added
-
-- [`wasmkeep actor copies`](../delete-a-persons-data.md) shows what remains after an actor is deleted.
-- [Try a change on a copy](../deploy/backup-and-restore.md#try-a-change-on-a-copy) with `backup restore --trial`. It skips sealed secrets and blocks outbound calls, alarms and schedules.
 
 - **A node orders and renews its HTTPS certificates by itself.** Write `[certificates]` with `auto = true` and
   `terms-agreed = true` in the node file, and each hostname gets one of Let's Encrypt, or of another ACME authority. The
@@ -16,8 +17,7 @@
   `--auto-certificates NAME` ([HTTPS without a proxy](../deploy/https.md#automatic-certificates)).
 - `wasmkeep cluster status` shows each hostname whose certificate the nodes order: when it ends, the last try, and why it
   failed. `wasmkeep certificate retry` ends the wait: they try again within a minute, or within an hour if you have a good
-  certificate replaced. Two metrics and an alert,
-  `WasmKeepCertificateNotOrdered`, tell of it too.
+  certificate replaced. Two metrics and an alert, `WasmKeepCertificateNotOrdered`, tell of it too.
 - **Drain a node or roll back a deploy from the local page.** `wasmkeep inspect --manage` shows what a change would do,
   and makes it once you type the name in your terminal ([the inspector](../inspector.md#make-changes-from-the-page)).
   Without `--manage` the page only reads, as before.
@@ -28,12 +28,25 @@
   `/about` answers with `about.html` if there is such a file, where your app's `index.html` answered before. If `/about`
   is a route of the app, set `html-extension = false` under `[assets]`.
 
+- **Is a person's data gone?** After `actor delete`, `wasmkeep actor copies NAME` says where something of the actor can still
+  be: the bucket, a backup, a change feed, a node's disk. What it could not look at is "not known", never "gone"
+  ([delete a person's data](../delete-a-persons-data.md)).
+- **Try a change on a copy of an app.** `wasmkeep backup restore --trial` makes one that reaches nobody: no outbound calls,
+  no alarms, no schedules, no certificates, and none of the app's sealed secrets
+  ([try a change on a copy](../deploy/backup-and-restore.md#try-a-change-on-a-copy)).
+
 ### Changed
 
-- A node removes a database that nobody used there for seven days, once the bucket is proven to hold the same data ([unused local copies](../cluster.md#unused-local-copies)). `--local-copy-retention-secs` sets the time, or `never`. `wasmkeep_local_reclaimed_total` and `wasmkeep_local_reclaimed_bytes_total` have a `reason` label now, `removed` or `unused`.
+- **A node's disk no longer keeps every actor it ever ran.** A database that nobody used there for seven days is removed,
+  once the bucket is proven to hold the same data ([unused local copies](../cluster.md#unused-local-copies)).
+  `--local-copy-retention-secs`, or the node file, sets the time, or `never`. `wasmkeep_local_reclaimed_total` and
+  `wasmkeep_local_reclaimed_bytes_total` have a `reason` label now, `removed` or `unused`.
 - A deploy and a rollback say what changes of a site: how many files, redirects and headers, before they switch.
 - In a `batched` class, a write is uploaded about two round trips after its event ended, even while a
   long event runs behind it. Before, it waited for that event to end.
+
+- `wasmkeep cluster drain` and `cluster undrain` ask the bucket once. A repeat that came late could undo a newer one. If the
+  bucket does not answer, the command says so: run it again.
 
 ### Fixed
 
