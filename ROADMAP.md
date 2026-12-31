@@ -47,7 +47,7 @@ published tag are the release record. [Current limits](docs/limitations.md) list
 | Step | What it tells you | What has to be true first |
 | --- | --- | --- |
 | **Alpha** | Side projects and internal tools are a good fit | Published [kill tests](docs/benchmarks.md#three-nodes-against-a-real-bucket) under load with no acknowledged durable write lost on a single node failure |
-| **Beta** | Real applications, with backups | Safe partial restores of sharded maps, SQL limits within a row and a sort, passing kill tests on each minor release and once on AWS S3, and weeks of use by applications |
+| **Beta** | Real applications, with backups | Safe partial restores of sharded maps, SQL limits within a row and a sort, a passing kill test on each minor release that changes how data is saved, copied or moved, and once on AWS S3, and weeks of use by applications |
 | **1.0** | Production | The compatibility contract below is kept from release to release; an upgrade goes one node at a time within 1.x; months of real use; a security review by someone outside the project |
 
 **Also before 1.0:** the releases [above](#next), and a support promise for 1.x: how long a version gets fixes.
