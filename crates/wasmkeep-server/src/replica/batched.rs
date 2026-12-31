@@ -39,6 +39,14 @@
 //! than the one that uploaded (ADR 0034, section 2; the model's
 //! `CompletionOtherHold`).
 //!
+//! Since ADR 0067 (section 4) the task that waited for a segment may take
+//! the next one itself, without the actor's mailbox: it claims the outcome
+//! in the cell ([`Landing::claim`]), moves the acknowledged head in memory
+//! and puts the next segment in flight ([`Replica::capture_next`]), then
+//! captures it through the database's [`CaptureReader`] on a blocking
+//! thread ([`Ticket::hand_off_by`]). It writes no sidecar and wakes no
+//! waiter: those stay with [`Replica::apply`], so with the mailbox.
+//!
 //! Strict classes never come here: their writes keep [`Replica::ship`].
 
 use std::future::Future;
@@ -48,7 +56,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use wasmkeep_cluster::replication::{Segment, SegmentId, segment_key};
 use wasmkeep_storage::ActorDb;
 use wasmkeep_storage::ltx::DbChecksum;
-use wasmkeep_storage::wal::{BoundaryPlan, DEFAULT_SEGMENT_BYTES, WalBoundary};
+use wasmkeep_storage::wal::{BoundaryPlan, CaptureReader, DEFAULT_SEGMENT_BYTES, WalBoundary};
 
 use super::{Replica, ReplicaError, UploadTarget, Writer};
 use wasmkeep_cluster::alarm_index::{self, Entry};
@@ -304,6 +312,13 @@ enum Slot {
     },
     /// A ticket dropped before its capture: nothing consumed.
     Abandoned(SegmentId),
+    /// Landed and acknowledgeable, and the task that waited for it is about
+    /// to apply it and capture the next one ([`Landing::claim`]): not for
+    /// anyone else to apply, and still in flight for everyone.
+    Claimed {
+        id: SegmentId,
+        post_apply: DbChecksum,
+    },
 }
 
 /// What a replica shares with its tickets and upload tasks: the outcome
@@ -325,6 +340,11 @@ pub(super) struct Shared {
     /// what its acknowledgement adds toward a snapshot by bytes (ADR 0034,
     /// section 7). One segment in flight, so one value.
     in_flight_bytes: std::sync::atomic::AtomicU64,
+    /// Counts the turns the upload task took on its own
+    /// ([`Replica::capture_next`]), each when it ended: what was in flight
+    /// or uncaptured may have changed without an outcome to apply, and a
+    /// wait at an event's end or in a flush looks again ([`Replica::moved`]).
+    turns: watch::Sender<u64>,
 }
 
 /// One stop notification for waiters and the batched cut signal.
@@ -347,6 +367,7 @@ impl Shared {
             slot: watch::Sender::new(Slot::Idle),
             failure: watch::Sender::new(None),
             in_flight_bytes: std::sync::atomic::AtomicU64::new(0),
+            turns: watch::Sender::new(0),
         }
     }
 
@@ -444,6 +465,11 @@ pub(super) struct Uploads {
     /// A periodic snapshot uploading off the mailbox, if one is
     /// ([`Replica::start_periodic_snapshot`]).
     pub(super) periodic: Option<super::PeriodicUpload>,
+    /// The database's capture for the upload task (ADR 0067, section 4),
+    /// set where batched capture is enabled: of that hold token, so it
+    /// captures nothing once the capture ended at a barrier or the hold is
+    /// over. `None`: every capture is the mailbox's.
+    reader: Option<CaptureReader>,
 }
 
 impl Default for Uploads {
@@ -464,6 +490,7 @@ impl Default for Uploads {
             snapshot_bytes: SNAPSHOT_BYTES,
             set_aside_wait: None,
             periodic: None,
+            reader: None,
         }
     }
 }
@@ -509,9 +536,9 @@ impl Replica {
     /// The next capture chains from it.
     pub(crate) fn captured(&self) -> (SegmentId, DbChecksum) {
         match &*self.batched.shared.slot.borrow() {
-            Slot::Uploading { id, post_apply } | Slot::Landed { id, post_apply, .. } => {
-                (*id, *post_apply)
-            }
+            Slot::Uploading { id, post_apply }
+            | Slot::Landed { id, post_apply, .. }
+            | Slot::Claimed { id, post_apply } => (*id, *post_apply),
             Slot::Idle | Slot::Reserved(_) | Slot::Abandoned(_) => (self.head, self.checksum),
         }
     }
@@ -549,7 +576,9 @@ impl Replica {
     #[cfg(test)]
     pub(crate) fn captured_sequence(&self) -> Option<WalBoundary> {
         match *self.batched.shared.slot.borrow() {
-            Slot::Uploading { .. } | Slot::Landed { .. } => self.batched.flight.map(|f| f.sequence),
+            Slot::Uploading { .. } | Slot::Landed { .. } | Slot::Claimed { .. } => {
+                self.batched.flight.map(|f| f.sequence)
+            }
             _ => self.batched.captured,
         }
     }
@@ -673,7 +702,9 @@ impl Replica {
     /// capture captured nothing.
     pub(crate) fn oldest_unsent(&self) -> Option<std::time::Instant> {
         let captured = match *self.batched.shared.slot.borrow() {
-            Slot::Uploading { .. } | Slot::Landed { .. } => self.batched.flight.map(|f| f.sequence),
+            Slot::Uploading { .. } | Slot::Landed { .. } | Slot::Claimed { .. } => {
+                self.batched.flight.map(|f| f.sequence)
+            }
             _ => None,
         };
         self.batched
@@ -756,11 +787,22 @@ impl Replica {
         plan: BoundaryPlan,
         permit: BudgetPermit,
     ) -> Result<Ticket, ReplicaError> {
+        self.finish_sidecar().await?;
+        self.prepare_now(plan, permit)
+    }
+
+    /// [`Self::prepare`], once the sidecar is where it has to be: for the
+    /// mailbox, written; for the upload task ([`Self::capture_next`]), due,
+    /// and left to the mailbox.
+    fn prepare_now(
+        &mut self,
+        plan: BoundaryPlan,
+        permit: BudgetPermit,
+    ) -> Result<Ticket, ReplicaError> {
         self.batched
             .shared
             .active
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.finish_sidecar().await?;
         self.settle_abandoned();
         if let Some(reason) = &self.failed {
             return Err(ReplicaError::Local(format!(
@@ -887,13 +929,104 @@ impl Replica {
     /// Resolves once the segment in flight has an outcome to apply (or at
     /// once when none is in flight). Borrows nothing: the caller awaits it
     /// without holding the replica, then calls [`Self::apply`].
+    #[cfg(test)]
     pub(crate) fn landed(&self) -> impl Future<Output = ()> + Send + use<> {
         let mut slot = self.batched.shared.slot.subscribe();
         async move {
-            let _ = slot
-                .wait_for(|s| !matches!(s, Slot::Reserved(_) | Slot::Uploading { .. }))
-                .await;
+            let _ = slot.wait_for(|s| !s.under_way()).await;
         }
+    }
+
+    /// [`Self::landed`], or once the upload task ended a turn of its own
+    /// after this call ([`Self::capture_next`]): what a wait of the mailbox
+    /// (an event's end, a flush, a barrier) awaits before it looks again,
+    /// since a turn changes what is captured and in flight without leaving
+    /// an outcome to apply.
+    pub(crate) fn moved(&self) -> impl Future<Output = ()> + Send + use<> {
+        let mut slot = self.batched.shared.slot.subscribe();
+        let mut turns = self.batched.shared.turns.subscribe();
+        turns.mark_unchanged();
+        async move {
+            tokio::select! {
+                _ = slot.wait_for(|s| !s.under_way()) => {}
+                _ = turns.changed() => {}
+            }
+        }
+    }
+
+    /// The segment in flight, for the task that waits for it and may take
+    /// the next one (ADR 0067, section 4).
+    pub(crate) fn landing(&self) -> Landing {
+        Landing {
+            slot: self.batched.shared.slot.subscribe(),
+            shared: Arc::clone(&self.batched.shared),
+        }
+    }
+
+    /// The database's capture for the upload task: set where batched
+    /// capture is enabled under the hold's token.
+    pub(crate) fn set_capture_reader(&mut self, reader: Option<CaptureReader>) {
+        self.batched.reader = reader;
+    }
+
+    /// The upload task's own turn, after the segment it waited for landed
+    /// (ADR 0067, section 4): applies the outcome `claim` holds in memory
+    /// and puts the next segment in flight, for the caller to capture with
+    /// [`Ticket::hand_off_by`] off this lock. Nothing in it waits.
+    ///
+    /// It moves the acknowledged head, as [`Self::apply`] does up to the
+    /// sidecar: the sidecar stays due, and with it the waiters, for the
+    /// mailbox's next apply. So nothing is acknowledged to anyone here.
+    ///
+    /// `None`, with the outcome back in the cell for the mailbox if it was
+    /// not applied: the hold is over or failed, a snapshot is due (it
+    /// starts at an idle uploader, in a gap of the mailbox), nothing is
+    /// marked, the connection is using the capture, the replica has not
+    /// been told of the plan's last boundary yet (the mailbox that marked
+    /// it captures next), or the node's budget has no room now (`room`,
+    /// which must not wait).
+    pub(crate) fn capture_next(
+        &mut self,
+        claim: &mut Claim,
+        room: impl FnOnce(&str, u64) -> Option<BudgetPermit>,
+    ) -> Option<NextCapture> {
+        if !claim.restore() {
+            return None;
+        }
+        let reader = self.batched.reader.clone()?;
+        if self.failed.is_some()
+            || self.batched.shared.failure.borrow().is_some()
+            || !self.lease.is_valid()
+            || !reader.live()
+        {
+            return None;
+        }
+        if !matches!(self.apply_in_memory(), Ok(Applied::Acknowledged(_))) {
+            return None;
+        }
+        if self.needs_snapshot || self.batched_snapshot_due() || self.in_flight.is_some() {
+            return None;
+        }
+        let plan = reader.try_next_bounded_capture()??;
+        let end = (plan.boundary.session, plan.boundary.sequence);
+        let told = self
+            .batched
+            .marked
+            .iter()
+            .any(|(b, _)| (b.session, b.sequence) == end)
+            && (self.batched.index.is_none() || self.batched.names.contains_key(&end));
+        if !told {
+            return None;
+        }
+        let oldest = self.oldest_unsent();
+        let permit = room(&self.app(), plan.boundary.estimated_bytes)?;
+        let ticket = self.prepare_now(plan, permit).ok()?;
+        Some(NextCapture {
+            ticket,
+            reader,
+            landing: self.landing(),
+            oldest,
+        })
     }
 
     /// Applies the outcome in the cell, if there is one (ADR 0034, section
@@ -908,9 +1041,22 @@ impl Replica {
     /// acknowledged head, never ahead of it; the next apply writes it.
     pub(crate) async fn apply(&mut self) -> Result<Applied, ReplicaError> {
         self.settle_periodic();
+        let applied = self.apply_in_memory()?;
+        if applied == Applied::Abandoned {
+            return Ok(applied);
+        }
+        self.finish_sidecar().await?;
+        Ok(applied)
+    }
+
+    /// [`Self::apply`] up to the sidecar: nothing in it waits. An
+    /// acknowledged segment leaves the sidecar due.
+    fn apply_in_memory(&mut self) -> Result<Applied, ReplicaError> {
         let slot = self.batched.shared.slot.borrow().clone();
         let applied = match slot {
-            Slot::Idle | Slot::Reserved(_) | Slot::Uploading { .. } => Applied::Nothing,
+            Slot::Idle | Slot::Reserved(_) | Slot::Uploading { .. } | Slot::Claimed { .. } => {
+                Applied::Nothing
+            }
             Slot::Abandoned(id) => {
                 self.end_flight(id)?;
                 return Ok(Applied::Abandoned);
@@ -966,7 +1112,6 @@ impl Replica {
                 Applied::Acknowledged(id)
             }
         };
-        self.finish_sidecar().await?;
         Ok(applied)
     }
 
@@ -1097,6 +1242,113 @@ impl Replica {
     }
 }
 
+impl Slot {
+    /// Whether a segment is in flight with no outcome to apply yet.
+    fn under_way(&self) -> bool {
+        matches!(
+            self,
+            Self::Reserved(_) | Self::Uploading { .. } | Self::Claimed { .. }
+        )
+    }
+}
+
+/// A segment in flight, as the task that waits for it sees it
+/// ([`Replica::landing`]). It holds the cell, not the replica.
+#[derive(Debug)]
+pub(crate) struct Landing {
+    slot: watch::Receiver<Slot>,
+    shared: Arc<Shared>,
+}
+
+impl Landing {
+    /// As [`Replica::landed`].
+    pub(crate) async fn landed(&mut self) {
+        let _ = self.slot.wait_for(|s| !s.under_way()).await;
+    }
+
+    /// Takes the outcome in the cell for the upload task, if it is a
+    /// segment the bucket has and nobody applied: until the claim is given
+    /// back ([`Replica::capture_next`], or its drop) the segment counts as
+    /// in flight, so the mailbox neither applies it nor finds the hold
+    /// flushed. A failure, an abandoned ticket and an outcome already
+    /// applied are never claimed: the task then takes no lock at all.
+    pub(crate) fn claim(&self) -> Option<Claim> {
+        let mut claimed = None;
+        self.shared.slot.send_if_modified(|slot| {
+            let Slot::Landed {
+                id,
+                post_apply,
+                result: Ok(()),
+            } = *slot
+            else {
+                return false;
+            };
+            claimed = Some((id, post_apply));
+            *slot = Slot::Claimed { id, post_apply };
+            true
+        });
+        let (id, post_apply) = claimed?;
+        Some(Claim {
+            shared: Arc::clone(&self.shared),
+            id,
+            post_apply,
+            restored: false,
+        })
+    }
+}
+
+/// An outcome the upload task took out of the cell ([`Landing::claim`]).
+/// Dropped, it puts the outcome back if that was not done, and tells the
+/// waits of the mailbox that a turn ended ([`Replica::moved`]): keep it
+/// until the next segment is handed off, or given up.
+#[derive(Debug)]
+pub(crate) struct Claim {
+    shared: Arc<Shared>,
+    id: SegmentId,
+    post_apply: DbChecksum,
+    restored: bool,
+}
+
+impl Claim {
+    /// Puts the outcome back in the cell, once: whether this call did.
+    fn restore(&mut self) -> bool {
+        if std::mem::replace(&mut self.restored, true) {
+            return false;
+        }
+        let (id, post_apply) = (self.id, self.post_apply);
+        self.shared.slot.send_if_modified(|slot| {
+            if *slot != (Slot::Claimed { id, post_apply }) {
+                return false;
+            }
+            *slot = Slot::Landed {
+                id,
+                post_apply,
+                result: Ok(()),
+            };
+            true
+        })
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.restore();
+        self.shared.turns.send_modify(|turns| *turns += 1);
+    }
+}
+
+/// The next segment, put in flight by the upload task
+/// ([`Replica::capture_next`]): to be captured off the replica's lock.
+#[derive(Debug)]
+pub(crate) struct NextCapture {
+    pub(crate) ticket: Ticket,
+    pub(crate) reader: CaptureReader,
+    /// For the task that waits for this segment in its turn.
+    pub(crate) landing: Landing,
+    /// When the oldest commit it takes was marked.
+    pub(crate) oldest: Option<std::time::Instant>,
+}
+
 /// A segment put in flight by [`Replica::prepare`], to be captured and
 /// handed to its upload task by [`Self::hand_off`]. Dropped unused, it
 /// takes the segment out of flight again (nothing was captured).
@@ -1140,6 +1392,24 @@ impl Ticket {
         }
     }
 
+    /// [`Self::hand_off`] through the database's reader, for the upload task
+    /// (ADR 0067, section 4): on a thread that may block, since it waits
+    /// for the connection's own work on the capture and seals the segment.
+    /// `Ok(None)`, the segment out of flight and nothing captured: the
+    /// reader's hold is over. A hold that ends while the capture reads
+    /// fails it: nothing is uploaded.
+    pub(crate) fn hand_off_by(
+        self,
+        reader: &CaptureReader,
+    ) -> Result<Option<SegmentId>, ReplicaError> {
+        if !reader.live() {
+            return Ok(None);
+        }
+        let plan = self.plan;
+        self.hand_off_with(|| reader.take_bounded_changes(plan))
+            .map(Some)
+    }
+
     pub(super) fn hand_off_with(
         mut self,
         capture: impl FnOnce() -> Result<
@@ -1164,6 +1434,11 @@ impl Ticket {
             Ok(got) => got,
             Err(e) => return Err(self.fail(format!("capture: {e}"))),
         };
+        // The capture took a moment, off the mailbox for the upload task's:
+        // a hold that ended meanwhile starts no upload.
+        if !self.target.lease.is_valid() {
+            return Err(self.fail("the hold ended during the capture".into()));
+        }
         let changes = got.changes;
         if changes.pre_apply != self.captured {
             return Err(self.fail(format!(

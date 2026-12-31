@@ -34,7 +34,7 @@ use crate::cluster::{Cluster, LeaseView};
 mod batched;
 mod bucket;
 pub(crate) use batched::{
-    AlarmIndex, BudgetPermit, NODE_UPLOAD_BYTES, Stop, UploadBudget, stopped,
+    AlarmIndex, BudgetPermit, Landing, NODE_UPLOAD_BYTES, Stop, UploadBudget, stopped,
 };
 #[cfg(test)]
 pub(crate) use batched::{Applied, UploadFailure};

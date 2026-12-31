@@ -13,6 +13,14 @@
 //! the state through the mailbox, or not at all (then the next boundary,
 //! flush or step before a drop applies it).
 //!
+//! Before it posts the job, the driver takes the next segment itself if it
+//! can (ADR 0067, section 4): it captures the boundaries marked so far
+//! through the database's reader, on a blocking thread, and starts their
+//! upload, whatever event the mailbox runs. A write that ended while a
+//! segment was in flight so goes up when that segment lands, not after
+//! the event that runs then. The sidecar and the waiters stay with the
+//! mailbox, and so does every capture the driver cannot take at once.
+//!
 //! A periodic snapshot (section 7) starts at the same point: when one is
 //! due and the uploader is idle, the database at the captured position
 //! (the acknowledged head) is copied in the gap, and its encoding, upload
@@ -264,11 +272,21 @@ impl Completion {
     /// the completion job if the actor is resident and none waits already
     /// ([`post_completion`]). A `Full` or `Gone` answer is dropped: the
     /// outcome waits in the replica's cell.
-    fn spawn(&self, landed: impl std::future::Future<Output = ()> + Send + 'static) {
-        let (service, address) = (self.service.clone(), self.address.clone());
-        let waiting = Arc::clone(&self.waiting);
+    ///
+    /// Before the job, it captures and starts the next segment itself if it
+    /// can ([`Self::capture_next`]), with a driver of its own.
+    fn spawn(&self, slot: &SharedReplica, mut landing: crate::replica::Landing) {
+        let completion = self.clone();
+        let slot = Arc::downgrade(slot);
         tokio::spawn(async move {
-            landed.await;
+            landing.landed().await;
+            completion.capture_next(&slot, &landing).await;
+            let Completion {
+                service,
+                address,
+                waiting,
+                ..
+            } = completion;
             let Some(inner) = service.and_then(|w| w.upgrade()) else {
                 return;
             };
@@ -278,6 +296,53 @@ impl Completion {
                 job.await;
             }
         });
+    }
+
+    /// The upload task's own capture (ADR 0067, section 4): the segment
+    /// that landed is applied in memory and the boundaries marked since go
+    /// up as the next one, without the mailbox. The replica's lock is held
+    /// for one step that waits for nothing; the capture, the encoding and
+    /// the sealing run on a blocking thread, with no lock of the replica.
+    /// Whatever it does not do at once (no room in the node's budget, the
+    /// connection at the capture, a snapshot due, a failure) is left to the
+    /// mailbox, as before.
+    async fn capture_next(
+        &self,
+        slot: &std::sync::Weak<tokio::sync::Mutex<crate::replica::Replica>>,
+        landing: &crate::replica::Landing,
+    ) {
+        // A hold that ended dropped its replica: nothing to take.
+        let Some(slot) = slot.upgrade() else {
+            return;
+        };
+        // Only a segment the bucket has, that nobody applied: otherwise the
+        // replica is not locked at all, so a hold that is flushed never
+        // finds it in use.
+        let Some(mut claim) = landing.claim() else {
+            return;
+        };
+        let next = slot
+            .lock()
+            .await
+            .capture_next(&mut claim, |app, estimated| {
+                use futures_util::FutureExt as _;
+                reserve_upload(app, estimated).now_or_never()?.ok()
+            });
+        let Some(next) = next else {
+            return;
+        };
+        // Before the hand-off, as in `pump`.
+        self.spawn(&slot, next.landing);
+        drop(slot);
+        let (ticket, reader, oldest) = (next.ticket, next.reader, next.oldest);
+        let handed = tokio::task::spawn_blocking(move || ticket.hand_off_by(&reader)).await;
+        if let (Ok(Ok(Some(_))), Some(at)) = (handed, oldest) {
+            crate::metrics::METRICS
+                .unsent_age_seconds
+                .observe(at.elapsed());
+        }
+        // The claim ends here: the waits of the mailbox look again.
+        drop(claim);
     }
 }
 
@@ -329,8 +394,9 @@ pub(super) fn post_completion(
 ///
 /// Enabled now, it returns the alarm entry the database names
 /// (`ALARM_INDEXED_KEY`): at a barrier, so the acknowledged head's (ADR
-/// 0034, section 9). `None`: it was enabled already.
-fn enable_batched(db: &mut ActorDb, token: &CaptureHold) -> Result<Option<Option<Entry>>, String> {
+/// 0034, section 9), and the capture's reader for the upload task (ADR
+/// 0067, section 4). `None`: it was enabled already.
+fn enable_batched(db: &mut ActorDb, token: &CaptureHold) -> Result<Option<Enabled>, String> {
     if db.batched_capture_enabled() {
         return Ok(None);
     }
@@ -341,7 +407,18 @@ fn enable_batched(db: &mut ActorDb, token: &CaptureHold) -> Result<Option<Option
     let named = named_entry(db)?;
     db.enable_batched_capture(token)
         .map_err(|e| format!("batched capture: {e}"))?;
-    Ok(Some(named))
+    Ok(Some(Enabled {
+        named,
+        reader: db.capture_reader(),
+    }))
+}
+
+/// What a database whose batched capture was just enabled gives its hold.
+pub(super) struct Enabled {
+    /// The alarm entry its committed state names.
+    named: Option<Entry>,
+    /// Its capture, for the upload task.
+    reader: Option<wasmkeep_storage::wal::CaptureReader>,
 }
 
 /// The alarm entry `db`'s committed state names.
@@ -359,7 +436,7 @@ impl ActorHost {
     pub(super) async fn ensure_batched_capture(
         &mut self,
         token: &CaptureHold,
-    ) -> Result<Option<Option<Entry>>, String> {
+    ) -> Result<Option<Enabled>, String> {
         self.drain_db().await.map_err(|e| format!("{e:#}"))?;
         let db = self
             .db
@@ -492,7 +569,7 @@ pub(super) async fn pump(
             .prepare(plan, permit)
             .await
             .map_err(|e| e.to_string())?;
-        Ok::<_, String>(Some((ticket, replica.landed())))
+        Ok::<_, String>(Some((ticket, replica.landing())))
     };
     // Cancel-safe: a ticket dropped before its capture takes nothing.
     let prepared = match deadline {
@@ -502,13 +579,13 @@ pub(super) async fn pump(
         },
         None => prepared.await?,
     };
-    let Some((ticket, landed)) = prepared else {
+    let Some((ticket, landing)) = prepared else {
         return Ok(true);
     };
     // Before the hand-off: if the wait for it ends at the deadline, the
     // segment's outcome is still driven to the mailbox.
     if let Some(completion) = completion {
-        completion.spawn(landed);
+        completion.spawn(slot, landing);
     }
     let hand_off = db.run(move |db| ticket.hand_off(db));
     let handed = match deadline {
@@ -556,7 +633,7 @@ async fn hold_at_event_end(
                 r.in_flight_oversize(),
                 r.oldest_unsent().is_some_and(|t| t.elapsed() >= max_unsent),
                 r.uploader_idle(),
-                r.landed(),
+                r.moved(),
             )
         };
         let (full, pressure) = db
@@ -639,7 +716,7 @@ pub(super) async fn flush_through(
             if r.acknowledged_covers(target) {
                 return Ok(());
             }
-            r.landed()
+            r.moved()
         };
         tokio::select! {
             () = landed => {}
@@ -678,7 +755,7 @@ async fn to_barrier(
         }
         let (done, landed) = {
             let r = slot.lock().await;
-            (r.nothing_pending(), r.landed())
+            (r.nothing_pending(), r.moved())
         };
         if done {
             match db.run(|db| db.has_pending_boundaries()).await {
@@ -1048,17 +1125,21 @@ impl ActorState {
                 None => None,
             }
         };
+        let (Some(enabled), Some(slot)) = (enabled, self.batched_replica()) else {
+            return Ok(());
+        };
+        let mut replica = slot.lock().await;
+        // The upload task captures through this from here, until the
+        // capture ends at a barrier or the hold does (ADR 0067, section 4).
+        replica.set_capture_reader(enabled.reader);
         // Enabled at a barrier: from here this hold's segments list and
         // retire their alarm entries, starting from the one the
         // acknowledged head names (ADR 0034, section 9).
-        if let (Some(named), Some(cluster), Some(slot)) =
-            (enabled, self.cluster.clone(), self.batched_replica())
-        {
-            let mut replica = slot.lock().await;
+        if let Some(cluster) = self.cluster.clone() {
             let epoch = replica.lease_epoch();
             replica.set_alarm_index(
                 crate::replica::AlarmIndex::of(cluster, self.address.clone(), epoch),
-                named,
+                enabled.named,
             );
             // A failed snapshot's wait a restore set aside, the hold due
             // by bytes all the same (ADR 0034, section 7).

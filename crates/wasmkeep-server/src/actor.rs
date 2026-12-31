@@ -2209,6 +2209,8 @@ mod idle_state_tests;
 mod peer_state_tests;
 #[cfg(test)]
 mod start_tests;
+#[cfg(test)]
+mod upload_task_tests;
 
 #[cfg(test)]
 mod scheduler_tests;

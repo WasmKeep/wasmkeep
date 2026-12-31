@@ -792,6 +792,63 @@ async fn a_completion_dropped_by_a_full_mailbox_is_applied_at_the_next_boundary(
     );
 }
 
+/// A write that ended while a segment was in flight goes up when that segment
+/// lands, whatever event runs then (ADR 0067, section 4): the upload task
+/// captures it. It used to wait for the mailbox, so for the end of a stranger's
+/// event.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_behind_a_long_event_goes_up_within_two_uploads() {
+    const UPLOAD_MS: u64 = 300;
+    const EVENT_MS: u64 = 5_000;
+    let p = batched_pair(Duration::from_secs(30), |c| {
+        c.max_unsent_age = Duration::from_secs(5);
+    })
+    .await;
+    warmed(&p).await;
+    let started = std::time::Instant::now();
+    while uploaded_head(&p).await.is_none() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no first segment"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let before = uploaded_head(&p).await.unwrap();
+    p.flaky.delay_wal_ms.store(UPLOAD_MS, Ordering::SeqCst);
+    // The second write's segment is in flight when the third one ends.
+    let r = send(p.a.addr, "POST", "/actor/t/x/plain", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
+    let r = send(p.a.addr, "POST", "/actor/t/x/plain", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "3"), "{}", r.body);
+    let written = std::time::Instant::now();
+    let addr = p.a.addr;
+    let long = format!("/actor/t/x/sleep?ms={EVENT_MS}");
+    let long = tokio::spawn(async move { send(addr, "POST", &long, "").await });
+    while uploaded_head(&p).await < Some(before + 2) {
+        assert!(
+            written.elapsed() < Duration::from_secs(20),
+            "the third write never went up"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let took = written.elapsed();
+    eprintln!("the write behind a {EVENT_MS} ms event was in the bucket after {took:?}");
+    assert!(!long.is_finished(), "the long event ended first");
+    assert!(
+        took < Duration::from_millis(UPLOAD_MS * 2 + 600),
+        "it waited for more than two uploads of {UPLOAD_MS} ms: {took:?}"
+    );
+    assert_eq!(long.await.unwrap().status, 200);
+    p.flaky.delay_wal_ms.store(0, Ordering::SeqCst);
+    let r = b_answers(&p, "/actor/t/x/plain").await;
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("b")),
+        "{}",
+        r.body
+    );
+}
+
 /// Callers that each wait for their answer, fewer than the queue has
 /// slots, are never refused: the uploads landing behind their writes take
 /// one slot, not one each.
