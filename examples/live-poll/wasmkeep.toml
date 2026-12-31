@@ -1,0 +1,38 @@
+# The project file (docs/reference/project-file.md): `wasmkeep dev` runs this app
+# locally, `wasmkeep deploy` deploys it.
+
+[app]
+tenant = "acme"
+name = "poll"
+
+[front]
+component = "front.wasm"
+build = "npm run build:front"
+watch = ["src/front.ts"]
+
+# One actor for each poll. Only the front can reach it.
+[classes.poll]
+component = "poll.wasm"
+build = "npm run build:poll"
+watch = ["src/poll.ts"]
+
+# `spa`: a visit to /p/<poll> gets public/index.html, which reads the poll from the address.
+[assets]
+dir = "public"
+not-found = "spa"
+
+# For each address: polls that are made, and votes. An office can share one address.
+[limits.make]
+match = "POST /api/polls"
+key = "ip"
+rate = "10/m"
+burst = 10
+
+[limits.vote]
+match = "POST /api/polls/*"
+key = "ip"
+rate = "120/m"
+burst = 60
+
+[dev]
+port = 8080

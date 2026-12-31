@@ -56,6 +56,10 @@ MANIFESTS = [
     ('examples/ts-redis/package-lock.json', 'json', ('packages', '../../sdks/typescript', 'version')),
     ('examples/ts-sharded-kv/package-lock.json', 'json', ('packages', '../../sdks/typescript', 'version')),
     ('examples/react-todos/package-lock.json', 'json', ('packages', '../../sdks/typescript', 'version')),
+    ('examples/booking/package-lock.json', 'json', ('packages', '../../sdks/typescript', 'version')),
+    ('examples/contact-form/package-lock.json', 'json', ('packages', '../../sdks/typescript', 'version')),
+    ('examples/live-poll/package-lock.json', 'json', ('packages', '../../sdks/typescript', 'version')),
+    ('examples/short-links/package-lock.json', 'json', ('packages', '../../sdks/typescript', 'version')),
     ('crates/wasmkeep-server/tests/guests/ts-fetch/package-lock.json', 'json',
      ('packages', '../../../../../sdks/typescript', 'version')),
 ]

@@ -1,0 +1,14 @@
+{
+  "name": "wasmkeep-example-short-links",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:front": "wasmkeep-ts build src/front.ts --world front -o front.wasm",
+    "build:link": "wasmkeep-ts build src/link.ts -o link.wasm",
+    "build": "npm run build:front && npm run build:link",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@wasmkeep/sdk": "file:../../sdks/typescript"
+  }
+}

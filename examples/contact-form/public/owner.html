@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Messages</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<main>
+  <h1>Messages</h1>
+  <form id="enter"><label>Owner's token <input id="token" type="password" autocomplete="current-password" required></label><button>Show the messages</button></form>
+  <p id="status" role="status"></p>
+  <div id="list"></div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const say = (text) => { $('status').textContent = text; };
+const ask = (path, method) => fetch('/messages/contact' + path, { method, headers: { authorization: 'Bearer ' + $('token').value.trim() } });
+
+async function show() {
+  const answer = await ask('', 'GET').catch(() => undefined);
+  if (!answer?.ok) return say(answer?.status === 401 ? 'This is not the token.' : 'No answer. Try again.');
+  const { messages } = await answer.json();
+  $('enter').hidden = true;
+  say(messages.length === 0 ? 'There is no message.' : messages.length === 100 ? 'The newest 100. Delete some to see older ones.' : '');
+  // textContent everywhere: what a visitor wrote is text, never HTML.
+  $('list').replaceChildren(...messages.map((m) => {
+    const [card, head, from, text, button] = ['article', 'header', 'a', 'p', 'button'].map((tag) => document.createElement(tag));
+    from.href = 'mailto:' + encodeURIComponent(m.email);
+    from.textContent = m.name + ' <' + m.email + '>';
+    head.append(from, ', ' + new Date(m.at).toLocaleString());
+    text.textContent = m.message;
+    button.type = 'button';
+    button.textContent = 'Delete';
+    button.onclick = async () => {
+      const gone = await ask('/' + m.id, 'DELETE').catch(() => undefined);
+      if (gone?.ok || gone?.status === 404) show();
+      else say('It was not deleted. Try again.');
+    };
+    card.append(head, text, button);
+    return card;
+  }));
+}
+$('enter').onsubmit = (event) => { event.preventDefault(); show(); };
+</script>
+</body>
+</html>

@@ -1,0 +1,42 @@
+# The project file (docs/reference/project-file.md): `wasmkeep dev` runs this app
+# locally, `wasmkeep deploy` deploys it.
+
+[app]
+tenant = "acme"
+name = "links"
+
+# Without LINKS_TOKEN the front answers 503: nobody could make a link.
+[front]
+component = "front.wasm"
+build = "npm run build:front"
+watch = ["src/front.ts"]
+requires = ["LINKS_TOKEN"]
+
+# One actor for each link. Only the front can reach it. With batched writes a busy link does
+# not wait for the bucket at each click; what a dead server can lose is the last clicks,
+# never a link (docs/build/what-saved-means.md).
+[classes.link]
+component = "link.wasm"
+build = "npm run build:link"
+watch = ["src/link.ts"]
+writes = "batched"
+
+[assets]
+dir = "public"
+
+# For each address: links that are made, and tokens that are tried.
+[limits.make]
+match = "POST /api/links"
+key = "ip"
+rate = "30/m"
+burst = 10
+
+# Somebody who tries every short name.
+[limits.visit]
+match = "GET /*"
+key = "ip"
+rate = "600/m"
+burst = 200
+
+[dev]
+port = 8080

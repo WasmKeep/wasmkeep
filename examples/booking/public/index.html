@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Book a room</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: light dark; --accent: light-dark(#1d5f8a, #7fbfe6); --line: light-dark(#cfd4d8, #3a4046); --card: light-dark(#fff, #1d2125); }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: light-dark(#f6f7f8, #14171a); font: 16px/1.5 system-ui, sans-serif; }
+  main { max-width: 34rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
+  form, #done, #cancel { display: grid; gap: 1rem; }
+  label, legend { font-weight: 600; }
+  input, select, button { font: inherit; width: 100%; min-height: 2.75rem; padding: .4rem .7rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--card); color: inherit; }
+  button { cursor: pointer; font-weight: 600; background: var(--accent); color: light-dark(#fff, #10202b); border-color: transparent; }
+  fieldset { border: 0; margin: 0; padding: 0; }
+  #hours { display: grid; grid-template-columns: repeat(auto-fill, minmax(6.5rem, 1fr)); gap: .5rem; margin-top: .3rem; }
+  #hours label { display: flex; align-items: center; gap: .5rem; padding: .5rem .7rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--card); font-weight: 400; }
+  #hours input { width: auto; min-height: 0; }
+  #hours label:has(:disabled) { opacity: .55; text-decoration: line-through; }
+  #hours label:has(:checked) { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  a { color: var(--accent); overflow-wrap: anywhere; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Book a room</h1>
+  <noscript>This page needs JavaScript.</noscript>
+  <form id="book">
+    <div><label for="room">Room</label>
+      <select id="room"><option value="room-1">Room 1</option><option value="room-2">Room 2</option><option value="room-3">Room 3</option></select></div>
+    <div><label for="day">Day</label><input id="day" type="date" required></div>
+    <fieldset><legend>Hour (UTC)</legend><div id="hours"></div></fieldset>
+    <div><label for="name">Name</label><input id="name" maxlength="80" autocomplete="name" required></div>
+    <div><label for="email">Email, for the reminder</label><input id="email" type="email" maxlength="200" autocomplete="email" required></div>
+    <button>Book</button>
+  </form>
+  <section id="done" hidden>
+    <p id="what"></p>
+    <p>Keep this link. It is the only way to cancel:<br><a id="link"></a></p>
+  </section>
+  <section id="cancel" hidden><p id="which"></p><button type="button" id="yes">Cancel this booking</button></section>
+  <p id="status" role="status"></p>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const say = (text) => { $('status').textContent = text; };
+// One key for each try to book. The same one is sent again after a lost answer, so that a
+// booking that was made is not "taken" by oneself.
+const newKey = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+let key = newKey();
+
+async function ask(path, init) {
+  try {
+    const answer = await fetch('/api/' + path, init);
+    const body = await answer.json().catch(() => ({}));
+    if (answer.status === 429) body.error = 'too many requests, wait a minute';
+    return { ok: answer.ok, status: answer.status, body };
+  } catch {
+    return { ok: false, status: 0, body: {} };
+  }
+}
+
+async function showHours() {
+  const [room, day] = [$('room').value, $('day').value];
+  if (!day) return;
+  const { ok, body } = await ask(room + '/' + day);
+  if (room !== $('room').value || day !== $('day').value) return; // another day was chosen meanwhile
+  $('hours').replaceChildren();
+  if (!ok) return say(body.error ?? 'The hours could not be read. Try again.');
+  for (let hour = body.opens; hour < body.closes; hour++) {
+    const [label, input] = [document.createElement('label'), document.createElement('input')];
+    Object.assign(input, { type: 'radio', name: 'hour', value: hour, required: true });
+    input.disabled = body.taken.includes(hour) || Date.parse(day + 'T00:00:00Z') + hour * 3600000 <= Date.now();
+    label.append(input, hour + ':00');
+    $('hours').append(label);
+  }
+}
+
+$('book').onchange = (event) => {
+  key = newKey();
+  if (event.target === $('room') || event.target === $('day')) { say(''); showHours(); }
+};
+$('book').onsubmit = async (event) => {
+  event.preventDefault();
+  const where = $('room').value + '/' + $('day').value + '/' + document.querySelector('[name=hour]:checked').value;
+  const { ok, status, body } = await ask(where, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'idempotency-key': key },
+    body: JSON.stringify({ name: $('name').value, email: $('email').value }),
+  });
+  if (status === 409) { say('Somebody was faster: this hour is taken. Choose another one.'); return showHours(); }
+  if (!ok) return say(body.error ?? 'No answer. Press Book again: you will not book twice.');
+  $('what').textContent = 'Booked: ' + where.replaceAll('/', ', ') + ':00 UTC.';
+  $('link').href = $('link').textContent = location.origin + '/#' + where + '/' + body.secret;
+  $('book').hidden = true;
+  $('done').hidden = false;
+  say('');
+};
+
+// The secret link. What is after # stays in the browser: it is in no server's log.
+function route() {
+  const link = /^#([a-z0-9-]+\/[0-9-]{10}\/\d{1,2})\/([\w-]{36})$/.exec(location.hash);
+  $('cancel').hidden = !link;
+  $('book').hidden = !!link;
+  $('done').hidden = true;
+  if (!link) return showHours();
+  $('which').textContent = link[1].replaceAll('/', ', ') + ':00 UTC';
+  $('yes').onclick = async () => {
+    const { ok, status, body } = await ask(link[1], { method: 'DELETE', headers: { authorization: 'Bearer ' + link[2] } });
+    if (ok || status === 404) $('cancel').hidden = true;
+    say(ok ? 'Cancelled.' : status === 404 ? 'There is no such booking. It may be cancelled already.' : body.error ?? 'No answer. Try again.');
+  };
+}
+$('day').min = new Date().toISOString().slice(0, 10);
+$('day').value = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+onhashchange = route;
+route();
+</script>
+</body>
+</html>

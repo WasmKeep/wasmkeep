@@ -1326,6 +1326,10 @@ jobs:
             sdks/typescript/package-lock.json
             examples/ts-*/package-lock.json
             examples/react-todos/package-lock.json
+            examples/booking/package-lock.json
+            examples/contact-form/package-lock.json
+            examples/live-poll/package-lock.json
+            examples/short-links/package-lock.json
             crates/wasmkeep-server/tests/guests/ts-fetch/package-lock.json
             crates/wasmkeep-server/tests/guests/ts-released/package-lock.json
             bench/channels-room/package-lock.json
@@ -1376,6 +1380,14 @@ jobs:
           cargo build -p wasmkeep-cli --locked
           for dir in examples/orders examples/shop examples/order-steps examples/todo-front/deaths examples/agent; do (cd "$dir" && cargo test --locked); done
           (cd sdks/typescript && npm test -- test-kit)
+      # Their tests build them, and run them on a real node as `npm test` does for a reader.
+      - name: the booking, contact form, live poll and short links examples
+        env:
+          WASMKEEP_BIN: ${{ github.workspace }}/target/debug/wasmkeep
+        run: |
+          for app in booking contact-form live-poll short-links; do
+            (cd "examples/$app" && npm ci && ../../sdks/typescript/node_modules/.bin/tsc --noEmit -p . && npm test)
+          done
       - name: a sharded map whose shards are TypeScript, repaired by the released operator, then moved to the Rust class
         run: cargo nextest run -p wasmkeep-cli --test shard_restored --locked -E 'test(/^typescript_/)'
       - name: big rooms that are put back, and an app that moves from TypeScript's classes to the released ones

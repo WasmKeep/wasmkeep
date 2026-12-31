@@ -139,6 +139,17 @@ done
 # A TypeScript actor and a React page over one contract (docs/build/react.md).
 echo '-- examples/react-todos/'
 (cd examples/react-todos && { [ -d node_modules ] || npm ci --silent; } && npm run --silent build && npm test --silent)
+# Four apps in TypeScript. Their tests build them and start a node, so they need the command.
+for app in booking contact-form live-poll short-links; do
+  echo "-- examples/$app/"
+  (
+    cd "examples/$app"
+    [ -d node_modules ] || npm ci --silent
+    npm run --silent build
+    ../../sdks/typescript/node_modules/.bin/tsc --noEmit -p .
+    if [ -n "${WASMKEEP_BIN:-}" ]; then npm test --silent; else echo 'built; set WASMKEEP_BIN to run its tests'; fi
+  )
+done
 for ex in examples/c-*/ examples/py-*/ examples/go-*/ examples/d-*/; do
   case $ex in examples/go-std-*) continue ;; esac
   echo "-- $ex"

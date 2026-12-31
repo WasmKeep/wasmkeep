@@ -1,0 +1,32 @@
+# The project file (docs/reference/project-file.md): `wasmkeep dev` runs this app
+# locally, `wasmkeep deploy` deploys it.
+
+[app]
+tenant = "acme"
+name = "contact"
+
+# Without OWNER_TOKEN the front answers 503: nobody could read what is sent.
+[front]
+component = "front.wasm"
+build = "npm run build:front"
+watch = ["src/front.ts"]
+requires = ["OWNER_TOKEN"]
+
+# One actor for each form. Only the front can reach it.
+[classes.form]
+component = "form.wasm"
+build = "npm run build:form"
+watch = ["src/form.ts"]
+
+[assets]
+dir = "public"
+
+# For each visitor's address: 5 messages at once, then one every 6 minutes.
+[limits.send]
+match = "POST /f/*"
+key = "ip"
+rate = "10/h"
+burst = 5
+
+[dev]
+port = 8080
