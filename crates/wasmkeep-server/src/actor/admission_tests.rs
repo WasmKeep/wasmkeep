@@ -776,6 +776,106 @@ async fn a_cut_event_stops_its_statement_and_nothing_after_it() {
     );
 }
 
+/// A service of the test actor, deployed as 7, whose start function runs `sql`
+/// and whose events have 50 ms of SQL.
+fn starts_with_sql(data: &std::path::Path, sql: &str) -> ActorService {
+    call_service_with(data, 16, &[], |c| {
+        let env = crate::env::parse(&format!("START_SQL={sql}"));
+        c.env.extend("test", env.unwrap());
+        c.storage.max_sql_cpu_per_event = Duration::from_millis(50);
+        c.deploy_seq = 7;
+    })
+}
+
+/// Far more SQL than an event of [`starts_with_sql`] may run.
+const OVER_BUDGET: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c \
+                           WHERE x < 100000000) SELECT count(*) FROM c";
+
+/// A start that succeeds and leaves a transaction open loses that, as an event
+/// does. The deploy that the actor runs is not recorded inside it, to be rolled
+/// back with it while the instance counts it as recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_good_start_ends_its_transaction_before_the_deploy_is_recorded() {
+    let data = tempfile::tempdir().unwrap();
+    let sql = "CREATE TABLE IF NOT EXISTS started (x)|BEGIN|INSERT INTO started VALUES (1)";
+    let service = starts_with_sql(data.path(), sql);
+    call_path(&service, "default", "open", "GET", "/fired")
+        .await
+        .unwrap();
+    let address = ActorAddress::new("default", "test", "open").unwrap();
+    let ran = service.inner.mailboxes.submit(&address, |state| {
+        Box::pin(async move {
+            let key = super::DEPLOY_SEQ_KEY;
+            let mut found = Vec::new();
+            // The first instance, with `on-init`; then one without.
+            for again in [false, true] {
+                if again {
+                    assert!(state.drop_instance().await);
+                    let db = state.db.as_mut().unwrap();
+                    db.set_meta(key, "6").unwrap();
+                    state.ensure_ready().await.unwrap();
+                    state.finish_event(false).await;
+                }
+                let host = state.live.as_mut().unwrap().store.data_mut();
+                assert_eq!(host.checked_seq, Some(7));
+                let db = host.db.as_mut().unwrap();
+                let rows = db.query("SELECT x FROM started", &[]).unwrap();
+                found.push((db.meta(key).unwrap(), rows.values.len()));
+            }
+            found
+        })
+    });
+    let recorded = (Some("7".to_owned()), 0);
+    assert_eq!(within(ran).await.unwrap(), [recorded.clone(), recorded]);
+}
+
+/// A start that succeeds and used up its SQL budget leaves the next event all of
+/// its own: `on-init` here, and the request after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_good_start_leaves_the_event_its_sql_budget() {
+    let data = tempfile::tempdir().unwrap();
+    let service = starts_with_sql(data.path(), OVER_BUDGET);
+    let first = call_path(&service, "default", "long", "GET", "/fired").await;
+    assert_eq!(first.unwrap().status, 200);
+    let address = ActorAddress::new("default", "test", "long").unwrap();
+    let ran = service.inner.mailboxes.submit(&address, |state| {
+        Box::pin(async move {
+            // Without `on-init`, whose end would do it.
+            assert!(state.drop_instance().await);
+            state.ensure_ready().await.unwrap();
+            let host = state.live.as_mut().unwrap().store.data_mut();
+            let next = host.with_guest_db(|db| db.query("SELECT 1", &[]).map(drop));
+            next.await.unwrap().map_err(|e| e.message)
+        })
+    });
+    assert_eq!(within(ran).await.unwrap(), Ok(()));
+}
+
+/// A start that fails keeps the actor's database for the next one, without the
+/// transaction that it left open and what it used of its budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_start_ends_its_sql() {
+    let data = tempfile::tempdir().unwrap();
+    let sql = format!(
+        "CREATE TABLE IF NOT EXISTS started (x)|BEGIN|INSERT INTO started VALUES (1)|\
+         {OVER_BUDGET}|trap"
+    );
+    let service = starts_with_sql(data.path(), &sql);
+    let address = ActorAddress::new("default", "test", "fails").unwrap();
+    for _ in 0..2 {
+        let ran = service.inner.mailboxes.submit(&address, |state| {
+            Box::pin(async move {
+                let error = state.ensure_ready().await.unwrap_err();
+                assert!(error.contains("instantiate"), "{error}");
+                let db = state.db.as_mut().expect("the database is kept");
+                let rows = db.query("SELECT x FROM started", &[]);
+                rows.map(|r| r.values.len()).map_err(|e| e.message)
+            })
+        });
+        assert_eq!(within(ran).await.unwrap(), Ok(0));
+    }
+}
+
 /// The actor of such an event hibernates without waiting for the
 /// statement's own limits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

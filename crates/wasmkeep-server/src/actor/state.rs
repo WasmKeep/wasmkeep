@@ -2434,18 +2434,35 @@ impl ActorState {
         true
     }
 
+    /// What the start functions of `store` ran of SQL ends here, whether they
+    /// succeeded or not, as an event's does: a transaction they left open is
+    /// rolled back, and what follows has a budget of its own. Before the host
+    /// records anything: it would do so inside their transaction. A database
+    /// worker that failed, or a database that cannot roll back, gives the hold
+    /// up; `store` must then go too.
+    async fn start_ended(&mut self, store: &mut wasmtime::Store<ActorHost>) -> Result<(), String> {
+        let host = store.data_mut();
+        let failed = match host.drain_db().await {
+            Ok(()) => match host.db.as_mut().map(|db| db.end_event()) {
+                None | Some(Ok(_)) => return Ok(()),
+                Some(Err(e)) => format!("ending the SQL of a start: {e}"),
+            },
+            Err(e) => format!("database worker failed: {e:#}"),
+        };
+        crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %failed, "the database of a start is given up");
+        self.drop_hold(Dropped::Failure);
+        self.db = None;
+        Err(failed)
+    }
+
     /// A store `prepare` built and gives up on: its database goes back to
     /// `self.db`, recovered first from work a cut wait left running, so
-    /// the connection never closes under a batched hold that lives on. A
-    /// database worker that failed gives the hold up.
+    /// the connection never closes under a batched hold that lives on
+    /// ([`Self::start_ended`]).
     pub(super) async fn keep_store_db(&mut self, mut store: wasmtime::Store<ActorHost>) {
-        if let Err(e) = store.data_mut().drain_db().await {
-            crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "database worker failed");
-            self.drop_hold(Dropped::Failure);
-            self.db = None;
-            return;
+        if self.start_ended(&mut store).await.is_ok() {
+            self.db = store.data_mut().db.take();
         }
-        self.db = store.data_mut().db.take();
     }
 
     /// An instance whose start functions ran and that is not made: its
@@ -2458,10 +2475,10 @@ impl ActorState {
         let gate = self.held.as_ref().and_then(Held::gate);
         if let (Some(gate), Some(slot), Some(db)) = (gate, self.batched_replica(), self.db.as_mut())
         {
-            let at = match db.end_event().and_then(|_| db.alarm()) {
+            let at = match db.alarm() {
                 Ok(at) => at,
                 Err(e) => {
-                    self.abandon(&format!("rolling back a failed start: {e}"));
+                    self.abandon(&format!("reading the alarm of a failed start: {e}"));
                     return;
                 }
             };
@@ -2780,6 +2797,7 @@ impl ActorState {
                     return Err(format!("{e:#}"));
                 }
             };
+            self.start_ended(&mut store).await?;
             self.live = Some(Live {
                 timing: Arc::clone(&self.timing),
                 store,

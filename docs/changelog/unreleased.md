@@ -60,7 +60,16 @@
     the file that counts, not the link.
   - The help of `wasmkeep_admission_refused_total` says that a call between
     actors may have run in part.
-
+- **SQL that a component runs while its instance is made could spill over into
+  the actor's next event.** It concerns components that use the database in a
+  start function, before `on-init` and before any request; most have none. If
+  that code left a transaction open, the first event ran inside it, and so did
+  the node when it noted which deploy the actor had run. When the transaction
+  was then rolled back, that note was lost, and a node still on an older deploy
+  could run the actor: older code, on data that the newer deploy had written.
+  The first event also had only what that code had left of its 2 s of SQL. Now
+  such a transaction is rolled back as soon as the instance is made, and the
+  event has a budget of its own. The same goes for a start that fails.
 - **A request forwarded to a node that refused the connection could wait 30 s
   and then get `504`.** It happened, rarely, when the connection ended at the
   very moment the request was handed to it. The caller now gets `503` with
