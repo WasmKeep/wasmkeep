@@ -574,10 +574,11 @@ async fn the_hosts_error_for_an_event_that_ran_waits_for_its_writes() {
             assert!(carried.ended.send(Some(Ended::NoResponse)).is_ok());
             assert!(waits(&mut answer).await, "told before the event's write");
             gated.open.send_replace(true);
-            let Ok(Outcome::Refused(why)) = answer.await else {
-                panic!("not the host's refusal")
-            };
-            assert!(why.why.contains("set no response"), "{}", why.why);
+            // Not a refusal: a sender would take that for "not run".
+            assert!(matches!(
+                answer.await,
+                Ok(Outcome::Ended(Ended::NoResponse))
+            ));
             // What the host says before guest code ran goes at once.
             gated.open.send_replace(false);
             write_settled(s).await;

@@ -43,6 +43,12 @@ pub(super) enum Outcome<B> {
     Served(Response<HyperOutgoingBody>),
     /// The event failed (trap, timeout, bad response, bucket down...).
     Failed(String),
+    /// Guest code ran and answered nothing, under a gated hold: what it wrote stays, so
+    /// never [`Self::Refused`], which a sender may take for "not run" (ADR 0067, G7).
+    Ended(Ended),
+    /// An answer whose writes are not known to be saved, under a gated hold: the host's
+    /// `503` with an unknown outcome, never the guest's (ADR 0067, G7).
+    Unknown,
     /// Another node owns the actor; the request is handed back untouched so
     /// the caller can forward it there.
     NotOwner(String, Request<B>),

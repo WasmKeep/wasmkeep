@@ -578,7 +578,12 @@ impl http::Guest for TestActor {
                 );
             };
             add();
-            http::respond(out, 200, "text/plain", format!("{}\n", get("plain")).as_bytes());
+            http::respond(
+                out,
+                200,
+                "text/plain",
+                format!("{}\n", get("plain")).as_bytes(),
+            );
             let ns = u64::try_from(num("ms")).unwrap_or(0) * 1_000_000;
             wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(ns).block();
             add();
@@ -795,7 +800,22 @@ impl http::Guest for TestActor {
                     headers,
                     body: vec![0x41; usize::try_from(num("body")).unwrap_or(0)],
                 };
-                let call = || answer(actors::call(&to, &request));
+                let call = || {
+                    let got = actors::call(&to, &request);
+                    let marked = num("outcome") == 1
+                        && got.as_ref().is_ok_and(|r| {
+                            let marks = |(k, v): &(String, String)| {
+                                k == "x-wasmkeep-outcome" && v == "unknown"
+                            };
+                            r.headers.iter().any(marks)
+                        });
+                    let said = answer(got);
+                    if marked {
+                        format!("unknown:{said}")
+                    } else {
+                        said
+                    }
+                };
                 (0..num("times").max(1))
                     .map(|_| call())
                     .collect::<Vec<_>>()

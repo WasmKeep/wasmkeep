@@ -141,7 +141,7 @@ async fn carried<B>(
                 opened = gate.wait(position) => match opened {
                     Ok(()) => {
                         waited.told();
-                        Outcome::Refused(super::routing::unanswered(Ok(Ok(Some(ended))), false))
+                        Outcome::Ended(ended)
                     }
                     Err(why) => unknown(&why),
                 },
@@ -224,14 +224,19 @@ impl Waited {
     }
 }
 
+/// The host's `503` for [`Outcome::Unknown`].
+pub(super) fn unknown_answer() -> hyper::Response<wasmtime_wasi_http::p2::body::HyperOutgoingBody> {
+    crate::cluster::outcome_unknown(
+        "the actor's writes behind this answer are not known to be saved",
+    )
+}
+
 /// The host's answer in place of one that may not be told (G7): guest code
 /// ran, so never "not run".
 fn unknown<B>(why: &crate::replica::Shut) -> Outcome<B> {
     tracing::debug!(%why, "an answer held for its write failed");
     crate::metrics::gated_answer_unknown(why.reason);
-    Outcome::Served(crate::cluster::outcome_unknown(
-        "the actor's writes behind this answer are not known to be saved",
-    ))
+    Outcome::Unknown
 }
 
 /// While a body stands `full`, with the guest waiting in its write: asks

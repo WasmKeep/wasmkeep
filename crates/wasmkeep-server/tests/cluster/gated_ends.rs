@@ -207,8 +207,11 @@ async fn the_answer_for_a_trapped_event_waits_for_the_commit_it_left() {
     );
     p.flaky.hold_wal_puts.send_replace(false);
     let r = trapped.await.unwrap();
-    assert_ne!(r.status, 200, "{}", r.body);
-    assert_eq!(r.header("x-wasmkeep-outcome"), None, "{}", r.head);
+    // As in every mode: it may have written, so never "not run".
+    assert_eq!(r.status, 500, "{}", r.body);
+    let outcome = r.header("x-wasmkeep-outcome");
+    assert_eq!(outcome.as_deref(), Some("unknown"), "{}", r.head);
+    assert_eq!(r.header("retry-after"), None, "{}", r.head);
     assert_eq!(b_has(&p, "/actor/t/x/plain").await, "2");
 }
 
@@ -362,26 +365,46 @@ async fn a_forward_and_a_call_are_told_unknown_once_the_guest_ran() {
     warmed(&p).await;
     let r = send(p.a.addr, "POST", "/actor/t/z/plain", "").await;
     assert_eq!(r.status, 200, "{}", r.body);
+    let r = send(p.b.addr, "POST", "/actor/t/w/plain", "").await;
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("b")),
+        "{}",
+        r.body
+    );
     p.flaky.hold_wal_puts.send_replace(true);
     let forwarded = spawn_send(p.b.addr, "POST", "/actor/t/x/durable");
     eventually("the write's upload is at the bucket", async || {
         p.flaky.held_wal_puts.load(Ordering::SeqCst) == 1
     })
     .await;
-    let called = spawn_send(p.a.addr, "POST", "/actor/t/z/call?to=t%2Fx&path=%2Fdurable");
+    let called = spawn_send(
+        p.a.addr,
+        "POST",
+        "/actor/t/z/call?to=t%2Fx&path=%2Fdurable&outcome=1",
+    );
+    let from_b = spawn_send(
+        p.b.addr,
+        "POST",
+        "/actor/t/w/call?to=t%2Fx&path=%2Fdurable&outcome=1",
+    );
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert!(!forwarded.is_finished() && !called.is_finished());
+    assert!(!forwarded.is_finished() && !called.is_finished() && !from_b.is_finished());
     p.flaky.fail_wal.store(u32::MAX, Ordering::SeqCst);
     p.flaky.hold_wal_puts.send_replace(false);
     let r = forwarded.await.unwrap();
     is_unknown(&r);
-    let r = called.await.unwrap();
-    assert_eq!(r.status, 200, "{}", r.body);
-    assert!(
-        r.body.starts_with("503:") && !r.body.contains("not run"),
-        "{}",
-        r.body
-    );
+    // The mark reaches the caller on the actor's node and over a hop: without it an SDK
+    // reads a `503` as a refusal.
+    for called in [called, from_b] {
+        let r = called.await.unwrap();
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert!(
+            r.body.starts_with("unknown:503:") && !r.body.contains("not run"),
+            "{}",
+            r.body
+        );
+    }
     p.flaky.fail_wal.store(0, Ordering::SeqCst);
     assert_eq!(b_has(&p, "/actor/t/x/durable").await, "0");
 }
