@@ -92,6 +92,7 @@ PINNED = [
     'wasmkeep-zig-sdk-{v}.tar.gz',
     '\nv={v}\n',
     '\nv={v}   # the version your nodes run',
+    "version: '{v}'",
 ]
 PINNED_SKIP = re.compile(r'^(CHANGELOG\.md|docs/changelog/.*|docs/adr/.*|docs/deploy/upgrading-(to|before)-.*|bench/.*)$')
 
