@@ -34,7 +34,21 @@ pub struct Readers {
     too_old: Option<String>,
 }
 
+pub(super) fn site_format() -> Result<&'static Format, DeployError> {
+    upgrade::format(crate::assets::INDEX_HEADER_SITE)
+        .ok_or_else(|| DeployError::Refused("site index has no upgrade gate".into()))
+}
+
 impl Readers {
+    fn for_recreation(&mut self) -> Result<(), DeployError> {
+        let lowest = upgrade::lowest_floor().map_err(DeployError::Refused)?;
+        if let Ok(found) = &mut self.floor {
+            *found = Some(floor::in_force(*found).max(lowest));
+            self.too_old = None;
+        }
+        Ok(())
+    }
+
     /// Reads `tenant/app`'s floor and the live heartbeats under the
     /// bucket key `prefix`, live by the bucket's clock: it writes and
     /// removes one object under `probe/clock/`.
@@ -387,6 +401,48 @@ impl AppRef {
         }
     }
 
+    /// Plan with the floor a first deploy will create, then ask again on the actual floor.
+    pub(super) async fn plan_site(
+        &self,
+        index: &mut crate::assets::Index,
+        recreate: bool,
+    ) -> Result<(), DeployError> {
+        let this = self.this_minor().map_err(DeployError::Refused)?;
+        let format = site_format()?;
+        if this < format.since && index.site.is_none() {
+            return Ok(());
+        }
+        let mut readers = self.readers_now().await?;
+        if recreate {
+            readers.for_recreation()?;
+        } else {
+            readers = readers.as_first_deploy(this);
+        }
+        match readers.gate(format) {
+            Ok(()) => {
+                index.site.get_or_insert_default();
+            }
+            Err(Blocked::Floor { .. }) if index.site.is_none() => {}
+            Err(e) => {
+                return Err(DeployError::Refused(format!(
+                    "{}: assets headers, redirects and html-extension need the site index. {e}",
+                    self.name()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn check_site(&self, index: &crate::assets::Index) -> Result<(), DeployError> {
+        if index.site.is_some() {
+            self.readers_now()
+                .await?
+                .gate(site_format()?)
+                .map_err(|e| DeployError::Refused(format!("{}: {e}", self.name())))?;
+        }
+        Ok(())
+    }
+
     /// The app's floor and live nodes ([`Readers`]), live by the bucket's
     /// clock: what a deploy, a delete and every other writer ask before
     /// they write.
@@ -509,13 +565,8 @@ impl AppRef {
         &self,
         manifest: &Manifest,
     ) -> Result<(), DeployError> {
-        let refused = |why: String| DeployError::Refused(format!("{}: {why}", self.name()));
-        let lowest = upgrade::lowest_floor().map_err(refused)?;
         let mut readers = self.readers_now().await?;
-        if let Ok(found) = &mut readers.floor {
-            *found = Some(floor::in_force(*found).max(lowest));
-            readers.too_old = None;
-        }
+        readers.for_recreation()?;
         let format = self.format_at_first(manifest, &readers).await?;
         self.judge(&readers, manifest, format)
     }

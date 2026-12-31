@@ -622,3 +622,175 @@ async fn a_first_deploy_creates_the_floor_of_a_fresh_app_only() {
     deploy(&beside_older, b"abcd", true).await.unwrap();
     assert_eq!(floor_of(&beside_older).await, Some(floor::encode(expected)));
 }
+
+fn site_change(rules: &str) -> Changes {
+    let mut change = at_name("about.html", b"about", &[]);
+    let Change::Set(b) = &mut change.assets else {
+        unreachable!()
+    };
+    let text = String::from_utf8(b.index.bytes())
+        .unwrap()
+        .replace("assets 1", "assets 3")
+        .replace("file about", &format!("{rules}file about"));
+    b.index = Index::parse(text.as_bytes()).unwrap();
+    change
+}
+
+#[tokio::test]
+async fn assets_floor_default_explicit_options_and_protected_rollback() {
+    use wasmkeep_cluster::app_format::floor::{self, Minor};
+    let old_version = Minor {
+        major: 0,
+        minor: 29,
+    };
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let old = AppRef::new(store.clone(), "", "default", "shop").as_version(old_version);
+    let app = old.clone().as_version(old_version.next());
+    let rt = runtime();
+    old.deploy_changes(&rt, at(b"a", &["static/"]))
+        .await
+        .unwrap();
+    let plain = || at_name("about.html", b"about", &[]);
+    let two = app.deploy_changes(&rt, plain()).await.unwrap();
+    let index = index_of(&app, &two.current.version).await;
+    assert!(index.bytes().starts_with(b"wasmkeep-assets 2\n"));
+    let before = keys(&store).await;
+    for rules in [
+        "html-extension true\n",
+        "html-extension false\n",
+        "html-extension true\nheader / x-page test\n",
+        "html-extension true\nredirect /old /new 308\n",
+    ] {
+        let e = app
+            .deploy_changes_with(&rt, site_change(rules), |_| panic!("refuse before review"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("finalize") && e.contains("0.30"), "{e}");
+    }
+    assert_eq!(before, keys(&store).await);
+    store
+        .put(
+            &"formats/default/shop/floor".into(),
+            floor::encode(old_version.next()).into(),
+        )
+        .await
+        .unwrap();
+    let three = app
+        .deploy_changes_with(&rt, plain(), |d| {
+            assert!(
+                d.lines()
+                    .iter()
+                    .any(|s| s.contains("html-extension") && s.contains("false -> true"))
+            );
+            true
+        })
+        .await
+        .unwrap();
+    assert!(!three.unchanged);
+    let upgraded = index_of(&app, &three.current.version).await;
+    assert!(
+        upgraded
+            .bytes()
+            .starts_with(b"wasmkeep-assets 3\nnot-found front\nhtml-extension true\n")
+    );
+    assert_eq!(index.protected, upgraded.protected);
+    assert!(app.deploy_changes(&rt, plain()).await.unwrap().unchanged);
+    assert!(
+        app.deploy_changes(&rt, at(b"b", &[]))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("immutable")
+    );
+    let back = app.rollback(false).await.unwrap();
+    assert_eq!(index_of(&app, &back.current.version).await, index);
+    // Another rollback follows the older lineage. Redeploy to go forward.
+    let again = app.deploy_changes(&rt, plain()).await.unwrap();
+    assert_eq!(index_of(&app, &again.current.version).await, upgraded);
+    let off = app
+        .deploy_changes(&rt, site_change("html-extension false\n"))
+        .await
+        .unwrap();
+    assert!(
+        off.diff
+            .lines()
+            .iter()
+            .any(|s| s.contains("html-extension") && s.contains("true -> false"))
+    );
+    let restored = app.rollback(false).await.unwrap();
+    assert_eq!(index_of(&app, &restored.current.version).await, upgraded);
+}
+
+#[tokio::test]
+async fn assets_an_older_reader_names_the_unsupported_index() {
+    use wasmkeep_cluster::app_format::floor::Minor;
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let old = AppRef::new(store, "", "default", "shop").as_version(Minor {
+        major: 0,
+        minor: 29,
+    });
+    let app = old.clone().as_version(Minor {
+        major: 0,
+        minor: 30,
+    });
+    let rt = runtime();
+    let change =
+        site_change("html-extension true\nheader / x-page hello\nredirect /old /new 308\n");
+    let first = app.deploy_changes(&rt, change).await.unwrap();
+    app.version(&first.current.version).await.unwrap();
+    let why = old
+        .version(&first.current.version)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        why.contains("wasmkeep-assets 3") && why.contains("0.30"),
+        "{why}"
+    );
+}
+
+#[tokio::test]
+async fn assets_first_deploy_rechecks_the_floor_after_review() {
+    use wasmkeep_cluster::app_format::floor::{self, Minor};
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(store.clone(), "", "default", "shop").as_version(Minor {
+        major: 0,
+        minor: 30,
+    });
+    let floor_key = "formats/default/shop/floor".into();
+    let (ready, mut reviewed) = tokio::sync::mpsc::unbounded_channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let rt = runtime();
+    let handle = tokio::runtime::Handle::current();
+    let deploy = app.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        handle.block_on(deploy.deploy_changes_with(&rt, changes(b"abc"), move |_| {
+            ready.send(()).unwrap();
+            wait.recv().unwrap();
+            true
+        }))
+    });
+    reviewed.recv().await.unwrap();
+    store
+        .put(
+            &floor_key,
+            floor::encode(Minor {
+                major: 0,
+                minor: 29,
+            })
+            .into(),
+        )
+        .await
+        .unwrap();
+    resume.send(()).unwrap();
+    let why = task.await.unwrap().unwrap_err().to_string();
+    assert!(why.contains("finalize"), "{why}");
+    assert!(app.current().await.unwrap().is_none());
+    assert!(
+        !keys(&store)
+            .await
+            .iter()
+            .any(|m| m.location.as_ref().contains("_assets/"))
+    );
+}

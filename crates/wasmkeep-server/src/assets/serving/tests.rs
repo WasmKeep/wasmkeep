@@ -1207,3 +1207,227 @@ fn an_escape_is_two_hex_digits() {
         assert_eq!(decode(bad), None, "{bad}");
     }
 }
+
+async fn site(mode: &str, rules: &str) -> (tempfile::TempDir, State) {
+    let (dir, mut state) = fixture(mode).await;
+    let current = state.current.as_mut().unwrap();
+    let mut index = (*current.index).clone();
+    for name in [
+        "about.html",
+        "dir.html",
+        "both",
+        "both.html",
+        "docs/a",
+        "docs",
+        "docs-old/a",
+    ] {
+        index
+            .files
+            .insert(name.into(), index.files["index.html"].clone());
+    }
+    let text = String::from_utf8(index.bytes())
+        .unwrap()
+        .replace("assets 1", "assets 3")
+        .replace("front-first", &format!("{rules}front-first"));
+    current.index = Arc::new(Index::parse(text.as_bytes()).unwrap());
+    (dir, state)
+}
+
+const HEADERS: &str = "html-extension true\nheader / x-page root\nheader / cache-control private\nheader /docs/ x-page docs\nheader /docs/ x-doc yes\n";
+
+#[tokio::test]
+async fn site_headers_follow_the_request_on_all_file_answers() {
+    for (mode, path, method, headers, status, page) in [
+        ("front", "/about?q", "GET", vec![], 200, "root"),
+        ("front", "/about.html", "HEAD", vec![], 200, "root"),
+        (
+            "front",
+            "/docs/a",
+            "GET",
+            vec![("range", "bytes=1-2")],
+            206,
+            "docs",
+        ),
+        (
+            "front",
+            "/docs/a",
+            "GET",
+            vec![("if-none-match", "*")],
+            304,
+            "docs",
+        ),
+        ("front", "/docs", "GET", vec![], 200, "root"),
+        ("front", "/docs-old/a", "GET", vec![], 200, "root"),
+        (
+            "spa",
+            "/docs/lost",
+            "GET",
+            vec![("accept", "text/html")],
+            200,
+            "docs",
+        ),
+        ("404", "/docs/lost", "GET", vec![], 404, "docs"),
+    ] {
+        let (_dir, state) = site(mode, HEADERS).await;
+        let res = response(&state, method, path, &headers).await;
+        assert_eq!(res.status(), status, "{path}");
+        assert_eq!(res.headers()["x-page"], page);
+        assert_eq!(res.headers().get_all("x-page").iter().count(), 1);
+        assert_eq!(res.headers().contains_key("x-doc"), page == "docs");
+        assert_eq!(res.headers()["cache-control"], "private");
+        assert_eq!(res.headers()["x-content-type-options"], "nosniff");
+        assert!(res.headers().contains_key("etag"));
+        if method == "HEAD" {
+            assert_eq!(res.headers()["content-length"], "13");
+        }
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            body,
+            if status == 304 || method == "HEAD" {
+                ""
+            } else if status == 206 {
+                "la"
+            } else {
+                "plain content"
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn site_redirect_order_queries_and_checked_suffixes() {
+    let rules = format!(
+        "{HEADERS}redirect /api/old/%2A /new/%2A 308\nredirect /old/%2A /%2A 308\nredirect /old/book/%2A https%3A//site.example/new/%2A%3Fx%3D1 302\nredirect /old/book/a /one 301\nredirect /temp /two 307\n"
+    );
+    let (_dir, state) = site("front", &rules).await;
+    for (from, to, status) in [
+        ("/old/book/a?old=1", "/one?old=1", 301),
+        ("/old/book/b?old=1", "https://site.example/new/b?x=1", 302),
+        ("/old/", "/", 308),
+        ("/old/a/b%20c?x=a%26b&z=1", "/a/b%20c?x=a%26b&z=1", 308),
+        ("/old/@evil.example", "/%40evil.example", 308),
+        ("/old/%40evil.example", "/%40evil.example", 308),
+        (
+            "/old/%252F%252Fevil.example",
+            "/%252F%252Fevil.example",
+            308,
+        ),
+        ("/old/a%3Fb%23c", "/a%3Fb%23c", 308),
+        ("/old/https:evil.example", "/https%3Aevil.example", 308),
+        ("/temp", "/two", 307),
+    ] {
+        for method in ["GET", "HEAD"] {
+            let res = response(&state, method, from, &[("host", "evil.example")]).await;
+            assert_eq!(res.status(), status);
+            assert_eq!(res.headers()["location"], to);
+            assert!(!res.headers().contains_key("x-page"));
+            assert!(
+                res.into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .is_empty()
+            );
+        }
+    }
+    let mut matched = Vec::new();
+    for path in [
+        "/old//evil.example",
+        "/old/%2F%2Fevil.example",
+        "/old/\\evil.example",
+        "/old/%5Cevil.example",
+        "/old/%0D",
+        "/old/%0A",
+        "/old/%0d%0aLocation:evil",
+        "/old/../x",
+        "/old/%2e%2e/x",
+        "/old/%ff",
+        "/old",
+        "/older/a",
+        "/api/old/a",
+        "/api/a",
+        "/actor/c/x",
+        "/_wasmkeep/ready",
+    ] {
+        if state
+            .answer(&Request::get(path).body(()).unwrap())
+            .await
+            .is_some()
+        {
+            matched.push(path);
+        }
+    }
+    assert!(
+        matched.is_empty(),
+        "unexpected asset answers for {matched:?}"
+    );
+    for req in [
+        Request::post("/old/a"),
+        Request::get("/old/a").header("upgrade", "websocket"),
+    ] {
+        assert!(state.answer(&req.body(()).unwrap()).await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn site_extension_uses_the_actual_file_after_exact_and_directory() {
+    let (dir, state) = site("404", HEADERS).await;
+    let mut index = (*state.index().unwrap()).clone();
+    index.files.remove("docs");
+    for name in index.files.keys() {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, name).unwrap();
+    }
+    let local = Local::new(dir.path(), index.clone()).unwrap();
+    let state = state.with_local(Some(local.clone()));
+    for (path, status, body) in [
+        ("/both", 200, "both"),
+        ("/about", 200, "about.html"),
+        ("/about.html", 200, "about.html"),
+        ("/about/", 404, "404.html"),
+        ("/dir", 308, ""),
+        ("/dir/", 200, "dir/index.html"),
+    ] {
+        let res = response(&state, "GET", path, &[]).await;
+        assert_eq!(res.status(), status, "{path}");
+        assert_eq!(res.headers().contains_key("x-page"), status != 308);
+        assert_eq!(res.into_body().collect().await.unwrap().to_bytes(), body);
+    }
+    let text = String::from_utf8(index.bytes()).unwrap();
+    local.replace(
+        Index::parse(text.replace("extension true", "extension false").as_bytes()).unwrap(),
+    );
+    assert_eq!(response(&state, "GET", "/about", &[]).await.status(), 404);
+}
+
+#[tokio::test]
+async fn legacy_assets_keep_their_bytes_and_answers() {
+    let (_dir, mut state) = fixture("404").await;
+    for form in [1, 2] {
+        let current = state.current.as_mut().unwrap();
+        let mut index = (*current.index).clone();
+        index
+            .files
+            .insert("about.html".into(), index.files["index.html"].clone());
+        if form == 2 {
+            index.protected.insert(
+                "old".into(),
+                Protected {
+                    seq: 1,
+                    digest: digest(b"x"),
+                },
+            );
+        }
+        let bytes = index.bytes();
+        assert!(bytes.starts_with(format!("wasmkeep-assets {form}\n").as_bytes()));
+        current.index = Arc::new(Index::parse(&bytes).unwrap());
+        assert_eq!(current.index.bytes(), bytes);
+        assert_eq!(response(&state, "GET", "/about", &[]).await.status(), 404);
+        assert_eq!(
+            response(&state, "GET", "/about.html", &[]).await.status(),
+            200
+        );
+    }
+}

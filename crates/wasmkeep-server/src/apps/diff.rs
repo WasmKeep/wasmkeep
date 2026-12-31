@@ -18,6 +18,8 @@ pub(super) struct Settings {
 pub struct Diff {
     /// Assets added, changed, removed, or kept.
     pub assets: Option<&'static str>,
+    /// Whether an extensionless path can now find its HTML file.
+    pub html_extension: Option<(bool, bool)>,
     /// Classes added.
     pub added: Vec<String>,
     /// Each added class's rule (`open` when it has none): an added class
@@ -71,6 +73,14 @@ pub struct Diff {
 }
 
 impl Diff {
+    pub(super) fn html_change(
+        old: &crate::assets::Index,
+        new: &crate::assets::Index,
+    ) -> Option<(bool, bool)> {
+        let (before, after) = (old.html_extension(), new.html_extension());
+        (before != after).then_some((before, after))
+    }
+
     /// The rule of `class`, added by this change: `open` when it has none.
     #[must_use]
     pub fn added_rule(&self, class: &str) -> &str {
@@ -287,6 +297,9 @@ impl Diff {
     #[must_use]
     pub fn lines(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if let Some((before, after)) = self.html_extension {
+            out.push(format!("assets html-extension: {before} -> {after}"));
+        }
         out.extend(self.front.map(|f| format!("front: {f}")));
         out.extend(
             self.added

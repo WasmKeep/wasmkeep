@@ -375,6 +375,10 @@ fn finish_scan(mut found: Walk, mut rules: Index, dev: bool) -> anyhow::Result<S
         }
         rules.files.insert(name.clone(), file);
     }
+    if dev {
+        rules.site.get_or_insert_default();
+        rules.validate_rules().map_err(anyhow::Error::msg)?;
+    }
     // A missing root index during a build must not end the dev session.
     if !dev {
         rules.validate().map_err(anyhow::Error::msg)?;

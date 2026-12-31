@@ -1533,9 +1533,7 @@ impl AppRef {
         if crate::assets::digest(&bytes) != hash {
             return Err(DeployError::Corrupt(format!("{key} (digest)")));
         }
-        crate::assets::Index::parse(&bytes)
-            .map(Arc::new)
-            .map_err(|_| DeployError::Corrupt(key))
+        self.parse_assets(&key, &bytes).map(Arc::new)
     }
 
     pub(crate) async fn asset_content(

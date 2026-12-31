@@ -768,6 +768,13 @@ impl State {
         if under(&index.front_first, &path) || !eligible(req) {
             return None;
         }
+        if let Some((status, location)) = index
+            .site
+            .as_ref()
+            .and_then(|site| site.location(&path, req.uri().query()))
+        {
+            return redirect(&self.labels, status, location);
+        }
         let mut name = path.clone();
         let mut chosen_index = index.as_ref();
         if path.is_empty() || path.ends_with('/') {
@@ -794,16 +801,11 @@ impl State {
                     .map(|q| format!("?{q}"))
                     .unwrap_or_default()
             );
-            let mut response = empty(308);
-            response
-                .headers_mut()
-                .insert("location", location.parse().ok()?);
-            response.headers_mut().insert(
-                "cache-control",
-                hyper::header::HeaderValue::from_static("no-cache"),
-            );
-            crate::metrics::asset_request(&self.labels, "redirect");
-            return Some(response);
+            return redirect(&self.labels, 308, location);
+        }
+        if file.is_none() && index.html_extension() && !path.is_empty() && !path.ends_with('/') {
+            name.push_str(".html");
+            file = index.files.get(&name);
         }
         let mut status = 200;
         let mut outcome = "ok";
@@ -946,6 +948,9 @@ impl State {
                     v == "*" || v.strip_prefix("W/").unwrap_or(v) == tag
                 })
         {
+            if let Some(site) = &index.site {
+                site.apply(&path, response.headers_mut());
+            }
             *response.status_mut() = StatusCode::NOT_MODIFIED;
             crate::metrics::asset_request(&self.labels, "not_modified");
             return Some(response);
@@ -982,6 +987,9 @@ impl State {
         response
             .headers_mut()
             .insert("content-length", length.into());
+        if let Some(site) = &index.site {
+            site.apply(&path, response.headers_mut());
+        }
         if let Some(bytes) = local_bytes {
             if req.method() != hyper::Method::HEAD {
                 *response.body_mut() = http_body_util::Full::new(
@@ -1114,6 +1122,18 @@ fn unavailable(labels: &str) -> Response<HyperOutgoingBody> {
     );
     res
 }
+fn redirect(labels: &str, status: u16, location: String) -> Option<Response<HyperOutgoingBody>> {
+    let mut response = empty(status);
+    response
+        .headers_mut()
+        .insert("location", location.parse().ok()?);
+    response.headers_mut().insert(
+        "cache-control",
+        hyper::header::HeaderValue::from_static("no-cache"),
+    );
+    crate::metrics::asset_request(labels, "redirect");
+    Some(response)
+}
 fn empty(status: u16) -> Response<HyperOutgoingBody> {
     crate::http::text_response(
         StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
@@ -1122,18 +1142,6 @@ fn empty(status: u16) -> Response<HyperOutgoingBody> {
 }
 fn under(prefixes: &BTreeSet<String>, path: &str) -> bool {
     prefixes.iter().any(|p| path.starts_with(p))
-}
-fn request_path(raw: &str) -> Option<String> {
-    if raw.to_ascii_lowercase().contains("%2f") {
-        return None;
-    }
-    let name = decode(raw.strip_prefix('/')?)?;
-    let trimmed = name.strip_suffix('/').unwrap_or(&name);
-    if name.is_empty() || (valid_name(trimmed) && !name.starts_with('/')) {
-        Some(name)
-    } else {
-        None
-    }
 }
 fn eligible<B>(req: &Request<B>) -> bool {
     matches!(*req.method(), hyper::Method::GET | hyper::Method::HEAD)

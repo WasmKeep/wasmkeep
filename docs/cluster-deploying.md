@@ -143,8 +143,11 @@ can be read, and for an app that has none in this bucket.
 
 ### Deploying static assets
 
-Use `[assets] dir`, `build`, `watch`, `not-found`, `front-first` and
-`immutable` in the [project file](project-file.md#assets-optional).
+Use `[assets] dir`, `build`, `watch`, `not-found`, `front-first`, `immutable`,
+`html-extension`, `headers` and `redirects` in the [project file](project-file.md#assets-optional).
+The last three need a floor of 0.30. Once all nodes run that version or
+later, run `wasmkeep cluster upgrade finalize`. Deploy the files again
+to enable lookup of `about.html` at `/about` by default.
 Without a project file, `--assets DIR` replaces files and `--no-assets`
 removes them; with neither flag, the current index is preserved. The optional
 `--assets-not-found`, `--assets-front-first` and `--assets-immutable`

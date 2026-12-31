@@ -483,6 +483,12 @@ pub const FORMATS: &[Format] = &[
         "an_index_of_a_later_form_is_refused",
     ),
     row(
+        "wasmkeep-assets 3",
+        m(0, 30),
+        Rule::Gate(&[]),
+        "assets_an_older_reader_names_the_unsupported_index",
+    ),
+    row(
         "wasmkeep-secrets 1",
         m(0, 1),
         Rule::Gate(&[]),

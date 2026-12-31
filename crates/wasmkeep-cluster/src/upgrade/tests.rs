@@ -1914,3 +1914,21 @@ fn a_history_is_by_its_record_only_with_the_floor_and_every_live_nodes_word() {
     assert_eq!(history_by_record(floor(), [&new, &next]), Ok(()));
     assert_eq!(history_by_record(Ok(Some(since.next())), [&next]), Ok(()));
 }
+
+#[test]
+fn assets_three_needs_the_floor_and_live_readers_but_no_word() {
+    let row = format("wasmkeep-assets 3").unwrap();
+    assert_eq!(row.since, v(0, 30));
+    assert_eq!(row.rule, Rule::Gate(&[]));
+    let old = node("old", "0.29.0", "live", "assets");
+    let new = node("new", "0.30.0", "live", "");
+    assert!(matches!(
+        gate(row, Ok(Some(v(0, 29))), [&new]),
+        Err(Blocked::Floor { .. })
+    ));
+    assert!(matches!(
+        gate(row, Ok(Some(v(0, 30))), [&old]),
+        Err(Blocked::OlderNodes { .. })
+    ));
+    gate(row, Ok(Some(v(0, 30))), [&new]).unwrap();
+}

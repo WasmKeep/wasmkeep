@@ -6,6 +6,9 @@
 
 ### Added
 
+- [Static sites](../static-assets.md) can set response headers and redirect
+  old links in `wasmkeep.toml`. A visit to `/about` finds `about.html` by default.
+
 - **A node orders and renews its HTTPS certificates by itself.** Write `[certificates]` with `auto = true` and
   `terms-agreed = true` in the node file, and each hostname gets one of Let's Encrypt, or of another ACME authority. The
   certificate and its sealed private key are in the bucket: one node orders, any node answers the authority on port 80,

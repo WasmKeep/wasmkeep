@@ -179,6 +179,19 @@ impl AppRef {
         DeployError::Bucket(format!("{failed}; {outcome}"))
     }
 
+    pub(super) fn parse_assets(&self, key: &str, bytes: &[u8]) -> Result<Index, DeployError> {
+        let format = super::readers::site_format()?;
+        if bytes.starts_with(format.name.as_bytes())
+            && self.this_minor().map_err(DeployError::Refused)? < format.since
+        {
+            return Err(DeployError::Refused(format!(
+                "{key}: {} needs WasmKeep {} or later",
+                format.name, format.since
+            )));
+        }
+        Index::parse(bytes).map_err(|e| DeployError::Corrupt(format!("{key}: {e}")))
+    }
+
     pub(super) async fn read_assets_index(&self, hash: &str) -> Result<Index, DeployError> {
         self.read_assets_index_if_present(hash)
             .await?
@@ -210,9 +223,7 @@ impl AppRef {
                 "{key} digest mismatch; deploy again with --assets"
             )));
         }
-        Index::parse(&bytes)
-            .map(Some)
-            .map_err(|e| DeployError::Corrupt(format!("{key}: {e}")))
+        self.parse_assets(&key, &bytes).map(Some)
     }
 
     pub(super) async fn prepare_assets(
@@ -250,6 +261,7 @@ impl AppRef {
             Some(b) => b.index.clone(),
             None => self.read_assets_index(hash).await?,
         };
+        self.check_site(&index).await?;
         let index_bytes = index.bytes();
         let mut expected = BTreeMap::new();
         for file in index.files.values() {

@@ -482,3 +482,86 @@ async fn s3_asset_collection() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assets_two_nodes_serve_the_same_site_rules() {
+    use wasmkeep_cluster::app_format::floor::Minor;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let app = AppRef::new(store.clone(), "", "default", "default").as_version(Minor {
+        major: 0,
+        minor: 30,
+    });
+    let mut change = changes(b"about");
+    let Change::Set(bundle) = &mut change.assets else {
+        unreachable!()
+    };
+    let index = format!(
+        "wasmkeep-assets 3\nnot-found front\nhtml-extension true\nheader / x-page yes\nredirect /old /about 308\nfile about.html text/html identity:{}:5\n",
+        digest(b"about")
+    );
+    bundle.index = Index::parse(index.as_bytes()).unwrap();
+    let deployed = app.deploy_changes(&deploy_runtime(), change).await.unwrap();
+    let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
+    let mut nodes = Vec::new();
+    for (i, dir) in dirs.iter().enumerate() {
+        let loaded = app.version(&deployed.current.version).await.unwrap();
+        let node = node_configured(
+            &format!("site-{i}"),
+            dir.path(),
+            &store,
+            Duration::from_secs(60),
+            &["counter"],
+            counter_wasm(),
+            Duration::from_secs(30),
+            "",
+            |cfg| {
+                cfg.cluster.as_mut().unwrap().version = Some("0.30.0".into());
+                cfg.assets = loaded.assets;
+                cfg.deploy_seq = deployed.current.seq;
+            },
+        )
+        .await;
+        node.service.node_id_checked().await.unwrap();
+        nodes.push(node);
+    }
+    let runtime = deploy_runtime();
+    let component = guests::compile(
+        &runtime,
+        &guests::build_guest("tests/guests/test-front", "test_front"),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let service = wasmkeep_server::App {
+        actors: Some(nodes[0].service.clone()),
+        front: Some(wasmkeep_server::HttpComponent::new(runtime, &component).unwrap()),
+    };
+    let server = spawn_serve(listener, None, service, async {
+        let _ = stopped.await;
+    });
+    let front = send(addr, "GET", "/missing", "").await;
+    assert_eq!(front.body.trim(), "front ok");
+    assert!(front.header("x-page").is_none());
+    for node in &nodes {
+        let r = send(node.addr, "GET", "/about", "").await;
+        assert_eq!((r.status, r.body.as_str()), (200, "about"));
+        assert_eq!(r.header("x-page").as_deref(), Some("yes"));
+        let r = send(node.addr, "HEAD", "/old?x", "").await;
+        assert_eq!(r.status, 308);
+        assert_eq!(r.header("location").as_deref(), Some("/about?x"));
+        let actor = send(node.addr, "GET", "/actor/counter/one", "").await;
+        assert_eq!(actor.status, 200, "{}", actor.body);
+        assert!(actor.header("x-page").is_none());
+        for path in ["/_wasmkeep/ready", "/missing"] {
+            assert!(
+                send(node.addr, "GET", path, "")
+                    .await
+                    .header("x-page")
+                    .is_none()
+            );
+        }
+    }
+    // Stopping the front also drains the first node's shared actor service.
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}

@@ -378,12 +378,14 @@ impl AppRef {
             None => None,
         };
 
+        let mut html_change = None;
         let assets = match &mut changes.assets {
             crate::assets::Change::Keep => base.as_ref().and_then(|(_, m, _)| m.assets.clone()),
             crate::assets::Change::Remove => None,
             crate::assets::Change::Set(bundle) => {
                 // The protected names are the deploy's to compute, from the
                 // index it replaces; never the caller's.
+                self.plan_site(&mut bundle.index, recreate).await?;
                 bundle.index.protected.clear();
                 bundle.index.validate().map_err(DeployError::Refused)?;
                 for file in bundle.index.files.values() {
@@ -412,6 +414,9 @@ impl AppRef {
                     && old_hash != &hash
                 {
                     let old = self.read_assets_index_if_present(old_hash).await?;
+                    if let Some(old) = &old {
+                        html_change = Diff::html_change(old, &bundle.index);
+                    }
                     match old {
                         None => eprintln!(
                             "warning: old assets index {old_hash} is missing; immutable names cannot be compared; deploying supplied --assets"
@@ -848,6 +853,7 @@ impl AppRef {
         let replaced = (!lost_notes.is_empty())
             .then(|| read.as_ref().map(|(current, _)| current.version.clone()))
             .flatten();
+        diff.html_extension = html_change;
         diff.lost = lost_notes;
         diff.lost.extend(lost_holds);
         let unchanged = base
@@ -1431,8 +1437,16 @@ impl AppRef {
             .map_err(DeployError::Refused)?;
         back.check_written_schedules()
             .map_err(DeployError::Refused)?;
+        let mut html_change = None;
         if let Some(hash) = &back.assets {
-            self.read_assets_index(hash).await?;
+            let target = self.read_assets_index(hash).await?;
+            self.check_site(&target).await?;
+            if let Some(current) = &manifest.assets
+                && current != hash
+                && let Ok(old) = self.read_assets_index(current).await
+            {
+                html_change = Diff::html_change(&old, &target);
+            }
         }
         let (access, config) = match self.settings(&current.version, &manifest).await {
             Ok(settings) => settings,
@@ -1448,7 +1462,8 @@ impl AppRef {
             .into_iter()
             .map(|text| (super::hold::LIFTED.to_owned(), text))
             .collect();
-        let diff = Diff::between(Some((&manifest, &now)), (&back, &then));
+        let mut diff = Diff::between(Some((&manifest, &now)), (&back, &then));
+        diff.html_extension = html_change;
         if !allow_reopen && !diff.reopened.is_empty() {
             return Err(DeployError::Reopens(diff.reopened.join(", ")));
         }
