@@ -6,6 +6,7 @@
 
 pub(crate) mod confined;
 pub(crate) mod jobs;
+mod site;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -672,6 +673,9 @@ fn parse_inner(text: &str, path: &Path, app_only: bool) -> Result<Project, Strin
                 "build",
                 "not-found",
                 "front-first",
+                "html-extension",
+                "headers",
+                "redirects",
                 "immutable",
                 "watch",
             ],
@@ -679,6 +683,7 @@ fn parse_inner(text: &str, path: &Path, app_only: bool) -> Result<Project, Strin
         let asset_dir = string(&src, t, "dir", "[assets]")?
             .ok_or_else(|| format!("{}: [assets] requires dir", src.at(0..0)))?;
         let rules = wasmkeep_server::assets::Index {
+            site: site::parse(&src, t)?.map(Box::new),
             not_found: string(&src, t, "not-found", "[assets]")?.unwrap_or_else(|| "front".into()),
             front_first: strings(&src, t, "front-first", "[assets]")?
                 .into_iter()

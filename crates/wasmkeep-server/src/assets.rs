@@ -1,4 +1,7 @@
 //! Static asset index and host-only serving (ADR 0030).
+mod site;
+pub use site::Site;
+
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,13 +10,13 @@ pub const MAX_TOTAL: u64 = 512 * 1024 * 1024;
 pub const MAX_FILES: usize = 20_000;
 pub const MAX_INDEX: usize = 8 * 1024 * 1024;
 /// The first line of an assets index. Every line of an index is known to
-/// its reader, so a new line needs a new header and its word (ADR 0043,
+/// its reader, so a new line needs a new header and a gate (ADR 0043,
 /// section 2).
 pub const INDEX_HEADER: &str = "wasmkeep-assets 1";
-/// The first line of an index that carries `protected` lines (#487):
-/// written only for an index that has one. An index without one keeps
-/// [`INDEX_HEADER`] and its bytes.
+/// The legacy form with protected names (#487).
 pub const INDEX_HEADER_PROTECTED: &str = "wasmkeep-assets 2";
+/// Site rules require the 0.30 gate, with or without protected names.
+pub const INDEX_HEADER_SITE: &str = "wasmkeep-assets 3";
 /// At most this many `protected` lines: the oldest are dropped first
 /// ([`Index::trim_protected`]).
 pub const MAX_PROTECTED: usize = 20_000;
@@ -26,15 +29,31 @@ pub fn valid_digest(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-pub fn valid_name(s: &str) -> bool {
+fn valid_segments(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 1024
         && !s.chars().any(|c| c.is_control() || c == '\\')
         && s.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
-        && !matches!(s.split('/').next(), Some("actor" | "_wasmkeep"))
+}
+pub fn valid_name(s: &str) -> bool {
+    valid_segments(s) && !reserved_path(s)
+}
+fn reserved_path(path: &str) -> bool {
+    matches!(path.split('/').next(), Some("actor" | "_wasmkeep"))
 }
 pub fn valid_prefix(s: &str) -> bool {
     s.strip_suffix('/').is_some_and(valid_name)
+}
+fn checked_path(raw: &str) -> Option<String> {
+    if raw.to_ascii_lowercase().contains("%2f") {
+        return None;
+    }
+    let path = decode(raw.strip_prefix('/')?)?;
+    let name = path.strip_suffix('/').unwrap_or(&path);
+    (path.is_empty() || valid_segments(name)).then_some(path)
+}
+fn request_path(raw: &str) -> Option<String> {
+    checked_path(raw).filter(|path| !reserved_path(path))
 }
 fn encode(s: &str) -> String {
     let mut out = String::new();
@@ -84,6 +103,8 @@ pub struct Protected {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Index {
+    /// Absent in forms 1 and 2. Only a new scan or deploy supplies defaults.
+    pub site: Option<Box<Site>>,
     pub not_found: String,
     pub front_first: BTreeSet<String>,
     pub immutable: BTreeSet<String>,
@@ -95,6 +116,7 @@ pub struct Index {
 impl Default for Index {
     fn default() -> Self {
         Self {
+            site: None,
             not_found: "front".into(),
             front_first: BTreeSet::new(),
             immutable: BTreeSet::new(),
@@ -112,12 +134,17 @@ impl Index {
         self.immutable.iter().any(|p| name.starts_with(p))
     }
     pub fn bytes(&self) -> Vec<u8> {
-        let header = if self.protected.is_empty() {
+        let header = if self.site.is_some() {
+            INDEX_HEADER_SITE
+        } else if self.protected.is_empty() {
             INDEX_HEADER
         } else {
             INDEX_HEADER_PROTECTED
         };
         let mut out = format!("{header}\nnot-found {}\n", self.not_found);
+        if let Some(site) = &self.site {
+            site.write(&mut out);
+        }
         for p in &self.front_first {
             out.push_str(&format!("front-first {}\n", encode(p)));
         }
@@ -143,6 +170,16 @@ impl Index {
         out.into_bytes()
     }
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        if let Some(version) = bytes
+            .split(|b| *b == b'\n')
+            .next()
+            .and_then(|line| std::str::from_utf8(line).ok())
+            .and_then(|line| line.strip_prefix("wasmkeep-assets "))
+            .and_then(|n| n.parse::<u32>().ok())
+            && version > 3
+        {
+            return Err(format!("unsupported wasmkeep-assets {version} index"));
+        }
         Self::parse_inner(bytes)
             .ok_or_else(|| "invalid or noncanonical wasmkeep-assets index".to_owned())
     }
@@ -151,9 +188,10 @@ impl Index {
             return None;
         }
         let mut lines = std::str::from_utf8(bytes).ok()?.lines();
-        // Either header: the canonical form below allows `protected`
-        // lines under the second only, and the second only with one.
-        if !matches!(lines.next()?, INDEX_HEADER | INDEX_HEADER_PROTECTED) {
+        if !matches!(
+            lines.next()?,
+            INDEX_HEADER | INDEX_HEADER_PROTECTED | INDEX_HEADER_SITE
+        ) {
             return None;
         }
         let mut index = Self {
@@ -163,6 +201,23 @@ impl Index {
         for line in lines {
             let parts: Vec<_> = line.split(' ').collect();
             match parts.as_slice() {
+                ["html-extension", flag] if index.site.is_none() => {
+                    index.site = Some(Box::new(Site::new(flag.parse().ok()?)));
+                }
+                ["header", path, key, value] => {
+                    index
+                        .site
+                        .as_mut()?
+                        .header(&decode(path)?, &decode(key)?, &decode(value)?)
+                        .ok()?;
+                }
+                ["redirect", from, to, status] => {
+                    index
+                        .site
+                        .as_mut()?
+                        .redirect(&decode(from)?, &decode(to)?, status.parse().ok()?)
+                        .ok()?;
+                }
                 ["front-first", p] => {
                     if !index.front_first.insert(decode(p)?) {
                         return None;
@@ -210,7 +265,14 @@ impl Index {
         index.validate().ok()?;
         (index.bytes() == bytes).then_some(index)
     }
+    pub fn html_extension(&self) -> bool {
+        self.site.as_ref().is_some_and(|site| site.html_extension)
+    }
+
     pub fn validate_rules(&self) -> Result<(), String> {
+        if let Some(site) = &self.site {
+            site.check_files(self)?;
+        }
         if !matches!(self.not_found.as_str(), "front" | "spa" | "404") {
             return Err("not-found must be front, spa or 404".into());
         }

@@ -170,3 +170,39 @@ fn trimming_drops_the_oldest_protected_names_first() {
     index.validate().unwrap();
     assert_eq!(index.trim_protected(), None);
 }
+
+#[test]
+fn site_index_is_canonical_and_refuses_unknown_forms() {
+    let text = format!(
+        "wasmkeep-assets 3\nnot-found front\nhtml-extension true\nheader / x-page a%20b\nredirect /old /new 308\nprotected 1 a {}\n",
+        digest(b"x")
+    );
+    let parsed = Index::parse(text.as_bytes()).unwrap();
+    assert_eq!(parsed.bytes(), text.as_bytes());
+    for bad in [
+        text.replace("assets 3", "assets 2"),
+        text.replace("html-extension true\n", ""),
+        text.replace("true", "true\nhtml-extension false"),
+        text.replace("true", "1"),
+        text.replace("x-page", "X-Page"),
+        text.replace("x-page", "connection"),
+        text.replace("%20", "%0D"),
+        text.replace("308", "0308"),
+        text.replace("308", "308\nredirect /a /b 301"),
+        text.replace("308", "308\nredirect /old /new 308"),
+        text.replace("/new", "//evil.example"),
+        text.replace("a%20b", "%61%20b"),
+        text.replace("protected", "other"),
+    ] {
+        assert!(Index::parse(bad.as_bytes()).is_err(), "{bad}");
+    }
+    let bad = text.replace("assets 3", "assets 4");
+    assert!(
+        Index::parse(bad.as_bytes())
+            .unwrap_err()
+            .contains("wasmkeep-assets 4")
+    );
+}
+
+#[path = "assets/site_tests.rs"]
+mod site_tests;

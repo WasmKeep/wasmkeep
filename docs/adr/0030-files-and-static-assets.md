@@ -1629,9 +1629,7 @@ not have a new file, and a cache must not keep that answer.
   apart from a script's.
 - Nothing else: no header from the request (Host, `X-Forwarded-*`,
   cookies) changes an asset's answer, which is what keeps a shared cache
-  from storing one client's variant for another. Headers the app wants
-  on its pages (a `Content-Security-Policy`, say) are "Not decided here":
-  until then, a `<meta>` tag in the HTML, the proxy, or `front-first`.
+  from storing one client's variant for another. See the amendment of 2026-12-30 for headers set by the app.
 
 **What the front can override: nothing for a matched asset.** The host
 answers it before any code. An app that wants code on a path does not
@@ -1926,9 +1924,6 @@ to add. The existing checks and their verdict do not change.
   when the app knows it, and a node-side set of used node-link tokens:
   both would make a link truly single-use.
 - Per-actor quotas kept by the host, and a hard app quota.
-- Custom headers on assets (`Content-Security-Policy`,
-  `Strict-Transport-Security`), and redirects or rewrites declared
-  outside the front.
 - Moving a node's local files into a bucket when it joins a cluster.
 - Encryption of files by WasmKeep: files are stored as written, like the
   actors' history; the bucket's server-side encryption applies.
@@ -2282,3 +2277,29 @@ event writes the file and that is acknowledged, and then the first one lands: th
 
 An ordinary write: none. A delete: a `HEAD` if this process did not write the file last. A file over 16 MiB:
 a `HEAD` beside at least five requests. No format changes, and nodes without this can run beside it.
+
+## Amendment of 2026-12-30. Rules for a site of files
+
+A site can set a security policy and move a page without a front.
+Generators that write `about.html` need a reload of `/about` to work.
+Keep these rules in the assets index so every node gets them with the
+files and a rollback restores them together.
+
+For GET and HEAD, after `front-first` and before files, try an exact
+redirect and then the longest prefix. Only a checked, encoded path
+suffix can vary. The target fixes the origin. Keep the query unless the
+target supplies one. Refuse duplicate sources, redirects to themselves
+and redirects that hide files. After the file and directory checks,
+try adding `.html` to a path without a trailing slash, before `not-found`.
+Apply headers in order by requested prefix to file responses, including
+304, 206 and fallback pages. The last value wins. A fallback page keeps
+the server's caching, or a cache would hide the file added later. The server keeps
+control of framing, validators and its own fields.
+
+`wasmkeep-assets 3` adds a required `html-extension` line, ordered header
+assignments and redirects sorted by source. It keeps `protected` names.
+The gate is the 0.30 floor with no new word. An older reader refuses
+the unknown index and cannot serve that version. Forms 1 and 2 keep
+their bytes and lookup rules. Below the floor a deploy with any of the
+three settings is refused. Without them it writes the old form. Once
+the gate opens, deploying files enables the HTML lookup by default.

@@ -88,7 +88,8 @@ struct Cli {
 enum Command {
     /// Read one app's system journal on this machine or across SSH hosts.
     Logs(logs::Args),
-    /// Open a local, read-only bucket inspector.
+    /// Open a local bucket inspector, read-only by default.
+    #[command(mut_arg("allow_unrecorded", |arg| arg.hide(true)))]
     Inspect(inspect::Args),
     /// Collect unused static assets and expired versions from an app's bucket.
     #[command(subcommand)]

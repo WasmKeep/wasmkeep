@@ -46,7 +46,7 @@ Usage: `wasmkeep logs [OPTIONS] --app <TENANT/APP>`
 
 ### `wasmkeep inspect`
 
-Open a local, read-only bucket inspector
+Open a local bucket inspector, read-only by default
 
 Usage: `wasmkeep inspect [OPTIONS] --app <APP>`
 
@@ -57,6 +57,7 @@ Usage: `wasmkeep inspect [OPTIONS] --app <APP>`
 | `--bind <BIND>` | `127.0.0.1` | Bind only to 127.0.0.1 or ::1 |
 | `--port <PORT>` | `0` | Local port; zero chooses a free port |
 | `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
+| `--manage` |  | Allow drains, undrains and rollback with terminal confirmation. |
 
 ### `wasmkeep assets`
 

@@ -1280,3 +1280,115 @@ fn job_resolution_refuses_missing_and_invalid_rules_with_source_context() {
             .contains("install its zone data or use UTC")
     );
 }
+
+#[test]
+fn assets_site_tables_and_local_defaults() {
+    let base = "[app]\ntenant='acme'\nname='shop'\n[assets]\ndir='web'\n";
+    let settings = r#"
+html-extension = false
+[[assets.headers]]
+path = "/"
+set = { "Content-Security-Policy" = "default-src 'self'", "Cache-Control" = "public" }
+[[assets.redirects]]
+from = "/old"
+to = "/new"
+"#;
+    let rules = parse_ok(&format!("{base}{settings}")).assets.unwrap().rules;
+    let text = String::from_utf8(rules.bytes()).unwrap();
+    assert!(text.contains("html-extension false\n"));
+    assert!(text.contains("header / content-security-policy default-src%20%27self%27\n"));
+    assert!(text.contains("redirect /old /new 308\n"));
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("about.html"), "hello").unwrap();
+    let defaults = parse_ok(base).assets.unwrap().rules;
+    let local = crate::assets::scan_dev(dir.path(), defaults).unwrap();
+    assert!(
+        String::from_utf8(local.bundle.index.bytes())
+            .unwrap()
+            .contains("html-extension true\n")
+    );
+    let hidden = parse_ok(&format!(
+        "{base}{}",
+        settings.replace("/old", "/about.html")
+    ))
+    .assets
+    .unwrap();
+    assert!(crate::assets::scan_dev(dir.path(), hidden.rules.clone()).is_err());
+    assert!(crate::assets::scan(dir.path(), hidden.rules).is_err());
+    for bad in [
+        "html-extension = 'false'",
+        "headers = [1]",
+        "headers = {}",
+        "redirects = 'x'",
+        "[[assets.headers]]\npath='/'\nset={}",
+        "[[assets.headers]]\npath='/'\nset={X=3}",
+        "[[assets.headers]]\npath='/'\nset={X='1',x='2'}",
+        "[[assets.headers]]\npath='/x'\nset={X='v'}",
+        "[[assets.redirects]]\nfrom='/old'\nto='/new'\nstatus='301'",
+        "[[assets.redirects]]\nfrom='/old'\nto='/new'\nstatu=301",
+        "[[assets.redirects]]\nfrom='/old'",
+    ] {
+        assert!(
+            parse_err(&format!("{base}{bad}")).contains("assets"),
+            "{bad}"
+        );
+    }
+    for (key, value) in [
+        ("Content-Length", "1"),
+        ("Bad Name", "v"),
+        ("X-Test", "bad\\tvalue"),
+    ] {
+        let msg = parse_err(&format!(
+            "{base}[[assets.headers]]\npath='/'\nset={{'{key}'=\"{value}\"}}"
+        ));
+        assert!(msg.contains(key), "{msg}");
+    }
+}
+
+#[test]
+fn assets_settings_are_documented_and_the_examples_parse() {
+    let reference = include_str!("../../../../docs/project-file.md");
+    let section = reference
+        .split_once("### `[assets]`")
+        .unwrap()
+        .1
+        .split_once("### ")
+        .unwrap()
+        .0;
+    for key in [
+        "dir",
+        "build",
+        "watch",
+        "not-found",
+        "front-first",
+        "immutable",
+        "html-extension",
+        "headers",
+        "redirects",
+    ] {
+        assert!(section.contains(key), "missing {key}");
+    }
+    for doc in [
+        section,
+        include_str!("../../../../docs/static-assets.md"),
+        include_str!("../../../../docs/build/static-site.md"),
+    ] {
+        let mut seen = 0;
+        for block in doc.split("```toml\n").skip(1) {
+            let example = block.split_once("```").unwrap().0;
+            if !example.contains("[[assets.") {
+                continue;
+            }
+            let base = if example.contains("[assets]") {
+                ""
+            } else {
+                "[assets]\ndir='build'\n"
+            };
+            parse_ok(&format!(
+                "[app]\ntenant='acme'\nname='site'\n{base}{example}"
+            ));
+            seen += example.matches("[[assets.").count();
+        }
+        assert_eq!(seen, 2);
+    }
+}

@@ -48,7 +48,8 @@ check their digests, including on an unchanged deploy.
 ## Routes and browser caching
 
 Server paths (`/_wasmkeep/`), admission limits and actor paths take
-precedence. Next come `front-first` prefixes, assets, then the front.
+precedence. Next come `front-first` prefixes, redirects, files and the
+`not-found` rule, in that order.
 Only GET and HEAD without Upgrade serve assets; other requests reach the
 front, or answer 404 without one. Assets never serve on the cluster port.
 `Forwarded` and `X-Forwarded-Host` do not change the selected app.
@@ -58,6 +59,12 @@ Names are case-sensitive. `https://site.example/guide/` serves
 redirects there with 308, preserving the query and using `no-cache`.
 Paths are decoded once; encoded slashes, traversal and invalid UTF-8
 never name a file. Escaped reserved prefixes answer 400.
+
+A request for `/about` looks for `about` first. If there is a file
+`about/index.html`, the node redirects to `/about/`. Otherwise it serves
+`about.html` with 200. Both `/about` and `/about.html` then serve the same
+bytes and ETag. Set `html-extension = false` under `[assets]` to skip the
+last lookup. A trailing slash never triggers it.
 
 For a missing file, `not-found` selects:
 
@@ -87,6 +94,47 @@ byte ranges (206, or 416 for an unsatisfiable range). Ranges use identity
 bytes. Content types and `X-Content-Type-Options: nosniff` come from the
 index, never from bucket metadata. Compressed responses vary on
 Accept-Encoding and have their own ETag.
+
+## Headers and redirects
+
+Add these tables to the project file. They belong to the version and
+come back with it on rollback.
+
+```toml
+[[assets.headers]]
+path = "/"
+set = { "Content-Security-Policy" = "default-src 'self'" }
+
+[[assets.redirects]]
+from = "/old/*"
+to = "/docs/*"
+status = 308
+```
+
+A header rule matches the requested path, including on a range, a 304,
+a single-page fallback or a custom 404 page. It never changes a redirect,
+a plain error, or a reply from code. Use `/` for every file. Like
+`front-first = ["docs/"]`, `path = "/docs/"` covers `/docs/` and everything
+below it. It skips `/docs` and `/docs-old/`. Write
+the folder's own name, with a space and not `%20`. Later rules replace earlier
+values of the same name, regardless of case.
+
+You can override `Cache-Control`, including the defaults above, but not on
+a page sent for a missing file: a browser that kept it would not see the
+file once you add it. The node
+reserves its own headers such as `ETag` and `X-Content-Type-Options`, framing
+and connection headers, `Location` and `Set-Cookie`. A deploy checks names
+and values and refuses control characters. Use at most 64 assignments,
+128 bytes per name, 4,096 per value and 16 KiB for all names and values.
+
+Here `/old/start?q=1` goes to `/docs/start?q=1`, and `/old/` to `/docs/`.
+`/old` itself needs a rule of its own. For one address, omit
+`/*` on both sides. An exact match wins, then the longest matching prefix.
+The target can include a query of its own to replace the original. Use a
+path starting with `/` or an HTTPS URL. HTTP works only on loopback.
+The status can be 301, 302, 307 or 308 (the default). Redirects use
+`Cache-Control: no-cache`. Use at most 1,024 redirects. A deploy refuses
+a duplicate source, a redirect to itself or one that hides a file.
 
 ## Files and types
 
@@ -131,12 +179,19 @@ the ETag changes when the table is rebuilt. Refused names are logged and
 excluded without ending the session. Symlinks cannot escape the directory,
 even if substituted after the table was built.
 
-Routing, not-found modes, types, ETags, ranges and cache headers match
-production. Dev creates and serves no compressed variants (siblings are
+`wasmkeep serve --project .` uses the same local scan. Both commands
+apply the same redirects, HTML lookup and header rules as a site deployed
+to an app with an [upgrade floor](#repair-rollback-and-collection) of 0.30.
+Dev creates and serves no compressed variants (siblings are
 hidden, unchecked), does not enforce immutable names across versions,
 has no previous index, and writes nothing to a bucket.
 
 ## Repair, rollback and collection
+
+The three settings need an app upgrade floor of 0.30. Upgrade all nodes
+and run `wasmkeep cluster upgrade finalize` before setting them. On a
+lower floor, omitting them keeps the old lookup. Existing versions keep
+their behavior until you deploy the files again.
 
 A rollback restores assets together with the front and classes. Each app
 has its own disk cache under `<data-dir>/assets/<tenant>/<app>/`; all apps

@@ -1,12 +1,12 @@
-//! Local bucket-only inspector. No node RPCs and no bucket mutations.
+//! Local bucket-only inspector. Only an explicit management session has a writer.
 use anyhow::{Context, ensure};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::{Request, Response, StatusCode, body::Incoming, service::service_fn};
+use hyper::{Request, Response, StatusCode, service::service_fn};
 use object_store::{ObjectStore, path::Path as Key};
 use serde_json::{Value, json};
 use std::{
-    io::Write,
+    io::{IsTerminal, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
 };
@@ -17,6 +17,9 @@ use wasmkeep_cluster::{
 };
 use wasmkeep_server::history::{self, standing};
 
+mod manage;
+#[cfg(test)]
+mod manage_tests;
 mod overview;
 
 const PAGE: &str = include_str!("page.html");
@@ -38,6 +41,25 @@ pub(crate) struct Args {
     port: u16,
     #[command(flatten)]
     secrets: wasmkeep_cli::SecretsKeyArgs,
+    /// Allow drains, undrains and rollback with terminal confirmation.
+    /// Disables actor browsing and SQL. Requires recording each change.
+    #[arg(long)]
+    manage: bool,
+    #[command(flatten)]
+    record: crate::RecordArgs,
+}
+
+impl Args {
+    fn validate(&self, terminal: bool) -> anyhow::Result<()> {
+        if self.manage {
+            ensure!(
+                terminal,
+                "inspect --manage needs a terminal: stdin and stderr must not be redirected"
+            );
+            self.record.inspector_operator()?;
+        }
+        Ok(())
+    }
 }
 
 struct Token(String);
@@ -70,6 +92,7 @@ fn valid_host(host: Option<&str>, address: SocketAddr) -> bool {
     host == Some(address.to_string().as_str())
 }
 struct State {
+    manage: Option<manage::Manager>,
     store: Arc<dyn ObjectStore>,
     prefix: String,
     bucket: String,
@@ -84,6 +107,8 @@ struct State {
 }
 
 pub(crate) fn run(args: Args) -> anyhow::Result<()> {
+    // The question goes to stderr: unseen, a typed name would confirm it.
+    args.validate(std::io::stdin().is_terminal() && std::io::stderr().is_terminal())?;
     let address = SocketAddr::new(args.bind, args.port);
     check_bind(address)?;
     wasmkeep_runtime::ActorAddress::application(&args.app.0, &args.app.1, "validation")?;
@@ -93,12 +118,21 @@ pub(crate) fn run(args: Args) -> anyhow::Result<()> {
         .context("provide --bucket or WASMKEEP_BUCKET")?;
     let keys = args.secrets.load()?;
     let (store, prefix) = crate::open_bucket_unchecked(&bucket)?;
+    let writer = if args.manage {
+        Some(wasmkeep_cli::open_bucket_once(&bucket)?)
+    } else {
+        None
+    };
     wasmkeep_cli::run_async(tokio::task::LocalSet::new().run_until(async move {
         let listener = tokio::net::TcpListener::bind(address).await?;
         let address = listener.local_addr()?;
         let bootstrap = Token::new()?;
-        let _launch = announce_inspector(address, &bootstrap, std::io::stdout().lock())?;
+        let _launch =
+            announce_inspector(address, &bootstrap, args.manage, std::io::stdout().lock())?;
         let state = Arc::new(State {
+            manage: writer.map(|writer| {
+                manage::Manager::new(writer, args.record, Arc::new(manage::Terminal::default()))
+            }),
             store: wasmkeep_cli::verify::read_only(store),
             prefix,
             bucket,
@@ -117,8 +151,11 @@ pub(crate) fn run(args: Args) -> anyhow::Result<()> {
             let state = state.clone();
             tokio::task::spawn_local(async move {
                 let _permit = permit;
+                // A reused connection can be near its deadline when Confirm arrives.
+                let keep_alive = state.manage.is_none();
                 let service = service_fn(move |request| handle(request, state.clone()));
                 let connection = hyper::server::conn::http1::Builder::new()
+                    .keep_alive(keep_alive)
                     .max_buf_size(16384)
                     .serve_connection(hyper_util::rt::TokioIo::new(stream), service);
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(120), connection).await;
@@ -136,6 +173,7 @@ struct LaunchFile {
 fn announce_inspector(
     address: SocketAddr,
     bootstrap: &Token,
+    manage: bool,
     mut output: impl Write,
 ) -> std::io::Result<LaunchFile> {
     let directory = wasmkeep_cli::private_tempdir()?;
@@ -150,7 +188,12 @@ fn announce_inspector(
         file,
         _directory: directory,
     };
-    writeln!(output, "Inspector (read-only): http://{address}/")?;
+    let mode = if manage {
+        "manage, terminal confirmation required"
+    } else {
+        "read-only"
+    };
+    writeln!(output, "Inspector ({mode}): http://{address}/")?;
     writeln!(
         output,
         "Launch URL saved to private file: {}",
@@ -191,10 +234,13 @@ fn response(
     reply.headers_mut().insert("content-security-policy", format!("default-src 'none'; script-src 'sha256-{hash}'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'").parse().unwrap_or_else(|_| hyper::header::HeaderValue::from_static("default-src 'none'")));
     reply
 }
-async fn handle(
-    req: Request<Incoming>,
+async fn handle<B: hyper::body::Body<Data = Bytes>>(
+    req: Request<B>,
     state: Arc<State>,
-) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+) -> Result<Response<Full<Bytes>>, std::convert::Infallible>
+where
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     Ok(match serve(req, state).await {
         Ok(response) => response,
         Err(error) => response(
@@ -204,7 +250,17 @@ async fn handle(
         ),
     })
 }
-async fn serve(req: Request<Incoming>, state: Arc<State>) -> anyhow::Result<Response<Full<Bytes>>> {
+async fn serve<B: hyper::body::Body<Data = Bytes>>(
+    req: Request<B>,
+    state: Arc<State>,
+) -> anyhow::Result<Response<Full<Bytes>>>
+where
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let change = matches!(req.uri().path(), "/preview" | "/confirm");
+    if change && state.manage.is_none() {
+        return Ok(response(StatusCode::NOT_FOUND, "text/plain", "Not found"));
+    }
     let headers = req.headers();
     if headers.get_all("host").iter().count() != 1
         || !valid_host(
@@ -218,6 +274,18 @@ async fn serve(req: Request<Incoming>, state: Arc<State>) -> anyhow::Result<Resp
             "Invalid Host",
         ));
     }
+    if change {
+        ensure!(
+            req.method() == hyper::Method::POST && req.uri().query().is_none(),
+            "Expected a POST without a query"
+        );
+        for name in ["origin", "authorization", "content-type"] {
+            ensure!(
+                headers.get_all(name).iter().count() == 1,
+                "Expected one {name} header"
+            );
+        }
+    }
     // Reject cross-origin requests even if a browser attaches credentials.
     if let Some(origin) = headers.get("origin") {
         ensure!(
@@ -228,6 +296,7 @@ async fn serve(req: Request<Incoming>, state: Arc<State>) -> anyhow::Result<Resp
     if let Some(site) = headers.get("sec-fetch-site") {
         ensure!(site != "cross-site", "Cross-site request refused");
     }
+    let confirm = req.uri().path() == "/confirm";
     let url = reqwest::Url::parse(&format!("http://{}{}", state.address, req.uri()))?;
     let boot = url
         .query_pairs()
@@ -237,6 +306,15 @@ async fn serve(req: Request<Incoming>, state: Arc<State>) -> anyhow::Result<Resp
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "));
+    if let Some(manager) = &state.manage {
+        manager.check_session()?;
+        if url.path() == "/bootstrap" || boot.is_some() {
+            ensure!(
+                manager.launch_active(),
+                "Launch link expired. Restart the inspector."
+            );
+        }
+    }
     if req.method() == hyper::Method::POST && url.path() == "/bootstrap" {
         let mut bootstrap = state
             .bootstrap
@@ -247,10 +325,17 @@ async fn serve(req: Request<Incoming>, state: Arc<State>) -> anyhow::Result<Resp
             .is_some_and(|token| token.accepts(bearer))
         {
             bootstrap.take();
+            if let Some(manager) = &state.manage {
+                manager.activity();
+            }
             return Ok(response(
                 StatusCode::OK,
                 "application/json",
-                serde_json::to_vec(&json!({"bearer":state.token.0}))?,
+                serde_json::to_vec(&if state.manage.is_some() {
+                    json!({"bearer":state.token.0,"manage":true})
+                } else {
+                    json!({"bearer":state.token.0})
+                })?,
             ));
         }
     } else if req.method() == hyper::Method::GET
@@ -273,7 +358,7 @@ async fn serve(req: Request<Incoming>, state: Arc<State>) -> anyhow::Result<Resp
         ));
     }
     ensure!(
-        req.method() == hyper::Method::POST && url.path() == "/api",
+        req.method() == hyper::Method::POST && (url.path() == "/api" || change),
         "Unknown route or method"
     );
     ensure!(
@@ -286,12 +371,19 @@ async fn serve(req: Request<Incoming>, state: Arc<State>) -> anyhow::Result<Resp
         .map_err(|e| anyhow::anyhow!("Request body: {e}"))?
         .to_bytes();
     let input: Value = serde_json::from_slice(&bytes)?;
+    if let Some(manager) = &state.manage {
+        manager.check_session()?;
+    }
     let permit = state
         .work
         .clone()
         .try_acquire_owned()
         .context("Inspector busy; retry after the current read")?;
-    let value = api(&state, input, permit).await?;
+    let value = if change {
+        manage::request(state, input, confirm, permit).await?
+    } else {
+        api(&state, input, permit).await?
+    };
     Ok(response(
         StatusCode::OK,
         "application/json",
@@ -342,6 +434,15 @@ async fn api(
 ) -> anyhow::Result<Value> {
     let root = StateRoot::new(&state.prefix, &state.app.0, &state.app.1);
     let op = input["op"].as_str().context("Missing operation")?;
+    if state.manage.is_some() {
+        ensure!(
+            op == "status" && input.as_object().is_some_and(|o| o.len() == 1),
+            "Only status is available while managing"
+        );
+        return overview::read(state, Arc::new(permit))
+            .await
+            .map_err(|_| anyhow::anyhow!("Cannot read cluster status"));
+    }
     if op == "status" {
         return overview::read(state, Arc::new(permit)).await;
     }

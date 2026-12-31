@@ -330,6 +330,7 @@ fn target_lines(target: Target<'_>) -> String {
 
 #[derive(Default)]
 struct Progress {
+    intent_failed: bool,
     recreated: bool,
     requested: bool,
     unknown: bool,
@@ -403,6 +404,17 @@ pub struct RecordArgs {
 }
 
 impl RecordArgs {
+    /// The inspector always requires a durable intent.
+    pub fn inspector_operator(&self) -> anyhow::Result<String> {
+        anyhow::ensure!(
+            !self.allow_unrecorded,
+            "Use a recorded command directly for --allow-unrecorded. inspect requires history."
+        );
+        Ok(identity(self.operator.as_deref())
+            .map_err(anyhow::Error::msg)?
+            .0)
+    }
+
     pub fn recording(&self) -> Recording<'_> {
         if self.allow_unrecorded {
             Recording::AllowUnrecorded(self.operator.as_deref(), &self.warned)
@@ -496,6 +508,16 @@ impl Change {
         self.progress
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A failed switch and a failure after the switch need different advice.
+    pub fn switch_step(&self) -> Option<Step> {
+        self.progress().step
+    }
+
+    /// Distinguish failure to record from a refusal before the proposal.
+    pub fn intent_failed(&self) -> bool {
+        self.progress().intent_failed
     }
 
     /// Whether this deploy removed a tombstone.
@@ -800,7 +822,12 @@ impl Recorder for Change {
             return Ok(());
         }
         let lines = target_lines(target);
-        self.intent.get_or_try_init(|| self.start(&lines)).await?;
+        self.intent
+            .get_or_try_init(|| self.start(&lines))
+            .await
+            .inspect_err(|_| {
+                self.progress().intent_failed = true;
+            })?;
         // Each proposal has its own progress, even after a first switch
         // across a recreation. Keep the fact that we removed a tombstone.
         let mut progress = self.progress();

@@ -309,6 +309,28 @@ whose changes rerun that build in `dev`. `not-found` is `front` (default),
 `spa` (requires root `index.html` at deploy), or `404`. `front-first` and
 `immutable` are arrays of whole-segment prefixes ending in `/`.
 
+```toml
+[assets]
+dir = "build"
+html-extension = true
+
+[[assets.headers]]
+path = "/"
+set = { "Cache-Control" = "public, max-age=600" }
+
+[[assets.redirects]]
+from = "/old"
+to = "/about"
+```
+
+`html-extension` defaults to true. A request for `/about` finds
+`about.html` after the exact file and `about/index.html`.
+Each `headers` table sets fields for a path prefix ending in `/`.
+Later matches replace earlier values. Each `redirects` table takes
+one path or a prefix ending in `/*`. End the target path the same way
+to carry the suffix. Use a local path or HTTPS URL. HTTP requires
+loopback. The optional `status` is 301, 302, 307 or 308 (default).
+
 The directory replaces the version's assets; omitting `[assets]` removes
 them. An assets-only project is valid. See [static assets](static-assets.md)
 for matching, headers, limits, the type table, repair and collection.

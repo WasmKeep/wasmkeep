@@ -87,6 +87,7 @@ async fn http_authentication_covers_page_api_and_assets() {
                 token: Token::new().unwrap(),
                 address,
                 work: Arc::new(tokio::sync::Semaphore::new(1)),
+                manage: None,
                 warned: Default::default(),
             });
             let server = tokio::task::spawn_local(async move {
@@ -208,6 +209,7 @@ async fn bucket_listing_pages_are_scoped_to_app_and_class() {
         bootstrap: std::sync::Mutex::new(Some(Token::new().unwrap())),
         address: "127.0.0.1:1".parse().unwrap(),
         work: Arc::new(tokio::sync::Semaphore::new(1)),
+        manage: None,
         warned: Default::default(),
     };
     let call = async |input| {
@@ -289,6 +291,7 @@ async fn sql_and_history_use_verified_bucket_replay() {
         bootstrap: std::sync::Mutex::new(Some(Token::new().unwrap())),
         address: "127.0.0.1:1".parse().unwrap(),
         work: Arc::new(tokio::sync::Semaphore::new(1)),
+        manage: None,
         warned: Default::default(),
     };
     let call = async |input| {
@@ -366,6 +369,7 @@ async fn bootstrap_cannot_be_reused() {
                 token: Token::new().unwrap(),
                 address,
                 work: Arc::new(tokio::sync::Semaphore::new(1)),
+                manage: None,
                 warned: Default::default(),
             });
             let server = tokio::task::spawn_local(async move {
@@ -450,6 +454,7 @@ async fn excess_listing_is_reported() {
         bootstrap: std::sync::Mutex::new(None),
         address: "127.0.0.1:1".parse().unwrap(),
         work: Arc::new(tokio::sync::Semaphore::new(1)),
+        manage: None,
         warned: Default::default(),
     };
     for op in ["classes", "actors", "history"] {
@@ -509,6 +514,7 @@ async fn hostile_checksum_valid_snapshot_fails_inspect_and_export() {
         bootstrap: std::sync::Mutex::new(None),
         address: "127.0.0.1:1".parse().unwrap(),
         work: Arc::new(tokio::sync::Semaphore::new(1)),
+        manage: None,
         warned: Default::default(),
     };
     let started = std::time::Instant::now();
@@ -566,6 +572,7 @@ fn launch_output_does_not_include_bootstrap_credentials() {
     let _launch = announce_inspector(
         "127.0.0.1:8765".parse().unwrap(),
         &Token(secret.into()),
+        false,
         &mut output,
     )
     .unwrap();
@@ -582,9 +589,13 @@ fn launch_output_does_not_include_bootstrap_credentials() {
 fn launch_file_has_the_url_and_is_removed_on_drop() {
     for address in ["127.0.0.1:8765", "[::1]:8765"] {
         let secret = "synthetic-bootstrap-for-file-contract";
-        let launch =
-            announce_inspector(address.parse().unwrap(), &Token(secret.into()), Vec::new())
-                .unwrap();
+        let launch = announce_inspector(
+            address.parse().unwrap(),
+            &Token(secret.into()),
+            false,
+            Vec::new(),
+        )
+        .unwrap();
         let path = launch.file.path().to_path_buf();
         let directory = path.parent().unwrap().to_path_buf();
         assert_eq!(
@@ -653,6 +664,7 @@ async fn a_sealed_app_is_queried_with_its_key_alone() {
         bootstrap: std::sync::Mutex::new(None),
         address: "127.0.0.1:1".parse().unwrap(),
         work: Arc::new(tokio::sync::Semaphore::new(1)),
+        manage: None,
         warned: Default::default(),
     };
     let ask = async |state: &State, op: &str| {
@@ -697,6 +709,7 @@ async fn overview_pairs_deploy_and_bounds_history() {
         bootstrap: std::sync::Mutex::new(None),
         address: "127.0.0.1:1".parse().unwrap(),
         work: Arc::new(tokio::sync::Semaphore::new(1)),
+        manage: None,
         warned: Default::default(),
     };
     let put = async |key: &str, body: String| {
@@ -831,4 +844,33 @@ async fn scheduler(store: &Arc<dyn ObjectStore>) {
         )
         .await
         .unwrap();
+}
+
+#[test]
+fn manage_is_opt_in_and_requires_terminal_and_history() {
+    use clap::Parser;
+    let parse = |extra: &[&str]| {
+        let mut args = vec!["wasmkeep", "inspect", "--app", "acme/shop"];
+        args.extend_from_slice(extra);
+        let crate::Command::Inspect(args) = crate::Cli::try_parse_from(args).unwrap().command
+        else {
+            panic!("expected inspect")
+        };
+        args
+    };
+    assert!(!parse(&[]).manage);
+    let args = parse(&["--manage", "--operator", "Lee"]);
+    assert_eq!(args.record.inspector_operator().unwrap(), "Lee");
+    assert!(args.validate(false).is_err());
+    assert!(args.validate(true).is_ok());
+    assert!(
+        parse(&["--manage", "--allow-unrecorded"])
+            .validate(true)
+            .is_err()
+    );
+    assert!(
+        parse(&["--manage", "--operator", "X\u{202e}"])
+            .validate(true)
+            .is_err()
+    );
 }

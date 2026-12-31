@@ -48,6 +48,22 @@ struct Contents<'a> {
     assets_of: Option<&'a str>,
 }
 
+/// A read-only rollback proposal. Both manifests and the conditional
+/// write token stay with the read that supplied the displayed changes.
+#[derive(Debug, PartialEq)]
+pub struct RollbackPlan {
+    pub current: Current,
+    pub previous: String,
+    pub diff: Diff,
+    app: String,
+    read: UpdateVersion,
+    manifest: Manifest,
+    back: Manifest,
+    /// The files of `back`, whose form is asked for once it is accepted.
+    assets: Option<crate::assets::Index>,
+    lifted: Vec<(String, Vec<u8>)>,
+}
+
 impl AppRef {
     /// Points `current` at `version`, conditionally on what was read.
     pub(super) async fn swap_current(
@@ -364,12 +380,14 @@ impl AppRef {
             None => None,
         };
 
+        let mut html_change = None;
         let assets = match &mut changes.assets {
             crate::assets::Change::Keep => base.as_ref().and_then(|(_, m, _)| m.assets.clone()),
             crate::assets::Change::Remove => None,
             crate::assets::Change::Set(bundle) => {
                 // The protected names are the deploy's to compute, from the
                 // index it replaces; never the caller's.
+                self.plan_site(&mut bundle.index, recreate).await?;
                 bundle.index.protected.clear();
                 bundle.index.validate().map_err(DeployError::Refused)?;
                 for file in bundle.index.files.values() {
@@ -398,6 +416,9 @@ impl AppRef {
                     && old_hash != &hash
                 {
                     let old = self.read_assets_index_if_present(old_hash).await?;
+                    if let Some(old) = &old {
+                        html_change = Diff::html_change(old, &bundle.index);
+                    }
                     match old {
                         None => eprintln!(
                             "warning: old assets index {old_hash} is missing; immutable names cannot be compared; deploying supplied --assets"
@@ -834,6 +855,7 @@ impl AppRef {
         let replaced = (!lost_notes.is_empty())
             .then(|| read.as_ref().map(|(current, _)| current.version.clone()))
             .flatten();
+        diff.html_extension = html_change;
         diff.lost = lost_notes;
         diff.lost.extend(lost_holds);
         let unchanged = base
@@ -1365,6 +1387,35 @@ impl AppRef {
         allow_reopen: bool,
         lift_hold: &std::collections::BTreeSet<String>,
     ) -> Result<Deployed, DeployError> {
+        let plan = self.rollback_plan(allow_reopen, lift_hold).await?;
+        self.apply_rollback(plan, None).await
+    }
+
+    /// Show one step without even writing a clock probe. Writer and
+    /// component checks still run on acceptance.
+    pub async fn preview_rollback(&self) -> Result<RollbackPlan, DeployError> {
+        self.rollback_plan(false, &Default::default()).await
+    }
+
+    /// Accept exactly the reviewed step. Use the ETag from the matching
+    /// read all the way through publish, including after copying the files.
+    pub async fn rollback_if(&self, expected: &RollbackPlan) -> Result<Deployed, DeployError> {
+        let plan = self.preview_rollback().await?;
+        if &plan != expected {
+            return Err(DeployError::Conflict);
+        }
+        // The reader gates write a clock probe. Record intent first.
+        let version = self
+            .propose(Some(&plan.current), false, Some(&plan.previous))
+            .await?;
+        self.apply_rollback(plan, Some(version)).await
+    }
+
+    async fn rollback_plan(
+        &self,
+        allow_reopen: bool,
+        lift_hold: &std::collections::BTreeSet<String>,
+    ) -> Result<RollbackPlan, DeployError> {
         self.check_not_deleted().await?;
         let (current, read) = self
             .read_current()
@@ -1388,8 +1439,17 @@ impl AppRef {
             .map_err(DeployError::Refused)?;
         back.check_written_schedules()
             .map_err(DeployError::Refused)?;
+        let mut html_change = None;
+        let mut assets = None;
         if let Some(hash) = &back.assets {
-            self.read_assets_index(hash).await?;
+            let target = self.read_assets_index(hash).await?;
+            if let Some(current) = &manifest.assets
+                && current != hash
+                && let Ok(old) = self.read_assets_index(current).await
+            {
+                html_change = Diff::html_change(&old, &target);
+            }
+            assets = Some(target);
         }
         let (access, config) = match self.settings(&current.version, &manifest).await {
             Ok(settings) => settings,
@@ -1405,9 +1465,42 @@ impl AppRef {
             .into_iter()
             .map(|text| (super::hold::LIFTED.to_owned(), text))
             .collect();
-        let diff = Diff::between(Some((&manifest, &now)), (&back, &then));
+        let mut diff = Diff::between(Some((&manifest, &now)), (&back, &then));
+        diff.html_extension = html_change;
         if !allow_reopen && !diff.reopened.is_empty() {
             return Err(DeployError::Reopens(diff.reopened.join(", ")));
+        }
+        Ok(RollbackPlan {
+            current,
+            previous,
+            diff,
+            app: self.name(),
+            read,
+            manifest,
+            back,
+            assets,
+            lifted,
+        })
+    }
+
+    async fn apply_rollback(
+        &self,
+        plan: RollbackPlan,
+        proposed: Option<String>,
+    ) -> Result<Deployed, DeployError> {
+        let RollbackPlan {
+            current,
+            previous,
+            diff,
+            read,
+            manifest,
+            back,
+            assets,
+            lifted,
+            ..
+        } = plan;
+        if let Some(assets) = &assets {
+            self.check_site(assets).await?;
         }
         // Back to a version with a front: its readers are checked as a
         // deploy writing it checks them, and its components' imports too.
@@ -1431,7 +1524,10 @@ impl AppRef {
                 .map(|class| (previous.clone(), format!("{class}.config"))),
         );
         let contents = Contents {
-            version: self.propose(Some(&current), false, Some(&previous)).await?,
+            version: match proposed {
+                Some(version) => version,
+                None => self.propose(Some(&current), false, Some(&previous)).await?,
+            },
             manifest: &back,
             uploads: &lifted,
             copies: &copies,

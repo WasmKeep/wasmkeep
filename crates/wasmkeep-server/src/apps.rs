@@ -55,6 +55,7 @@ use crate::env::Vars;
 pub use collect::KEEP_PREVIOUS;
 pub use delete::fence_app_nodes;
 pub use delete::{DeleteApp, LATE_WRITES, delete_app, delete_app_through};
+pub use deploy::RollbackPlan;
 pub use diff::Diff;
 pub use follow::{AppReads, change_marker_fallback, slow_follower_compiles};
 pub use manifest::{
@@ -1532,9 +1533,7 @@ impl AppRef {
         if crate::assets::digest(&bytes) != hash {
             return Err(DeployError::Corrupt(format!("{key} (digest)")));
         }
-        crate::assets::Index::parse(&bytes)
-            .map(Arc::new)
-            .map_err(|_| DeployError::Corrupt(key))
+        self.parse_assets(&key, &bytes).map(Arc::new)
     }
 
     pub(crate) async fn asset_content(

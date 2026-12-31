@@ -22,7 +22,11 @@ pub(super) async fn read(state: &State, permit: Permit) -> anyhow::Result<Value>
     let mut report = status::read_bounded(
         state.store.clone(),
         &state.prefix,
-        &state.bucket,
+        if state.manage.is_some() {
+            ""
+        } else {
+            &state.bucket
+        },
         status::now_ms(),
         horizon,
         MAX_LIST_OBJECTS,
@@ -46,7 +50,17 @@ pub(super) async fn read(state: &State, permit: Permit) -> anyhow::Result<Value>
             certificates: Ok(Vec::new()),
         });
     }
+    if state.manage.is_some() {
+        for app in &mut report.apps {
+            if app.current.is_err() {
+                app.current = Err("Cannot read current".into());
+            }
+        }
+    }
     let mut view = report.to_json();
+    if let Some(manager) = &state.manage {
+        view["progress"] = json!(manager.progress(&report.nodes));
+    }
     view["selected"] = json!(selected);
     cards(&report, &mut view);
     let apps = view["apps"].as_array_mut().context("missing apps")?;
@@ -135,6 +149,7 @@ async fn changes(state: &State, app: Option<(&str, &str)>, at: DateTime<Utc>, ro
             records.truncate(10);
             row["changes"] = json!(records);
         }
+        Err(_) if state.manage.is_some() => row["changes_error"] = json!("Cannot read changes."),
         Err(e) => row["changes_error"] = json!(e.to_string()),
     }
 }

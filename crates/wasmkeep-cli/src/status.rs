@@ -38,6 +38,7 @@ pub(crate) fn now_ms() -> u64 {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BucketClock {
     at_ms: u64,
+    asked: std::time::Instant,
     read: std::time::Instant,
 }
 
@@ -49,13 +50,26 @@ impl BucketClock {
     pub(crate) async fn read(
         keys: &wasmkeep_cluster::object_store::ObjectStoreBucket,
     ) -> anyhow::Result<Self> {
+        let asked = std::time::Instant::now();
         let at_ms = wasmkeep_server::apps::bucket_clock_ms(keys).await?;
         let read = std::time::Instant::now();
-        Ok(Self { at_ms, read })
+        Ok(Self { at_ms, asked, read })
     }
 
+    /// The earliest it can be: a node that may live counts as live. For a
+    /// command that waits until the others are gone.
     pub(crate) fn now_ms(&self) -> u64 {
-        let since = u64::try_from(self.read.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.after(self.read)
+    }
+
+    /// The latest it can be: a node that may have stopped counts as
+    /// stopped. For a command that needs others to go on.
+    pub(crate) fn latest_ms(&self) -> u64 {
+        self.after(self.asked)
+    }
+
+    fn after(&self, start: std::time::Instant) -> u64 {
+        let since = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.at_ms.saturating_add(since)
     }
 }
@@ -1966,6 +1980,22 @@ mod tests {
     }
 
     /// A certificate of a live node that ends soon, or has, is told with what to do.
+    /// The object that gives the date is slow to write, or to remove.
+    #[test]
+    fn a_slow_clock_read_makes_no_stopped_node_live() {
+        let read = std::time::Instant::now();
+        let asked = read
+            .checked_sub(std::time::Duration::from_secs(20))
+            .unwrap();
+        let clock = BucketClock {
+            at_ms: 1_000,
+            asked,
+            read,
+        };
+        assert!(clock.now_ms() < 11_000, "{}", clock.now_ms());
+        assert!(clock.latest_ms() >= 21_000, "{}", clock.latest_ms());
+    }
+
     #[test]
     fn a_certificate_that_ends_is_shown() {
         let day = 86_400;
