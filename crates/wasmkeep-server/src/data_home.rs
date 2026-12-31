@@ -25,6 +25,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use wasmkeep_storage::private;
+
 /// The mark, in the app's folder.
 const FILE: &str = ".served";
 
@@ -242,8 +244,8 @@ pub(crate) fn keep_trials_apart(app_dir: &Path, trial: bool) -> Result<(), Strin
         ));
     }
     let made = || {
-        std::fs::create_dir_all(app_dir)?;
-        std::fs::File::create(&mark)?.sync_all()?;
+        private::create_dir_all(app_dir)?;
+        private::create_anew(&mark)?.sync_all()?;
         std::fs::File::open(app_dir)?.sync_all()
     };
     made().map_err(|e: io::Error| format!("marking {dir} as a trial's: {e}"))
@@ -275,9 +277,9 @@ pub(crate) fn mark(app_dir: &Path, now: Home) -> io::Result<()> {
              now on is only here, and a start with the cluster refuses this directory"
         );
     }
-    std::fs::create_dir_all(app_dir)?;
+    private::create_dir_all(app_dir)?;
     let temporary = app_dir.join(format!("{FILE}.tmp"));
-    let mut file = std::fs::File::create(&temporary)?;
+    let mut file = private::create_anew(&temporary)?;
     io::Write::write_all(&mut file, now.word().as_bytes())?;
     file.sync_all()?;
     std::fs::rename(&temporary, app_dir.join(FILE))?;

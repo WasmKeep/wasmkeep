@@ -397,6 +397,7 @@ fn typos_are_refused_with_the_line_column_and_key() {
     let err = parse_err("[app]\ntenant='acme'\nname='x'\n");
     assert!(err.starts_with("wasmkeep.toml:1:1: "), "{err}");
     assert!(err.contains("nothing to deploy"), "{err}");
+    assert!(err.contains("[assets]"), "{err}");
     let err = parse_err("[app]\ntenant='Acme'\nname='x'\n[classes.t]\ncomponent='t'\n");
     assert!(err.starts_with("wasmkeep.toml:2:8"), "{err}");
     let err =

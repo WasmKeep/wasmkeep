@@ -254,7 +254,7 @@ pub fn sync_parent(path: &Path) -> std::io::Result<()> {
 /// Creates `dir` and any missing parent below `root` (the data
 /// directory), and makes each directory from `dir` up to `root` durable in
 /// its parent, so a power loss cannot forget a directory a durable write
-/// put a file in.
+/// put a file in. They are this account's alone ([`crate::private`]).
 ///
 /// The first time a process meets a directory, it fsyncs the parent of
 /// that directory and of every directory above it up to `root` (`root`
@@ -299,7 +299,7 @@ pub fn create_dir_all_synced(dir: &Path, root: &Path) -> Result<(), StorageError
         }
         todo
     };
-    std::fs::create_dir_all(dir).map_err(io(dir))?;
+    crate::private::create_dir_all(dir).map_err(io(dir))?;
     for x in &todo {
         let parent = match x.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
@@ -795,13 +795,13 @@ pub mod sidecar {
         }
         text.push('\n');
         if durable {
-            let mut f = std::fs::File::create(&tmp)?;
+            let mut f = crate::private::create_anew(&tmp)?;
             std::io::Write::write_all(&mut f, text.as_bytes())?;
             f.sync_all()?;
             #[cfg(feature = "fault-injection")]
             crate::faults::note_sidecar_sync();
         } else {
-            std::fs::write(&tmp, text)?;
+            std::io::Write::write_all(&mut crate::private::create_anew(&tmp)?, text.as_bytes())?;
         }
         std::fs::rename(&tmp, files.with(SIDECAR))
     }

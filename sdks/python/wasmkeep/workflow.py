@@ -39,7 +39,8 @@ class WorkflowError(Exception):
       its retention);
     - "finished": the instance has finished, so it takes no more events;
     - "call": the call failed (the instance may or may not have recorded
-      it);
+      it). A start or a cancel whose 200 cannot be read is one: it was
+      carried out;
     - "refused": the instance answered with an unexpected `status`.
     """
 
@@ -88,11 +89,20 @@ class Client:
             raise WorkflowError("refused", "malformed status", 200)
         return status
 
+    @staticmethod
+    def _status_after(body: bytes) -> Status:
+        """The status after a start or a cancel. The 200 says that it was
+        carried out, so one that cannot be read is no refusal."""
+        status = decode_status(body)
+        if status is None:
+            raise WorkflowError("call", "workflow answered 200: malformed status")
+        return status
+
     def start(self, id: str, input: Data = b"") -> Status:  # noqa: A002 - Rust's names
         """Starts instance `id` with `input`, or returns its status if it
         exists (a start is idempotent while the instance is kept). It runs
         in its own event, soon after: this call only records it."""
-        return self._status(self._call(id, "POST", "/start", to_bytes(input)))
+        return self._status_after(self._call(id, "POST", "/start", to_bytes(input)))
 
     def status(self, id: str) -> Status:  # noqa: A002 - Rust's name
         """The instance's status; "unknown" if there is none."""
@@ -107,4 +117,4 @@ class Client:
     def cancel(self, id: str) -> Status:  # noqa: A002 - Rust's name
         """Cancels the instance: it runs no further step (one running now
         finishes first). Returns its status; a finished one is unchanged."""
-        return self._status(self._call(id, "POST", "/cancel", b""))
+        return self._status_after(self._call(id, "POST", "/cancel", b""))

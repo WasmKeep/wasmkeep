@@ -666,7 +666,7 @@ def planted(c):
     given = []
 
     def give_up():
-        given[:] = c.cli('new', 'actor', 'accept-loss', '--app', APP, f'{CLASS}/{actor}', ok=False)
+        given[:] = c.cli('new', 'actor', 'accept-loss', '--yes', '--app', APP, f'{CLASS}/{actor}', ok=False)
         return given[0] == 0 and c.record(actor)['holder'] is None and c.record(actor)['witness'] is None
     if not until(give_up, 90, 2):
         raise Stop(f'accept-loss of {actor}: exit {given[0]}: {given[1][-400:]}')

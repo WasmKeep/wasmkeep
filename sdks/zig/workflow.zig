@@ -27,10 +27,11 @@ fn fromBytes(b: c.wk_bytes) []const u8 {
 /// - `Unknown`: no instance with that id (never started, or deleted after
 ///   its retention);
 /// - `Finished`: the instance has finished, so it takes no more events;
-/// - `Call`: the call failed; the instance may or may not have recorded it
-///   (an id holding a NUL byte fails so, before any call);
-/// - `Refused`: the instance answered with an unexpected status (200: a
-///   malformed status).
+/// - `Call`: the call failed; the instance may or may not have recorded it.
+///   Also a start or a cancel whose 200 cannot be read (it was carried out),
+///   and an id holding a NUL byte (before any call);
+/// - `Refused`: the instance answered with an unexpected status (200:
+///   `Client.status` cannot read it).
 pub const Error = error{ Unknown, Finished, Call, Refused };
 
 var last: c.wk_workflow_error = .{};
@@ -41,8 +42,8 @@ pub fn lastError() []const u8 {
     return std.mem.sliceTo(&last.message, 0);
 }
 
-/// The instance's status for the last `error.Refused` (200: a malformed
-/// status).
+/// The instance's status for the last `error.Refused` (200: `Client.status`
+/// cannot read it).
 pub fn lastStatus() u16 {
     return last.status;
 }

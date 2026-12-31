@@ -626,6 +626,7 @@ async fn a_database_restored_under_the_alarm_scan_keeps_replicating() {
         1,
         "the database was replaced from the bucket"
     );
+    all_private(da.path());
     while wasmkeep_storage::faults::held("alarm_scan") {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

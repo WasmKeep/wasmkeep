@@ -125,7 +125,7 @@ impl Bucket {
     ) -> Result<Self, String> {
         // What an earlier run of this process spooled is abandoned.
         let _ = std::fs::remove_dir_all(&spool_dir);
-        std::fs::create_dir_all(&spool_dir)
+        wasmkeep_storage::private::create_dir_all(&spool_dir)
             .map_err(|e| format!("creating {}: {e}", spool_dir.display()))?;
         // The root is spelled as every other key of the app's state spells
         // it (`Path::from`, which escapes bytes such as `~` in a prefix), so

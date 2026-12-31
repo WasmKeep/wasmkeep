@@ -617,14 +617,13 @@ impl Blobs {
                 "the node has no spool space for this write now; retry later".into(),
             ));
         }
-        // On a bucket it is nobody's but this process's. On disk it becomes the app's file.
-        let (path, most, private) = match &self.backend {
-            Backend::Bucket(b) => (b.spool_path(), b.largest_file(kind).await?, true),
-            Backend::Disk(d) => (d.spool_path(ns).await?, None, false),
+        let (path, most) = match &self.backend {
+            Backend::Bucket(b) => (b.spool_path(), b.largest_file(kind).await?),
+            Backend::Disk(d) => (d.spool_path(ns).await?, None),
             Backend::Off(why) => return Err(BlobError::Unavailable(why.clone())),
         };
         let most = most.map_or(self.max_file, |most| most.min(self.max_file));
-        streams::Spool::create(path, most, held, private).await
+        streams::Spool::create(path, most, held).await
     }
 
     /// Makes a spooled write the file at `key`, with its condition.

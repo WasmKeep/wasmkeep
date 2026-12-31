@@ -738,8 +738,10 @@ impl ActorState {
                 return Err("page size differs from current database".into());
             }
             let path = storage.db_path(a.class(), a.name());
-            std::fs::create_dir_all(path.parent().ok_or("scratch path has no parent")?)
-                .map_err(|e| e.to_string())?;
+            wasmkeep_storage::private::create_dir_all(
+                path.parent().ok_or("scratch path has no parent")?,
+            )
+            .map_err(|e| e.to_string())?;
             let file = wasmkeep_storage::ltx::decode(&bytes).map_err(|e| e.to_string())?;
             if !file.header.is_snapshot()
                 || file.header.no_checksum()

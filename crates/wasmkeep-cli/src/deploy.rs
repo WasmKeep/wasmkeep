@@ -678,7 +678,7 @@ fn execute(
                 && !args.assets_verify
                 && !args.replace_lost_version),
             "nothing to deploy: give --actor, --access, --config, --lift-hold, --requires, \
-             --expire-after-idle, --writes or a front flag (--front, --no-front, --front-config, \
+             --expire-after-idle, --writes, --assets or a front flag (--front, --no-front, --front-config, \
              --front-requires), or --rollback"
         );
         // Reads components of either world: the live nodes decide (`wasi3`).

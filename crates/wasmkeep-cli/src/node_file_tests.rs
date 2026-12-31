@@ -38,9 +38,6 @@ front-env = ["env/shop-front.env"]
 
 [app.env]
 cart = ["env/cart.env", "env/cart-2.env"]
-
-[app.access]
-cart = "existing"
 "#;
 
 const BLOG: &str = r#"
@@ -124,7 +121,6 @@ fn the_adr_example_parses_every_field_with_paths_from_the_file() {
             ("cart".to_owned(), dir.join("env/cart-2.env")),
         ]
     );
-    assert_eq!(a.access, [("cart".to_owned(), "existing".to_owned())]);
     assert!(
         a.at.starts_with("/etc/wasmkeep/wasmkeep-node.toml:"),
         "{}",
@@ -240,7 +236,8 @@ fn invalid_values_are_refused_naming_the_field() {
         ),
         ("[app.env]\n_front = [\"f.env\"]", "env"),
         ("[app.env]\ncart = \"f.env\"", "env"),
-        ("[app.access]\ncart = \"everyone\"", "access"),
+        // Whatever the rule: the node would not start with it.
+        ("[app.access]\ncart = \"existing\"", "come with its deploys"),
     ] {
         let e = err(&format!("{LISTEN}{}", app("acme/shop", "shop-1", rest)));
         assert!(e.contains(field), "{rest}: {e}");
@@ -557,9 +554,6 @@ front-env = ["e/front.env"]
 
 [app.env]
 cart = ["e/cart.env", "e/cart-2.env"]
-
-[app.access]
-cart = "existing"
 "#;
     let path = dir.path().join("wasmkeep-node.toml");
     std::fs::write(&path, text).unwrap();
@@ -588,6 +582,9 @@ cart = "existing"
         let at = argv.iter().position(|a| *a == flag).unwrap();
         argv[at] = value;
     }
+    // The one flag of an app that a file does not take: the rules come with the deploys.
+    let access = argv.iter().position(|a| *a == "--access").unwrap();
+    argv.drain(access..access + 2);
     let want = serve(&argv).unwrap();
     assert_eq!(format!("{got:?}"), format!("{want:?}"));
     // An app's own data-dir wins over the process's.

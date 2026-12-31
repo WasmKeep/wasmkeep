@@ -446,14 +446,8 @@ impl Drop for Spooled {
 
 impl Spool {
     /// A new, empty spool file at `path`, taking at most `max` bytes,
-    /// each charged to `held` before it is written. A `private` one no other user of the machine
-    /// can read.
-    pub(crate) async fn create(
-        path: PathBuf,
-        max: u64,
-        held: Held,
-        private: bool,
-    ) -> Result<Self, BlobError> {
+    /// each charged to `held` before it is written.
+    pub(crate) async fn create(path: PathBuf, max: u64, held: Held) -> Result<Self, BlobError> {
         // Dropped before the file is ours (the request went away): the
         // file goes if this call made it, whether before or after. Of the
         // two flags each side sets one and then reads the other, so at
@@ -487,17 +481,9 @@ impl Spool {
         );
         let file = tokio::task::spawn_blocking(move || {
             if let Some(dir) = p.parent() {
-                std::fs::create_dir_all(dir)?;
+                wasmkeep_storage::private::create_dir_all(dir)?;
             }
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            if private {
-                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            }
-            #[cfg(not(unix))]
-            let _ = private;
-            let file = options.open(&p)?;
+            let file = wasmkeep_storage::private::create_new(&p)?;
             created.store(true, Ordering::SeqCst);
             if gone.load(Ordering::SeqCst) {
                 let _ = std::fs::remove_file(&p);
@@ -808,9 +794,7 @@ mod tests {
     async fn spool_at(path: &std::path::Path, b: &Budgets) -> Spool {
         let mut h = held(b);
         assert!(h.hold(100));
-        Spool::create(path.to_path_buf(), 4 << 20, h, true)
-            .await
-            .unwrap()
+        Spool::create(path.to_path_buf(), 4 << 20, h).await.unwrap()
     }
 
     /// What a failed write to the spool file leaves: its handle gone
@@ -882,11 +866,7 @@ mod tests {
         let b = budgets();
         let path = tmp.path().join("s");
         std::fs::write(&path, b"another's").unwrap();
-        assert!(
-            Spool::create(path.clone(), 10, held(&b), true)
-                .await
-                .is_err()
-        );
+        assert!(Spool::create(path.clone(), 10, held(&b)).await.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"another's");
     }
 }

@@ -2265,10 +2265,12 @@ static void test_client_error_vectors(void) {
       ok = wk_queue_send(&q, wk_str("m"), &id, &qe);
       snprintf(kind, sizeof kind, "%s", ok ? "ok" : queue_kinds[qe.kind]);
       text = qe.message;
-    } else if (strcmp(f[0], "workflow") == 0) {
+    } else if (strncmp(f[0], "workflow", 8) == 0) {
       wk_workflow w = wk_workflow_client("orders");
       wk_workflow_status s;
-      ok = wk_workflow_get_status(&w, wk_str("o1"), &s, &we);
+      if (strcmp(f[0], "workflow-start") == 0) ok = wk_workflow_start(&w, wk_str("o1"), wk_str(""), &s, &we);
+      else if (strcmp(f[0], "workflow-cancel") == 0) ok = wk_workflow_cancel(&w, wk_str("o1"), &s, &we);
+      else ok = wk_workflow_get_status(&w, wk_str("o1"), &s, &we);
       snprintf(kind, sizeof kind, "%s", ok ? "ok" : workflow_kinds[we.kind]);
       text = we.message;
     } else if (strcmp(f[0], "aggregate") == 0) {

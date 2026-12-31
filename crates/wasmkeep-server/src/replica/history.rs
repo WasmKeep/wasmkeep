@@ -573,7 +573,7 @@ async fn attempt_from_objects(
     let scratch = scratch_in(parent)?;
     let path = scratch.path().join("actor.db");
     let mut restorer =
-        wal::Restorer::create_private(&path, max).map_err(|e| Error::Corrupt(e.to_string()))?;
+        wal::Restorer::create(&path, max).map_err(|e| Error::Corrupt(e.to_string()))?;
     let mut keys = Vec::new();
     if let Some(id) = plan.snapshot {
         keys.push((snapshot_key(id), id, true));

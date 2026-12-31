@@ -599,9 +599,12 @@ async fn verify_undo(
         let warning = format!("partial undo: actors not covered: {}", missing.join(", "));
         ensure!(
             force,
-            "{warning}; use --force to proceed without their undo coverage"
+            "{warning}; use --force to proceed: an undo does not bring them back, and a restore of \
+             this run leaves the app without them"
         );
-        eprintln!("WARNING: {warning}; these actors cannot be recovered by undo (--force)");
+        eprintln!(
+            "WARNING: {warning}; an undo does not bring them back, and a restore of this run leaves the app without them (--force)"
+        );
     }
     verify_run(archive, ap, id, run, force, keys, lanes).await
 }
@@ -1093,6 +1096,74 @@ async fn check_root(args: &Restore, target: &Store, base: &str, state: &str) -> 
     Ok(())
 }
 
+/// A restore into an empty place that brings its own deploy finds none there: it would write
+/// over it, and an abort, which removes the deploy that was copied, would remove both.
+async fn check_no_deploy(
+    args: &Restore,
+    choice: DeployChoice,
+    target: &Store,
+    base: &str,
+) -> anyhow::Result<()> {
+    if args.in_place || choice == DeployChoice::Keep {
+        return Ok(());
+    }
+    // Both ways need a deploy there: with secrets alone, one has to be made first.
+    for (tail, what, first) in [
+        ("current", "a deploy", "Give"),
+        (
+            "secrets/current",
+            "secrets",
+            "Deploy the app there first. Then give",
+        ),
+    ] {
+        ensure!(
+            optional(target, &key(base, tail)).await?.is_none(),
+            "{}/{} has {what} there already, which this restore would replace. {first} --deploy keep \
+             to keep its code and secrets, or --in-place --deploy backup, which makes a backup of \
+             them first, or choose another prefix",
+            args.app.0,
+            args.app.1
+        );
+    }
+    Ok(())
+}
+
+/// What a restore says of the secrets that came with the run's app, if none of the keys `given`
+/// is the one that they are sealed under: whether the nodes hold that one is not known here.
+pub(super) async fn secrets_note(
+    archive: &Store,
+    ap: &str,
+    source_app: &str,
+    app: &Value,
+    given: &[wasmkeep_server::secrets::SecretsKey],
+) -> anyhow::Result<Option<String>> {
+    let objects = array(app, "objects")?;
+    let find = |tail: &str| {
+        let at = format!("{source_app}secrets/{tail}");
+        objects.iter().find(|object| object["key"] == at)
+    };
+    let Some(pointer) = find("current") else {
+        return Ok(None);
+    };
+    let version = blob(archive, ap, pointer).await?;
+    let version = std::str::from_utf8(&version)?.trim_end();
+    let sealed = blob(
+        archive,
+        ap,
+        find(version).context("missing sealed secrets")?,
+    );
+    let under = wasmkeep_server::secrets::sealed_with(&sealed.await?)?;
+    if given.iter().any(|key| key.id() == under) {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "The secrets of {} came with the backup, sealed under secrets key {under}: its nodes need \
+         that key in --secrets-key. If you no longer have it, set the secrets again with \
+         `wasmkeep secrets reset`.",
+        text(app, "app")?
+    )))
+}
+
 /// Names are sealed too. Open only the active set, at its original place.
 async fn missing_in_trial(
     args: &Restore,
@@ -1306,6 +1377,8 @@ async fn execute_in(
         );
         // Trust the persisted mode, never the invocation's --in-place flag.
         let empty_root = journal["binding"]["in_place"] == false;
+        // Of a restore in prepare nothing is there yet: a deploy that is, was there before.
+        let wrote = journal["phase"] != "prepare";
         ensure!(
             journal["phase"] == "prepare"
                 || (empty_root
@@ -1335,14 +1408,16 @@ async fn execute_in(
             tokio::time::sleep(late).await;
             nodes(args, target, tp, clock.now_ms()).await?;
             if empty_root {
-                // Persist cancellation before deleting anything: a failed cleanup
-                // must be retried with --abort, never resumed as a partial copy.
-                journal["phase"] = json!("abort");
-                save_journal(target, &fence, &journal).await?;
-                let state = format!("{}/", key(tp, &format!("state/{name}")));
-                clear_state(target, &state, lanes).await?;
-                if journal["binding"]["deploy"] == "Backup" {
-                    clear_deploy(target, &base, lanes).await?;
+                if wrote {
+                    // Persist cancellation before deleting anything: a failed cleanup
+                    // must be retried with --abort, never resumed as a partial copy.
+                    journal["phase"] = json!("abort");
+                    save_journal(target, &fence, &journal).await?;
+                    let state = format!("{}/", key(tp, &format!("state/{name}")));
+                    clear_state(target, &state, lanes).await?;
+                    if journal["binding"]["deploy"] == "Backup" {
+                        clear_deploy(target, &base, lanes).await?;
+                    }
                 }
                 nodes(args, target, tp, clock.now_ms()).await?;
                 // The marker stays another one than the app had before, so no node goes on with
@@ -1400,7 +1475,9 @@ async fn execute_in(
         }
         println!(
             "Aborted restore for {name}; {}",
-            if empty_root {
+            if empty_root && !wrote {
+                "nothing had been copied yet, and nothing was removed"
+            } else if empty_root {
                 "app state root emptied"
             } else {
                 "original bucket state retained"
@@ -1460,13 +1537,17 @@ async fn execute_in(
     let id = match (&args.run, journal.get("run").and_then(Value::as_str)) {
         (Some(id), _) => id.clone(),
         (None, Some(id)) => id.to_owned(),
-        (None, None) => latest(archive, ap).await?.context("no latest run")?,
+        (None, None) => latest_to_restore(archive, ap)
+            .await?
+            .context("no latest run")?,
     };
     prune::pin(archive, ap, &id).await?;
     // Full verification is mandatory even on resume, before any target write.
     let root_key = key(ap, &format!("runs/{id}/root"));
     let root = read(archive, &root_key, META_MAX).await?;
-    let partial_undo = journal["before_restore"].as_str() == Some(id.as_str());
+    // Also once its restore is done: nothing else has what that one replaced.
+    let partial_undo = journal["before_restore"].as_str() == Some(id.as_str())
+        || prune::is_undo(archive, ap, &id).await?;
     // The run restored below is the one verified here, not read again.
     let (run, reading) = if partial_undo {
         verify_undo(archive, ap, &id, args.force, &run_keys, lanes).await?
@@ -1827,6 +1908,7 @@ async fn execute_in(
         );
     } else {
         check_root(args, target, &base, &state).await?;
+        check_no_deploy(args, choice, target, &base).await?;
     }
     // In place, the files too, while nothing has been removed and, unless a
     // restore was begun, nothing written: what a stop here leaves is what was
@@ -1864,6 +1946,7 @@ async fn execute_in(
         ensure!(optional(target, &fence).await? == existing, "restore changed while acquiring lock; retry");
         if existing.is_none() {
             check_root(args, target, &base, &state).await?;
+            check_no_deploy(args, choice, target, &base).await?;
         }
         if undoing {
             ensure!(journal["phase"] == "clear" || journal["phase"] == "copy", "use --abort to cancel prepare");
@@ -2060,6 +2143,8 @@ async fn execute_in(
         // an in-place restore can still be aborted. Check on resume too.
         check_kept(&journal).await?;
         if journal["phase"] == "prepare" {
+            let free = check_no_deploy(args, choice, target, &base).await;
+            free.context("this restore has begun: end it with --abort, which removes nothing yet, before you change its options")?;
             journal["phase"] = json!(if args.in_place { "clear" } else { "copy" });
             save_journal(target, &fence, &journal).await?;
         }
@@ -2295,6 +2380,12 @@ async fn execute_in(
             }
             if !args.trial && sp != tp {
                 println!("Sealed secrets are bound to their prefix: run wasmkeep secrets reset for {name}.");
+            } else if !args.trial {
+                // It was copied as it is: what this says of it is no reason to fail here.
+                match secrets_note(archive, ap, &source_app, app, &secrets).await {
+                    Ok(note) => note.iter().for_each(|note| println!("{note}")),
+                    Err(e) => eprintln!("Warning: which secrets key the secrets of {name} need is not known: {e:#}"),
+                }
             }
         }
         nodes(args, target, tp, clock.now_ms()).await?;

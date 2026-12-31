@@ -3326,6 +3326,10 @@ async fn review2_partial_pinned_undo_recovers_only_covered_actors() {
 async fn restore_abort_empty_root_every_phase_without_archive() {
     for phase in ["prepare", "clear", "copy", "abort"] {
         for fail in [usize::MAX, 1, 3] {
+            // Of prepare there is no cleanup to cut off.
+            if phase == "prepare" && fail == 3 {
+                continue;
+            }
             let target: Store = Arc::new(object_store::memory::InMemory::new());
             let archive: Store = Arc::new(object_store::memory::InMemory::new());
             json_put(
@@ -3399,6 +3403,24 @@ async fn restore_abort_empty_root_every_phase_without_archive() {
                 result.unwrap();
             }
             assert!(started.elapsed() >= std::time::Duration::from_secs(80));
+            assert!(
+                optional(&target, "apps/acme/shop/restoring")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            if phase == "prepare" {
+                // Nothing had been copied: what is there was there before.
+                for path in [
+                    "state/acme/shop/actors/counter/a/snapshot",
+                    "apps/acme/shop/current",
+                    "apps/acme/shop/v1/manifest",
+                    "apps/acme/shop/secrets/current",
+                ] {
+                    assert!(optional(&target, path).await.unwrap().is_some(), "{path}");
+                }
+                continue;
+            }
             assert!(
                 list_bounded(&target, "state/acme/shop/")
                     .await
@@ -3678,6 +3700,258 @@ async fn an_actor_of_any_name_is_found_in_a_backup() {
     }
 }
 
+/// The undo run is the latest of the archive once a restore in place is done. It holds what was
+/// replaced, so a restore that names no run does not take it, in place or elsewhere.
+#[tokio::test]
+async fn a_restore_without_a_run_does_not_take_the_undo_run() {
+    let mut f = Fixture::new().await;
+    let id = f.create().await;
+    f.increment().await;
+    let mut args = restore_args(&id, true);
+    args.run = None;
+    let zero = std::time::Duration::ZERO;
+    restore::execute(&args, &f.dest, "", &f.source, "", zero)
+        .await
+        .unwrap();
+    let undo = latest(&f.dest, "").await.unwrap().unwrap();
+    assert_ne!(undo, id);
+    let before = list_bounded(&f.source, "").await.unwrap();
+    let elsewhere: Store = Arc::new(object_store::memory::InMemory::new());
+    for (target, in_place) in [(&f.source, true), (&elsewhere, false)] {
+        let mut args = restore_args(&id, in_place);
+        args.run = None;
+        let refused = restore::execute(&args, &f.dest, "", target, "", zero).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(
+            refused.contains(&format!("--run {undo}")) && refused.contains("Nothing was changed"),
+            "{refused}"
+        );
+    }
+    assert_eq!(before, list_bounded(&f.source, "").await.unwrap());
+    assert!(list_bounded(&elsewhere, "").await.unwrap().is_empty());
+    // One actor of it is not taken either.
+    let archive = actor_archive(&f.dest, "");
+    let refused = archive.run_id(None).await.unwrap_err().to_string();
+    assert!(refused.contains(&undo), "{refused}");
+    // By its id it is.
+    let args = restore_args(&undo, true);
+    restore::execute(&args, &f.dest, "", &f.source, "", zero)
+        .await
+        .unwrap();
+    // A backup after it is the latest, and is taken.
+    let next = f.create().await;
+    let mut args = restore_args(&next, false);
+    args.run = None;
+    restore::execute(&args, &f.dest, "", &elsewhere, "", zero)
+        .await
+        .unwrap();
+}
+
+/// A restore into an empty place found a deploy and secrets there, wrote over them, and its abort
+/// deleted them.
+#[tokio::test]
+async fn a_restore_elsewhere_does_not_replace_a_deploy_that_is_there() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    let zero = std::time::Duration::ZERO;
+    for there in ["current", "secrets/current"] {
+        let target: Store = Arc::new(object_store::memory::InMemory::new());
+        let path = format!("apps/acme/shop/{there}");
+        put(&target, &path, b"v9 9 3\n".to_vec(), false)
+            .await
+            .unwrap();
+        let before = list_bounded(&target, "").await.unwrap();
+        let args = restore_args(&id, false);
+        let refused = restore::execute(&args, &f.dest, "", &target, "", zero).await;
+        let refused = format!("{:#}", refused.unwrap_err());
+        assert!(
+            refused.contains("--deploy keep") && refused.contains("--in-place"),
+            "{refused}"
+        );
+        assert_eq!(before, list_bounded(&target, "").await.unwrap());
+        // Begun by a version that did not look: the abort leaves what was there.
+        json_put(
+            &target,
+            "apps/acme/shop/restoring",
+            &json!({"phase":"prepare","nonce":"n","run":id,"binding":{"in_place":false,"deploy":"Backup"}}),
+            false,
+        )
+        .await
+        .unwrap();
+        let mut abort = restore_args(&id, false);
+        abort.run = None;
+        abort.abort = true;
+        restore::execute(&abort, &f.dest, "", &target, "", zero)
+            .await
+            .unwrap();
+        let kept = optional(&target, &path).await.unwrap();
+        assert_eq!(kept.as_deref(), Some(&b"v9 9 3\n"[..]));
+    }
+}
+
+/// What the refusal above names is there: in place, the deploy goes into the undo run first.
+#[tokio::test]
+async fn a_deploy_without_actors_is_replaced_in_place_and_can_be_undone() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    let zero = std::time::Duration::ZERO;
+    let target: Store = Arc::new(object_store::memory::InMemory::new());
+    for (path, body) in [
+        ("apps/acme/shop/current", &b"v9 9 3\n"[..]),
+        ("apps/acme/shop/v9/manifest", b"wasmkeep-manifest 1\n"),
+    ] {
+        put(&target, path, body.to_vec(), false).await.unwrap();
+    }
+    set_floor(&target, NINETEEN).await;
+    let mut args = restore_args(&id, true);
+    args.deploy = Some(DeployChoice::Backup);
+    restore::execute(&args, &f.dest, "", &target, "", zero)
+        .await
+        .unwrap();
+    let current = async || read(&target, "apps/acme/shop/current", MAX).await.unwrap();
+    assert_eq!(current().await, b"v1 1 3\n");
+    args.run = latest(&f.dest, "").await.unwrap();
+    restore::execute(&args, &f.dest, "", &target, "", zero)
+        .await
+        .unwrap();
+    assert_eq!(current().await, b"v9 9 3\n");
+}
+
+/// Secrets alone, set before the first deploy: the refusal says to deploy first, and then the
+/// restore in place takes them into the undo run.
+#[tokio::test]
+async fn secrets_without_a_deploy_are_kept_until_the_app_is_deployed() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    let zero = std::time::Duration::ZERO;
+    let target: Store = Arc::new(object_store::memory::InMemory::new());
+    let name = wasmkeep_server::secrets::object_name(1);
+    let pointer = format!("{name}\n").into_bytes();
+    let there = [
+        (format!("apps/acme/shop/secrets/{name}"), b"sealed".to_vec()),
+        ("apps/acme/shop/secrets/current".to_owned(), pointer),
+    ];
+    for (path, body) in &there {
+        put(&target, path, body.clone(), false).await.unwrap();
+    }
+    set_floor(&target, NINETEEN).await;
+    let args = restore_args(&id, false);
+    let refused = restore::execute(&args, &f.dest, "", &target, "", zero).await;
+    let refused = format!("{:#}", refused.unwrap_err());
+    assert!(refused.contains("Deploy the app there first"), "{refused}");
+    for (path, body) in [
+        ("apps/acme/shop/current", &b"v9 9 3\n"[..]),
+        ("apps/acme/shop/v9/manifest", b"wasmkeep-manifest 1\n"),
+    ] {
+        put(&target, path, body.to_vec(), false).await.unwrap();
+    }
+    let mut args = restore_args(&id, true);
+    args.deploy = Some(DeployChoice::Backup);
+    restore::execute(&args, &f.dest, "", &target, "", zero)
+        .await
+        .unwrap();
+    let current = async || read(&target, "apps/acme/shop/current", MAX).await.unwrap();
+    assert_eq!(current().await, b"v1 1 3\n");
+    args.run = latest(&f.dest, "").await.unwrap();
+    restore::execute(&args, &f.dest, "", &target, "", zero)
+        .await
+        .unwrap();
+    assert_eq!(current().await, b"v9 9 3\n");
+    for (path, body) in &there {
+        assert_eq!(&read(&target, path, MAX).await.unwrap(), body, "{path}");
+    }
+}
+
+/// The undo run of a restore with `--force` lacks an actor. Once that restore is done it is still
+/// all there is of the replaced state: `--force` restores it, and says what it lacks.
+#[tokio::test]
+async fn a_partial_undo_run_is_restored_with_force_after_its_restore() {
+    let mut f = Fixture::new().await;
+    let id = f.create().await;
+    f.increment().await;
+    let broken =
+        "state/acme/shop/actors/counter/broken/snapshot/0000000000000001-0000000000000001.ltx";
+    put(&f.source, broken, b"corrupt".to_vec(), false)
+        .await
+        .unwrap();
+    let zero = std::time::Duration::ZERO;
+    let mut args = restore_args(&id, true);
+    args.force = true;
+    restore::execute(&args, &f.dest, "", &f.source, "", zero)
+        .await
+        .unwrap();
+    let undo = latest(&f.dest, "").await.unwrap().unwrap();
+    let mut args = restore_args(&undo, true);
+    let refused = restore::execute(&args, &f.dest, "", &f.source, "", zero).await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(
+        refused.contains("counter/broken") && refused.contains("--force"),
+        "{refused}"
+    );
+    args.force = true;
+    restore::execute(&args, &f.dest, "", &f.source, "", zero)
+        .await
+        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let back = history::replay(
+        &f.source,
+        "state/acme/shop/actors/counter/alice/",
+        &tmp.path().join("undone.db"),
+        MAX,
+    )
+    .await;
+    assert_eq!(back.unwrap().position.txid, 2);
+    // A partial run that no restore made is refused, whatever is given.
+    put(&f.source, broken, b"corrupt".to_vec(), true)
+        .await
+        .unwrap();
+    assert!(create(&f.args(), &f.source, "", &f.dest, "").await.is_err());
+    let mut args = restore_args(&latest(&f.dest, "").await.unwrap().unwrap(), true);
+    args.force = true;
+    let refused = restore::execute(&args, &f.dest, "", &f.source, "", zero).await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("partial run"), "{refused}");
+}
+
+/// Secrets that come with a backup open only with the key they were sealed under.
+#[tokio::test]
+async fn a_restore_names_the_key_of_the_secrets_that_it_brings() {
+    use wasmkeep_server::secrets::{Place, SecretSet, SecretsKey, object_name, seal};
+    let f = Fixture::new().await;
+    let source_app = "apps/acme/shop/";
+    let note = async |id: &str, given: &[SecretsKey]| {
+        let run = load(&f.dest, "", id).await.unwrap();
+        restore::secrets_note(&f.dest, "", source_app, &run.apps[0], given)
+            .await
+            .unwrap()
+    };
+    assert_eq!(note(&f.create().await, &[]).await, None);
+    let key = SecretsKey::generate().unwrap();
+    let place = Place::new("", "acme", "shop");
+    let sealed = seal(&key, &place, 1, &SecretSet::default()).unwrap();
+    let name = object_name(1);
+    for (tail, bytes) in [
+        (name.as_str(), sealed),
+        ("current", format!("{name}\n").into_bytes()),
+    ] {
+        put(
+            &f.source,
+            &format!("{source_app}secrets/{tail}"),
+            bytes,
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    let id = f.create().await;
+    let other = SecretsKey::generate().unwrap();
+    for given in [&[][..], &[other]] {
+        let says = note(&id, given).await.unwrap();
+        assert!(says.contains(key.id()), "{says}");
+    }
+    assert_eq!(note(&id, &[key]).await, None);
+}
+
 /// Content of an archive that no run names.
 fn orphan() -> String {
     format!("data/{}", digest(b"orphan"))
@@ -3794,6 +4068,35 @@ async fn prune_age_floor_and_newest_n() {
         assert!(load(&f.dest, "", &ids[0]).await.is_err());
     }
     assert!(optional(&f.dest, &orphan).await.unwrap().is_none());
+}
+
+/// A run with failed actors is no backup that can be restored: it does not take the place of one.
+#[tokio::test]
+async fn prune_counts_the_runs_that_can_be_restored() {
+    let f = Fixture::new().await;
+    let good = f.create().await;
+    let older = f.create().await;
+    let (older, good) = (older.clone().min(good.clone()), older.max(good));
+    let broken =
+        "state/acme/shop/actors/counter/broken/snapshot/0000000000000001-0000000000000001.ltx";
+    put(&f.source, broken, b"corrupt".to_vec(), false)
+        .await
+        .unwrap();
+    // An id begins with its second.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let mut failed = Vec::new();
+    for _ in 0..2 {
+        let made = create(&f.args(), &f.source, "", &f.dest, "").await;
+        assert!(made.is_err());
+        failed.push(latest(&f.dest, "").await.unwrap().unwrap());
+    }
+    failed.sort();
+    assert!(good < failed[0], "{good} {failed:?}");
+    prune::execute(&f.dest, "", 1, prune_time()).await.unwrap();
+    verify_now(&f.dest, "", &good, None).await.unwrap();
+    // The newest is kept as before, failed or not.
+    assert!(load(&f.dest, "", &failed[1]).await.is_ok());
+    assert!(load(&f.dest, "", &older).await.is_err());
 }
 
 #[tokio::test]

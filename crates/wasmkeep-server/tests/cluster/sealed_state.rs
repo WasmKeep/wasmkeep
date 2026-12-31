@@ -177,6 +177,84 @@ async fn a_sealed_app_is_restored_taken_over_and_moved() {
     assert!(sealed.iter().all(|object| now.contains(object)));
     assert!(now.len() > sealed.len());
     assert!(now.iter().all(|(_, body)| body.starts_with(b"WKSEAL")));
+    for dir in &dirs {
+        all_private(dir.path());
+    }
+}
+
+/// Whatever its class writes and whether its app is encrypted, a start that leaves
+/// a transaction open loses that alone: what it had committed is in the bucket with
+/// the event's own write, and so is the deploy that the actor ran. A node of an
+/// older deploy, which restores the actor, then refuses to run it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_good_start_keeps_its_commits_and_its_deploy_in_every_kind_of_class() {
+    // Side by side: each waits for leases to run out.
+    let kinds = ["strict", "batched", "gated", "encrypted"];
+    futures_util::future::join_all(kinds.map(async |kind| {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let key = match kind {
+            "encrypted" => Some(sealed_history(&store, 1, Use::Sealed).await.0),
+            _ => None,
+        };
+        let node = async |id: &str, data: &tempfile::TempDir, seq: u64, sql: &str| {
+            let adjust = |config: &mut ActorConfig| {
+                config.deploy_seq = seq;
+                if !sql.is_empty() {
+                    let start = wasmkeep_server::env::parse(&format!("START_SQL={sql}"));
+                    config.env.extend("t", start.unwrap());
+                }
+                match kind {
+                    "batched" => drop(config.batched.insert("t".into())),
+                    "gated" => drop(config.gated.insert("t".into())),
+                    _ => {}
+                }
+                if let Some(key) = &key {
+                    seals(std::slice::from_ref(key))(config.cluster.as_mut().unwrap());
+                }
+            };
+            let idle = Duration::from_secs(30);
+            let (at, wasm) = (data.path(), test_actor_wasm());
+            node_configured(id, at, &store, idle, &["t"], wasm, idle, "", adjust).await
+        };
+        let rows = async |node: &Node, sql: &str| {
+            let req = format!(
+                "POST /actor/t/x/sql HTTP/1.1\r\nHost: t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sql}",
+                sql.len()
+            );
+            let r = exchange(node.addr, &req).await;
+            (r.status, r.body.trim().to_owned())
+        };
+        let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+        let a = node(
+            "a",
+            &dirs[0],
+            7,
+            "CREATE TABLE IF NOT EXISTS started (x)|INSERT INTO started VALUES (1)|\
+             BEGIN|INSERT INTO started VALUES (2)",
+        )
+        .await;
+        settle().await;
+        // One event in all, on one instance.
+        let first = rows(&a, "INSERT INTO started VALUES (3) RETURNING x").await;
+        assert_eq!(first, (200, "ok:1".into()), "{kind}");
+        drop(a);
+        after_stopped(dirs[0].path()).await;
+
+        let b = node("b", &dirs[1], 6, "").await;
+        settle().await;
+        let (status, said) = rows(&b, "SELECT 1").await;
+        assert!(status >= 500, "{kind}: an older deploy ran: {said}");
+        drop(b);
+        after_stopped(dirs[1].path()).await;
+
+        let c = node("c", &dirs[2], 7, "").await;
+        settle().await;
+        for (x, there) in [(1, 1), (2, 0), (3, 1)] {
+            let row = rows(&c, &format!("SELECT x FROM started WHERE x = {x}")).await;
+            assert_eq!(row, (200, format!("ok:{there}")), "{kind}: row {x}");
+        }
+    }))
+    .await;
 }
 
 /// The history of a sealed app read while its owner is only suspected dead (ADR

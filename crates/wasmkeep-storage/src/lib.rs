@@ -19,6 +19,7 @@ mod guest_functions;
 mod local;
 pub mod ltx;
 mod path;
+pub mod private;
 pub mod readonly;
 mod value;
 pub mod wal;

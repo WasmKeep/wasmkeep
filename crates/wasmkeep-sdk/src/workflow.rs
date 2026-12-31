@@ -882,7 +882,8 @@ pub enum Error {
     /// The instance has finished, so it takes no more events.
     Finished,
     /// The call failed, or the host answered that the request may have run
-    /// (the instance may or may not have recorded it).
+    /// (the instance may or may not have recorded it). A start or a cancel
+    /// whose `200` cannot be read is one: it was carried out.
     Call(String),
     /// The instance refused the request.
     Refused(u16, String),
@@ -939,6 +940,13 @@ impl Client {
         decode_status(body).ok_or_else(|| Error::Refused(200, "malformed status".into()))
     }
 
+    /// The status after a start or a cancel. The `200` says that it was carried
+    /// out, so one that cannot be read is no refusal.
+    pub(crate) fn status_after(body: &[u8]) -> Result<Status, Error> {
+        decode_status(body)
+            .ok_or_else(|| Error::Call("workflow answered 200: malformed status".into()))
+    }
+
     /// Starts instance `id` with `input`, or returns its status if it
     /// exists (a start is idempotent while the instance is kept). It runs
     /// in its own event, soon after: this call only records it.
@@ -949,7 +957,7 @@ impl Client {
             format!("{PREFIX}/start"),
             input.as_ref().to_vec(),
         )?;
-        Self::status_of(&body)
+        Self::status_after(&body)
     }
 
     /// The instance's status; [`Error::Unknown`] if there is none.
@@ -976,7 +984,7 @@ impl Client {
     /// finishes first). Returns its status; a finished one is unchanged.
     pub fn cancel(&self, id: &str) -> Result<Status, Error> {
         let body = self.call(id, "POST", format!("{PREFIX}/cancel"), Vec::new())?;
-        Self::status_of(&body)
+        Self::status_after(&body)
     }
 }
 

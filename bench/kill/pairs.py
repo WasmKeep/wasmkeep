@@ -540,7 +540,7 @@ class Round:
         if self.ending in ("gone", "late"):
             # By name: `--node` would give up what a stopped round left on that node too.
             for actor in sorted(both_lost(out)):
-                await self.operator("actor", "accept-loss", "--app", "kill/held", actor)
+                await self.operator("actor", "accept-loss", "--yes", "--app", "kill/held", actor)
             out["accepted"] = time.time()
             self.step("loss accepted")
             await self.from_node("after the loss was accepted", self.third)

@@ -268,6 +268,29 @@ async fn a_restore_in_place_over_a_file_whose_key_is_lost_waits_for_it_to_go() {
     keys.read(own, 0).await.unwrap();
 }
 
+/// A data key that is there and does not open with what was given is not lost: nobody is told to
+/// delete the file for it.
+#[tokio::test]
+async fn a_data_key_that_does_not_open_is_no_reason_to_delete_the_file() {
+    let (app, _) = under_the_first_key().await;
+    let own = format!("{}{:016x}.{}", sealed::KEYS, 0, app.key.id());
+    let copy = optional(&app.f.source, &own).await.unwrap().unwrap();
+    // As it is after a change of the secrets key: under one that was not given.
+    let another = |text: &str| text.replace(app.key.id(), &"0".repeat(app.key.id().len()));
+    let copy = another(std::str::from_utf8(&copy).unwrap());
+    put(&app.f.source, &another(&own), copy.into_bytes(), false)
+        .await
+        .unwrap();
+    app.f.source.delete(&Key::from(own)).await.unwrap();
+    let refused = app.create(&[&app.file]).await.unwrap_err();
+    let refused = format!("{refused:#}");
+    for says in ["_front/main/0/seven", "delete neither", "--secrets-key"] {
+        assert!(refused.contains(says), "{says}: {refused}");
+    }
+    assert!(!refused.contains("or delete the file"), "{refused}");
+    assert!(app.runs().await.is_empty());
+}
+
 /// Deletes the copies of data key 0. What reserves its number stays.
 async fn lose_first_key(app: &App) {
     let copies = format!("{}{:016x}.", sealed::KEYS, 0);

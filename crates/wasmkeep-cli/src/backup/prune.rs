@@ -233,6 +233,51 @@ pub(super) async fn pins(store: &Store, prefix: &str) -> anyhow::Result<BTreeSet
     Ok(protected)
 }
 
+/// Whether run `id` is the undo run of a restore: a restore names it so, and a run of format 4
+/// says it too.
+pub(super) async fn is_undo(store: &Store, prefix: &str, id: &str) -> anyhow::Result<bool> {
+    safe_id(id)?;
+    let complete = optional(store, &key(prefix, &format!("runs/{id}/complete"))).await?;
+    let says = |bytes: Vec<u8>| {
+        serde_json::from_slice::<Value>(&bytes).is_ok_and(|run| run[standing::UNDO] == true)
+    };
+    if complete.is_some_and(says) {
+        return Ok(true);
+    }
+    let labels = format!("{}/", key(prefix, "before-restore"));
+    for meta in list_bounded(store, &labels).await?.values() {
+        let named = read(store, meta.location.as_ref(), META_MAX).await?;
+        if named.trim_ascii() == id.as_bytes() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The newest `n` of the complete runs, and the newest `n` of those in which no actor failed: a
+/// run with failed ones is no backup that a restore takes.
+async fn newest(
+    store: &Store,
+    root: &str,
+    complete: &BTreeSet<String>,
+    n: usize,
+) -> anyhow::Result<BTreeSet<String>> {
+    let mut kept: BTreeSet<_> = complete.iter().rev().take(n).cloned().collect();
+    let mut whole = 0;
+    for id in complete.iter().rev() {
+        if whole == n {
+            break;
+        }
+        let bytes = read(store, &key(root, &format!("{id}/complete")), META_MAX).await?;
+        let run = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
+        if run["failed"].as_array().is_some_and(Vec::is_empty) {
+            whole += 1;
+            kept.insert(id.clone());
+        }
+    }
+    Ok(kept)
+}
+
 async fn collect(store: &Store, prefix: &str, keep: Keep<'_>, now: u128) -> anyhow::Result<()> {
     let root = format!("{}/", key(prefix, "runs"));
     let listed = list_bounded(store, &root).await?;
@@ -284,7 +329,7 @@ async fn collect(store: &Store, prefix: &str, keep: Keep<'_>, now: u128) -> anyh
         }
     }
     match keep {
-        Keep::Runs(n) => protected.extend(complete.iter().rev().take(n).cloned()),
+        Keep::Runs(n) => protected.extend(newest(store, &root, &complete, n).await?),
         Keep::Days { days, verified } => {
             ensure!(complete.contains(verified), "verified run is missing");
             protected.insert(verified.to_owned());

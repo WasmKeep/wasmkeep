@@ -11,6 +11,8 @@
 
 use std::path::Path;
 
+use wasmkeep_storage::private;
+
 /// What the directories are named. Those of 0.18 and before had other names, and
 /// no lock.
 const PREFIX: &str = "scratch-";
@@ -27,11 +29,15 @@ pub(crate) struct Scratch {
 impl Scratch {
     /// A new one in `parent`, which is created if it is not there.
     pub(crate) fn new(parent: &Path) -> std::io::Result<Self> {
-        std::fs::create_dir_all(parent)?;
-        let dir = tempfile::Builder::new().prefix(PREFIX).tempdir_in(parent)?;
+        private::create_dir_all(parent)?;
+        let mut dir = tempfile::Builder::new();
+        dir.prefix(PREFIX);
+        #[cfg(unix)]
+        dir.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        let dir = dir.tempdir_in(parent)?;
         // Locked before it has the name that a start looks for.
         let unnamed = dir.path().join("new");
-        let lock = std::fs::File::create_new(&unnamed)?;
+        let lock = private::create_new(&unnamed)?;
         lock.try_lock()?;
         std::fs::rename(&unnamed, dir.path().join(LOCK))?;
         Ok(Self { dir, _lock: lock })

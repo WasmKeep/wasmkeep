@@ -37,6 +37,8 @@ const clients: Record<string, (kind: string, a: string) => unknown> = {
   },
   queue: () => new queue.Client("queue/jobs").send("m"),
   workflow: () => new Workflow("orders").status("o1"),
+  "workflow-start": () => new Workflow("orders").start("o1"),
+  "workflow-cancel": () => new Workflow("orders").cancel("o1"),
   aggregate: () => new Aggregate("t").read(["s"]),
   db: () => new Database("db/main").query("SELECT 1"),
   shard: () => new Admin("kv", "m").summary(),

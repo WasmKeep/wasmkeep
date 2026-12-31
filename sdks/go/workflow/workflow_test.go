@@ -168,11 +168,11 @@ func TestStatusesMapToErrors(t *testing.T) {
 		next = answer{err: call.Failure("orders/o", "timeout", "")}
 		expectErr(t, op(), ErrCall, "call to orders/o timed out")
 	}
-	// A reply that is not a status is refused, for the operations that
-	// read one.
+	// A 200 that cannot be read: a start or a cancel was carried out.
 	next = answer{status: 200, body: []byte("not a status")}
-	for _, name := range []string{"start", "status", "cancel"} {
-		expectErr(t, ops[name](), ErrRefused, "refused (200): malformed status")
+	expectErr(t, ops["status"](), ErrRefused, "refused (200): malformed status")
+	for _, name := range []string{"start", "cancel"} {
+		expectErr(t, ops[name](), ErrCall, "workflow answered 200: malformed status")
 	}
 	if err := ops["event"](); err != nil {
 		t.Fatalf("an event's 200 has no body to read: %v", err)

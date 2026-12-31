@@ -354,7 +354,7 @@ impl Storage {
         config: &StorageConfig,
     ) -> Result<Option<(String, String, String, u64)>, StorageError> {
         // Never made here: it may have gone since the folder was listed.
-        let mut db = match ActorDb::open_with(file, config, OpenFlags::empty()) {
+        let mut db = match ActorDb::open_with(file, config, false) {
             Err(_) if !file.exists() => return Ok(None),
             opened => opened?,
         };
@@ -996,22 +996,21 @@ fn expected_sqlite(id: &str, unchanged: bool) -> Result<Sqlite, SqlError> {
 
 impl ActorDb {
     fn open(path: &Path, config: &StorageConfig) -> Result<Self, StorageError> {
-        Self::open_with(path, config, OpenFlags::SQLITE_OPEN_CREATE)
+        Self::open_with(path, config, true)
     }
 
-    /// `create`: the flag that makes an absent file, or none.
-    fn open_with(
-        path: &Path,
-        config: &StorageConfig,
-        create: OpenFlags,
-    ) -> Result<Self, StorageError> {
+    /// `create`: whether an absent file is made.
+    fn open_with(path: &Path, config: &StorageConfig, create: bool) -> Result<Self, StorageError> {
         let max_db_bytes = config.max_db_bytes;
         let open_err = |source| StorageError::Open {
             path: path.to_owned(),
             source,
         };
         // No URI filenames, no shared cache; one connection per actor.
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | create | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        if create {
+            crate::private::prepare_database(path);
+        }
         let mut conn = Connection::open_with_flags(path, flags).map_err(open_err)?;
 
         // It answers the mode it has: another one is no error to SQLite, and

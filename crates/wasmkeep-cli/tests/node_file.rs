@@ -9,6 +9,10 @@ use std::process::Command;
 /// Runs `wasmkeep serve --node-file` with `text` as the file, which must
 /// fail; returns its stderr, and checks the data directory was not made.
 fn refused(text: &str) -> String {
+    refused_with(text, &[])
+}
+
+fn refused_with(text: &str, args: &[&str]) -> String {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wasmkeep-node.toml");
     // Held: a serve that got as far as binding would fail on it, with
@@ -27,6 +31,7 @@ fn refused(text: &str) -> String {
         // The bucket is never reached: a name nothing resolves.
         .args(["--bucket", "s3://unreachable.invalid/p"])
         .args(["--node-file", path.to_str().unwrap()])
+        .args(args)
         .output()
         .unwrap();
     assert!(!out.status.success(), "serve started with {text}");
@@ -81,6 +86,19 @@ fn a_field_this_version_cannot_honour_is_refused_before_anything_starts() {
     let one = TWO.split("\n[[app]]\nname = \"acme/blog\"").next().unwrap();
     let err = refused(&format!("{one}min-resident = 10\n"));
     assert!(err.contains("min-resident is not available"), "{err}");
+}
+
+/// No usage report is sent for several apps: who asks for one is told.
+#[test]
+fn a_usage_ping_that_is_not_sent_is_said_to_be() {
+    let said = "--usage-ping has no effect";
+    // By hostname, so as one of several; without a node id it does not start.
+    let one = TWO.split("\n[[app]]\nname = \"acme/blog\"").next().unwrap();
+    let one = format!("{one}hostnames = [\"shop.example.com\"]\n");
+    let err = refused_with(&one, &["--usage-ping"]);
+    assert!(err.contains(said), "{err}");
+    let err = refused(&one);
+    assert!(!err.contains(said), "{err}");
 }
 
 #[test]

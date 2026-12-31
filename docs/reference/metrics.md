@@ -108,7 +108,7 @@ none.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `wasmkeep_admission_refused_total` | counter | `reason` | Requests, WebSocket upgrades and actor calls that the node refused. Counted once, by the node that answered. Alarms are not in it. |
+| `wasmkeep_admission_refused_total` | counter | `reason` | Requests, WebSocket upgrades and actor calls that the node refused. Counted once, by the node that answered. Alarms are not in it. An actor call with `unavailable` may have run in part: the others did not run. |
 | `wasmkeep_admission_unavailable_total` | counter | `cause` | Why a request or call got `unavailable`. |
 | `wasmkeep_rate_limit_requests_total` | counter | `outcome` | Decisions of a project's [ingress limits](project-file.md#limitsname): `admitted`; `quota` (429, limit reached); `capacity` (429, no room to remember one more client); `invalid_key` (400). |
 | `wasmkeep_rate_limit_active_keys` | gauge | none | Clients remembered for those limits: at most 4,096 for each app and 65,536 for the process. |

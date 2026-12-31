@@ -24,7 +24,13 @@ fn run() -> Unit raise {
     if name == "" {
       break
     }
-    let said = one(name) catch { CallFailed(m) => "call|\{m}"; Refused(_, m) => "refused|\{m}"; e => e.message() }
+    let said = one(name) catch {
+      CallFailed(m) => "call|\{m}"
+      Refused(_, m) => "refused|\{m}"
+      Unknown => "unknown|\{@wasmkeep.ClientError::message(Unknown)}"
+      Finished => "finished|\{@wasmkeep.ClientError::message(Finished)}"
+      e => e.message()
+    }
     @wasmkeep.call("vectors/said", verb="POST", body=@utf8.encode(said)) |> ignore
   }
   // A page of none would look like the end: the queue is not asked.
@@ -44,6 +50,16 @@ let jobs : @wasmkeep.QueueClient = @wasmkeep.QueueClient::new("queue/jobs")
 ///|
 /// What a case reads, as the file writes it.
 fn one(name : String) -> String raise @wasmkeep.ClientError {
+  // client-error-vectors.txt: each is an error.
+  if name.has_prefix("workflow") {
+    let orders = @wasmkeep.WorkflowClient::new("orders")
+    let _ = match name {
+      "workflow-start" => orders.start("o1", b"")
+      "workflow-cancel" => orders.cancel("o1")
+      _ => orders.status("o1")
+    }
+    return "no error"
+  }
   if name == "queue.dead-delete" {
     let ids : Array[UInt64] = [2, 9, 4]
     return jobs.delete_dead_letters(ids).map(fn(gone) { if gone { "1" } else { "0" } }).join(" ")

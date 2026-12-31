@@ -17,6 +17,8 @@ struct Shop {
     store: Store,
     archive: Store,
     nodes: u32,
+    /// The backup that `restore` takes: after a restore, the latest run is its undo run.
+    run: String,
 }
 
 impl Shop {
@@ -27,6 +29,7 @@ impl Shop {
             store,
             archive: Arc::new(InMemory::new()),
             nodes: 0,
+            run: String::new(),
         }
     }
 
@@ -47,11 +50,11 @@ impl Shop {
         self.node_over(&self.store.clone()).await
     }
 
-    async fn backup(&self) {
+    async fn backup(&mut self) {
         let args = ["create", "--bucket", "s3://live", "--to", "s3://archive"];
         let args = [&args[..], &["--app", "default/shop"]].concat();
         let made = archive_command(&args, &self.store, &self.archive).await;
-        made.expect("a run");
+        self.run = made.expect("a run");
     }
 
     async fn restore(&self) {
@@ -68,7 +71,11 @@ impl Shop {
         })
         .await;
         let args = ["restore", "--from", "s3://archive", "--bucket", "s3://live"];
-        let args = [&args[..], &["--app", "default/shop", "--in-place"]].concat();
+        let args = [
+            &args[..],
+            &["--app", "default/shop", "--in-place", "--run", &self.run],
+        ]
+        .concat();
         archive_command(&args, &self.archive, &self.store).await;
     }
 

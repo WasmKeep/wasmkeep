@@ -1373,7 +1373,8 @@ impl Replica {
                 // before the restore (`Storage::prepare_dir`); this only
                 // covers callers that did not.
                 if let Some(dir) = path.parent() {
-                    std::fs::create_dir_all(dir).map_err(|e| ReplicaError::Local(e.to_string()))?;
+                    wasmkeep_storage::private::create_dir_all(dir)
+                        .map_err(|e| ReplicaError::Local(e.to_string()))?;
                 }
                 let _ = std::fs::remove_file(&tmp);
                 wasmkeep_storage::wal::Restorer::create(&tmp, max)

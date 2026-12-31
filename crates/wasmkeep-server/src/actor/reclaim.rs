@@ -481,10 +481,10 @@ pub(crate) fn marker_since(
         .ok()
         .and_then(|t| Marker::decode(&t));
     let write = |m: &Marker| -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)?;
+        wasmkeep_storage::private::create_dir_all(dir)?;
         let tmp = dir.join(format!("{MARKER}.tmp"));
         {
-            let mut f = std::fs::File::create(&tmp)?;
+            let mut f = wasmkeep_storage::private::create_anew(&tmp)?;
             std::io::Write::write_all(&mut f, m.encode().as_bytes())?;
             f.sync_all()?;
         }

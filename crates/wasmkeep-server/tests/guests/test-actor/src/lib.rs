@@ -75,6 +75,7 @@
 //!   blob as ?1; `&blobs=K` binds K of them as ?1...): runs it with
 //!   `query`, answers `ok:ROWS` or `err:KIND` (`&exec`: with `exec`,
 //!   answers `ok:CHANGED`)
+//! - `START_SQL` in its `env`: what a start function of it runs ([`_initialize`])
 //! - `POST /env-long?mb=M`: `env.get` of a name of M MiB
 //! - `POST /body-len`: reads the whole body (up to 64 MB) and answers its
 //!   length, or `unreadable`
@@ -205,6 +206,25 @@ fn count(table: &str) -> i64 {
         .ok()
         .and_then(|r| r.get(0, "n").and_then(Value::as_i64))
         .unwrap_or(-1)
+}
+
+unsafe extern "C" {
+    fn __wasm_call_ctors();
+}
+
+/// Runs once, as the instance is made: a start function of the component. With
+/// `START_SQL`, it runs these statements, `|` between them, and goes on after one
+/// that is over the event's budget; `trap` among them traps.
+#[unsafe(no_mangle)]
+extern "C" fn _initialize() {
+    // What each export would do first otherwise.
+    unsafe { __wasm_call_ctors() };
+    for sql in env::get("START_SQL").iter().flat_map(|all| all.split('|')) {
+        assert_ne!(sql, "trap", "START_SQL says so");
+        if let Err(e) = storage::query(sql, &[]) {
+            assert!(e.message.contains("of CPU"), "{e:?}");
+        }
+    }
 }
 
 impl Actor for TestActor {

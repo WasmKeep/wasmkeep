@@ -19,7 +19,7 @@
 use std::path::Path;
 
 use wasmkeep_cluster::state_root::StateRoot;
-use wasmkeep_storage::encode_segment;
+use wasmkeep_storage::{encode_segment, private};
 
 use crate::Error;
 
@@ -47,7 +47,7 @@ pub(crate) fn mark(data_dir: &Path) -> Result<(), Error> {
     match std::fs::read(&marker) {
         Ok(body) => check_marker(&marker, &body),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(data_dir).map_err(|e| io("creating", data_dir, e))?;
+            private::create_dir_all(data_dir).map_err(|e| io("creating", data_dir, e))?;
             match write_marker(data_dir, &marker) {
                 Ok(()) => {
                     tracing::info!(marker = %marker.display(), "data directory marked as layout 1");
@@ -112,7 +112,7 @@ fn write_marker(data_dir: &Path, marker: &Path) -> std::io::Result<()> {
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temp = data_dir.join(format!(".{MARKER}.{}.{n}.tmp", std::process::id()));
     let written = (|| {
-        let mut file = std::fs::File::create_new(&temp)?;
+        let mut file = private::create_new(&temp)?;
         file.write_all(MARKER_BODY)?;
         file.sync_all()?;
         match std::fs::hard_link(&temp, marker) {

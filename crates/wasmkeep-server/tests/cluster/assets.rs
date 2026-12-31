@@ -137,6 +137,7 @@ async fn assets_http_switch_missing_index_repair_and_rollback_on(store: Arc<dyn 
     .await
     .unwrap();
     follower.abort();
+    all_private(dir.path());
     let _ = stop.send(());
     server.await.unwrap().unwrap();
 }

@@ -134,6 +134,8 @@ wasmkeep backup verify --from s3://archive/shop --run RUN_ID
 - **`create` that fails, or says that actors failed, is not a backup.** Restore
   refuses it. Run it again. It can still be the latest run of the archive: until
   the next good backup, give `--run RUN_ID` of an older one to a restore.
+- **If a file's data key does not open**, `create` stops. The key is there: give
+  each secrets key that the app has had. Do not delete the file.
 
 ### What a backup holds
 
@@ -297,15 +299,19 @@ This replaces the state of the app where it is. Other apps can keep running.
 ### Restore an app elsewhere
 
 The same, into a place where the app has nothing yet: another bucket, or another
-prefix.
+prefix. It refuses a place where the app has actors, code or secrets. If only
+the code and secrets are there, `--deploy keep` keeps them, and
+`--in-place --deploy backup` replaces them after a backup of them. Both need a
+deploy there: if there are only secrets, deploy the app first.
 
 ```bash
 wasmkeep backup restore --from s3://archive/shop --from-env archive.env \
   --run RUN_ID --app acme/shop --bucket s3://new-bucket/prod
 ```
 
-- The code and the secrets of the backup come with it. `--deploy keep` uses
-  those that are there already.
+- The code and the secrets of the backup come with it. The nodes need the
+  secrets key that these secrets are sealed under. The restore names it, unless
+  you gave it with `--secrets-key`.
 - **Keep the name of the prefix** (`prod` here) and change the bucket. The app's
   secrets open only under the prefix they were made for. Under another one, set
   them again with `wasmkeep secrets reset`.
@@ -373,14 +379,14 @@ wasmkeep backup restore --from s3://archive/shop --from-env archive.env \
 ```
 
 **The undo run is now the latest run of the archive,** until the next backup is
-made. `backup verify`, `backup restore` and `actor restore --from` take the
-latest one if you give no `--run`: that is the state you just replaced. So give
-`--run RUN_ID` to every restore.
+made. A restore takes it only by its ID: `backup restore` and
+`actor restore --from` without `--run` refuse, and name it. `backup verify`
+without `--run` checks it.
 
 `--force` lets a restore go on when some actors could not be copied into the
-undo run. **It names them: you cannot get those back.** Such an undo run works
-only while the restore is unfinished, and with `--force` again. Once the restore
-is done, it is refused. `--force` never allows a running node.
+undo run. **It names them: you cannot get those back.** To restore such an undo
+run, give `--force` again, also once the first restore is done. `--force` never
+allows a running node.
 
 ### If a restore stops half-way
 
@@ -411,9 +417,11 @@ wasmkeep backup restore --abort --from s3://archive/shop \
   --bucket s3://live/prod --app acme/shop
 ```
 
-- **Abort of a restore into an empty place** deletes what was copied, and the
-  app's code and secrets there, **also those from before the restore**, unless
-  you gave `--deploy keep`. It needs no access to the archive.
+- **Abort of a restore into an empty place** deletes what was copied, with the
+  app's code and secrets there unless you gave `--deploy keep`. In `prepare`
+  nothing was copied, and it deletes nothing. It needs no access to the archive.
+  **If a `wasmkeep` older than 0.31.1 began the restore**, and the app had code
+  or secrets there before, an abort in `copy` deletes those too.
 - **Abort in place** works only in `prepare`, and keeps the app as it was, files
   included. If it refuses because it cannot keep the files, finish the restore,
   then restore the undo run.
@@ -432,6 +440,8 @@ one after the restore works.
 | --- | --- |
 | A node of the app still runs, or is not surely stopped | Stop it. If it is gone, `wasmkeep cluster fence NODE`. For a node without a lease, `wasmkeep cluster forget NODE` |
 | The app has state there | Add `--in-place` to replace it, or choose another prefix |
+| The app has a deploy or secrets there | `--deploy keep` to keep them, `--in-place --deploy backup` to replace them, or another prefix |
+| The latest run is an undo run | Give `--run RUN_ID` |
 | Actors are provisional | [Provisional actors](#provisional-actors) |
 | The run is partial or damaged | Choose another run |
 | The app was deleted there | Choose another prefix. To use the name again, see [Deleting an app](cluster-operations.md#deleting-an-app) |
@@ -506,8 +516,8 @@ wasmkeep backup prune --from s3://archive/shop --keep-runs 7
 ```
 
 `--from` is the prefix that you gave to `--to`. The command keeps the newest 7
-finished backups. **One with failed actors counts too**, although it cannot be
-restored: make sure that enough good ones are left. It also always keeps:
+finished backups, and the newest 7 without failed actors: only those can be
+restored. It also always keeps:
 
 - the latest one;
 - every one younger than 24 hours. The time comes from the bucket, so keep the

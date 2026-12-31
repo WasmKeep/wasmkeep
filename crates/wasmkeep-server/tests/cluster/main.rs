@@ -610,6 +610,45 @@ impl Stops {
     }
 }
 
+/// All that nodes left under `data` is this account's alone, whatever `data`
+/// itself lets others do: a node gives the rights as it creates each file.
+#[cfg(unix)]
+fn all_private(data: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    fn open_under(dir: &Path, found: &mut Vec<String>) -> usize {
+        let mut seen = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            // One that a running node removed since.
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            seen += 1;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                found.push(format!("{mode:o} {}", path.display()));
+            }
+            if meta.is_dir() {
+                seen += open_under(&path, found);
+            }
+        }
+        seen
+    }
+    let mut found = Vec::new();
+    assert!(open_under(data, &mut found) > 2, "nothing there");
+    assert!(found.is_empty(), "open to others:\n{}", found.join("\n"));
+    // Says nothing where the umask closes every file by itself.
+    let probe = data.join("probe");
+    std::fs::write(&probe, b"").unwrap();
+    let mode = std::fs::metadata(&probe).unwrap().permissions().mode();
+    std::fs::remove_file(probe).unwrap();
+    if mode & 0o077 == 0 {
+        eprintln!("this umask closes every file: not checked");
+    }
+}
+#[cfg(not(unix))]
+fn all_private(_: &Path) {}
+
 /// Placement at wake-up off (ADR 0041): for a test that fills a node past
 /// a fifth of its room and says in advance where each actor wakes.
 fn no_placement(config: &mut ActorConfig) {

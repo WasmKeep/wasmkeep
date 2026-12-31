@@ -171,6 +171,16 @@ pub(super) fn of_the_app(e: &anyhow::Error) -> bool {
     )
 }
 
+/// The context of an error at a data key that is there, but was not opened.
+#[derive(Debug)]
+pub(super) struct NotOpened(String);
+
+impl std::fmt::Display for NotOpened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 impl Reading {
     pub(super) fn record_scheduler(
         &self,
@@ -362,7 +372,8 @@ impl Reading {
         Ok(())
     }
 
-    /// Whether the data keys `carried` have the one that `what` needs.
+    /// Whether the data keys `carried` have the one that `what` needs. [`NotOpened`] if it is
+    /// there and was not read: what it opens is then not lost.
     async fn has_key(
         &self,
         app: &str,
@@ -382,7 +393,8 @@ impl Reading {
         );
         if let Some(held) = self.held(app) {
             let key = held.keys.read(&held.secrets, number).await;
-            let key = key.with_context(|| format!("data key {number} of {app}, for {what}"))?;
+            let key =
+                key.with_context(|| NotOpened(format!("data key {number} of {app}, for {what}")))?;
             ensure!(
                 key.id().to_string() == id,
                 "the backup holds {what} that is encrypted under data key {number} with id {id}, \
