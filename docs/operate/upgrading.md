@@ -210,10 +210,10 @@ Before you fence a node, **make sure that its process has ended**.
 | `nodes older than 0.31 are not live, but their lease was never released, nor fenced ...` | The node vanished without a clean stop. Run `wasmkeep cluster fence <id>`, wait 15 s, finalize. |
 | `no node of this app is live, and stopped nodes name a version older than 0.31: ...` | Start the app once on 0.31, then finalize. For a node that will not come back: if it stopped cleanly, `wasmkeep cluster forget <id>`; if it was fenced, finalize while a 0.31 node is live. |
 | `no node of this app is live, and leases were never released, nor fenced ...` | Run `wasmkeep cluster fence <id>`, wait 15 s, finalize |
-| `no node of this app is live, and objects under nodes/ do not decode: ...` | Start a node of the app and finalize. Or delete the object by hand, once no running node writes it. |
+| `no node of this app is live, and objects under nodes/ do not decode: ...` | Start a node of the app and finalize. Or remove the object, once no running node writes it: `wasmkeep cluster forget <id>`, or by hand if its name is no node id. |
 | `no node of this app is live or registered under this prefix ...` | Start a node of the app, then finalize |
 | `live nodes run a newer version than this ...` | Finalize with that version's `wasmkeep` |
-| After the wait, with exit code 1: `objects under nodes/ do not decode at the listing after the write ...` | Find what writes each object and stop it, then delete the object by hand. The floor stays. |
+| After the wait, with exit code 1: `objects under nodes/ do not decode at the listing after the write ...` | Find what writes each object and stop it, then remove the object as above. The floor stays. |
 | After the wait, with exit code 1: `nodes older than the floor 0.31 are live ...` | A 0.30 node started meanwhile. Stop it. The floor stays. |
 
 ### Commands and the floor
@@ -248,8 +248,7 @@ it, a bucket that is slow to list new objects can bring back an older state, and
 confirmed writes are lost.
 
 New apps have it from their first deploy, and an app restored as a whole has it
-too, unless an older node is live on the bucket prefix. Encryption, `peer-held`
-and `gated` writes need it.
+too. Encryption, `peer-held` and `gated` writes need it.
 
 **There is no way back to version 1 records. Run no backup during the switch:**
 it could describe the app as it was before, without saying so.

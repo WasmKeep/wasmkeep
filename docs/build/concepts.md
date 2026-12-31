@@ -169,8 +169,9 @@ Each actor has **one** alarm. `set-alarm(at)` replaces it. When it is due,
   to 5 minutes. A new deploy or a changed secret wakes an actor that could not
   start.
 - **It survives** sleep, restarts and moves. If the node dies, another node
-  fires it about 15 to 26 seconds after it was due, plus the time to restore the
-  actor.
+  fires it 15 to 25 seconds after it was due, plus the time to restore the
+  actor ([measured](../operate/failover-and-scaling.md#alarms): 24 s, and 36 s at
+  worst).
 - **Setting an alarm is not durable alone.** It is saved with the other writes
   of the event.
 - **Inside `on-alarm`,** `get-alarm` returns nothing until you set a new one. If

@@ -1,6 +1,7 @@
 # Live rooms
 
-How to send each message to thousands of open pages, in order, without losing any.
+How to send each message to thousands of open pages, in order. With
+`CONFIRM=true`, no message that went out is lost.
 
 One actor holds up to 1,000 sockets by default. For more people in one room, use
 the SDK's **room**. It numbers the messages, keeps a history, and sends them
@@ -48,7 +49,7 @@ Always deploy the four room classes together, with one `config` file:
 
 | Setting | Meaning |
 | --- | --- |
-| `CONFIRM` | `true`: a message goes out only when it is safe. Default `false`: it goes out faster, but the last one or two uploads' worth can be lost if the node dies |
+| `CONFIRM` | `true`: a message goes out only when it is safe. Default `false`: it goes out faster, but the last one or two uploads' worth can be lost if the node dies. Neither tells you that a client received the message |
 | `CAPACITY` | Sockets for each edge: 1 to 500, default 500 |
 | `HYSTERESIS_MS` | How long an edge stays empty before it is removed. Default 60000 |
 | `DIRECTORY` | The room's map, with `{name}` in it. Default `directory/bg:{name}`. Give the front's `join` the same one |
@@ -106,8 +107,8 @@ It is `room.serve` in Python, `room.Serve` in Go, `wk_rooms_serve` in C and
   site.
 - **In a [channel](concepts.md#channels-several-actors-over-one-socket),** the
   cookie is as old as the connection. Check that the session is still valid.
-- A publish must have `content-type: application/json`. The SDK's client does
-  this.
+- A client publishes over HTTP, through the front. The socket only receives. A
+  publish must have `content-type: application/json`. The SDK's client does this.
 
 ## Write the page
 
@@ -241,7 +242,9 @@ and its history. It skips the directory, the pusher and the edges.
 
 Messages arrive **at least once and in order**. The SDK's client drops repeats.
 If it comes back after more than the history holds, `RoomClient` calls
-`onReset`: load your data again.
+`onReset`: load your data again. It calls `onLost(first, last)` when the room no
+longer has messages that you showed: remove them from the page. `openRoom` and
+`useRoom` do this for you.
 
 | Close code | Meaning | The SDK's client |
 | --- | --- | --- |

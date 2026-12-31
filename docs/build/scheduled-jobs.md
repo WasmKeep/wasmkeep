@@ -96,7 +96,8 @@ For an encrypted app, add `--secrets-key`. These changes are recorded in
 2. If the work is still needed, use `run` with a **new** request ID.
 
 This is a new run, with its own ID and today's time. It does not repeat the
-failed date: if the date matters, handle it in your app.
+failed date: if the date matters, handle it in your app. The next planned run
+still happens.
 
 ## When jobs run
 

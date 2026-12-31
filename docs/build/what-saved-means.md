@@ -41,7 +41,8 @@ that writes to one actor are too slow.
 | [`peer-held`](#peer-held-writes) | a second node has it on disk. The actor waits | Plain writes. Durable writes too, if both nodes are lost before the upload | The bucket is slow and the nodes are close together |
 | [`gated`](#gated-writes) (preview) | the bucket has it. The actor goes on with other events | Nothing | Many callers write to one actor, and it seldom calls out |
 
-Set it in `wasmkeep.toml`, or with `deploy --writes CLASS=MODE`:
+Set it in `wasmkeep.toml`, or with `deploy --writes CLASS=MODE`. For a class
+given with `serve --actor`, use `serve --writes CLASS=MODE`:
 
 ```toml
 [classes.orders]
@@ -283,7 +284,7 @@ Your code does not need a rebuild, but check these:
 
 Behind a slow bucket, answers queue. When 1,024 answers or 4 MiB are held for an
 actor, or 64 MiB for the node, the actor's next event waits.
-[Metrics](../reference/metrics.md#batched-writes) show the queue.
+[Metrics](../reference/metrics.md#gated-writes) show the queue.
 
 ## Peer-held writes
 

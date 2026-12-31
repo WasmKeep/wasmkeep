@@ -177,6 +177,8 @@ nothing changed: ask again with the position that it names.
   file that was deleted since: check it with `head`. The files of an earlier
   moment come only from a [backup of the whole
   app](backup-and-restore.md#files-and-assets), restored elsewhere.
+  After a restore to before a delete, the rows are back but the old files are
+  not.
 - **What the actor did outside**, such as an email or an HTTP request. A
   restored alarm can fire again.
 - **Requests on their way.** A client's request sent before the restore can

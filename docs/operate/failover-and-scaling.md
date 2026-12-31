@@ -83,7 +83,7 @@ late, for a caller that gave up.
 
 | Write | When a node dies |
 | --- | --- |
-| `exec-durable` or `flush`, once it returned | Never lost: it is in the bucket. In a [`peer-held`](../build/what-saved-means.md#peer-held-writes) class it may be on a second node only, and both nodes lost together can lose it. |
+| `exec-durable` or `flush`, once it returned | Never lost: it is in the bucket. In a [`peer-held`](../build/what-saved-means.md#peer-held-writes) class it may be on a second node only, and both nodes lost together can lose it. In a [`gated`](../build/what-saved-means.md#gated-writes) class it returns before the bucket has the write: safe there is a write whose answer the caller received. |
 | Plain `exec`, the default (`strict`) | What the last event wrote, if its upload had not ended |
 | Plain `exec` in a [`batched`](../build/what-saved-means.md#batched-writes) class | The last events: about two uploads and one event. With a bucket that stalls, up to 500 ms (`--max-unsent-age`) and two events. |
 

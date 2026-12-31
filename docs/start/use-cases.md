@@ -1,9 +1,8 @@
 # What to build with it
 
 WasmKeep fits when your app has many small things that each keep their own data:
-a room, a user, a device, an API key. Each one becomes an actor. This page helps
-you decide. [When not to use it](../overview.md#when-not-to-use-it) is on the
-overview.
+a room, a user, a device, an API key. Each one becomes an actor. Pick what is
+closest to your app, and start from its example.
 
 | You build | One actor for each | It uses | Example |
 | --- | --- | --- | --- |
@@ -13,7 +12,52 @@ overview.
 | [Sessions, carts, settings](#carts-sessions-and-settings) | user or cart | durable writes, alarms | [`todo-front`](../../examples/todo-front) |
 | [AI agents](#ai-agents) | conversation or task | outbound HTTP, WebSockets, alarms | [`agent`](../../examples/agent) |
 | [Device state](#devices) | device or site | alarms, WebSockets | |
-| [Automations for each customer](#customer-code) | customer | a database and limits each | |
+| [Automations for each customer](#automations-for-each-customer) | customer | a database and limits each | |
+| [APIs and websites that keep nothing](#apis-and-websites-that-keep-nothing) | none needed | the front, static files | [`hello`](../../examples/hello) |
+
+## Four apps, step by step
+
+**A booking page.** One actor for each room and day, such as
+`booking/room-4:2027-03-12`.
+
+1. Two people ask for 14:00 at the same moment. The actor takes one request,
+   then the other. The first gets the hour, the second gets "taken".
+2. It saves the booking with `exec-durable`, then answers.
+3. It sets an alarm for the day before, which sends the reminder.
+
+No lock, no job table, no double booking. Start from the
+[counter](../../examples/counter).
+
+**An online order.** One actor for each order, such as `order/8812`.
+
+1. The order is saved, and an alarm is set in the same transaction.
+2. The alarm calls the payment provider with a key made from the order. If the
+   answer is lost, it calls again with the same key, so the provider can charge
+   once.
+3. The provider's webhook arrives at the same actor, which checks its signature
+   and marks the order paid.
+
+[Calling outside APIs](../build/apis-outside.md) builds this app, with its
+[code and tests](../../examples/shop).
+
+**An API with plans.** One actor for each API key, such as `limit/key-31`.
+
+1. Your API asks the actor before it does the work.
+2. The actor counts, and says yes or no. The count is exact, however many
+   servers your API has.
+
+[Beside your Node app](../build/beside-node.md) adds this to an app that you
+already have.
+
+**A support assistant.** One actor for each conversation, such as
+`chat/ticket-502`.
+
+1. The question is saved, and an alarm asks the model.
+2. The answer goes to the page as it arrives, over a WebSocket.
+3. The customer comes back a week later. The history is still there, and it used
+   no memory meanwhile.
+
+Start from the [agent](../../examples/agent).
 
 ## Beside your database
 
@@ -107,15 +151,25 @@ it. An alarm notices a missed heartbeat. A WebSocket carries live control. It
 can run on one small server at each site, or on a cluster with a local MinIO,
 with no internet access at run time.
 
-## Customer code
+## Automations for each customer
 
-**Do not run code you do not trust yet.** The sandbox protects the server from
-code with bugs, not from a determined attacker. Read
-[Security](../reference/security.md) first.
+One actor for each customer gives each its own database, a CPU limit for each
+event and a memory limit. By default it has no files, no raw sockets, and
+outbound HTTP to public addresses only.
 
-For your own automations, one actor for each customer gives each its own
-database, a CPU limit for each event and a memory limit. By default it has no
-files, no raw sockets, and outbound HTTP to public addresses only.
+Run your own code this way. **Do not run code from people you do not trust yet:**
+the sandbox protects the server from bugs, not from a determined attacker. See
+[Security](../reference/security.md).
+
+## APIs and websites that keep nothing
+
+Not everything needs an actor. A plain `wasi:http` component answers requests
+and keeps nothing: an API, a webhook receiver, a redirect. As the app's
+[front](../build/concepts.md#the-front) it can also sign users in and call
+actors when it needs state.
+
+A node serves files too: [a static site](../build/static-site.md) or [a React
+app](../build/react.md). So the page, the API and the data can be one deploy.
 
 ## Where you can run it
 
@@ -126,5 +180,5 @@ files, no raw sockets, and outbound HTTP to public addresses only.
   bucket](../deploy/buckets.md), then [set it up](../deploy/three-nodes.md).
 - **Your own building:** everything can stay on your hardware, the bucket too.
 
-There is no hosted WasmKeep. It is alpha: [what it is good for
-today](../../README.md#what-it-is-good-for-today).
+You run it yourself: there is no hosted WasmKeep. It is alpha: [where it
+stands](../../README.md#where-it-stands).

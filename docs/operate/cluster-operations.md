@@ -125,6 +125,9 @@ The bucket is whole.
 - **A `problem:` with one actor:** look closer with `--actor` and `--deep`. If
   the actor cannot be restored, bring it back
   [from a backup](backup-and-restore.md).
+- **A `problem:` for a key under `actors/` that is no history object,** such as a
+  folder marker left by a sync tool: remove that object. `backup create` and the
+  change feed stop at it.
 - **A `waiting:` line with exit code 3** mostly ends by itself: in about a
   minute, or some minutes for a thousand actors. After 15 minutes, look at
   `wasmkeep_witness_owed_oldest_seconds` and at the log of the node it names. An
@@ -142,7 +145,8 @@ compare with a list of confirmed writes that you keep elsewhere.
 s, and run `cluster verify`. Only a 0 then says that nothing is on a disk alone.
 While the nodes run, the last seconds of a
 [`peer-held`](../build/what-saved-means.md#peer-held-writes) class can be on two
-disks only, and the code is still 0.
+disks only, and the code is still 0. Check the whole bucket: `--sample`, `--app`
+and `--actor` look at a part only.
 
 ### What it does not check
 
@@ -183,6 +187,11 @@ The node takes no new actor, finishes the events that each actor has queued,
 closes the sockets with 1012, and moves alarms with their actors. A request to
 an actor may get `503` with `Retry-After: 1` for a moment. The node goes on
 forwarding until you stop it.
+
+- For a room that sleeps with open sockets, the sockets close with 1012 and
+  `on-websocket-close` does not run.
+- `drained` does not count sockets that this node only passes on to another
+  node. They are cut when you stop it, and the clients reconnect.
 
 To let it take actors again:
 
@@ -546,7 +555,10 @@ given up only if it waits for that node.
   cannot say how many writes go. If it says that the node is live again with the
   right store, stop here.
 - At a terminal it then asks. Without a `yes` nothing is given up, and it exits
-  with 1. **Without a terminal it does not ask.** Write `--yes` in a script.
+  with 1.
+- **Without a terminal it does not ask: it gives the writes up at once, with or
+  without `--yes`.** That is so in a pipe, a cron job or `ssh host wasmkeep ...`.
+  To see first what it would give up, run it at a terminal and answer no.
 - It leaves alone an actor that a live node has, one whose record changed or
   cannot be read, and one whose history in the bucket is not whole. Run it again
   for those.
@@ -606,7 +618,7 @@ How it works is in [Witnesses](../protocols/witnesses.md).
 When every node runs the new version:
 
 1. **Finalize**, once you will not go back and no backup runs:
-   `wasmkeep cluster upgrade finalize --yes`
+   `wasmkeep cluster upgrade finalize --bucket s3://BUCKET/PREFIX --yes`
    ([how](upgrading.md#versions-the-upgrade-floor-and-finalize)). Do it before
    the next upgrade.
 2. **Look at `REBALANCE`** in `cluster status`. It goes from `paused` to
@@ -636,7 +648,8 @@ logs the reason. In a process with several apps, the others go on.
 
 Each of these gives exit code 1, for a sleeping app too. In `--json`, `too_old`
 lists the floors that are too old. A node lease that cannot be read can count
-against every app.
+against every app. All this holds too for an app that you serve with `--app`
+and without `--node-id`.
 
 An app that was only deployed gets its floor from its next deploy or first node.
 `app delete`, `deploy --recreate` after a delete, `cluster forget` and

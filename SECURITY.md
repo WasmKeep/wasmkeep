@@ -10,7 +10,7 @@ Include what you can: the affected version or commit, how to reproduce,
 and the impact you see.
 
 WasmKeep is an alpha project
-([what it is good for today](README.md#what-it-is-good-for-today)).
+([what it is good for today](README.md#where-it-stands)).
 Reports are handled on a best-effort basis: we address them as fast as we
 can, but there is no guaranteed response or fix time. We disclose in
 coordination with you and credit you unless you prefer otherwise.

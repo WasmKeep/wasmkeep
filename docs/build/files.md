@@ -257,8 +257,8 @@ late, usually within 40 seconds:
 - A file that was deleted meanwhile can come back, by a late write.
 - A late write or delete counts if the file has again the very content that it
   was meant to replace.
-- On a bucket without conditional deletes or multipart uploads, a late delete or
-  a late write over 16 MiB removes a newer file. `wasmkeep cluster diagnose`
+- On a bucket that ignores the condition on a delete, or on the end of a write in
+  parts, a late delete or a late write over 16 MiB removes a newer file. `wasmkeep cluster diagnose`
   tells you, in the lines `delete-if-match` and `complete-if-match`.
 - On a store that gives no `ETag`, no write is protected. A node checks for this
   at start.

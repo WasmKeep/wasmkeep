@@ -129,7 +129,7 @@ const [total] = views.read(["total"]);                // { count, sum }, or unde
 ```
 
 - **A plain `add` can be lost** if its node dies: about the last second.
-  `add_durable` waits until it is in the bucket.
+  `addDurable` (`add_durable` in Rust and Python) waits until it is in the bucket.
 - **An add that is sent twice counts twice.** The client never repeats one that
   may have run.
 

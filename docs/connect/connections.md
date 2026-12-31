@@ -161,6 +161,10 @@ Each service adds its own error, for what the server refused: `sql`,
 | `no pool share` | This node has no part of [`pool-total`](#a-limit-for-the-whole-cluster-pool-total) yet |
 | `the connection could not be opened` | The network, TLS or login failed. The node's log and `wasmkeep_connect_connects_total` say which |
 | `not held` | This node no longer runs the actor |
+| `no connection in time` | No connection was free or could be opened before the call's time ended |
+| `no time left` | S3: the call's time ended before it was sent |
+| `pool retired` | The URL or the settings just changed. Call again |
+| `could not check the bucket` | S3: the node could not make sure that this is not its own bucket |
 
 The SDKs answer both questions for you. In Rust,
 `Error::is_safe_to_retry()` and `is_unknown_outcome()`. In TypeScript,

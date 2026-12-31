@@ -17,11 +17,34 @@ you choose.
 
 | | |
 | --- | --- |
-| **For** | Chat, live pages, rate limits, orders, reminders, device state, AI agents: many small things that each keep their own data |
-| **Not for** | One big database to search or report on, one object that everybody writes to, code from strangers, a worldwide edge network |
+| **Good for** | Chat, live pages, rate limits, orders, reminders, device state, AI agents |
+| **Runs too** | APIs and functions that keep nothing, static sites, React apps |
+| **Works with** | PostgreSQL, MySQL, Redis, NATS, S3, and the app you already have |
 | **You write** | Rust, TypeScript, Python, Go, C or Zig, built to WebAssembly |
 | **You run** | One program on one Linux server, or on several with an S3-compatible bucket |
-| **Status** | Alpha. Fine for side projects, internal tools and staging. [What that means](#what-it-is-good-for-today) |
+| **Status** | Alpha. Ready for side projects, internal tools and staging. [What that means](#where-it-stands) |
+
+[wasmkeep.dev](https://wasmkeep.dev) is a WasmKeep app
+([its source](https://github.com/WasmKeep/website)).
+
+## When to use it
+
+Use WasmKeep when your app has many things that each keep their own state, and
+each needs one place that decides.
+
+| You are building | One actor for each | Start from |
+| --- | --- | --- |
+| Chat, a live document, a game lobby | room | [Chat room](examples/chat-room), [thousands in one room](examples/ts-big-room) |
+| A page that updates while people look at it | list or board | [React todos](examples/react-todos) |
+| Rate limits, quotas, credits | API key or customer | [Rate limiter](examples/rate-limiter) |
+| Orders, payments, webhooks | order | [Shop](examples/shop), [workflows](examples/ts-workflows) |
+| An AI assistant that remembers | conversation | [Agent](examples/agent) |
+| Uptime checks, reminders, nightly jobs | site or task | [Uptime monitor](examples/watch), [scheduled job](examples/ts-scheduled-job) |
+| An app with sign-in and private data | user | [Todo app](examples/ts-todo-front) |
+| An API, a webhook receiver, a website | none needed | [Hello](examples/hello), [static site](docs/build/static-site.md) |
+
+You get this without a cache, a queue, a cron server or a lock service.
+[Real examples, step by step](docs/start/use-cases.md#four-apps-step-by-step).
 
 ## Install
 
@@ -85,22 +108,22 @@ counts are still there.
 [Your first actor](docs/start/first-actor.md) goes on from here: three nodes,
 a killed server, a backup and a restore. It takes about an hour.
 
-## What it is good for today
+## Where it stands
 
-WasmKeep is **alpha**.
+WasmKeep is **alpha**, and ready for side projects, internal tools, prototypes
+and staging. We release often, and [kill servers under
+load](#when-a-server-dies) to test it. Until 1.0:
 
-- Use it for side projects, internal tools, prototypes and staging.
 - Keep [backups](docs/operate/backup-and-restore.md), and test a restore.
   Do not keep your only copy of important data in it.
 - Run only code you trust. Actors on a node share a process, and there has
   been no independent [security](docs/reference/security.md) audit.
-- Before 1.0, a new version can change an interface or a stored format.
-  Read the [upgrade guide](docs/operate/upgrading.md) first.
+- A new version can change an interface or a stored format. Read the
+  [upgrade guide](docs/operate/upgrading.md) first.
 
-One actor handles one event at a time. More servers help when the work is
-spread over many actors. For joins, reports or transactions across customers,
-[keep PostgreSQL](docs/connect/postgres.md) and use both.
-[What to build with it](docs/start/use-cases.md) helps you choose.
+**It scales by splitting.** One actor handles one event at a time; many actors
+use all your cores and servers. For search, reports and joins over everything,
+[connect your PostgreSQL](docs/connect/postgres.md) and use both.
 
 ## When a server dies
 

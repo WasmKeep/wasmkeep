@@ -18,13 +18,16 @@ app of a cluster from it.
   secrets, or anything of an encrypted app. Store it away from the archive, for
   as long as you keep the backups made with it;
 - each node's settings: the `serve` command line or node file, the `--env`
-  files, and the stateless component if you serve one.
+  files, and the stateless component if you serve one;
+- the component files, for an app that you start with `--actor` instead of
+  `--app`.
 
 ## Back up every night
 
 `backup schedule` makes a backup at a fixed time, then reads it back from the
 archive and checks every actor and every file. Run one process for each app, on
-one machine. The nodes can be up or down.
+one machine. The nodes can be up or down. If a cron job or timer already backs
+up the app, stop it first.
 
 1. **Create the archive** in another bucket, with another account. An account
    that can write the cluster's bucket can also delete it.
@@ -88,9 +91,10 @@ one machine. The nodes can be up or down.
    long it took and `verified actors=N`.
 
 Use `--every-hours N`, 1 to 24, instead of `--daily-utc` for shorter intervals.
-They count from midnight UTC. After downtime only the last missed backup runs.
-If the archive does not answer, it tries again. A backup that fails otherwise
-waits for the next time.
+They count from midnight UTC on 1 January 1970: with 1, 2, 3, 4, 6, 8, 12 or 24
+the hours are the same every day. After downtime only the last missed backup
+runs. If the archive does not answer while a backup is checked, the check is
+tried again. A backup whose copy fails waits for the next time.
 
 Backups stay until you remove them. To keep seven days, see [Keep and remove old
 backups](#keep-and-remove-old-backups).
@@ -104,7 +108,7 @@ sudo -u wasmkeep-backup wasmkeep backup schedule --status \
 ```
 
 It exits with an error if there is no verified backup yet, or if the last one is
-older than the limit. 26 hours is the default: a day, and the time a backup
+older than the limit or dated in the future. 26 hours is the default: a day, and the time a backup
 takes. The age counts from when the copy began (`copy_began`), not from when its
 check ended (`last_verified`).
 
@@ -128,7 +132,8 @@ wasmkeep backup verify --from s3://archive/shop --run RUN_ID
 - `--cache` keeps files for the next run. They are in the clear, unless the app
   is encrypted.
 - **`create` that fails, or says that actors failed, is not a backup.** Restore
-  refuses it. Run it again.
+  refuses it. Run it again. It can still be the latest run of the archive: until
+  the next good backup, give `--run RUN_ID` of an older one to a restore.
 
 ### What a backup holds
 
@@ -311,7 +316,8 @@ Try them once before you need them.
 1. Create an empty bucket. [Check it](../deploy/buckets.md). Use the same prefix
    name as before.
 2. For each app, run the command of [Restore an app
-   elsewhere](#restore-an-app-elsewhere).
+   elsewhere](#restore-an-app-elsewhere). If it names sharded maps, [repair
+   them](#repair-the-map) before you start the nodes.
 3. On each node, move the old data directory aside. Do not delete it yet: it may
    have writes that the backup lacks.
 4. Start the nodes with the new `--bucket`, the same secrets key and the same
@@ -355,6 +361,11 @@ wasmkeep backup restore --from s3://archive/shop --from-env archive.env \
   --in-place --deploy backup
 ```
 
+**The undo run is now the latest run of the archive,** until the next backup is
+made. `backup verify`, `backup restore` and `actor restore --from` take the
+latest one if you give no `--run`: that is the state you just replaced. So give
+`--run RUN_ID` to every restore.
+
 `--force` lets a restore go on when some actors could not be copied into the
 undo run. **It names them: you cannot get those back.** To restore such an undo
 run, give `--force` again. It never allows a running node.
@@ -369,7 +380,10 @@ no node starts the app.
    stopped, with the same backup.
 2. **If it says `operation already locked`**, a command was killed. Make sure
    that it no longer runs, wait at least 40 seconds, and delete only the object
-   `apps/acme/shop/restore-lock`. Then run the command again.
+   `apps/acme/shop/restore-lock`. Then look for `apps/acme/shop/restoring`. If it
+   is there, run the command again. **If it is not, the restore had finished, or
+   had not begun yet:** look at the app's data first. Run it again only if
+   nothing was restored, with `--run`.
 3. **If it cannot finish**, read `apps/acme/shop/restoring`. It names the
    `phase`, the `run` and the undo run (`before_restore`).
 
@@ -396,7 +410,8 @@ wasmkeep backup restore --abort --from s3://archive/shop \
   nor `--force` can bring back what is missing.
 
 Do not deploy, change secrets, delete the app or prune the archive during a
-restore. This is not supported.
+restore. This is not supported. A backup of the app fails meanwhile. The next
+one after the restore works.
 
 ### When a restore is refused
 
@@ -601,7 +616,9 @@ without the live bucket, so keep it away from the archive.
 - After a restore in place, an app that accepted only encrypted data can accept
   plain data again. The output says so, with the command that ends it.
 - The target's account needs GET, LIST and PUT on `formats/<tenant>/<app>/`. The
-  backup's needs GET and LIST on `formats/<tenant>/<app>/state-keys/`.
+  account that `backup create` reads the cluster's bucket with needs GET and
+  LIST on `formats/<tenant>/<app>/state-keys/`. Without them it makes no backup
+  of an encrypted app.
 - Check that the key you give is one that your nodes hold. A new app cannot
   tell.
 
@@ -729,7 +746,8 @@ map components](../build/sharded-maps.md#deploy-a-sharded-map).
    ```
 
    **Deploy nothing, and run no repair, until it says that it is done.** Either
-   makes the node refuse the restore.
+   makes the node refuse the restore. Run no `clear_aside` either: after one that
+   dropped rows the restore is *not* refused, and those rows can be lost.
 
 4. **Check.** For about 31 seconds the restored part answers nobody, so `check`
    says `silent`, `no-keeper` or `no-map`. Run it again.
@@ -768,7 +786,7 @@ It changes nothing and says why. It mostly offers a better moment: take it.
 | Rows moved to or from this shard since that moment, or nobody can tell | Choose a moment after the last change. With automatic splits, expect this often |
 | It is the directory, and the map has changed since | Choose a moment after the last change |
 | The part does not follow the rules for a restore of one actor | If it has not run since the last deploy, run `check` once and ask again. Otherwise it needs `--accept-old-rows`: then two shards can serve one range, so keep the map held until it is clean |
-| The database cannot be read | Run it again if the bucket did not answer |
+| The database cannot be read | Run it again if the bucket did not answer. If the actor is in no map, or is damaged and has to go back, give both flags below. No repair is noticed then |
 
 Two flags go on all the same. **Both can lose acknowledged writes, and nothing
 shows it afterwards.**

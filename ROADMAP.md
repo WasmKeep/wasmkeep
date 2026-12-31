@@ -1,6 +1,6 @@
 # Roadmap
 
-WasmKeep is **alpha**: [what that is good for](README.md#what-it-is-good-for-today).
+WasmKeep is **alpha**: [what that is good for](README.md#where-it-stands).
 This page gives priorities, not dates.
 
 ## Now

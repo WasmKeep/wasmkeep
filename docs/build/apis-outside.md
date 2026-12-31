@@ -132,7 +132,8 @@ signatures out of the log.
 
 **A valid signature can be sent again by somebody else.** The `hex` format has
 no time limit, so it can be sent again forever. Save each delivery's ID, from
-the verified body, and answer `200` to a repeat:
+the verified body, for as long as the sender may repeat it, and answer `200` to a
+repeat:
 
 ```rust
     storage::exec_durable(

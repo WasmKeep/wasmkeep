@@ -34,21 +34,40 @@ no database to set up.
 Different actors run in parallel. More actors use more cores and more servers;
 one actor does not get faster.
 
-## When not to use it
+## When to use it
 
-| You have | Use instead |
+Use WasmKeep when your app has many things that each keep their own state. Good
+signs:
+
+- **Two requests must not both win:** the last seat, a quota, a payment.
+- **People see each other's changes live:** chat, boards, games.
+- **Something must happen later:** a reminder, a retry, an expiry.
+- **Each customer needs separate data**, and a limit on what they use.
+- **You run it yourself:** your servers, your bucket, no fee for each request to
+  a platform.
+
+It also runs functions that keep nothing. A plain `wasi:http` component answers
+[without any actor](../examples/hello), and a node serves [static
+sites](build/static-site.md) and [React apps](build/react.md). So one program
+can hold your whole app.
+
+[What to build with it](start/use-cases.md) has examples, step by step.
+[wasmkeep.dev](https://wasmkeep.dev) is a WasmKeep app
+([source](https://github.com/WasmKeep/website)).
+
+## When to add something else
+
+| You need | Do this |
 | --- | --- |
-| One big dataset to search or report on | A database such as [PostgreSQL](connect/postgres.md), alone or beside WasmKeep. Reading across all actors is slow by design |
-| One object that everybody writes to | Split it: one actor per room, not one for the app. One actor uses one core at a time. See [Busy actors](build/hot-actors.md) |
-| Functions that keep nothing | Spin or wasmCloud. Plain `wasi:http` components work here, but those are built for them |
-| Users everywhere who need a server near them | A worldwide network. WasmKeep does not send users to the nearest location. See [Compared with Cloudflare Workers](about/compared-with-workers.md) |
-| Code from people you do not trust | Not WasmKeep yet: see [Security](reference/security.md) |
-| The only copy of data you cannot lose | Not WasmKeep yet: it is alpha. Keep [backups](operate/backup-and-restore.md) |
+| Search and reports over all your data | Use [PostgreSQL](connect/postgres.md) beside WasmKeep. Actors can write to it |
+| One thing that everybody writes to at once | [Split it](build/hot-actors.md) over several actors. One actor uses one core at a time |
+| A server near every user in the world | Use a worldwide network. WasmKeep runs in [one region](deploy/three-nodes.md#one-region). See [the comparison](about/compared-with-workers.md) |
+| To run code from strangers | Wait: the sandbox has had no independent [audit](reference/security.md) yet |
 
-Side projects, internal tools and staging are a good fit today. We [test
+WasmKeep is alpha. Keep [backups](operate/backup-and-restore.md), and do not make
+it the only copy of data that you cannot lose. We [test
 clusters](about/benchmarks.md#three-nodes-against-a-real-bucket) by killing
-processes on three servers under load. WasmKeep has not yet carried real users'
-traffic.
+processes on three servers under load.
 
 ## How it is built
 

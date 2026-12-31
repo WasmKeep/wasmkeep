@@ -32,7 +32,8 @@ In an app with a [project file](../reference/project-file.md), name them there,
 with `access = "internal"`. Outside requests are then refused before an actor is
 created.
 
-`queue.wasm` makes three attempts, at most a second apart, and only `queue/jobs`
+`queue.wasm` makes three attempts, at most a second apart, with a visibility
+timeout of 5 seconds. Only `queue/jobs`
 pushes, to `app/worker`. For other settings, [write your own queue
 class](#a-queue-class-of-your-own).
 
@@ -56,7 +57,8 @@ same number. Changing it needs a migration, and an idle shard costs nothing. If
 you cannot choose, look at [sharded maps](sharded-maps.md).
 
 - **Keys** are up to 1 KiB, **values** up to 16 MiB less 64 KiB.
-- **Versions** change at every write and are never used again in a shard.
+- **Versions** change at every write and are never used again in a shard,
+  except after a local write (`PutOptions::local()`) that was lost with its node.
   Compare them; do not count with them. They jump after an `actor restore`.
 - **Expiry:** an expired key reads as absent.
 - **Read cache:** `with_read_cache(ms)` answers `get` from the caller's memory
