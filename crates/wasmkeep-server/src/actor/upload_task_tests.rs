@@ -15,7 +15,7 @@ use wasmkeep_storage::wal::WalBoundary;
 use wasmkeep_storage::{Storage, StorageConfig};
 
 use super::batched_state_tests::{node, restored, state};
-use super::uploads::{DbAt, flush_through, pump};
+use super::uploads::{DbAt, flush_through, hold_at_event_end, pump};
 use super::*;
 
 /// A bucket whose segment uploads wait while the gate is shut, but for the
@@ -457,6 +457,85 @@ async fn a_flush_with_nothing_new_writes_a_sidecar_that_is_due() {
                 let r = slot.lock().await;
                 assert!(r.acknowledged_covers(first));
                 assert_eq!(sidecar(s).1, r.head().txid);
+            })
+        })
+        .await
+        .unwrap();
+    f.mailboxes.hibernate(&address);
+}
+
+/// An event over the cap waits for its own segment at its end, also when
+/// the upload task takes it while the event's end is looking: the segment
+/// before it lands and the task captures the event between the look at the
+/// database and the look at the replica.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_over_the_cap_is_waited_for_when_the_upload_task_takes_it() {
+    let f = fixture().await;
+    let address = ActorAddress::new("t", "c", "oversize").unwrap();
+    let gated = Arc::clone(&f.gated);
+    f.mailboxes
+        .submit(&address, move |s: &mut ActorState| {
+            Box::pin(async move {
+                restored(s).await;
+                s.db.as_mut().unwrap().set_segment_byte_cap(64 << 10);
+                gated.open.send_replace(false);
+                write(s).await;
+                capture(s).await;
+                gated.upload_at_the_gate().await;
+                // The event over the cap, marked while the first segment is in flight.
+                let slot = s.batched_replica().unwrap();
+                {
+                    let db = s.db.as_mut().unwrap();
+                    db.exec("INSERT INTO t VALUES (zeroblob(400000))", &[])
+                        .unwrap();
+                    let b = db.mark_boundary().unwrap().unwrap();
+                    slot.lock()
+                        .await
+                        .note_named_boundary(b, std::time::Instant::now(), None);
+                }
+                let completion = s.completion();
+                let before = slot.lock().await.head().txid;
+                let (reached, go) = super::uploads::pause_at_event_end();
+                let ended = std::sync::atomic::AtomicBool::new(false);
+                let mut db = DbAt::Resident(s.db.as_mut().unwrap());
+                let end = async {
+                    let held = hold_at_event_end(
+                        &slot,
+                        &mut db,
+                        &completion,
+                        Duration::from_secs(3600),
+                        None,
+                    )
+                    .await;
+                    ended.store(true, std::sync::atomic::Ordering::SeqCst);
+                    held
+                };
+                let turn = async {
+                    reached.await.unwrap();
+                    // The first segment lands; the task takes the event over the cap.
+                    gated.passes.send_replace(1);
+                    let started = std::time::Instant::now();
+                    loop {
+                        let r = slot.lock().await;
+                        if r.head().txid != before && r.in_flight_oversize() {
+                            break;
+                        }
+                        drop(r);
+                        assert!(started.elapsed() < Duration::from_secs(10));
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    go.send(()).unwrap();
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    assert!(
+                        !ended.load(std::sync::atomic::Ordering::SeqCst),
+                        "the event ended while its segment was still on its way"
+                    );
+                    gated.open.send_replace(true);
+                };
+                let (held, ()) = tokio::join!(end, turn);
+                assert_eq!(held, Ok(()));
+                assert!(ended.load(std::sync::atomic::Ordering::SeqCst));
+                assert_eq!(s.flush_to_barrier(None).await, Some(Barrier::Flushed));
             })
         })
         .await

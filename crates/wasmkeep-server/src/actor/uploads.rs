@@ -616,7 +616,15 @@ pub(super) async fn pump(
 /// next segment is already full, or the WAL wants a checkpoint), the actor
 /// waits for the segment in flight to land and the next capture to start.
 /// Bounded: each turn waits for one upload, whose task has its budget.
-async fn hold_at_event_end(
+///
+/// Each turn reads the database first and the replica after. The upload task
+/// moves a marked event one way only, from the database's marks into the
+/// segment in flight, and puts the segment in flight (under the replica's
+/// lock) before it takes the event out of the marks. So an event the first
+/// read no longer finds in the marks is in flight or acknowledged at the
+/// second, later one. In the other order the task could land a segment and
+/// capture an oversize event between the two reads, and neither would show it.
+pub(super) async fn hold_at_event_end(
     slot: &SharedReplica,
     db: &mut DbAt<'_>,
     completion: &Completion,
@@ -627,6 +635,12 @@ async fn hold_at_event_end(
         if stop.is_some_and(|at| tokio::time::Instant::now() >= at) {
             return Ok(());
         }
+        let (full, pressure) = db
+            .run(|db| (db.next_segment_full(), db.wal_wants_checkpoint()))
+            .await?
+            .unwrap_or((false, false));
+        #[cfg(test)]
+        paused_at(&AT_EVENT_END).await;
         let (oversize, old, idle, landed) = {
             let r = slot.lock().await;
             (
@@ -636,10 +650,6 @@ async fn hold_at_event_end(
                 r.moved(),
             )
         };
-        let (full, pressure) = db
-            .run(|db| (db.next_segment_full(), db.wal_wants_checkpoint()))
-            .await?
-            .unwrap_or((false, false));
         if !(oversize || old || full || pressure) {
             return Ok(());
         }
@@ -720,7 +730,7 @@ pub(super) async fn flush_through(
             return Err(FlushError::StillUploading);
         }
         #[cfg(test)]
-        paused_after_pump().await;
+        paused_at(&AFTER_PUMP).await;
         let landed = {
             let r = slot.lock().await;
             if r.acknowledged_covers(target) {
@@ -747,20 +757,42 @@ type Pause = (
 #[cfg(test)]
 static AFTER_PUMP: std::sync::Mutex<Option<Pause>> = std::sync::Mutex::new(None);
 
+/// Between the two reads of [`hold_at_event_end`].
+#[cfg(test)]
+static AT_EVENT_END: std::sync::Mutex<Option<Pause>> = std::sync::Mutex::new(None);
+
 #[cfg(test)]
 pub(super) fn pause_after_pump() -> (
     tokio::sync::oneshot::Receiver<()>,
     tokio::sync::oneshot::Sender<()>,
 ) {
+    pause_at(&AFTER_PUMP)
+}
+
+#[cfg(test)]
+pub(super) fn pause_at_event_end() -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    pause_at(&AT_EVENT_END)
+}
+
+#[cfg(test)]
+fn pause_at(
+    point: &std::sync::Mutex<Option<Pause>>,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
     let (reached, there) = tokio::sync::oneshot::channel();
     let (go, gone) = tokio::sync::oneshot::channel();
-    *AFTER_PUMP.lock().unwrap() = Some((reached, gone));
+    *point.lock().unwrap() = Some((reached, gone));
     (there, go)
 }
 
 #[cfg(test)]
-async fn paused_after_pump() {
-    let armed = AFTER_PUMP.lock().unwrap().take();
+async fn paused_at(point: &std::sync::Mutex<Option<Pause>>) {
+    let armed = point.lock().unwrap().take();
     if let Some((reached, go)) = armed {
         let _ = reached.send(());
         let _ = go.await;

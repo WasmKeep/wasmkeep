@@ -199,7 +199,12 @@ interface. `strict` and `peer-held` classes never reach this code.
   (the position in the log, the page sums, the marks) is one object behind one lock, shared by the
   connection and the task's reader. The connection still scans and marks; the reader only plans and
   captures marked boundaries, so it never reads a frame above one, nor an open or rolled back
-  transaction.
+  transaction. What is committed is decided at the mark, by the connection, from its wal-index header
+  (ADR 0034, section 3, amended): the reader has no connection and takes only marked prefixes.
+- **The event's end looks at the database first, then at the replica.** The task puts a segment in
+  flight, under the replica's lock, before it takes its events out of the database's marks. So an
+  event the first look no longer finds marked is in flight or acknowledged at the second, and an event
+  over the cap is waited for whichever of the two captured it.
 - **The checkpoint** holds that lock from its look for uncaptured commits to the new log, and so does
   the close of the database. It is refused while any commit is not captured, marked or not: stricter
   than the sentence above, and as before. After its reads a capture checks that the log is still the
