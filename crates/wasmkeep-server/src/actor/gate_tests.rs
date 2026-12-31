@@ -328,7 +328,7 @@ async fn the_gate_counts_what_it_holds() {
 }
 
 /// A response whose body the test writes frame by frame.
-fn answer_of_frames() -> (
+pub(super) fn answer_of_frames() -> (
     tokio::sync::mpsc::Sender<Result<Frame<Bytes>, wasmtime_wasi_http::Error>>,
     hyper::Response<wasmtime_wasi_http::p2::body::HyperOutgoingBody>,
 ) {
@@ -359,7 +359,7 @@ async fn an_answer_is_carried_head_first_and_each_frame_at_its_position() {
             capture(s).await;
             gated.upload_at_the_gate().await;
             let (to, mut answer) = oneshot::channel::<Outcome<NoBody>>();
-            let carried = super::gated::carry(gate.clone(), to);
+            let carried = super::gated::carry(gate.clone(), None, to);
             let (frames, response) = answer_of_frames();
             assert!(carried.answer.send(Outcome::Served(response)).is_ok());
             // The first frame is written at the head's position, the
@@ -417,7 +417,7 @@ async fn a_later_answer_is_told_at_its_own_segment_not_at_the_first() {
             capture(s).await;
             gated.upload_at_the_gate().await;
             let (to, mut first) = oneshot::channel::<Outcome<NoBody>>();
-            let one = super::gated::carry(gate.clone(), to);
+            let one = super::gated::carry(gate.clone(), None, to);
             let (frames, response) = answer_of_frames();
             drop(frames);
             assert!(one.answer.send(Outcome::Served(response)).is_ok());
@@ -425,7 +425,7 @@ async fn a_later_answer_is_told_at_its_own_segment_not_at_the_first() {
             tokio::time::sleep(Duration::from_millis(50)).await;
             write_settled(s).await;
             let (to, mut second) = oneshot::channel::<Outcome<NoBody>>();
-            let two = super::gated::carry(gate.clone(), to);
+            let two = super::gated::carry(gate.clone(), None, to);
             let (frames, response) = answer_of_frames();
             drop(frames);
             assert!(two.answer.send(Outcome::Served(response)).is_ok());
@@ -447,6 +447,57 @@ async fn a_later_answer_is_told_at_its_own_segment_not_at_the_first() {
     .await;
 }
 
+/// A body that fills its room at the gate while the guest only writes it:
+/// the event does not end, so the mailbox captures nothing, and the upload
+/// task left the head's boundary to the mailbox (a periodic snapshot is
+/// due). The task that carries the answer asks for the capture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_that_stands_full_is_captured_for_while_the_mailbox_is_busy() {
+    let f = fixture().await;
+    let gated = Arc::clone(&f.gated);
+    on_gated(&f, "full", move |s, gate| {
+        Box::pin(async move {
+            gated.open.send_replace(false);
+            write_settled(s).await;
+            capture(s).await;
+            gated.upload_at_the_gate().await;
+            write_settled(s).await;
+            let (to, mut answer) = oneshot::channel::<Outcome<NoBody>>();
+            let carried = super::gated::carry(gate.clone(), s.left(), to);
+            let (frames, response) = answer_of_frames();
+            assert!(carried.answer.send(Outcome::Served(response)).is_ok());
+            // Over the body's room, and more to come: the guest waits.
+            let piece = || Ok(Frame::data(Bytes::from(vec![b'a'; 600 << 10])));
+            frames.send(piece()).await.unwrap();
+            frames.send(piece()).await.unwrap();
+            assert!(waits(&mut answer).await, "the head left before its write");
+            // Due as soon as the segment in flight is acknowledged: the
+            // upload task then takes nothing.
+            s.batched_replica()
+                .unwrap()
+                .lock()
+                .await
+                .set_snapshot_bytes(1);
+            gated.open.send_replace(true);
+            let told = tokio::time::timeout(Duration::from_secs(10), answer)
+                .await
+                .expect("a full body stood at the gate and nobody captured for it");
+            let Ok(Outcome::Served(response)) = told else {
+                panic!("the head was not sent")
+            };
+            let mut body = response.into_body();
+            for _ in 0..2 {
+                let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+                assert_eq!(frame.len(), 600 << 10);
+            }
+            drop(frames);
+            assert!(body.frame().await.is_none());
+            let _ = carried.ended.send(None);
+        })
+    })
+    .await;
+}
+
 /// G3, G7 and G9: with the hold lost, a head that waited is answered once,
 /// by the host's `503` that says "unknown"; a body that had begun breaks
 /// off after the frames that went.
@@ -459,7 +510,7 @@ async fn a_lost_hold_answers_unknown_once_and_breaks_a_body_off() {
             gate.base_settled();
             // One answer whose head may go and whose second frame may not.
             let (to, begun) = oneshot::channel::<Outcome<NoBody>>();
-            let carried = super::gated::carry(gate.clone(), to);
+            let carried = super::gated::carry(gate.clone(), None, to);
             let (frames, response) = answer_of_frames();
             assert!(carried.answer.send(Outcome::Served(response)).is_ok());
             frames.send(data("kept")).await.unwrap();
@@ -475,12 +526,12 @@ async fn a_lost_hold_answers_unknown_once_and_breaks_a_body_off() {
             frames.send(data("lost")).await.unwrap();
             // Another whose head waits for that write.
             let (to, mut held) = oneshot::channel::<Outcome<NoBody>>();
-            let second = super::gated::carry(gate.clone(), to);
+            let second = super::gated::carry(gate.clone(), None, to);
             let (_frames, response) = answer_of_frames();
             assert!(second.answer.send(Outcome::Served(response)).is_ok());
             // And an event that trapped after it wrote: the host's words.
             let (to, mut trapped) = oneshot::channel::<Outcome<NoBody>>();
-            let third = super::gated::carry(gate.clone(), to);
+            let third = super::gated::carry(gate.clone(), None, to);
             drop(third.answer);
             assert!(
                 third
@@ -516,7 +567,7 @@ async fn the_hosts_error_for_an_event_that_ran_waits_for_its_writes() {
         Box::pin(async move {
             gated.open.send_replace(false);
             let (to, mut answer) = oneshot::channel::<Outcome<NoBody>>();
-            let carried = super::gated::carry(gate.clone(), to);
+            let carried = super::gated::carry(gate.clone(), None, to);
             drop(carried.answer);
             write_settled(s).await;
             capture(s).await;
@@ -531,7 +582,7 @@ async fn the_hosts_error_for_an_event_that_ran_waits_for_its_writes() {
             gated.open.send_replace(false);
             write_settled(s).await;
             let (to, answer) = oneshot::channel::<Outcome<NoBody>>();
-            let carried = super::gated::carry(gate.clone(), to);
+            let carried = super::gated::carry(gate.clone(), None, to);
             let refused = NotNow::new(crate::metrics::Unavailable::Deploy, "a newer deploy");
             assert!(carried.answer.send(Outcome::Refused(refused)).is_ok());
             assert!(matches!(answer.await, Ok(Outcome::Refused(_))));

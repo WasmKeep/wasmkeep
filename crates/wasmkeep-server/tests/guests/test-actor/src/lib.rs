@@ -548,6 +548,25 @@ impl http::Guest for TestActor {
                 .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(0)
         };
+        // A write, then an answer of `kb` KiB in one body (inside an open
+        // transaction with `tx`), and what ends the transaction after it.
+        if path == "/big-answer" {
+            let tx = query_param(&full, "tx").is_some();
+            if tx {
+                let _ = storage::exec("BEGIN", &[]);
+            }
+            let _ = storage::exec(
+                "INSERT INTO config (key, value) VALUES ('plain', 1)
+                 ON CONFLICT (key) DO UPDATE SET value = value + 1",
+                &[],
+            );
+            let body = vec![b'Z'; usize::try_from(num("kb")).unwrap_or(0) * 1024];
+            http::respond(out, 200, "text/plain", &body);
+            if tx {
+                let _ = storage::exec("COMMIT", &[]);
+            }
+            return;
+        }
         // Answers, then works on: a write, the answer that shows it, a wait,
         // and a second write after the answer.
         if path == "/answer-then-work" {

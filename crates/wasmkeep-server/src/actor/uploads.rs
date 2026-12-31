@@ -331,6 +331,14 @@ impl Completion {
         let Some(next) = next else {
             return;
         };
+        self.hand_off(slot, next).await;
+        // The claim ends here: the waits of the mailbox look again.
+        drop(claim);
+    }
+
+    /// Captures the segment `next` put in flight and hands it to its
+    /// upload task, off the replica's lock, with a driver for its landing.
+    async fn hand_off(&self, slot: SharedReplica, next: crate::replica::NextCapture) {
         // Before the hand-off, as in `pump`.
         self.spawn(&slot, next.landing);
         drop(slot);
@@ -341,8 +349,57 @@ impl Completion {
                 .unsent_age_seconds
                 .observe(at.elapsed());
         }
-        // The claim ends here: the waits of the mailbox look again.
-        drop(claim);
+    }
+}
+
+/// The capture for an answer whose body has filled its room at the gate
+/// (ADR 0067, section 2): the guest waits in its write, so the event does
+/// not end, and the mailbox captures nothing. The task that carries the
+/// answer asks here instead, while the body stands. Holds no state of the
+/// actor.
+#[derive(Clone)]
+pub(super) struct Left {
+    completion: Completion,
+    slot: std::sync::Weak<tokio::sync::Mutex<crate::replica::Replica>>,
+    /// One at a time: a capture asked for while one runs is not begun.
+    busy: Arc<AtomicBool>,
+}
+
+impl Left {
+    /// The actor whose answer it is, for a log.
+    pub(super) fn address(&self) -> &ActorAddress {
+        &self.completion.address
+    }
+
+    /// Captures what is marked and not in flight, if that can be done now
+    /// ([`crate::replica::Replica::capture_waited`]), on a task of its
+    /// own: the one that asks may be dropped at any time.
+    pub(super) fn capture(&self) {
+        if self.busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let left = self.clone();
+        tokio::spawn(async move {
+            struct Done(Arc<AtomicBool>);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _done = Done(Arc::clone(&left.busy));
+            // A hold that ended dropped its replica: nothing to take.
+            let Some(slot) = left.slot.upgrade() else {
+                return;
+            };
+            let (claim, next) = slot.lock().await.capture_waited(|app, estimated| {
+                use futures_util::FutureExt as _;
+                reserve_upload(app, estimated).now_or_never()?.ok()
+            });
+            if let Some(next) = next {
+                left.completion.hand_off(slot, next).await;
+            }
+            drop(claim);
+        });
     }
 }
 
@@ -938,6 +995,16 @@ impl ActorState {
             .shares_uploads()
             .then(|| held.replica().cloned())
             .flatten()
+    }
+
+    /// What the task that carries an answer of this hold asks for a
+    /// capture with, while a body stands full at the gate.
+    pub(super) fn left(&self) -> Option<Left> {
+        Some(Left {
+            completion: self.completion(),
+            slot: Arc::downgrade(&self.batched_replica()?),
+            busy: Arc::new(AtomicBool::new(false)),
+        })
     }
 
     pub(super) fn completion(&self) -> Completion {

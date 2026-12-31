@@ -303,3 +303,103 @@ async fn a_socket_refused_by_a_failed_on_init_waits_for_what_it_wrote() {
     p.flaky.hold_wal_puts.send_replace(false);
     assert!(open.await.unwrap().is_err());
 }
+
+/// A request sent as it is, and all that came back, a broken reply too.
+async fn raw_reply(addr: SocketAddr, path: &'static str) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw).await;
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
+/// The bytes that the gates of this process hold now.
+async fn held_bytes() -> u64 {
+    snapshots::metrics_page()
+        .await
+        .lines()
+        .find_map(|l| l.strip_prefix("wasmkeep_gated_answer_bytes "))
+        .map_or(0, |v| v.trim().parse::<f64>().unwrap() as u64)
+}
+
+const BIG_KB: usize = 3072;
+
+/// A body over its room at the gate (1 MiB), written by a real guest while
+/// the upload of its write is held: the host reads no further, and the
+/// runtime makes the guest wait in its write, so the gate never holds the
+/// whole body. Once the bucket has the write, the body arrives whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_over_its_room_makes_the_guest_wait_and_arrives_whole() {
+    let p = gated_pair(Duration::from_secs(30), |_| {}).await;
+    warmed(&p).await;
+    p.flaky.hold_wal_puts.send_replace(true);
+    let reply = tokio::spawn(raw_reply(p.a.addr, "/actor/t/x/big-answer?kb=3072"));
+    eventually("the body fills its room", async || {
+        held_bytes().await >= 1 << 20
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let held = held_bytes().await;
+    assert!(
+        held < (1 << 20) + (512 << 10),
+        "the gate holds {held} bytes of a body whose room is 1 MiB"
+    );
+    assert!(!reply.is_finished(), "told before the bucket had the write");
+    p.flaky.hold_wal_puts.send_replace(false);
+    let raw = reply.await.unwrap();
+    assert!(
+        raw.starts_with("HTTP/1.1 200"),
+        "{}",
+        &raw[..raw.len().min(200)]
+    );
+    assert_eq!(raw.matches('Z').count(), BIG_KB * 1024);
+    let r = send(p.a.addr, "GET", "/actor/t/x/plain", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
+}
+
+/// The same body behind an upload that stays held past the event's wall:
+/// the guest was still in its write then (the runtime did not take the
+/// body off its hands), so the event is cut and the body is not whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_that_waits_in_its_write_past_the_wall_is_cut() {
+    let p = gated_pair(Duration::from_secs(3), |_| {}).await;
+    warmed(&p).await;
+    p.flaky.hold_wal_puts.send_replace(true);
+    let reply = tokio::spawn(raw_reply(p.a.addr, "/actor/t/x/big-answer?kb=3072"));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    p.flaky.hold_wal_puts.send_replace(false);
+    let raw = reply.await.unwrap();
+    assert!(
+        raw.matches('Z').count() < BIG_KB * 1024,
+        "the whole body came from an event that the wall should have cut"
+    );
+}
+
+/// A body that reaches its room inside an open transaction: nothing of it
+/// can leave before the commit, and the guest cannot commit while it
+/// waits in its write. Refused at once, as an event that failed is: the
+/// caller gets the host's `500`, and the cause and the way out are in the
+/// node's log and in a calling actor's error (their text is checked on the
+/// task that carries the answer). The guest's write fails, and it runs on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_streamed_inside_an_open_transaction_is_refused_at_once() {
+    let p = gated_pair(Duration::from_secs(30), |_| {}).await;
+    warmed(&p).await;
+    let started = std::time::Instant::now();
+    let raw = raw_reply(p.a.addr, "/actor/t/x/big-answer?kb=3072&tx").await;
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "it stood until the wall"
+    );
+    assert!(
+        raw.starts_with("HTTP/1.1 500") && raw.contains("actor error"),
+        "{}",
+        &raw[..raw.len().min(600)]
+    );
+    // The guest went on to its commit.
+    let r = send(p.a.addr, "GET", "/actor/t/x/plain", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
+}

@@ -35,8 +35,8 @@ mod batched;
 mod bucket;
 mod gate;
 pub(crate) use batched::{
-    AlarmIndex, BudgetPermit, Landing, NODE_UPLOAD_BYTES, Stop, Unacknowledged, UploadBudget,
-    stopped,
+    AlarmIndex, BudgetPermit, Landing, NODE_UPLOAD_BYTES, NextCapture, Stop, Unacknowledged,
+    UploadBudget, stopped,
 };
 #[cfg(test)]
 pub(crate) use batched::{Applied, UploadFailure};

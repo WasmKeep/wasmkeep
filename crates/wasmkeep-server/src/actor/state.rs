@@ -1399,7 +1399,9 @@ impl ActorState {
             let gate = self.held.as_ref().and_then(Held::gate);
             match gate.filter(|_| self.init_spoke) {
                 Some(gate) => {
-                    let _ = super::gated::carry(gate, response_tx).answer.send(outcome);
+                    let _ = super::gated::carry(gate, self.left(), response_tx)
+                        .answer
+                        .send(outcome);
                 }
                 None => {
                     let _ = response_tx.send(outcome);
@@ -1426,7 +1428,7 @@ impl ActorState {
         // answered nothing.
         let (response_tx, carried) = match self.held.as_ref().and_then(Held::gate) {
             Some(gate) => {
-                let carried = super::gated::carry(gate, response_tx);
+                let carried = super::gated::carry(gate, self.left(), response_tx);
                 (carried.answer, Some(carried.ended))
             }
             None => (response_tx, None),
@@ -1646,6 +1648,11 @@ impl ActorState {
         // A batched flush waits until the wall less one second at most
         // (ADR 0034, section 4).
         crate::traces::attribute("write_batched", stop.is_some());
+        // Guest code starts with no transaction open: one that an event
+        // left open was rolled back at its end.
+        if let Some(gate) = self.held.as_ref().and_then(Held::gate) {
+            gate.transaction(false);
+        }
         let batched = stop.is_some().then(|| BatchedEvent {
             flush_until: tokio::time::Instant::now() + wall.saturating_sub(Duration::from_secs(1)),
             completion: self.completion(),

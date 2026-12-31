@@ -1037,21 +1037,75 @@ impl Replica {
         claim: &mut Claim,
         room: impl FnOnce(&str, u64) -> Option<BudgetPermit>,
     ) -> Option<NextCapture> {
+        self.capture_claimed(claim, room, false)
+    }
+
+    /// [`Self::capture_next`] for an answer whose body has filled its room
+    /// at the gate (ADR 0067, section 2): the guest waits in its write, so
+    /// its event does not end and the mailbox has no gap in which it would
+    /// capture. Asked by the task that carries the answer, again and again
+    /// while the body stands: a segment that landed and that nobody applied
+    /// is applied as the upload task does (the claim is to be kept until
+    /// the hand-off), and what is marked goes up, a periodic snapshot being
+    /// due or not (it starts in a gap of the mailbox, and there is none).
+    /// Nothing in it waits.
+    pub(crate) fn capture_waited(
+        &mut self,
+        room: impl FnOnce(&str, u64) -> Option<BudgetPermit>,
+    ) -> (Option<Claim>, Option<NextCapture>) {
+        if let Some(mut claim) = self.landing().claim() {
+            let next = self.capture_claimed(&mut claim, room, true);
+            return (Some(claim), next);
+        }
+        if !self.takes_captures() {
+            return (None, None);
+        }
+        (None, self.capture_marked(room, true))
+    }
+
+    /// Whether the hold is one whose commits still go up.
+    fn takes_captures(&self) -> bool {
+        self.failed.is_none()
+            && self.batched.shared.failure.borrow().is_none()
+            && self.lease.is_valid()
+            && self
+                .batched
+                .reader
+                .as_ref()
+                .is_some_and(CaptureReader::live)
+    }
+
+    fn capture_claimed(
+        &mut self,
+        claim: &mut Claim,
+        room: impl FnOnce(&str, u64) -> Option<BudgetPermit>,
+        waited: bool,
+    ) -> Option<NextCapture> {
         if !claim.restore() {
             return None;
         }
-        let reader = self.batched.reader.clone()?;
-        if self.failed.is_some()
-            || self.batched.shared.failure.borrow().is_some()
-            || !self.lease.is_valid()
-            || !reader.live()
-        {
+        if !self.takes_captures() {
             return None;
         }
         if !matches!(self.apply_in_memory(), Ok(Applied::Acknowledged(_))) {
             return None;
         }
-        if self.needs_snapshot || self.batched_snapshot_due() || self.in_flight.is_some() {
+        self.capture_marked(room, waited)
+    }
+
+    /// The boundaries marked, put in flight as one segment, if nothing is
+    /// in flight. `waited`: a periodic snapshot that is due does not keep
+    /// it back.
+    fn capture_marked(
+        &mut self,
+        room: impl FnOnce(&str, u64) -> Option<BudgetPermit>,
+        waited: bool,
+    ) -> Option<NextCapture> {
+        let reader = self.batched.reader.clone()?;
+        if self.needs_snapshot
+            || (!waited && self.batched_snapshot_due())
+            || self.in_flight.is_some()
+        {
             return None;
         }
         let plan = reader.try_next_bounded_capture()??;

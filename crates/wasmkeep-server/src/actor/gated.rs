@@ -15,6 +15,12 @@
 //!   text can come from the guest.
 //! - **What the host answers before guest code ran** (a refusal) says
 //!   nothing of the actor's rows, and goes at once.
+//! - **A body that fills its room** (`BODY_BYTES`) is read no further, so
+//!   the guest waits in its write and its event does not end. The mailbox
+//!   captures nothing then: the task asks for the capture itself, while
+//!   the body stands. Behind an open transaction no capture helps, since
+//!   the commit cannot come while the guest waits: the answer is refused
+//!   at once, by an error that says so.
 //! - **A caller that left** drops its answer: the task ends when the
 //!   receiver is gone. The write stays.
 
@@ -31,10 +37,20 @@ use wasmtime_wasi_http::p2::bindings::http::types::ErrorCode;
 
 use super::routing::Ended;
 use super::state::Outcome;
+use super::uploads::Left;
 use crate::replica::{Gate, GatePosition as Position, HeldBytes};
 
 /// What a head counts for in the gate beside its header bytes.
 const HEAD_BYTES: u64 = 256;
+
+/// How often the task asks for the capture while a body stands full.
+const ASK_CAPTURE: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// What the caller is told, and the log says, of a body that filled its
+/// room behind an open transaction.
+pub(super) const BEHIND_TRANSACTION: &str = "the answer's body reached 1 MiB inside an open \
+     transaction: none of it can leave before the commit, and the commit cannot come while the \
+     body waits. Commit before you stream.";
 
 /// A body whose frames come from the task that holds them.
 struct Released(mpsc::Receiver<Result<Frame<Bytes>, BodyError>>);
@@ -60,15 +76,22 @@ pub(super) struct Carried<B> {
 }
 
 /// Starts the task that carries one event's answer through `gate` to `to`.
-pub(super) fn carry<B: Send + 'static>(gate: Gate, to: oneshot::Sender<Outcome<B>>) -> Carried<B> {
+/// `left`: what it asks for a capture with while a body stands full
+/// ([`Left`]).
+pub(super) fn carry<B: Send + 'static>(
+    gate: Gate,
+    left: Option<Left>,
+    to: oneshot::Sender<Outcome<B>>,
+) -> Carried<B> {
     let (answer, answered) = oneshot::channel();
     let (ended, how) = oneshot::channel();
-    tokio::spawn(carried(gate, to, answered, how));
+    tokio::spawn(carried(gate, left, to, answered, how));
     Carried { answer, ended }
 }
 
 async fn carried<B>(
     gate: Gate,
+    left: Option<Left>,
     mut to: oneshot::Sender<Outcome<B>>,
     answered: oneshot::Receiver<Outcome<B>>,
     how: oneshot::Receiver<Option<Ended>>,
@@ -141,11 +164,30 @@ async fn carried<B>(
     let mut pieces = Pieces::new(body);
     let waited = Waited::start();
     let opened = loop {
+        let full = pieces.full();
         tokio::select! {
             biased;
             () = to.closed() => return,
             opened = gate.wait(position) => break opened,
             () = pieces.read(&gate, &mut held) => {}
+            () = stands(full, &gate, left.as_ref(), position) => {
+                // The body goes: the guest's write fails, and its event
+                // runs on. The host's error waits as one for an event
+                // that ran does, for what the event has written by then,
+                // and is logged with the event's failure.
+                held.sub(pieces.bytes);
+                drop(pieces);
+                let position = gate.position();
+                let outcome = tokio::select! {
+                    opened = gate.wait(position) => match opened {
+                        Ok(()) => Outcome::Failed(BEHIND_TRANSACTION.into()),
+                        Err(why) => unknown(&why),
+                    },
+                    () = to.closed() => return,
+                };
+                let _ = to.send(outcome);
+                return;
+            }
         }
     };
     if let Err(why) = opened {
@@ -162,7 +204,9 @@ async fn carried<B>(
         return;
     }
     held.sub(HEAD_BYTES + u64::try_from(head_bytes).unwrap_or(u64::MAX));
-    pieces.release(&gate, &mut held, frames).await;
+    pieces
+        .release(&gate, left.as_ref(), &mut held, frames)
+        .await;
 }
 
 /// How long an answer's head waits at the gate, for
@@ -190,6 +234,26 @@ fn unknown<B>(why: &crate::replica::Shut) -> Outcome<B> {
     ))
 }
 
+/// While a body stands `full`, with the guest waiting in its write: asks
+/// for the capture that the mailbox cannot make, again and again. Ends
+/// when what stands at `front` (the piece that must go first) waits for a
+/// boundary that an open transaction keeps away: nothing can move then,
+/// and the body is refused. Otherwise never ends.
+async fn stands(full: bool, gate: &Gate, left: Option<&Left>, front: Position) {
+    if !full {
+        return std::future::pending().await;
+    }
+    loop {
+        if gate.behind_transaction(front) {
+            return;
+        }
+        if let Some(left) = left {
+            left.capture();
+        }
+        tokio::time::sleep(ASK_CAPTURE).await;
+    }
+}
+
 /// A body's frames in the gate: read from the guest, each with its
 /// position, and let go in order.
 struct Pieces {
@@ -213,6 +277,12 @@ impl Pieces {
     /// in the gate. Without room the guest waits in its write.
     fn may_read(&self) -> bool {
         !self.ended && self.bytes < crate::replica::BODY_BYTES
+    }
+
+    /// Whether the body stands full: it goes on and has no room left in
+    /// the gate, so the guest waits in its write.
+    fn full(&self) -> bool {
+        !self.ended && self.bytes >= crate::replica::BODY_BYTES
     }
 
     /// Reads one frame, if one may be read; otherwise never ends.
@@ -243,6 +313,7 @@ impl Pieces {
     async fn release(
         mut self,
         gate: &Gate,
+        left: Option<&Left>,
         held: &mut HeldBytes,
         to: mpsc::Sender<Result<Frame<Bytes>, BodyError>>,
     ) {
@@ -257,6 +328,7 @@ impl Pieces {
                 }
                 continue;
             };
+            let full = self.full();
             tokio::select! {
                 biased;
                 () = to.closed() => return,
@@ -283,6 +355,22 @@ impl Pieces {
                     }
                 }
                 () = self.read(gate, held) => {}
+                () = stands(full, gate, left, position) => {
+                    // The head went, so the body breaks off, with the
+                    // cause for whoever reads the error.
+                    match left {
+                        Some(left) => {
+                            crate::traces::warn!(actor = %crate::logging::actor(left.address()), "an answer's body breaks off: {BEHIND_TRANSACTION}");
+                        }
+                        None => tracing::warn!("an answer's body breaks off: {BEHIND_TRANSACTION}"),
+                    }
+                    let _ = to
+                        .send(Err(BodyError::from(ErrorCode::InternalError(Some(
+                            BEHIND_TRANSACTION.into(),
+                        )))))
+                        .await;
+                    return;
+                }
             }
         }
     }

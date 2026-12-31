@@ -281,6 +281,7 @@ impl ActorHost {
                 .with_guest_db(move |db| db.exec_commit(&sql, &params))
                 .await?;
             self.gate_touched();
+            self.gate_transaction().await;
             self.gate_boundary().await;
             if !self.open_bodies.is_empty() {
                 self.gate_after_statement().await?;
@@ -563,6 +564,20 @@ impl ActorHost {
         }
     }
 
+    /// Tells the gate whether the guest's connection is inside an open
+    /// transaction now: a body that fills its room behind one cannot go
+    /// before the commit, and is refused (ADR 0067, section 2).
+    async fn gate_transaction(&mut self) {
+        let Some(gate) = self.gate().cloned() else {
+            return;
+        };
+        if self.drain_db().await.is_ok()
+            && let Some(db) = self.db.as_ref()
+        {
+            gate.transaction(db.in_transaction());
+        }
+    }
+
     /// A boundary where the database stands, under a gated hold, and its
     /// upload begun if none is under way. Nothing inside an open
     /// transaction: no boundary can be marked there, and what is taken
@@ -597,6 +612,7 @@ impl ActorHost {
     /// set its answer, each commit is a boundary.
     pub(super) async fn gate_after_statement(&mut self) -> wasmtime::Result<()> {
         self.gate_touched();
+        self.gate_transaction().await;
         if self.gate().is_some() && !self.open_bodies.is_empty() {
             return self
                 .flush_in_place(

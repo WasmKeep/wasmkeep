@@ -677,3 +677,56 @@ async fn an_answer_set_inside_an_open_transaction_waits_for_its_commit() {
     })
     .await;
 }
+
+/// An answer set inside an open transaction, whose body then fills its
+/// room at the gate: nothing of it can leave before the commit, and the
+/// guest, which waits in its write, cannot commit. Refused at once: the
+/// guest's write fails, and the caller gets the host's error, which says
+/// why and what to do, once the event's writes are in the bucket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_that_fills_its_room_inside_a_transaction_is_refused() {
+    use super::gate_tests::answer_of_frames;
+    use super::state::Outcome;
+    use bytes::Bytes;
+    type NoBody = http_body_util::Empty<Bytes>;
+    let f = fixture().await;
+    on_gated(&f, "tx-body", move |s, gate| {
+        Box::pin(async move {
+            gate.base_settled();
+            let left = s.left();
+            let mut host = host_of(s, Some(gate.clone()));
+            sql(&mut host, "BEGIN").await;
+            sql(&mut host, "INSERT INTO t VALUES (1)").await;
+            host.answer_set().await;
+            let (to, mut answer) = tokio::sync::oneshot::channel::<Outcome<NoBody>>();
+            let carried = super::gated::carry(gate.clone(), left, to);
+            let (frames, response) = answer_of_frames();
+            assert!(carried.answer.send(Outcome::Served(response)).is_ok());
+            let piece = || Ok(http_body::Frame::data(Bytes::from(vec![b'a'; 600 << 10])));
+            frames.send(piece()).await.unwrap();
+            frames.send(piece()).await.unwrap();
+            // The guest's write fails: the body is gone.
+            tokio::time::timeout(Duration::from_secs(5), frames.closed())
+                .await
+                .expect("the body stood full behind the open transaction");
+            assert!(
+                waits(&mut answer).await,
+                "the error left before the event's writes"
+            );
+            sql(&mut host, "COMMIT").await;
+            let told = tokio::time::timeout(Duration::from_secs(10), answer)
+                .await
+                .expect("the error was never told");
+            let Ok(Outcome::Failed(said)) = told else {
+                panic!("not the host's error")
+            };
+            assert!(
+                said.contains("inside an open transaction")
+                    && said.contains("Commit before you stream."),
+                "{said}"
+            );
+            s.db = host.db.take();
+        })
+    })
+    .await;
+}

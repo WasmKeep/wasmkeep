@@ -19,7 +19,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use tokio::sync::watch;
 use wasmkeep_storage::wal::WalBoundary;
@@ -143,6 +143,9 @@ pub(super) struct Cell {
     answers: AtomicUsize,
     bytes: AtomicU64,
     freed: watch::Sender<u64>,
+    /// Whether the guest's connection is inside an open transaction, as
+    /// the host found it after the last statement.
+    transaction: AtomicBool,
 }
 
 impl Cell {
@@ -155,6 +158,7 @@ impl Cell {
             answers: AtomicUsize::new(0),
             bytes: AtomicU64::new(0),
             freed: watch::Sender::new(0),
+            transaction: AtomicBool::new(false),
         }
     }
 
@@ -244,6 +248,24 @@ impl Gate {
             let was = std::mem::replace(&mut m.dirty, true);
             !was
         });
+    }
+
+    /// Whether the guest's connection is inside an open transaction now:
+    /// said by the host after each statement, and `false` when an event
+    /// starts. No boundary can be marked while it is.
+    pub(crate) fn transaction(&self, open: bool) {
+        self.cell().transaction.store(open, Ordering::Release);
+    }
+
+    /// Whether what stands at `position` waits for a boundary that an
+    /// open transaction keeps from being marked: it has none yet, and the
+    /// guest is inside a transaction. It can go only after the commit.
+    pub(crate) fn behind_transaction(&self, position: Position) -> bool {
+        let Position::Next(n) = position else {
+            return false;
+        };
+        let cell = self.cell();
+        cell.marks.borrow().settled <= n && cell.transaction.load(Ordering::Acquire)
     }
 
     /// The running event asked for the actor's delete (`delete-self`):
