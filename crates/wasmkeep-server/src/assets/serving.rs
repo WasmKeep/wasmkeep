@@ -803,13 +803,16 @@ impl State {
             );
             return redirect(&self.labels, 308, location);
         }
+        // The address may be that of another file in the next version, and nothing refuses it.
+        let mut by_its_name = true;
         if file.is_none() && index.html_extension() && !path.is_empty() && !path.ends_with('/') {
             name.push_str(".html");
             file = index.files.get(&name);
+            by_its_name = false;
         }
         let mut status = 200;
         let mut outcome = "ok";
-        let mut cache_control = if under(&chosen_index.immutable, &name) {
+        let mut cache_control = if by_its_name && under(&chosen_index.immutable, &name) {
             "public, max-age=31536000, immutable"
         } else {
             "public, max-age=0, must-revalidate"
