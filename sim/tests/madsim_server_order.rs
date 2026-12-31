@@ -958,13 +958,23 @@ async fn retry_pending(ctx: &Ctx, proc: &Arc<Proc>) {
             && !hold.head.anchored
         {
             ctx.count(Counter::RanNothing);
-            let said = after.as_ref().and_then(|a| a.recorded);
-            if said.is_some_and(|said| said.set_at == hold.generation) {
-                ctx.fail(format!(
+            let took = |record: &Option<OwnerRecord>| {
+                let said = record.as_ref().and_then(|record| record.recorded);
+                said.is_some_and(|said| said.set_at == hold.generation)
+            };
+            // Its anchor may have landed without the hold hearing of it. Then the record
+            // says so already, and the release never takes that back.
+            match (took(&before), took(&after)) {
+                (false, true) => ctx.fail(format!(
                     "the release of generation {} was sent in a later lease, and says that it \
                      took a history of which it told nothing",
                     hold.generation
-                ));
+                )),
+                (true, false) => ctx.fail(format!(
+                    "the release of generation {} took back an anchor that had landed",
+                    hold.generation
+                )),
+                _ => {}
             }
         }
         match r {

@@ -602,6 +602,9 @@ def race(args):
     app = step('late', "the old node's lease gets through long after the new one serves")
     app.proxy['e'].shut = ('/nodes/',)
     app.start('e', 'old')
+    # Both look for other nodes some 15 s after their start. The old one must be done with that
+    # before the new one's lease is there: started together, it could come second and refuse.
+    time.sleep(3)
     app.start('f', 'new')
     met('the old node has listed, and writes its lease', lambda: app.proxy['e'].kept)
     serves(app, 'f')

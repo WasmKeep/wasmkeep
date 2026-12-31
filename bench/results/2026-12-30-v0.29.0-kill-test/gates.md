@@ -11,8 +11,8 @@ stricter end of every cell.
 
 - **The published file:** `wasmkeep-0.29.0-x86_64-unknown-linux-gnu.tar.gz`, checked against
   the release's `SHA256SUMS` and its provenance attestation. SHA-256 of the archive
-  `ARCHIVE_OF_0_29_0`, of the `wasmkeep` in it
-  `BINARY_OF_0_29_0`. The guests, `ledgerload`
+  `9999eb5b8903bf47b9e8319f3a6d960938391b7a45dfb273b03d00ccd3238bd0`, of the `wasmkeep` in it
+  `97dd26e47d398be712d923277bfefce6f314a1e32a8dd89f36de3600a10b0fbb`. The guests, `ledgerload`
   and the harness are built from the source of the tag. `bench/kill` is that of this commit.
 - **The version before,** which the nodes of many deaths begin with: the published 0.28.0,
   checked the same way: the archive
