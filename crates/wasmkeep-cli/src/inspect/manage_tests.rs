@@ -683,7 +683,7 @@ async fn progress_uses_only_fresh_beats_of_the_same_node() {
 }
 
 #[tokio::test]
-async fn marker_readback_distinguishes_absent_and_unknown() {
+async fn an_unanswered_request_is_never_called_failed() {
     for reject in [false, true] {
         let bucket = Arc::new(Bucket {
             reject,
@@ -701,11 +701,8 @@ async fn marker_readback_distinguishes_absent_and_unknown() {
         );
         let intent = bucket.writes.lock().unwrap()[0].clone();
         let outcome = bucket.body(&format!("{intent}.end")).await;
-        assert!(outcome.contains(if reject {
-            "outcome failed"
-        } else {
-            "outcome unknown"
-        }));
+        // A request without an answer can land after the look.
+        assert!(outcome.contains("outcome unknown"), "{outcome}");
     }
 }
 

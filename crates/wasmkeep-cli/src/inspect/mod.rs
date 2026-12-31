@@ -52,7 +52,10 @@ pub(crate) struct Args {
 impl Args {
     fn validate(&self, terminal: bool) -> anyhow::Result<()> {
         if self.manage {
-            ensure!(terminal, "inspect --manage needs a terminal on stdin");
+            ensure!(
+                terminal,
+                "inspect --manage needs a terminal: stdin and stderr must not be redirected"
+            );
             self.record.inspector_operator()?;
         }
         Ok(())
@@ -104,7 +107,8 @@ struct State {
 }
 
 pub(crate) fn run(args: Args) -> anyhow::Result<()> {
-    args.validate(std::io::stdin().is_terminal())?;
+    // The question goes to stderr: unseen, a typed name would confirm it.
+    args.validate(std::io::stdin().is_terminal() && std::io::stderr().is_terminal())?;
     let address = SocketAddr::new(args.bind, args.port);
     check_bind(address)?;
     wasmkeep_runtime::ActorAddress::application(&args.app.0, &args.app.1, "validation")?;

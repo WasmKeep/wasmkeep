@@ -92,7 +92,7 @@ pub(super) async fn read(
     let (nodes, requests) = membership_snapshot(state)
         .await
         .map_err(|_| anyhow::anyhow!("Cannot read heartbeats or drain requests."))?;
-    let now = clock.map_or_else(status::now_ms, |c| c.now_ms());
+    let now = clock.map_or_else(status::now_ms, |c| c.latest_ms());
     let horizon = wasmkeep_server::heartbeat_horizon_ms(
         wasmkeep_server::DEFAULT_HEARTBEAT,
         &wasmkeep_server::LeaseConfig::default_safe(),

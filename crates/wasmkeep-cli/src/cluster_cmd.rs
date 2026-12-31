@@ -291,12 +291,12 @@ pub(super) async fn drain_node(
     if let Err(e) = result {
         let said = match keys.get_body(&key).await {
             Ok(now) if now.is_some() == drain => return Ok(()),
-            Ok(_) => format!("Request not in effect for {id} on readback. Check cluster status."),
-            Err(_) => {
-                change.outcome_unknown();
-                format!("Request outcome unknown for {id}. Check cluster status before acting.")
-            }
+            // A request without an answer can still land after this look.
+            Ok(_) => "is not in effect now, and may still take effect",
+            Err(_) => "has an unknown outcome",
         };
+        change.outcome_unknown();
+        let said = format!("The request for {id} {said}. Check cluster status before acting.");
         return Err(anyhow::Error::from(e).context(said));
     }
     Ok(())
