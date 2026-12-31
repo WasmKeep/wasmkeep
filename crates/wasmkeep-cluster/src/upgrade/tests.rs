@@ -1886,13 +1886,14 @@ fn manifest_11_needs_the_floor_and_every_node_to_run_jobs() {
 #[test]
 fn manifest_12_needs_the_floor_and_every_node_to_say_gated() {
     let twelve = manifest_format(12).unwrap();
-    assert_eq!(twelve.since, v(0, 30));
-    let ready = node("ready", "0.30.0", "live", "gated jobs");
-    let silent = node("silent", "0.30.0", "live", "jobs");
-    let old = node("old", "0.29.0", "live", "gated");
-    let floor = Ok(Some(v(0, 30)));
+    assert_eq!(twelve.since, v(0, 31));
+    let ready = node("ready", "0.31.0", "live", "gated jobs");
+    let silent = node("silent", "0.31.0", "live", "jobs");
+    // 0.30 shipped without the mode: a node of it blocks, whatever it says.
+    let old = node("old", "0.30.0", "live", "gated");
+    let floor = Ok(Some(v(0, 31)));
     assert!(matches!(
-        gate(twelve, Ok(Some(v(0, 29))), [&ready]),
+        gate(twelve, Ok(Some(v(0, 30))), [&ready]),
         Err(Blocked::Floor { .. })
     ));
     assert!(matches!(

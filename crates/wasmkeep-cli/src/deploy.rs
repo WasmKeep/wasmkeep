@@ -171,7 +171,7 @@ pub(super) struct DeployArgs {
     /// recorded-head format) or `gated` (a preview, ADR 0067: writes share
     /// uploads and every answer of the actor waits until the bucket has
     /// them; `exec-durable` returns once committed on the node; needs the
-    /// app's upgrade floor at 0.30, every live node announcing `gated` and
+    /// app's upgrade floor at 0.31, every live node announcing `gated` and
     /// a component of WASI 0.2). Part of the version; classes not named
     /// keep theirs. Repeatable.
     #[arg(long = "writes", value_name = "CLASS=MODE", value_parser = parse_writes)]

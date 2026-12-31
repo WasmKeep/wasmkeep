@@ -395,8 +395,9 @@ Built on 2026-12-30, for classes whose component is of WASI 0.2. Where the text 
 safe side was taken, and it is said here (**amended**).
 
 **The name.** `writes = "gated"` in the project file, `--writes CLASS=gated` at a deploy and at `serve`. A version with
-such a class is a manifest 12 (`writes <class> gated`), from 0.30: refused below that floor, and while a live node does not
-say the word `gated`, which a node says from 0.30 on. With jobs it needs what manifest 11 needs too. A component of WASI 0.3
+such a class is a manifest 12 (`writes <class> gated`), from 0.31: refused below that floor, and while a live node does not
+say the word `gated`, which a node says from 0.31 on (0.30 shipped without the mode, so a node of 0.30 blocks such a
+deploy). With jobs it needs what manifest 11 needs too. A component of WASI 0.3
 is refused in such a class by the deploy; given to a node itself (`serve --actor`) it runs strict, and the node says so.
 
 **The gate** is the replica's, so one hold's (G5). It keeps the boundaries of the hold and what the bucket has of them.
@@ -416,7 +417,7 @@ is refused in such a class by the deploy; given to a node itself (`serve --actor
   ([ADR 0068](0068-which-history-is-an-actors.md), section 6). Then what it restored is settled, or the activation wrote
   the record once more before any guest code, and the gate opens to it at the first event. A hold that did not find so
   cannot tell when a restored row may be told: it runs **strict** for as long as it lives, which holds every answer behind
-  its upload too, and says so in the log. An app at the floor of 0.30 goes by its records but for the moment after its
+  its upload too, and says so in the log. An app at the floor of 0.28 or later goes by its records but for the moment after its
   upgrade.
 - *When nothing more opens:* the hold ended (its gate shuts before the release is sent, G4), an upload failed, the
   capture started again before the boundary was acknowledged, or the lease ran out. A wait looks at the lease four times

@@ -846,7 +846,7 @@ pub const OLD_FILES_SEALING_RELEASE: Minor = m(0, 27);
 
 /// The release that has `writes = "gated"` (ADR 0067): the `since` of the manifest that
 /// names such a class, and from which a node says [`crate::membership::GATED_WORD`].
-pub const GATED_RELEASE: Minor = m(0, 30);
+pub const GATED_RELEASE: Minor = m(0, 31);
 
 /// The row of the one gate of ADR 0068.
 pub const HISTORY_BY_RECORD: &str = "an actor's history, by its ownership record";
