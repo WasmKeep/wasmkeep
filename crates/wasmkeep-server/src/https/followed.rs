@@ -25,6 +25,10 @@ pub(super) struct Followed {
 struct Looked {
     /// The number of the one that is served.
     seq: Option<u64>,
+    /// How many looks began.
+    looks: u64,
+    /// Which of them last found that one current.
+    found_by: u64,
     why: Option<Kept>,
 }
 
@@ -84,10 +88,15 @@ impl Followed {
 
     /// Takes the current certificate if it is another and good, and keeps what is served
     /// otherwise. One that was refused is judged again: its dates can be right by now.
+    ///
+    /// Two looks can run at once: the one of each minute, and one for a certificate that this
+    /// node just ordered. What the one that began first found says nothing against what the
+    /// other found, unless it is a later certificate.
     pub(super) async fn look(&self) {
-        let seq = {
-            let looked = self.looked.lock().unwrap_or_else(|p| p.into_inner());
-            looked.seq
+        let (seq, this) = {
+            let mut looked = self.looked.lock().unwrap_or_else(|p| p.into_inner());
+            looked.looks += 1;
+            (looked.seq, looked.looks)
         };
         let other = tokio::time::timeout(LOOK_WITHIN, self.other_than(seq)).await;
         let other = other.unwrap_or_else(|_| {
@@ -95,6 +104,13 @@ impl Followed {
             Err(Kept::Unread(why))
         });
         let mut looked = self.looked.lock().unwrap_or_else(|p| p.into_inner());
+        let later = matches!(&other, Ok(Some((seq, _))) if looked.seq < Some(*seq));
+        if this < looked.found_by && !later {
+            return;
+        }
+        if other.is_ok() {
+            looked.found_by = looked.found_by.max(this);
+        }
         looked.why = match other {
             Ok(None) => None,
             Ok(Some((seq, new))) => {
