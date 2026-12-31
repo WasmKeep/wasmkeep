@@ -1776,6 +1776,14 @@ impl ActorService {
         }
     }
 
+    /// Whether it is this node's turn at what one node of the app does for all: the one that
+    /// collects old files too. Always, without a cluster.
+    #[must_use]
+    pub fn has_the_turn(&self) -> bool {
+        let cluster = self.inner.cluster.as_ref();
+        cluster.is_none_or(|c| c.sweeps_idle())
+    }
+
     /// Resolves, with why, once another process is found running with this
     /// node id, at start or later (in a cluster; never otherwise). This
     /// node then takes no more leases; the caller should shut it down.

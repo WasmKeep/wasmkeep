@@ -17,6 +17,7 @@ mod actor_cmd;
 mod app_operator;
 mod assets;
 mod build_cmd;
+mod certificate_cmd;
 mod cluster_cmd;
 mod delete_guard;
 mod deploy;
@@ -125,6 +126,10 @@ enum Command {
     /// app with `--secrets-key` read them within a few seconds.
     #[command(subcommand)]
     Secrets(secrets_cmd::SecretsCommand),
+    /// The certificates that an app's nodes order for its hostnames, through
+    /// its bucket. `cluster status` shows them.
+    #[command(subcommand)]
+    Certificate(certificate_cmd::CertificateCommand),
     /// An app's state and its files, encrypted in the bucket (ADR 0051 and 0063),
     /// and the keys for it.
     #[command(subcommand)]
@@ -795,15 +800,9 @@ fn is_broken_pipe_panic(message: &str) -> bool {
         && (message.contains("Broken pipe") || message.contains("os error 32"))
 }
 
-/// A command whose reader went away (`wasmkeep cluster status --json |
-/// head`) stops quietly with [`BROKEN_PIPE_EXIT`], as a command killed by
-/// SIGPIPE would, instead of panicking: Rust ignores SIGPIPE, so the print
-/// fails instead. Every other panic is reported as before, and so is every
-/// error a command returns (an EPIPE on a bucket connection is a real
-/// failure). Logs are not affected (the log writer drops what it cannot
-/// write), so a node whose log reader goes away keeps serving: `serve`
-/// must log through `tracing`, never `println!`, which would end the node
-/// here without releasing its lease.
+/// A command whose reader went away stops quietly, as with SIGPIPE.
+/// Not a server: its log's writer drops what it cannot write, and `serve` never
+/// prints to stdout.
 fn quiet_broken_pipes() {
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -814,7 +813,7 @@ fn quiet_broken_pipes() {
             .or_else(|| payload.downcast_ref::<&str>().copied())
             .unwrap_or_default();
         if is_broken_pipe_panic(message) {
-            std::process::exit(BROKEN_PIPE_EXIT);
+            wasmkeep_cli::server_log::exit(BROKEN_PIPE_EXIT);
         }
         report(info);
     }));
@@ -824,31 +823,65 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     // Configure before logging, runtimes or any worker threads are started.
     let arena_configured = wasmkeep_runtime::configure_malloc_arena_max(cli.malloc_arena_max);
-    quiet_broken_pipes();
-    wasmkeep_server::note_panics();
-    // All commands reserve stdout for their output (including JSON).
-    // Logs go to stderr, with plain text when it is a file or a pipe.
-    let builder = tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        );
-    if let Command::Serve(args) = &cli.command
-        && matches!(args.log_format, logs::Format::Json)
-    {
-        builder
-            .with_ansi(false)
-            .event_format(logs::Json(args.node_id.clone()))
-            .init();
-    } else {
-        builder
-            .with_ansi(log_colours(
-                std::io::IsTerminal::is_terminal(&std::io::stderr()),
-                std::env::var_os("NO_COLOR"),
-            ))
-            .init();
-    }
+    let colours = log_colours(
+        std::io::IsTerminal::is_terminal(&std::io::stderr()),
+        std::env::var_os("NO_COLOR"),
+    );
+    let builder = tracing_subscriber::fmt().with_env_filter(
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+    );
+    let output = match &cli.command {
+        Command::Serve(args) | Command::TestKitNode(args) => match args.log_format {
+            logs::Format::Text => logs::Output::Text,
+            logs::Format::Json => logs::Output::Json(logs::Json(args.node_id.clone())),
+        },
+        Command::Dev(_) => logs::Output::Text,
+        _ => {
+            quiet_broken_pipes();
+            wasmkeep_server::note_panics();
+            builder
+                .with_writer(std::io::stderr)
+                .with_ansi(colours)
+                .init();
+            return run(cli, arena_configured);
+        }
+    };
 
+    let warnings = output.clone();
+    let guard = wasmkeep_cli::server_log::start(move |n| warnings.gap(n))?;
+    let queue = guard.queue;
+    // The default hook writes to stderr, even on a worker whose panic is caught.
+    let panics = output.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let mut said = format!("thread '{}' {info}", thread.name().unwrap_or("unnamed"));
+        // As the default hook: with RUST_BACKTRACE alone.
+        let trace = std::backtrace::Backtrace::capture();
+        if trace.status() == std::backtrace::BacktraceStatus::Captured {
+            said = format!("{said}\n{trace}");
+        }
+        queue.push(panics.line(said).as_bytes());
+        // With unwinding, only a panic escaping main drops its guard.
+        if cfg!(panic = "abort") {
+            queue.drain();
+        }
+    }));
+    wasmkeep_server::note_panics();
+    let builder = builder
+        .with_writer(move || queue)
+        .log_internal_errors(false);
+    match &output {
+        logs::Output::Text => builder.with_ansi(colours).init(),
+        logs::Output::Json(json) => builder.with_ansi(false).event_format(json.clone()).init(),
+    }
+    if let Err(error) = run(cli, arena_configured) {
+        queue.push(output.error(&error).as_bytes());
+        wasmkeep_cli::server_log::exit(1);
+    }
+    Ok(())
+}
+
+fn run(cli: Cli, arena_configured: bool) -> anyhow::Result<()> {
     if cfg!(all(target_os = "linux", target_env = "gnu")) && !arena_configured {
         anyhow::bail!("glibc rejected --malloc-arena-max {}", cli.malloc_arena_max);
     }
@@ -857,16 +890,7 @@ fn main() -> anyhow::Result<()> {
         Command::Inspect(args) => inspect::run(args),
         Command::Assets(AssetsCommand::Collect(args)) => args.record.report(assets_collect(&args)),
         Command::Logs(args) => logs::run(args),
-        Command::Serve(args) => {
-            let json = matches!(args.log_format, logs::Format::Json);
-            match serve(*args) {
-                Err(error) if json => {
-                    tracing::error!("{error:#}");
-                    std::process::exit(1);
-                }
-                result => result,
-            }
-        }
+        Command::Serve(args) => serve(*args),
         Command::TestKit(args) => test_kit_cmd::run(args),
         Command::TestKitNode(args) => serve_for_the_test_kit(*args),
         Command::Deploy(args) => {
@@ -897,13 +921,13 @@ fn main() -> anyhow::Result<()> {
             let code = diagnose::command(&args);
             use std::io::Write as _;
             let _ = std::io::stdout().flush();
-            std::process::exit(code);
+            wasmkeep_cli::server_log::exit(code);
         }
         Command::Cluster(ClusterCommand::Verify(args)) => {
             let code = wasmkeep_cli::verify::command(&args);
             use std::io::Write as _;
             let _ = std::io::stdout().flush();
-            std::process::exit(code);
+            wasmkeep_cli::server_log::exit(code);
         }
         Command::Backup(args) => {
             let result = backup::run(&args);
@@ -913,7 +937,7 @@ fn main() -> anyhow::Result<()> {
                 use std::io::Write as _;
                 let _ = std::io::stdout().flush();
                 eprintln!("Error: {error}");
-                std::process::exit(backup::exit_code(error));
+                wasmkeep_cli::server_log::exit(backup::exit_code(error));
             }
             result
         }
@@ -940,13 +964,14 @@ fn main() -> anyhow::Result<()> {
             if code != 0 {
                 use std::io::Write as _;
                 let _ = std::io::stdout().flush();
-                std::process::exit(code);
+                wasmkeep_cli::server_log::exit(code);
             }
             Ok(())
         }
         Command::Map(command) => map_cmd::run(&command),
         Command::App(AppCommand::Jobs(command)) => jobs_cmd::run(&command),
         Command::Secrets(command) => secrets_cmd::run(command),
+        Command::Certificate(command) => certificate_cmd::run(&command),
         Command::State(command) => state_cmd::run(command),
         Command::Dev(args) => dev(args),
         Command::New(args) => new_cmd::run(&args),
@@ -1087,8 +1112,8 @@ pub(crate) async fn stop_signal() {
 
 /// Whether log lines carry colour codes: only on a terminal, and not under
 /// `NO_COLOR` (set and not empty, <https://no-color.org>).
-fn log_colours(stdout_is_terminal: bool, no_color: Option<std::ffi::OsString>) -> bool {
-    stdout_is_terminal && no_color.is_none_or(|v| v.is_empty())
+fn log_colours(stderr_is_terminal: bool, no_color: Option<std::ffi::OsString>) -> bool {
+    stderr_is_terminal && no_color.is_none_or(|v| v.is_empty())
 }
 
 /// `wasmkeep cluster status`: prints the report; exits with 1 if no node is

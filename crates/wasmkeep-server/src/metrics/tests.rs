@@ -414,7 +414,7 @@ fn the_alert_rules_use_only_metrics_that_exist() {
         .filter(|l| !l.trim_start().starts_with('#'))
         .collect::<Vec<_>>()
         .join("\n");
-    assert_eq!(exprs.matches("- alert: ").count(), 25, "{exprs}");
+    assert_eq!(exprs.matches("- alert: ").count(), 26, "{exprs}");
     let cases = include_str!("../../../../deploy/prometheus/alerts.test.yml");
     for name in exprs
         .lines()
@@ -1340,4 +1340,11 @@ fn local_copies_only_publish_finished_walks_by_app() {
     assert!(
         page.contains("wasmkeep_local_copy_scan_stats_total{tenant=\"default\",app=\"other\"} 6\n")
     );
+}
+
+#[test]
+fn log_lines_dropped_is_present_before_the_first_loss() {
+    let page = fresh_page();
+    assert!(page.contains("# TYPE wasmkeep_log_lines_dropped_total counter\n"));
+    assert!(page.contains("\nwasmkeep_log_lines_dropped_total 0\n"));
 }

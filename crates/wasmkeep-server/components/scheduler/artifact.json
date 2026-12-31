@@ -5,7 +5,7 @@
   },
   "format": 1,
   "inputs": {
-    "Cargo.toml": "eafbcc0a9f07154a4e6de1948161120989d857c6bdfc5eaf1a092a81ffa656a5",
+    "Cargo.toml": "71214f0f171fcfda5f8d9c4547ae24ea78f0220970593ee47461c38aedd45f82",
     "crates/wasmkeep-sdk/Cargo.toml": "155a220c30deae2994aa3d0a0e3b9ef4ca66226087099cf069a44d184ec2e9e0",
     "crates/wasmkeep-sdk/src/aggregate.rs": "f11415df782dccac0a9153045f94c7f409d51708072ff537412e601cd73f822a",
     "crates/wasmkeep-sdk/src/aggregate/apply-vectors.txt": "866e95dd622c53a6234a6a0cd00b08227da6c32adbfee9f764f8d177c58fff54",

@@ -168,7 +168,7 @@ pub(super) fn actor_move(args: &MoveArgs) -> anyhow::Result<()> {
         Err(e) if e.downcast_ref::<MoveUndecided>().is_some() => {
             eprintln!("Error: {e}");
             args.record.report(Ok(()))?;
-            std::process::exit(MOVE_UNDECIDED_EXIT);
+            wasmkeep_cli::server_log::exit(MOVE_UNDECIDED_EXIT);
         }
         done => done,
     }

@@ -1212,6 +1212,67 @@ fn a_file_names_the_https_port_and_its_certificates() {
     }
 }
 
+/// `[certificates]`: three lines for certificates of its own accord, and each thing that is
+/// missing is told with what to write.
+#[test]
+fn a_file_has_certificates_ordered() {
+    let listen = |keys: &str| LISTEN.replace("[listen]", &format!("[listen]\n{keys}"));
+    let https = "https = \"0.0.0.0:443\"\n";
+    let both = format!("{https}http = \"0.0.0.0:80\"\n");
+    let apps = app("acme/shop", "s1", "hostnames = [\"Shop.Example.com\"]");
+    let auto = "[certificates]\nauto = true\nterms-agreed = true\n";
+    let file = parse(&format!("{}{auto}{apps}", listen(&both)), at()).unwrap();
+    assert!(file.edge.auto && file.edge.acme_terms_agreed);
+    assert_eq!((&file.edge.authority, &file.edge.contact), (&None, &None));
+    let more = "authority = \"letsencrypt-staging\"\ncontact = \"ops@example.com\"\n";
+    let file = parse(&format!("{}{auto}{more}{apps}", listen(&both)), at()).unwrap();
+    assert_eq!(
+        file.edge.authority.unwrap(),
+        "https://acme-staging-v02.api.letsencrypt.org/directory"
+    );
+    assert_eq!(file.edge.contact.unwrap(), "mailto:ops@example.com");
+    // Beside one that is brought; and turned off, with the rest left as it is.
+    let brought = "[[certificate]]\ncert = \"a.pem\"\nkey = \"a.key\"\n";
+    assert!(parse(&format!("{}{auto}{brought}{apps}", listen(&both)), at()).is_ok());
+    let off = auto.replace("auto = true", "auto = false");
+    assert!(parse(&format!("{}{off}{brought}{apps}", listen(&both)), at()).is_ok());
+
+    let nameless = app("acme/shop", "s1", "");
+    for (text, why) in [
+        (
+            format!("{}{auto}{apps}", listen(https)),
+            "needs [listen] http, e.g. \"0.0.0.0:80\"",
+        ),
+        (format!("{LISTEN}{auto}{apps}"), "needs [listen] https"),
+        (
+            format!("{}{auto}{nameless}", listen(&both)),
+            "hostnames = [",
+        ),
+        (
+            format!("{}{off}{apps}", listen(&both)),
+            "[certificates] with auto = true",
+        ),
+        (
+            format!(
+                "{}{auto}authority = \"http://ca.test\"\n{apps}",
+                listen(&both)
+            ),
+            "letsencrypt-staging",
+        ),
+        (
+            format!("{}{auto}contact = \"ops\"\n{apps}", listen(&both)),
+            "one e-mail address",
+        ),
+        (
+            format!("{}{auto}email = \"ops\"\n{apps}", listen(&both)),
+            "unknown key",
+        ),
+    ] {
+        let e = err(&text);
+        assert!(e.contains(why) && e.starts_with("/etc/wasmkeep/"), "{e}");
+    }
+}
+
 #[test]
 fn operator_limits_are_local_to_each_app() {
     let caps = "requests-per-second = 100\nrequest-burst = 20\nactor-cpu-budget-ms = 25";

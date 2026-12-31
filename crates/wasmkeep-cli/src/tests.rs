@@ -3160,6 +3160,7 @@ fn every_cli_command_has_a_history_decision() {
         "secrets unset",
         "secrets reset",
         "secrets rotate-key",
+        "certificate retry",
         "state seal",
         "state rotate-key",
         "state try-copy",

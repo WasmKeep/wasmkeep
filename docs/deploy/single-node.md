@@ -219,8 +219,8 @@ not know stops the start, as everywhere.
 ## 4. Put a reverse proxy in front
 
 WasmKeep speaks plain HTTP/1.1 and listens on localhost by default. Let a
-reverse proxy handle TLS and public traffic. (If you have a certificate, the node
-can [serve HTTPS itself](https.md).) With
+reverse proxy handle TLS and public traffic. (With a bucket, or a certificate
+of your own, the node can [serve HTTPS itself](https.md).) With
 [Caddy](https://caddyserver.com) (automatic HTTPS, WebSockets included):
 
 ```caddyfile

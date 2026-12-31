@@ -118,3 +118,113 @@ fn structured_guest_output_keeps_the_real_address() {
             .is_ok()
     );
 }
+
+#[test]
+fn a_stalled_log_does_not_stop_requests() {
+    use serde_json::Value;
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+
+    let wasm = prebuilt::guest(
+        "crates/wasmkeep-server/tests/guests/test-actor",
+        "test_actor",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_wasmkeep"));
+    command
+        .current_dir(dir.path())
+        .args(["serve", "--actor"])
+        .arg(format!("t={}", wasm.display()))
+        .args(["--listen", "127.0.0.1:0", "--guest-log-rate", "2000"])
+        .args(["--cpu-budget-ms", "5000"]);
+    // Compile once without tracing every instruction in the compiler.
+    {
+        let log = dir.path().join("start.log");
+        let mut warm = Node(
+            command
+                .env("RUST_LOG", "info")
+                .stderr(std::fs::File::create(&log).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        support::listening_on(&mut warm.0, &log, Duration::from_secs(60));
+    }
+    let mut node = Node(
+        command
+            .args(["--log-format", "json"])
+            .env("RUST_LOG", "trace")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut rows = BufReader::new(node.0.stderr.take().unwrap())
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
+    let addr = rows
+        .by_ref()
+        .find_map(|row| {
+            row["text"]
+                .as_str()?
+                .strip_prefix("listening on http://")?
+                .parse()
+                .ok()
+        })
+        .unwrap();
+
+    // Leave the pipe open but unread. Over 5 MiB, below the guest's burst limit.
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let body = format!("{}\n", "x".repeat(4000)).repeat(120);
+        for _ in 0..12 {
+            let answer = support::request(addr, "POST", "/actor/t/alice/print", "", &body);
+            if tx.send(answer).is_err() {
+                break;
+            }
+        }
+    });
+    for i in 1..=12 {
+        let answer = rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|e| {
+                panic!("request {i} with stderr unread: {e}");
+            });
+        assert_eq!(answer, Some((200, "printed\n".into())));
+    }
+
+    // The last gap must be reported even without a further request.
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let gap = rows.find(|r| r["target"] == "wasmkeep::log" && r["level"] == "warn");
+        drop(rows);
+        let _ = tx.send(gap);
+    });
+    let gap = rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+    assert!(gap["fields"]["dropped"].as_u64().unwrap() > 0);
+    assert!(gap["text"].as_str().unwrap().contains("log lines dropped"));
+
+    // The reader has now closed its end. Logging to a broken pipe is harmless too.
+    let answer = support::request(addr, "POST", "/actor/t/alice/print", "", "again\n");
+    assert_eq!(answer, Some((200, "printed\n".into())));
+}
+
+#[test]
+fn a_refused_start_says_why_even_with_logging_off() {
+    for format in ["text", "json"] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
+            .current_dir(dir.path())
+            .args(["serve", "--log-format", format])
+            .env("RUST_LOG", "off")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains("nothing to serve"), "{format}: {err:?}");
+        if format == "json" {
+            let row: serde_json::Value = serde_json::from_str(&err).unwrap();
+            assert_eq!(row["level"], "error");
+            assert!(row["text"].as_str().unwrap().contains("nothing to serve"));
+        }
+    }
+}

@@ -3,6 +3,8 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
+#[path = "../../wasmkeep-server/tests/support/acme.rs"]
+mod acme;
 #[path = "../../wasmkeep-server/tests/support/certificates.rs"]
 mod certificates;
 #[path = "../../wasmkeep-server/tests/support/prebuilt.rs"]
@@ -14,6 +16,7 @@ mod support;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -299,6 +302,145 @@ async fn the_key_is_in_no_bucket_and_no_backup() {
     setup.assert_no_key_in_files(setup.dir.path());
     for meta in &all {
         // The node may have removed some since.
+        let _ = s3.delete(&meta.location).await;
+    }
+}
+
+/// Two nodes with `[certificates]` in their files, and an authority on this machine that asks
+/// both for the answer: one orders, both serve it, and after a restart at once. Needs an S3
+/// bucket (`scripts/s3-suites.sh`).
+#[tokio::test(flavor = "multi_thread")]
+async fn two_nodes_order_one_certificate_and_both_serve_it() {
+    use futures_util::TryStreamExt as _;
+    use object_store::{ObjectStore as _, ObjectStoreExt as _};
+    const HOST: &str = "shop.localhost";
+    let Some(bucket) = skips::var("WASMKEEP_TEST_S3_BUCKET") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).display().to_string();
+    let base = format!("ordered-{}", wasmkeep_cluster::control::new_request_id());
+    let live = format!("s3://{bucket}/{base}");
+    let of_app = ["--app", "acme/shop", "--bucket", &live];
+    let actor = format!("counter={}", counter().display());
+    wasmkeep(&[&["deploy", "--actor", &actor], &of_app[..]].concat());
+    wasmkeep(&["secrets", "new-key", "--out", &path("shop.key")]);
+
+    // Each node answers for the other's order too: the two answers are the same.
+    let plain = [support::picked_port(), support::picked_port()];
+    let answers = Arc::<Mutex<Vec<String>>>::default();
+    let heard = Arc::clone(&answers);
+    let authority = acme::Authority::new(move |host, token| {
+        let heard = Arc::clone(&heard);
+        Box::pin(async move {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let mut said = Vec::new();
+            for at in plain {
+                let url = format!("http://{at}/.well-known/acme-challenge/{token}");
+                // The other node may not listen yet.
+                let text = loop {
+                    let sent = client.get(&url).header("Host", &host).send().await;
+                    match sent {
+                        Ok(said) if said.status() == 200 => break said.text().await.unwrap(),
+                        Ok(said) => panic!("{at}: {}", said.status()),
+                        Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                    }
+                };
+                said.push(text);
+            }
+            heard.lock().unwrap().extend(said.clone());
+            (said[0] == said[1]).then(|| said.remove(0))
+        })
+    });
+    let directory = authority.clone().listens().await;
+
+    let start = |i: usize, agreed: bool| {
+        let id = ["a", "b"][i];
+        let (public, cluster) = (support::picked_port(), support::picked_port());
+        let file = format!(
+            "[process]\nid = \"{id}\"\ndata-dir = \"data-{id}\"\n\
+             [listen]\npublic = \"{public}\"\npublic-advertise = \"http://{public}\"\n\
+             cluster = \"{cluster}\"\ncluster-advertise = \"https://{cluster}\"\n\
+             https = \"127.0.0.1:0\"\nhttp = \"{}\"\n\
+             [certificates]\nauto = true\nterms-agreed = {agreed}\nauthority = \"{directory}\"\n\
+             [[app]]\nname = \"acme/shop\"\nnode-id = \"{id}\"\nhostnames = [\"{HOST}\"]\n\
+             secrets-key = [\"shop.key\"]\n",
+            plain[i]
+        );
+        std::fs::write(path(&format!("{id}.toml")), file).unwrap();
+        let log = std::fs::File::create(path(&format!("{id}.log"))).unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
+            .args(["serve", "--bucket", &live, "--cache-dir", &path("cache")])
+            .args(["--node-file", &path(&format!("{id}.toml"))])
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn();
+        Running(child.unwrap())
+    };
+    let log = |id: &str| std::fs::read_to_string(path(&format!("{id}.log"))).unwrap();
+    let mut refused = start(0, false);
+    assert!(!refused.0.wait().unwrap().success());
+    let terms = directory.replace("/directory", "/terms");
+    assert!(log("a").contains(&terms), "{}", log("a"));
+
+    let get = async |at: SocketAddr| {
+        let root = reqwest::Certificate::from_pem(authority.root().as_bytes()).unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .tls_certs_only([root])
+            .resolve(HOST, at)
+            .build()
+            .unwrap();
+        let url = format!("https://{HOST}:{}/actor/counter/a", at.port());
+        client.get(url).send().await.map(|r| r.status().as_u16())
+    };
+    let mut nodes = [start(0, true), start(1, true)];
+    for (node, id) in nodes.iter_mut().zip(["a", "b"]) {
+        support::listening_on(
+            &mut node.0,
+            dir.path().join(format!("{id}.log")).as_path(),
+            LIMIT,
+        );
+    }
+    let begun = std::time::Instant::now();
+    for id in ["a", "b"] {
+        let at = https_of(&log(id));
+        while get(at).await.ok() != Some(200) {
+            let both = format!("{}\n{}", log("a"), log("b"));
+            assert!(begun.elapsed() < LIMIT, "{id} does not serve it: {both}");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    let ordered = |id: &str| log(id).contains(&format!("certificate {HOST}: new"));
+    assert!(ordered("a") != ordered("b"), "one node orders");
+    assert_eq!((authority.accounts(), authority.issued().len()), (1, 1));
+    assert_eq!(answers.lock().unwrap().len(), 2);
+
+    let said = wasmkeep(&["cluster", "status", "--bucket", &live]).stdout;
+    let said = String::from_utf8(said).unwrap();
+    let line = said.lines().find(|l| l.starts_with(HOST));
+    assert!(line.is_some_and(|l| l.ends_with("well")), "{said}");
+    let retry = ["certificate", "retry", "--host", HOST];
+    let said = wasmkeep(&[&retry, &of_app[..]].concat()).stdout;
+    let said = String::from_utf8(said).unwrap();
+    // It waited for half a day, as after every certificate.
+    assert!(said.contains("it waited until"), "{said}");
+
+    // The first request after a restart is answered with it.
+    drop(nodes);
+    let mut node = start(0, true);
+    support::listening_on(&mut node.0, dir.path().join("a.log").as_path(), LIMIT);
+    assert_eq!(get(https_of(&log("a"))).await.unwrap(), 200);
+    assert_eq!(authority.issued().len(), 1);
+    drop(node);
+
+    let s3 = object_store::aws::AmazonS3Builder::from_env()
+        .with_bucket_name(bucket)
+        .build()
+        .unwrap();
+    let under = object_store::path::Path::from(base);
+    let all: Vec<_> = s3.list(Some(&under)).try_collect().await.unwrap();
+    for meta in &all {
         let _ = s3.delete(&meta.location).await;
     }
 }

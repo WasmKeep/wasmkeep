@@ -1653,6 +1653,10 @@ What the build found, and what it changed in the record above.
     | `blobs/`: the files of an incarnation that ended; `blob-sweeps/`: its record | DELETE | Never written again: the incarnation is in the key |
     | `blob-usage`: the app's count of bytes | PUT | An older count holds until the next one |
     | `secrets/`: a sealed version | DELETE | Never written again: numbers only go up |
+    | `tls/`: `account`, and a hostname's `order` and `current`; a sealed object that `secrets rotate-key` seals again | PUT | On the version that its writer read, or create only: a repeat that comes too late is refused, also when the object was deleted meanwhile. After a refusal its writer reads what is there |
+    | `tls/<host>/cert/`: a certificate | DELETE | Never written again: numbers only go up, and the last three and the current one stay |
+    | `tls/<host>/key/`: the key of an attempt | DELETE | Never written again: the attempt's id is drawn for each. It goes when `order`, read after the listing, does not name the attempt |
+    | `tls/<host>/challenge/`: an answer | DELETE | Only 30 days after it was written. An authority may name a token again while the name is unproven, which ends well before; the object is the same then |
     | `probe/` | PUT, DELETE | Named at random for each check. `probe/delete/<tenant>/<app>`, which `app delete` writes, is only put: a late one makes a `--recreate` wait longer |
 
     Commands that write to the bucket themselves have the same duty. Of `wasmkeep deploy`,

@@ -488,6 +488,33 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&[]),
         "an_object_under_another_header_is_refused",
     ),
+    // The certificates that nodes order, under `apps/<tenant>/<app>/tls/`: no node from before
+    // looks there, nor does a collection of versions. Of two versions that do, the older one
+    // leaves alone what it cannot read, and serves what it has.
+    row(
+        "wasmkeep-tls 1",
+        m(0, 30),
+        Rule::Extend,
+        "a_sealed_object_of_a_later_form_is_refused_here_too",
+    ),
+    row(
+        "wasmkeep-tls-order 1",
+        m(0, 30),
+        Rule::Extend,
+        "what_this_node_cannot_read_is_left_alone",
+    ),
+    row(
+        "wasmkeep-tls-current 1",
+        m(0, 30),
+        Rule::Extend,
+        "a_line_of_text_that_is_not_known_is_refused",
+    ),
+    row(
+        "wasmkeep-tls-challenge 1",
+        m(0, 30),
+        Rule::Extend,
+        "a_line_of_text_that_is_not_known_is_refused",
+    ),
     row(
         "wasmkeep-app-deleted 1",
         m(0, 4),

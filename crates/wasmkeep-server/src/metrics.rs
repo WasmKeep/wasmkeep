@@ -718,6 +718,8 @@ pub(crate) struct Metrics {
     /// node, found free because that node's process was fenced, released or
     /// replaced (see `Hold::previous`, ADR 0020).
     pub(crate) failovers: AtomicU64,
+    /// Lines the process could not queue or write to stderr.
+    log_lines_dropped: AtomicU64,
     /// Lines guests printed that reached the node's log.
     pub(crate) guest_log_lines: AtomicU64,
     /// Lines guests printed that were dropped (over the line rate).
@@ -839,6 +841,8 @@ pub(crate) struct Metrics {
     /// Connections to the HTTPS port, by `outcome`: `ok`, `failed`,
     /// `timed_out`, `address_full`.
     pub(crate) https_connections: Family<AtomicU64>,
+    /// Attempts to order a certificate, by `name` and `outcome`: `ordered`, `failed`.
+    pub(crate) certificate_orders: Family<AtomicU64>,
     /// Records kept for actors that hibernated with sockets open (a gauge,
     /// ADR 0024).
     pub(crate) parked_records: AtomicU64,
@@ -1755,6 +1759,11 @@ pub(crate) fn file_sealed_again(app: &str, outcome: &str) {
 pub(crate) fn https_connection(outcome: &str) {
     inc(&METRICS.https_connections.get(&[("outcome", outcome)]));
 }
+/// An attempt to order a certificate for the hostname `name`: `ordered` or `failed`.
+pub(crate) fn certificate_order(name: &str, outcome: &str) {
+    let labels = [("name", name), ("outcome", outcome)];
+    inc(&METRICS.certificate_orders.get(&labels));
+}
 /// `outcome` of `wasmkeep_blob_node_link_requests_total`.
 pub(crate) const BLOB_NODE_LINK_OUTCOMES: [&str; 9] = [
     "ok",
@@ -2176,6 +2185,11 @@ pub fn watch_bucket_pool(pool: Arc<dyn BucketPool>) {
         .unwrap_or_else(|e| e.into_inner());
     pools.retain(|p| p.strong_count() != 0);
     pools.push(Arc::downgrade(&pool));
+}
+
+/// A server log line did not fit or could not be written.
+pub fn log_line_dropped() {
+    inc(&METRICS.log_lines_dropped);
 }
 
 /// A slow bucket connection was retired.

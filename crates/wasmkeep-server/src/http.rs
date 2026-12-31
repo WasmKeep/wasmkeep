@@ -259,7 +259,7 @@ mod edge;
 pub use edge::{Edge, HttpPort};
 #[cfg(test)]
 mod front_limits_tests;
-mod panicked;
+pub(crate) mod panicked;
 pub use panicked::note_panics;
 pub(crate) mod stall;
 
@@ -914,7 +914,13 @@ pub(crate) async fn serve_served(
     // Ended with this function.
     let mut followers = tokio::task::JoinSet::new();
     let ports = async {
-        let listener = listener.await?;
+        let first_look = async {
+            if let Some((_, certificates)) = &edge.https {
+                certificates.first_look().await;
+            }
+        };
+        let (listener, ()) = tokio::join!(listener, first_look);
+        let listener = listener?;
         let Some((socket, certificates)) = edge.https else {
             return Ok((listener, None, None));
         };
@@ -1174,7 +1180,7 @@ async fn serve_connection<I>(
         async move {
             if let Some(to) = &to_https {
                 apps::strip_node_headers(req.headers_mut());
-                if let Some(answer) = to.answer(&req).await {
+                if let Some(answer) = to.answer(&req, peer.ip()).await {
                     return Ok(answer.map(|b| CountBody::new(b, None)));
                 }
             }

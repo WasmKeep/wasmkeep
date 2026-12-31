@@ -106,8 +106,20 @@ the corresponding key.
 IP addresses and `localhost`, see [monitoring](../monitoring.md#metrics)).
 `cluster` and `cluster-advertise` go together.
 
-`[[certificate]]`, one or more with `https`: `cert` and `key`, two PEM files, as
-`--tls-cert` and `--tls-key` ([HTTPS without a proxy](../deploy/https.md)).
+`[certificates]`, with `https` and `http`: the nodes order a certificate for every hostname
+of the file's apps, and renew it ([automatic certificates](../deploy/https.md#automatic-certificates)).
+Each app with `hostnames` needs a `secrets-key`.
+
+| Key | Meaning |
+| --- | --- |
+| `auto` | `true` orders them. Default `false`. |
+| `terms-agreed` | `true`: you agree to the terms of service of the authority. The node does not start without it, and says where they are. |
+| `authority` | `"letsencrypt"` (the default), `"letsencrypt-staging"` for trials, or the `https://` address of another ACME authority's directory. The same on every node. |
+| `contact` | An e-mail address that the authority may write to. None by default. |
+
+`[[certificate]]`, one or more with `https`: `cert` and `key`, two PEM files that you
+bring, as `--tls-cert` and `--tls-key` ([HTTPS without a proxy](../deploy/https.md#a-certificate-that-you-bring)).
+For its names nothing is ordered.
 
 `[limits]`: `max-connections-per-address`, as `--max-connections-per-address`,
 `max-sockets-per-node`, as `--max-sockets-per-node`,

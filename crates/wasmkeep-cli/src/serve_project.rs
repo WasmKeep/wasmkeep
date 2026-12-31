@@ -113,7 +113,7 @@ pub(crate) fn configure(
             .chain(never.iter().map(PathBuf::as_path))
             .collect();
         let scan = dev_project::dev_scan(&local, &assets.rules, &never)?;
-        scan.print();
+        scan.log();
         local.replace(scan.bundle.index);
         config.local_assets = Some(local);
     }

@@ -15,11 +15,21 @@ pub(crate) struct Scan {
 }
 
 impl Scan {
-    pub(crate) fn print(&self) {
-        self.print_to(&mut |line| println!("{line}"));
+    pub(crate) fn log(&self) {
+        self.list(&mut |line| tracing::info!("{line}"));
+        for warning in &self.warnings {
+            tracing::warn!("{warning}");
+        }
     }
 
     pub(crate) fn print_to(&self, say: &mut dyn FnMut(&str)) {
+        self.list(say);
+        for warning in &self.warnings {
+            eprintln!("warning: {warning}");
+        }
+    }
+
+    fn list(&self, say: &mut dyn FnMut(&str)) {
         for (name, file) in &self.bundle.index.files {
             say(&format!(
                 "  asset {name}: {} bytes, {}",
@@ -28,9 +38,6 @@ impl Scan {
         }
         for name in &self.skipped {
             say(&format!("  skipped asset {name}"));
-        }
-        for warning in &self.warnings {
-            eprintln!("warning: {warning}");
         }
     }
 }

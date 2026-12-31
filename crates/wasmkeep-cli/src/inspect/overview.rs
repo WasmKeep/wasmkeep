@@ -43,6 +43,7 @@ pub(super) async fn read(state: &State, permit: Permit) -> anyhow::Result<Value>
             pool_totals: Vec::new(),
             listed_ms: None,
             jobs: None,
+            certificates: Ok(Vec::new()),
         });
     }
     let mut view = report.to_json();

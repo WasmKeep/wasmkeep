@@ -344,6 +344,7 @@ its first request.
 | `wasmkeep_heartbeat_age_milliseconds` | histogram | How old each peer's heartbeat was when this process applied it, by its clock (once per read, whichever of its apps made it; the process's own node ids are left out): the peer's heartbeat period (3 s), its write's latency, this node's read latency and the two clocks' difference. Each peer is trusted until its heartbeat is a horizon old (10 s by default). The 99th percentile nearing the horizon means a slow bucket is eating the margin: see which side is slow in the two histograms above. |
 | `wasmkeep_heartbeat_read_failures_total` | counter | Reads of a peer's heartbeat that failed or timed out. That peer stays as last read, trusted until its own horizon and no longer; the next round reads it again. |
 | `wasmkeep_heartbeat_early_reads_total` | counter | Peers' heartbeats read before the next round because the trust in them would have ended before that round could land. Zero on a healthy bucket; rising, the bucket's latency is close to what the horizon allows. |
+| `wasmkeep_log_lines_dropped_total` | counter | Log lines the node could not queue or write. Check that the log reader is keeping up and the disk has space. |
 | `wasmkeep_guest_log_lines_total`, `wasmkeep_guest_log_dropped_total` | counters | Lines actors printed that reached the log, and that were dropped over the rate ([what actors print](#what-actors-print)). |
 | `wasmkeep_admission_refused_total{reason}` | counter | Requests, WebSocket upgrades and actor calls this node refused before their event ran, by `reason`: `access` (the class's access rule: an internal class reached from outside, 403, or a name an `existing` class does not let an outside request create, 404), `capacity` (no resident capacity, 503 with `Retry-After`, or a WebSocket over the socket limits), `overloaded` (the actor's queue was full: 429 for requests and calls, 503 for a WebSocket upgrade), `unavailable` (the node cannot run the actor now, 503: a required value not set, the deployed version or the app's secrets not applied, the bucket not answering for the actor's ownership; on a WebSocket upgrade, an ownership record that cannot be read also answers 503 and is counted here, where a request gets a 500 and is not counted), `wrong_app` (a hop from another node, or a forwarded request, that names another app than this node's, 503 "not this app's node", or no app at all, as a node of an older version sends; [ADR 0022](adr/0022-app-owned-state-and-the-one-time-migration.md)), and `moving` (a WebSocket upgrade for an actor whose sockets a move or a drain's hand-over is closing on this node, 503 "actor moving; reconnect" with `Retry-After: 1`; [ADR 0040, section 14](adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#amendment-2026-11-26-edges-return-home)). A 503 while an actor's ownership changes hands between nodes is not a refusal and is not counted. All six series are always on the page. Each refusal is counted once, by the node that answered it: one forwarded to the actor's node is counted there. Alarms are not counted here (`wasmkeep_alarm_admission_retries_total`). `capacity` rising: more actors awake at once than the node holds (see [open files](#open-files) and [memory](#memory)); `access` rising: clients or links aimed at actors they may not reach; `wrong_app` rising: nodes of two apps (or of two versions) on one cluster port, or a front door sending one app's traffic to another app's nodes; `moving` rising: clients reconnecting during moves and drains, which a rolling restart or the rebalance causes. |
 | `wasmkeep_admission_unavailable_total{cause}` | counter | Of the `unavailable` refusals of requests and actor calls ("this node cannot run the actor now", 503), why, by `cause`: `unconfigured` (a required value not set), `existence` (an `existing` class's existence check did not answer), `ownership` (ownership not settled now: the bucket, this node's lease, a record being removed after a delete, a cooldown), `refused` (the app's actors refused on this node: its secrets, a deleted app, an ownership format live nodes lack), `deploy` (the actor ran a newer deploy than this node), `activation` (its activation was cut), `restored` (it was [restored a moment ago](actor-data-access.md#while-a-restored-actor-waits) and waits before it runs again), `late` (another node's call sent more than 30 s ago, or a call by an actor this node lost meanwhile: not run). Seven more count calls that did not run (`stopping`, `init`) or whose event ran and ended with no answer (`cut`, `trapped`, `no_response`, `panicked`, `interrupted`): the [metrics reference](reference/metrics.md) says what each means. All fifteen series are always on the page. Each is logged at WARN with the actor, the cause and why: the first of each cause in a minute, then one line with how many more. |
@@ -430,7 +431,9 @@ its first request.
 | `wasmkeep_local_copy_scan_errors_total{tenant,app}` | counter | Walks abandoned because a directory or file metadata could not be read. The last complete result stays on the page. |
 | `wasmkeep_https_connections_total{outcome}` | counter | Connections to the [HTTPS port](deploy/https.md), by how their handshake ended: `ok`, `failed`, `timed_out` (10 s), or `address_full`: closed before one, since the client's address holds as many as it may (`--max-connections-per-address`). |
 | `wasmkeep_https_certificate_end_seconds{name}` | gauge | When a certificate of the [HTTPS port](deploy/https.md) ends, in seconds since 1970, by the first name it is for. Alert at 14 days. |
-| `wasmkeep_https_certificate_refused{name}` | gauge | 1 while the certificate's files hold another that the node does not take; the log says why, and the one before is served. |
+| `wasmkeep_https_certificate_refused{name}` | gauge | 1 while the certificate's files, or the bucket for one that the nodes order, hold another that the node does not take; the log says why, and the one before is served. |
+| `wasmkeep_certificate_orders_total{name,outcome}` | counter | Certificates that this node [ordered](deploy/https.md#automatic-certificates) (`ordered`) for a hostname, and attempts that failed (`failed`). One node does it for all. |
+| `wasmkeep_certificate_order_failures{name}` | gauge | Attempts to order the hostname's certificate that failed in a row, on whatever node; at least 1 while none can be made. Every node that orders certificates shows it. `wasmkeep cluster status` says why. |
 | `wasmkeep_write_idle_cuts_total` | counter | Connections this process closed because the client took nothing of a waiting answer for the [write-idle limit](security.md) (60 s; 10 s on the metrics listener), on any of its ports. Clients that go away in the middle of a large answer count too. |
 | `wasmkeep_slow_routes_cut_total` | counter | Requests, calls, sockets and alarms that stopped waiting after 250 ms for the read that says which node holds their actor, because 512 on this node, or 64 for the same actor, already waited longer. Each then tries to take the actor here, which reads the record again: right, but slower, and never placed on a lighter node. Rising means a bucket that takes more than 250 ms to answer, under load. The 512 are for all the apps of the process, first come, first served. |
 | `wasmkeep_parked_wakes_total` | counter | Wakes of a parked room on this node, each an acquisition at a new generation (the record's read and write). |
@@ -986,8 +989,11 @@ the target list has no `up` sample.
   with no node id.
 - `WasmKeepCertificateEnding` means a certificate of the [HTTPS port](deploy/https.md)
   ends within 14 days and was not renewed.
-- `WasmKeepCertificateRefused` means a node has not taken a certificate's new files
-  for an hour. The one before is served to its end.
+- `WasmKeepCertificateRefused` means a node has not taken a new certificate from its
+  files, or from the bucket, for an hour. The one before is served to its end.
+- `WasmKeepCertificateNotOrdered` means every try to order a hostname's certificate
+  failed for a day. `wasmkeep cluster status` says why, and
+  [the guide](deploy/https.md#when-it-does-not-work) what to do.
 - `WasmKeepClockOff` means a node's clock was more than 1.5 s off from the other nodes'
   for five minutes. Have the machine's time service set it
   ([how far is safe](protocols/leases.md#a-clock-that-is-off)).
@@ -1043,6 +1049,14 @@ Run `wasmkeep backup list --from ARCHIVE` against the [backup archive](deploy/ba
 Find the newest `complete` run with `0 failed`. Its id starts with the UTC
 start time (`YYYYMMDDTHHMMSSZ`). Report a missing run or one older than
 your backup interval plus the time you allow for a run to finish.
+
+## The node's log
+
+`wasmkeep serve` and `wasmkeep dev` queue up to 4 MiB for stderr. When a new
+line does not fit, the node leaves it out and keeps serving. A warning in
+its place says how many lines were left out together. A write error also
+counts towards `wasmkeep_log_lines_dropped_total`. The node tries the next
+line. On exit it waits up to one second for the log.
 
 ## What actors print
 

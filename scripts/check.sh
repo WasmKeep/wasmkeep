@@ -302,7 +302,7 @@ fi
 if $full || $rust; then
   step tests
   if $full; then
-    cargo nextest run --workspace --locked "${threads[@]}"
+    cargo nextest run --workspace --locked --no-fail-fast "${threads[@]}"
     # The cluster suite and the unit tests again as the next minor release,
     # every format it gates in force (scripts/next-release-suites.sh); the
     # TLS copy runs so in CI.
@@ -319,7 +319,7 @@ if $full || $rust; then
       filter=$(printf 'rdeps(%s) | ' "${packages[@]}")
       filter="(${filter% | })"
     fi
-    cargo nextest run --workspace --locked -E "$filter - binary(cluster_over_tls)" "${threads[@]}"
+    cargo nextest run --workspace --locked --no-fail-fast -E "$filter - binary(cluster_over_tls)" "${threads[@]}"
     skip 'the cluster suite over TLS (cluster_over_tls): --full'
   fi
 elif $preflight; then

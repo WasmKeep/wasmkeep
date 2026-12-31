@@ -20,7 +20,7 @@ node a     node b     node c       any node takes any request;
 
 - **TLS ends at the load balancer.** Nodes serve plain HTTP on `--listen`;
   bind it to the private network. (Without a load balancer a node can
-  [serve HTTPS itself](https.md).)
+  [serve HTTPS itself](https.md), and order its certificate.)
 - **Any node will do.** If another node owns the actor, the request is
   forwarded there (once, never twice), and the response says which node
   served it (`x-wasmkeep-node`).
@@ -407,7 +407,7 @@ it, and the provider stops using that connector.
 ### Plain DNS round robin, no proxy at all
 
 Each node can [serve HTTPS itself](https.md#three-nodes-with-one-name), with one
-certificate for all three. It has the same drawbacks as DNS with Caddy, and WasmKeep
+certificate for all three, which they order and renew themselves. It has the same drawbacks as DNS with Caddy, and WasmKeep
 filters nothing: it has its protective limits and the app's
 [ingress limits](../project-file.md#ingress-limits).
 

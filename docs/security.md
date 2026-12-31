@@ -106,6 +106,12 @@ under `crates/`). Per-node and per-app limits are local to a node's process.
   `x-wasmkeep-*` header is dropped, and the node sets `X-Forwarded-For`, `-Host`
   and `-Proto` itself. `--listen` passes the first ones on as they come: open it to
   a proxy only.
+- `--http-listen` answers a certificate authority's question for a name whose
+  [certificate the nodes order](deploy/https.md#automatic-certificates) from the
+  bucket: one read for a token that looks like one, for those names only, and at most
+  20 a second, 5 for one client address.
+  The node asks the authority over HTTPS alone, follows no redirect, and reads at most
+  1 MiB of an answer.
 - 10,000 connections per node (`--max-connections`); more wait in the
   kernel backlog. Accept errors back off instead of spinning.
 - Request bodies: 16 MB (413 when declared larger; a failed read past it).
@@ -548,6 +554,11 @@ never from the command line, and are never printed or logged.
   object.
 - **Does not protect against** whoever can write the bucket: they can
   deploy code that reads `env.get` and sends the values out.
+- **It seals the private keys of [the app's certificates](deploy/https.md#where-the-key-is)
+  too**, those that the nodes order. Whoever has the secrets key and can read the bucket
+  can pass for the app's hostnames until those certificates end. After such a compromise
+  change the key, have others ordered (`wasmkeep certificate retry --replace`), and revoke
+  the old ones at the authority.
 - **Changing the key** (`secrets rotate-key`, then `rotate-key --finish`
   once no node holds the old key, which deletes the objects it sealed)
   does not change the values. Whoever held the old key, or a copy of the

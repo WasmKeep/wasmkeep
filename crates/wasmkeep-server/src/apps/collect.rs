@@ -785,10 +785,10 @@ fn is_generated_id(id: &str) -> bool {
 /// empty string, a hand-edited value) is never used to build a path to
 /// delete under.
 fn is_version_id(id: &str) -> bool {
-    // `secrets`, `current` and `changed` live beside the versions (ADR
-    // 0016; `wasmkeep_cluster::app_changed`): never a version to collect,
-    // whatever a manifest's `previous` says.
-    !matches!(id, "secrets" | "current" | "changed")
+    // `secrets`, `tls`, `current` and `changed` live beside the versions (ADR
+    // 0016; `crate::https::bucket`; `wasmkeep_cluster::app_changed`): never a
+    // version to collect, whatever a manifest's `previous` says.
+    !matches!(id, "secrets" | "tls" | "current" | "changed")
         && !id.is_empty()
         && id.len() <= 64
         && id

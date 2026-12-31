@@ -537,7 +537,7 @@ pub(super) fn cluster_status(args: StatusArgs) -> anyhow::Result<()> {
         use std::io::Write as _;
         let _ = std::io::stdout().flush();
         eprintln!("error: no live node under {}", args.bucket);
-        std::process::exit(1);
+        wasmkeep_cli::server_log::exit(1);
     }
     Ok(())
 }

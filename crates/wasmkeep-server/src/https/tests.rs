@@ -5,6 +5,14 @@ use std::os::unix::fs::PermissionsExt as _;
 #[path = "../../tests/support/certificates.rs"]
 mod certificates;
 use certificates::{made, made_for};
+#[path = "../../tests/support/acme.rs"]
+mod acme;
+use super::hooked_bucket;
+
+mod authority;
+mod in_bucket;
+mod new_secrets_key;
+mod orders;
 
 struct Files {
     _dir: tempfile::TempDir,
@@ -59,6 +67,36 @@ fn holds_no_key(text: &str, key: &str) {
             let part = std::str::from_utf8(part).unwrap();
             assert!(!text.contains(part), "{text}");
         }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Logs {
+    fn catch(&self) -> tracing::subscriber::DefaultGuard {
+        let writer = self.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::set_default(subscriber)
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl std::io::Write for Logs {
+    fn write(&mut self, some: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(some);
+        Ok(some.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 

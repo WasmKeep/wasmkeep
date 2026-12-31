@@ -509,7 +509,7 @@ exit 0
         self.write('wit/new.wit', '')
         result, calls = self.run_check()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('nextest run --workspace --locked -E all() - binary(cluster_over_tls) flags=', calls)
+        self.assertIn('nextest run --workspace --locked --no-fail-fast -E all() - binary(cluster_over_tls) flags=', calls)
 
     def test_test_threads_cap_reaches_nextest(self):
         self.write('wit/new.wit', '')
@@ -546,7 +546,7 @@ exit 0
         self.assertIn('the MoonBit SDK body tests', result.stdout)
         # Everything, the cluster suite over TLS included; the S3 suites and
         # what the gate never covers are listed as not run.
-        self.assertIn('nextest run --workspace --locked flags=', calls)
+        self.assertIn('nextest run --workspace --locked --no-fail-fast flags=', calls)
         self.assertIn('== not run', result.stdout)
         self.assertIn('the S3 suites', result.stdout)
         self.assertIn('real-bucket soak', result.stdout)
@@ -577,7 +577,7 @@ exit 0
         self.assertNotIn('moonbit-sdk-body-tests', calls)
         self.assertNotIn('npm test', calls)
         # Examples build on the SDKs, so the Rust suite runs too.
-        self.assertIn('nextest run --workspace --locked', calls)
+        self.assertIn('nextest run --workspace --locked --no-fail-fast', calls)
 
     def test_d_sdk_change_runs_its_body_tests(self):
         self.write('sdks/d/wasmkeep.d', '')

@@ -254,8 +254,9 @@ groups:
           summary: "The certificate of {{ $labels.name }} on {{ $labels.instance }} ends within 14 days"
           description: >-
             It should have been renewed by now. Clients refuse it once it has
-            ended. Look at the tool that renews it (certbot renew), and at the
-            node's log if its files are new.
+            ended. If the nodes order it, wasmkeep cluster status says why it
+            is not renewed. If you bring it, look at the tool that renews it
+            (certbot renew), and at the node's log if its files are new.
 
       - alert: WasmKeepCertificateRefused
         expr: wasmkeep_https_certificate_refused == 1
@@ -265,9 +266,24 @@ groups:
         annotations:
           summary: "{{ $labels.instance }} does not take the new certificate of {{ $labels.name }}"
           description: >-
-            The files hold another certificate or key than the one that is
-            served, and the node does not take it. The one before is served to
-            its end. The node's log says why.
+            Its files, or the bucket if the nodes order it, hold another
+            certificate or key than the one that is served, and the node does
+            not take it. The one before is served to its end. The node's log
+            says why.
+
+      - alert: WasmKeepCertificateNotOrdered
+        # Every node that orders shows it, so the name is told once.
+        expr: max by (name) (wasmkeep_certificate_order_failures) > 0
+        for: 24h
+        labels:
+          severity: warning
+        annotations:
+          summary: "No certificate could be ordered for {{ $labels.name }} in the last day"
+          description: >-
+            Every try failed. The certificate that is served, if there is one,
+            goes on to its end. wasmkeep cluster status says why; often port 80
+            of the name does not lead to a node. Once that is mended, wasmkeep
+            certificate retry has the nodes try at once.
 
       - alert: WasmKeepClockOff
         expr: abs(wasmkeep_clock_offset_milliseconds{to="nodes"}) > 1500

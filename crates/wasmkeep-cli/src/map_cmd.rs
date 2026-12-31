@@ -71,7 +71,7 @@ pub(crate) fn run(command: &MapCommand) -> anyhow::Result<()> {
         MapCommand::Repair(args) => args.record.report(rt.block_on(repair::run(args)))?,
     };
     if !clean {
-        std::process::exit(NOT_CLEAN);
+        wasmkeep_cli::server_log::exit(NOT_CLEAN);
     }
     Ok(())
 }
