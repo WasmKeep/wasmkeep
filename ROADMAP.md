@@ -20,23 +20,23 @@ a guarantee that every item will ship in the next version.
 
 ## Now
 
-**[0.30.0](CHANGELOG.md)** makes WasmKeep comfortable to run. Nodes [order and renew their HTTPS
-certificates](docs/deploy/https.md#automatic-certificates) by themselves. You can drain a node or go back one deploy from
-the [local page](docs/inspector.md#make-changes-from-the-page), try a change on
-[a copy of an app](docs/deploy/backup-and-restore.md#try-a-change-on-a-copy), and find out whether
-[a person's data is gone](docs/delete-a-persons-data.md). A site of files has its own
-[headers and redirects](docs/static-assets.md#headers-and-redirects), and a node's disk no longer
-keeps every actor it ever ran.
-Before it came faster first calls and a simulation of the server's own code, [answers that stay
-true](docs/protocols/hand-over.md#which-history-is-the-actors) after a node is lost,
+**[0.31.0](CHANGELOG.md)** is for busy actors. As a preview, a class can write with
+[`writes = "gated"`](docs/what-saved-means.md#opt-in-to-gated-writes): many callers write to one actor, their writes share
+uploads, the actor goes on working meanwhile, and nobody is told "saved" before the bucket has the write.
+Before it came [certificates that renew by themselves](docs/deploy/https.md#automatic-certificates), draining a node or going
+back one deploy from the [local page](docs/inspector.md#make-changes-from-the-page), [a copy of an
+app](docs/deploy/backup-and-restore.md#try-a-change-on-a-copy) to try a change on, the question whether
+[a person's data is gone](docs/delete-a-persons-data.md), [headers and redirects](docs/static-assets.md#headers-and-redirects)
+for a site of files, [answers that stay true](docs/protocols/hand-over.md#which-history-is-the-actors) after a node is lost,
 [deploys from GitHub Actions](docs/deploy/from-github.md), [encrypted apps](docs/deploy/encrypting-an-app.md),
 [scheduled jobs](docs/scheduled-jobs.md) and [limits per app](docs/deploy/several-apps.md).
 
 ## Next
 
-| Release | Theme | Planned work |
-| --- | --- | --- |
-| **0.31** | Busy actors | One upload for several durable writes of a busy actor: it goes on working while its answers wait for the bucket ([#816](https://github.com/WasmKeep/wasmkeep/issues/816), [designed](docs/adr/0067-answers-held-until-their-write-is-durable.md)). New measurements beside `workerd`, celld and Rivet, with everything needed to repeat them. |
+| Theme | Planned work |
+| --- | --- |
+| Measured beside the others | New measurements beside `workerd`, celld and Rivet, with everything needed to repeat them. |
+| Busy actors, out of preview | `writes = "gated"` after its kill test and some weeks of use ([#816](https://github.com/WasmKeep/wasmkeep/issues/816), [design](docs/adr/0067-answers-held-until-their-write-is-durable.md)). |
 
 Then Beta and 1.0, below. The [release gates](docs/releasing.md) apply to each release commit, with the checks of a
 cluster that runs two versions. A new API, protocol or stored form belongs in a minor release. The changelog and the
