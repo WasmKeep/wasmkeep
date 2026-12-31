@@ -24,7 +24,8 @@ fn prepared<T>(
 }
 
 impl ActorService {
-    pub(crate) fn is_trial(&self) -> bool {
+    /// Whether the app is served as a trial, which nothing leaves.
+    pub fn is_trial(&self) -> bool {
         self.inner.trial
     }
 

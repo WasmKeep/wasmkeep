@@ -1299,7 +1299,8 @@ fn serve_on(
         let node = args.node_id.as_deref().unwrap_or("standalone");
         let of = app.actors.clone();
         let turn = move || of.as_ref().is_none_or(ActorService::has_the_turn);
-        if let Some(keeping) = edge.keep(0, node, turn) {
+        let trial = app.actors.as_ref().is_some_and(ActorService::is_trial);
+        if let Some(keeping) = edge.keep(0, node, trial, turn) {
             tokio::spawn(keeping);
         }
         if let Some(http) = &app.front {

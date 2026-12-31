@@ -106,14 +106,23 @@ impl Keeper {
 
     /// Keeps the certificates of `app` for as long as it is polled, from when `certificates`
     /// are served: the authority asks a port that listens. `node`: this node's id. `turn`:
-    /// whether it is the one that looks more often.
+    /// whether it is the one that looks more often. `trial`: the app is served as one, and
+    /// what it has already is served; it asks nobody outside for more.
     pub async fn keep(
         self: Arc<Self>,
         certificates: Arc<Certificates>,
         app: Kept,
         node: String,
+        trial: bool,
         turn: impl Fn() -> bool + Send + Sync + 'static,
     ) {
+        if trial {
+            tracing::info!(
+                hosts = app.hosts.join(", "),
+                "no certificate is ordered: this app is a trial. One that it has is served"
+            );
+            return;
+        }
         certificates.listening().await;
         let turn: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(turn);
         let registered = Arc::<Mutex<bool>>::default();
