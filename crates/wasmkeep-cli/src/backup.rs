@@ -276,6 +276,9 @@ pub struct Restore {
     /// The bucket to restore into, s3://BUCKET[/PREFIX].
     #[arg(long)]
     bucket: String,
+    /// Restore to an empty root without sealed secrets, outbound calls, alarms or schedules.
+    #[arg(long, conflicts_with = "in_place")]
+    trial: bool,
     /// Replace the state the app has there, after a backup of it in the archive (the undo
     /// run). Without it, the app must have no state there.
     #[arg(long)]

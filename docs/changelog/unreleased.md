@@ -7,6 +7,7 @@
 ### Added
 
 - [`wasmkeep actor copies`](../delete-a-persons-data.md) shows what remains after an actor is deleted.
+- [Try a change on a copy](../deploy/backup-and-restore.md#try-a-change-on-a-copy) with `backup restore --trial`. It skips sealed secrets and blocks outbound calls, alarms and schedules.
 
 - **A node orders and renews its HTTPS certificates by itself.** Write `[certificates]` with `auto = true` and
   `terms-agreed = true` in the node file, and each hostname gets one of Let's Encrypt, or of another ACME authority. The

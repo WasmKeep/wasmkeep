@@ -1321,6 +1321,10 @@ impl Report {
                         json!({"app": a.name, "version": null, "seq": null, "actors": actors, "front": null, "manifest_format": null, "error": e})
                     }
                 };
+                if let Ok(Some(c)) = &a.current && let Some(t) = &c.trial {
+                    app["trial"] = json!(format!("trial of {}", t.run));
+                    app["trial_started_ms"] = json!(t.started_ms);
+                }
                 // ADR 0040, section 14: `balanced`, `rebalancing` or
                 // `paused` (with why); null without a node publishing it.
                 app["rebalance"] = json!(rebalance.as_ref().map(|(w, _)| *w));
@@ -1577,7 +1581,13 @@ impl Report {
                 .iter()
                 .map(|a| {
                     let [version, seq] = match &a.current {
-                        Ok(Some(c)) => [c.version.clone(), c.seq.to_string()],
+                        Ok(Some(c)) => [
+                            c.trial.as_ref().map_or_else(
+                                || c.version.clone(),
+                                |t| format!("{} (trial of {})", c.version, t.run),
+                            ),
+                            c.seq.to_string(),
+                        ],
                         Ok(None) => ["(none)".into(), "-".into()],
                         Err(e) => [format!("({e})"), "-".into()],
                     };
@@ -3407,6 +3417,19 @@ mod tests {
         assert!(w[0].contains("0.0.1 on b"), "{}", w[0]);
         assert_eq!(r.to_json()["summary"]["mixed_versions"], true);
         assert_eq!(r.to_json()["nodes"][1]["app"], "");
+    }
+
+    #[test]
+    fn trial_is_visible_in_status_and_the_inspect_data() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        block_on(put(
+            &store,
+            "demo/apps/acme/shop/current",
+            "wasmkeep-trial 1 run-1 123 abc 4\n",
+        ));
+        let r = report(store);
+        assert_eq!(r.to_json()["apps"][0]["trial"], "trial of run-1");
+        assert!(r.to_text().contains("trial of run-1"));
     }
 
     #[test]

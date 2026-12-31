@@ -1641,3 +1641,17 @@ end of the restore, which the warning is about.
 
 The owner asks the 50 minutes again after its last look for the request, and once more right
 before the replacement is sent, since uploads before it may take their time.
+
+## Amendment of 2026-12-30. Trial restores
+
+`--trial` requires an empty app and state root. Bind it to the restore
+journal. Leave sealed secrets and connection URLs behind. Under the fence
+raise the target floor to this minor and publish the run and start time
+with the deploy in one `current` write. Deploy and rollback carry them on.
+Refuse a restore over a trial. A backup of a trial needs `--trial`.
+
+Every server reads this pointer before serving. It blocks guest egress,
+connectors, alarms and jobs. A command-line switch could be forgotten.
+Older nodes treat `restored` as opaque and would still serve. They reject
+the new pointer even within the same minor. A separate object would need
+another read and an absent one could silently open the app.

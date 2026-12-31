@@ -194,6 +194,21 @@ async fn poll_inner(
     let keys = crate::load_secrets_keys(&args.secrets_keys)?;
     let opener = crate::history_opener(store, &root, keys).await?;
     if matches!(args.to, Target::Postgres) {
+        let app =
+            wasmkeep_server::apps::AppRef::new(store.clone(), prefix, &args.app.0, &args.app.1);
+        app.check_not_deleted().await?;
+        // An empty deployment could be a trial whose copy has not published
+        // current yet. Only the implicit app has no deploy or restore fence.
+        if args.app.0 != "default" || args.app.1 != "default" {
+            let current = app
+                .current()
+                .await?
+                .context("cannot confirm the app has a deploy")?;
+            ensure!(
+                current.trial.is_none(),
+                "a trial cannot send a change feed to PostgreSQL"
+            );
+        }
         return postgres::poll(
             args, store, prefix, &opener, checkpoint, max_actors, max_rows,
         )

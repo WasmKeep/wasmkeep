@@ -93,6 +93,10 @@ list of deletions and apply them again before reopening the restored app.
 
 ## Check separately
 
+A [trial](deploy/backup-and-restore.md#try-a-change-on-a-copy) or another
+restored copy has the person's data too, under its own bucket prefix. Run
+the command there as well, or delete the copy.
+
 Check bucket versions, incomplete uploads, incomplete runs, unreferenced
 archive data, disk snapshots, logs, traces, exports and downstream tables.
 Set [bucket rules](files.md#the-buckets-own-rules) for old versions and

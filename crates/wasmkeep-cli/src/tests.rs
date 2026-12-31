@@ -791,6 +791,7 @@ fn a_deploy_says_whether_it_switched_rolled_back_or_changed_nothing() {
         seq,
         marked: true,
         rooted: true,
+        trial: None,
     };
     let deployed =
         |version, seq, previous: Option<&str>, unchanged| wasmkeep_server::apps::Deployed {
@@ -838,6 +839,7 @@ fn a_rollback_names_its_version_above_its_changes() {
             seq: 3,
             marked: true,
             rooted: true,
+            trial: None,
         },
         previous: Some("3313a78daa7324b0".into()),
         copy_of: Some("b12d4cbcc397044d".into()),
@@ -991,6 +993,7 @@ fn a_no_op_deploy_prints_no_changes() {
             seq: 2,
             marked: true,
             rooted: true,
+            trial: None,
         },
         previous: Some("8447609efdefe311".into()),
         copy_of: None,
@@ -1791,6 +1794,7 @@ fn assets_unchanged_report_counts_the_index_as_a_repair() {
             seq: 1,
             marked: true,
             rooted: true,
+            trial: None,
         },
         previous: Some("0123456789abcdef".into()),
         copy_of: None,

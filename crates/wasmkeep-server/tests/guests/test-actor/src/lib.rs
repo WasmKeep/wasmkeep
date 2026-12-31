@@ -961,6 +961,20 @@ impl http::Guest for TestActor {
                     format!("{:?} {:?} {}", e.kind, e.sent, e.bytes_read).to_lowercase()
                 })
             }
+            (Method::Post, "/webhook") => {
+                let url = env::get("WEBHOOK").unwrap();
+                match http::fetch(
+                    "POST",
+                    &url,
+                    &[],
+                    b"test",
+                    std::time::Duration::from_secs(5),
+                    4096,
+                ) {
+                    Ok(r) => r.status.to_string(),
+                    Err(e) => format!("error: {e}"),
+                }
+            }
             (Method::Get, "/fetch") => {
                 let url = query_param(&full, "url")
                     .map(|u| percent_decode(&u))

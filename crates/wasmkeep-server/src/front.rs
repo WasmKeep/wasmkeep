@@ -981,7 +981,11 @@ impl HttpComponent {
         Self {
             runtime,
             version: actors.front_slot(),
-            egress: Arc::default(),
+            egress: {
+                let mut policy = crate::egress::EgressPolicy::default();
+                policy.trial = actors.is_trial();
+                Arc::new(policy)
+            },
             guest_log: crate::guest_log::GuestLog::default(),
             wall: Duration::from_secs(30),
             cpu_budget: DEFAULT_CPU_BUDGET,
@@ -1005,7 +1009,8 @@ impl HttpComponent {
     /// Lets the component's outbound HTTP reach what `policy` allows (by
     /// default: public addresses only).
     #[must_use]
-    pub fn with_egress(mut self, policy: crate::egress::EgressPolicy) -> Self {
+    pub fn with_egress(mut self, mut policy: crate::egress::EgressPolicy) -> Self {
+        policy.trial |= self.egress.trial;
         self.egress = Arc::new(policy);
         self
     }

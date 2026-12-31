@@ -2191,3 +2191,20 @@ async fn a_commands_now_is_the_buckets() {
     let read = Readers::read(store, "p", "acme", "shop").await;
     assert!(matches!(read, Err(DeployError::Refused(_))), "{read:?}");
 }
+
+#[test]
+fn trial_current_requires_the_run_and_time() {
+    let text = "wasmkeep-trial 1 20261230T011203Z-01234567 123 abc 7\n";
+    let trial = Current::parse(text.as_bytes()).unwrap();
+    assert!(trial.marked && trial.rooted);
+    assert_eq!(trial.format(), text);
+    for bad in [
+        text.replace(" 1 ", " 2 "),
+        text.replace(" 123 ", " "),
+        text.replace(" 123 ", " 0 "),
+        text.replace("01234567", "x/y"),
+        text.replace("abc", "abc def"),
+    ] {
+        assert!(Current::parse(bad.as_bytes()).is_none(), "{bad}");
+    }
+}

@@ -187,6 +187,8 @@ impl std::fmt::Display for IpRange {
 /// whole range routed to it, which a guest could walk to fill the log.
 const MAX_OWN_LOGGED: usize = 64;
 
+pub(crate) const TRIAL_DENIED: &str = "outbound calls are disabled in a trial";
+
 /// Which addresses guests' outbound HTTP may connect to: every public
 /// address but the node's own, plus the `allow` ranges. Everything else
 /// (loopback, private, link-local, shared, documentation, multicast,
@@ -194,6 +196,7 @@ const MAX_OWN_LOGGED: usize = 64;
 /// refused.
 #[derive(Debug, Clone)]
 pub struct EgressPolicy {
+    pub(crate) trial: bool,
     /// Ranges guests may reach anyway: non-public ones (a private API, a
     /// local test server) or an address of the node's own.
     pub allow: Vec<IpRange>,
@@ -290,6 +293,7 @@ impl EgressPolicy {
         let limits = NodeLimits::default();
         Self {
             allow,
+            trial: false,
             app_name: "default".into(),
             told: Vec::new(),
             logged: Arc::default(),
@@ -1030,6 +1034,10 @@ async fn send(
     ),
     Error,
 > {
+    // Shared by WASI HTTP and http-stream. No DNS, even with an allow rule.
+    if policy.trial {
+        return Err(Error::InternalError(Some(TRIAL_DENIED.into())));
+    }
     let uri = req.uri();
     let authority = uri.authority().ok_or(Error::HttpRequestUriInvalid)?;
     let use_tls = uri.scheme() == Some(&Scheme::HTTPS);

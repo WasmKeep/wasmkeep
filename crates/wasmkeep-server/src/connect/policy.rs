@@ -318,6 +318,7 @@ pub(crate) type Resolver = Arc<dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAd
 /// same policy.
 #[derive(Clone)]
 pub struct ConnectPolicy {
+    pub(crate) trial: bool,
     pub(crate) usage: Option<Arc<crate::metrics::usage::Usage>>,
     allow: Vec<AllowConnection>,
     /// A binding's own `allow-connection` (#627): checked as well as
@@ -438,6 +439,7 @@ impl ConnectPolicy {
     pub fn allowing(allow: Vec<AllowConnection>) -> Self {
         Self {
             allow,
+            trial: false,
             usage: None,
             scope: None,
             revoked: Arc::default(),
@@ -593,7 +595,7 @@ impl ConnectPolicy {
     /// scoped policy also asks the binding's own set, and a revoked one
     /// allows nothing.
     pub(crate) fn permits(&self, addr: SocketAddr, plain: bool) -> bool {
-        self.permits_node(addr, plain) && self.in_scope(addr)
+        !self.trial && self.permits_node(addr, plain) && self.in_scope(addr)
     }
 
     /// Whether the binding's own set (if any) contains `addr`, and this
@@ -727,6 +729,9 @@ impl ConnectPolicy {
         plain: bool,
         deadline: tokio::time::Instant,
     ) -> Result<Vec<SocketAddr>, ConnectFailure> {
+        if self.trial {
+            return Err(ConnectFailure::Refused);
+        }
         let addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
             vec![SocketAddr::new(ip, port)]
         } else {

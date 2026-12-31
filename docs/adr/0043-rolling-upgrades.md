@@ -273,6 +273,7 @@ format it really writes behind the gate, or the gate ships untested
 | The mark of `cluster forget` at `nodes/<id>` | n/a (`wasmkeep-node-forgotten 1`, from `0.9`) | Not a heartbeat: skipped by every listing. A node of `0.8.1` starting under that id would write its lease over it | Gate on the floor at `0.9`; no word (the node it matters to is not live) |
 | Heartbeat payload, later lines | Cluster address, pins, drain, `secrets`, words, load | Unknown words and load keys ignored; lines after the load ignored | Extend by words, by load keys, and by appended lines. No gate; a test |
 | Deploy manifest | `wasmkeep-manifest 1` to `7`, exact match, every line known | Refused as corrupt (table above) | A new line is a new number. Gate each number, as `check_readers` does for 3 to 7. `wasmkeep-manifest 8` (`0.9`, the `apart` and `spread` lines): gated on the floor at `0.9` and on the word `apart`, and written only for a version that has such a line |
+| Trial `current` | `wasmkeep-trial 1 RUN START_MS VERSION SEQ` | Refused as corrupt | Gate at the writing minor (from 0.30), on the target only |
 | `current` | `<version> <seq> 3` | Refused as corrupt | Frozen until a gated change is needed |
 | Ownership record | `wasmkeep-owner 1`, `2` | Refused as corrupt; version 2 must re-encode byte for byte | Gate, with a per-app setting as ADR 0035 |
 | App format setting | `formats/<t>/<a>/recorded-head`, exact body | Any other body refuses the app | Gate. A new setting is a new key, never a new body |

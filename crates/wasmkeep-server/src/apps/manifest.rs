@@ -7,7 +7,16 @@ use crate::actor::FRONT_CLASS as FRONT;
 use crate::env::Vars;
 use crate::secrets::valid_binding;
 
-/// What `current` points at.
+/// The origin of a trial, carried across every deploy and rollback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trial {
+    pub run: String,
+    pub started_ms: u64,
+}
+
+const TRIAL: &str = "wasmkeep-trial 1";
+
+/// What the deploy pointer names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Current {
     /// Version directory id. Older releases derived it from the manifest.
@@ -24,15 +33,36 @@ pub struct Current {
     /// deploy and rollback of this version, and by `cluster migrate` (0.8.x
     /// and earlier; removed in 0.9.0).
     pub rooted: bool,
+    /// A trial has a distinct pointer that older readers reject.
+    pub trial: Option<Box<Trial>>,
 }
 
 impl Current {
     /// Reads the body of `apps/<tenant>/<app>/current`:
     /// `"<version> <seq>"`, `"<version> <seq> 2"` once marked, or
     /// `"<version> <seq> 3"` once rooted (and so marked). `None` if it is
-    /// anything else.
+    /// anything else, except the exact trial form below.
     pub fn parse(body: &[u8]) -> Option<Self> {
-        let text = String::from_utf8_lossy(body);
+        let text = std::str::from_utf8(body).ok()?;
+        if text.split_whitespace().next()? == "wasmkeep-trial" {
+            let mut fields = text.strip_prefix(TRIAL)?.split_whitespace();
+            let run = fields.next()?;
+            if !run.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                return None;
+            }
+            let started_ms = fields.next()?.parse().ok()?;
+            let current = Self {
+                trial: Some(Box::new(Trial {
+                    run: run.into(),
+                    started_ms,
+                })),
+                version: fields.next()?.into(),
+                seq: fields.next()?.parse().ok()?,
+                rooted: true,
+                marked: true,
+            };
+            return (started_ms > 0 && current.format() == text).then_some(current);
+        }
         let mut parts = text.split_whitespace();
         let (Some(version), Some(seq), marked, None) = (
             parts.next(),
@@ -53,6 +83,7 @@ impl Current {
             seq,
             marked,
             rooted,
+            trial: None,
         })
     }
 
@@ -63,8 +94,11 @@ impl Current {
             seq,
             marked,
             rooted,
+            trial,
         } = self;
-        if *rooted {
+        if let Some(Trial { run, started_ms }) = trial.as_deref() {
+            format!("{TRIAL} {run} {started_ms} {version} {seq}\n")
+        } else if *rooted {
             format!("{version} {seq} {ROOTED_TOKEN}\n")
         } else if *marked {
             format!("{version} {seq} 2\n")

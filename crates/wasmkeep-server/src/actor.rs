@@ -520,6 +520,7 @@ enum AlarmHold {
 }
 
 struct ServiceInner {
+    trial: bool,
     /// The isolated scheduler reads a single deploy snapshot.
     scheduler: Option<std::sync::RwLock<Arc<scheduler::Version>>>,
     scheduler_reconcile: Option<scheduler::Reconciler>,

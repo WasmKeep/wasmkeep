@@ -217,6 +217,8 @@ what is built on it. From there:
   back from is a backup:
   [back up and restore the bucket](backup-and-restore.md).
 
+[Try a change on a copy](backup-and-restore.md#try-a-change-on-a-copy) with outbound calls and alarms off.
+
 **A `not read:` line is not damage.** It is a read the bucket refused
 three times, an actor with more history keys than the listing budget
 holds, or an app under `backup restore`. Run it again later.

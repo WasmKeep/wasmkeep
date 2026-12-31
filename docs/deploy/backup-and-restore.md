@@ -662,13 +662,69 @@ Do not remove them while any restore or its `restoring` target fence can still
 refer to the run. A destination-only
 pruner cannot discover fences in arbitrary live buckets.
 
+## Try a change on a copy
+
+Use a fresh bucket prefix and data directory. Keep the node private. This
+copy holds real personal data and costs as much as a full copy. Plain
+configuration, files, rows and code can all contain credentials.
+
+For an encrypted app, make a separate key for the copy. Keep the live
+key on the machine that runs the restore.
+
+```sh
+wasmkeep backup create --bucket s3://live/prod --app acme/shop \
+  --to s3://archive/prod --secrets-key live.key
+wasmkeep secrets new-key --out trial.key
+wasmkeep backup restore --trial --from s3://archive/prod --app acme/shop \
+  --bucket s3://scratch/t42 --from-secrets-key live.key --secrets-key trial.key
+wasmkeep cluster status --bucket s3://scratch/t42
+```
+
+Add `--run RUN` to pick an older backup. Without encryption or sealed
+secrets, omit the keys. Secret names are sealed too. Restore needs the
+source key to list them. It skips all sealed secrets and connection URLs
+and prints how to supply test values. Reusing the live key for encrypted
+state gives a warning. [Resume or abort](#recovery-by-phase) as usual.
+Keep `--trial` on resume. Never use `--in-place`.
+
+Look for `trial of RUN` in status, inspect and the startup log.
+Give required secrets before serving. Start a single cluster node on
+private loopback ports. In another shell deploy the changed component.
+The example app has one class. List every class you want to keep.
+
+```sh
+wasmkeep serve --app acme/shop --bucket s3://scratch/t42 --secrets-key trial.key \
+  --data-dir ./t42 --listen 127.0.0.1:8181 --node-id trial \
+  --advertise http://127.0.0.1:8181 --cluster-plaintext accept
+wasmkeep deploy --app acme/shop --bucket s3://scratch/t42 --actor cart=cart.wasm
+```
+
+Actor calls stay inside this app. Its files work. Guest HTTP, connectors
+and PostgreSQL feed export are blocked, even with test credentials.
+Alarms and schedules stay pending. There is no manual alarm trigger and
+`app jobs run` is refused. A browser can still follow links or run scripts
+from the copy. Use a separate browser profile and isolate its network.
+
+Deploy, rollback and secret changes keep the trial. Stop the node and run
+`wasmkeep app delete --app acme/shop --bucket s3://scratch/t42`.
+To restore normally, use the original backup and another empty prefix.
+A restore over the trial is refused.
+
+Delete removes current app data, code and secrets. The tombstone lasts
+until recreation. Change and delete markers, format settings, wrapped
+data keys and the archive [pin](#prune-an-online-archive) have no expiry.
+A live app removes released leases after a day. With no nodes, they
+stay until forgotten. Allow 13 months for usage and operator history,
+longer without cleanup. Old object versions follow bucket rules.
+
 ## Restore an online archive
 
 `backup restore`, including `--resume` and `--abort`, writes
 [operator history](changes.md) in the target bucket. Grant the
 [history right](buckets.md#change-history) there.
 
-**Start every node of a test copy with `--no-alarms`.** Both copies
+For a test, [use a trial](#try-a-change-on-a-copy). For an ordinary
+restore used as a drill, **start every node with `--no-alarms`.** Both copies
 can fire a restored alarm. A pending manual run waits with the flag and
 `app jobs run` refuses new requests. Ordinary requests still run.
 The same scheduled date has the same `run_id` in both copies of the

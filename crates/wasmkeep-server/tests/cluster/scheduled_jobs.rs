@@ -54,23 +54,24 @@ fn schedules(path: &str) -> ScheduleSet {
     }
 }
 
+fn initial_changes(with_jobs: bool) -> Changes {
+    Changes {
+        classes: Some(vec![
+            ("probe".into(), test_actor_wasm().to_vec()),
+            (
+                "worker".into(),
+                guests::build_guest("tests/guests/job-target", "job_target"),
+            ),
+        ]),
+        access: vec![("worker".into(), "internal".into())],
+        schedules: with_jobs.then(|| schedules("/ok")),
+        ..Default::default()
+    }
+}
+
 async fn initial(store: &Arc<dyn ObjectStore>, with_jobs: bool) -> Current {
     app_ref(store)
-        .deploy_changes(
-            &deploy_runtime(),
-            Changes {
-                classes: Some(vec![
-                    ("probe".into(), test_actor_wasm().to_vec()),
-                    (
-                        "worker".into(),
-                        guests::build_guest("tests/guests/job-target", "job_target"),
-                    ),
-                ]),
-                access: vec![("worker".into(), "internal".into())],
-                schedules: with_jobs.then(|| schedules("/ok")),
-                ..Default::default()
-            },
-        )
+        .deploy_changes(&deploy_runtime(), initial_changes(with_jobs))
         .await
         .unwrap()
         .current
@@ -458,4 +459,289 @@ async fn backup_restored_pending_job_follows_a_strictly_newer_kept_deploy() {
         return;
     }
     Box::pin(restored_pending_work(true)).await;
+}
+
+async fn listing(store: &Arc<dyn ObjectStore>) -> BTreeMap<String, String> {
+    use futures_util::TryStreamExt as _;
+    store
+        .list(None)
+        .map_ok(|m| (m.location.to_string(), m.e_tag.unwrap()))
+        .try_collect()
+        .await
+        .unwrap()
+}
+
+async fn probe(node: &Node, method: &str, path: &str) -> String {
+    let response = send_runnable(node.addr, method, &format!("/actor/probe/one/{path}"), "").await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    response.body.trim().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trial_restores_real_work_without_sending_it() {
+    use super::prefixed::{PREFIX, Prefixed};
+    use super::sealed_app::{seal_app, secrets_key};
+    use clap::Parser;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use wasmkeep_server::{secret_store::SecretStore, secrets::CONNECTION_SCOPE, state_keys::Use};
+    #[derive(Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        command: wasmkeep_cli::backup::Command,
+    }
+    let command = |args: &[&str]| {
+        Cli::parse_from(std::iter::once("backup").chain(args.iter().copied())).command
+    };
+    let whole = |store: &Arc<dyn ObjectStore>| -> Arc<dyn ObjectStore> {
+        Arc::new(Prefixed(store.clone()))
+    };
+    let secrets =
+        |store: &Arc<dyn ObjectStore>| SecretStore::new(whole(store), PREFIX, "default", "shop");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (hits, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            hits.send(()).unwrap();
+            stream.read_u8().await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        }
+    });
+    let source: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let archive: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let (live, live_file) = secrets_key(dir.path(), "live");
+    let (scratch, scratch_file) = secrets_key(dir.path(), "scratch");
+    let live_file = live_file.to_str().unwrap();
+    let mut deploy = initial_changes(true);
+    deploy
+        .classes
+        .as_mut()
+        .unwrap()
+        .push(("blob".into(), super::blobs::blob_actor().to_vec()));
+    let vars = wasmkeep_server::env::parse(&format!("WEBHOOK=http://{addr}/notify\n")).unwrap();
+    deploy.config.push(("probe".into(), Some(vars)));
+    app_ref(&source)
+        .deploy_changes(&deploy_runtime(), deploy)
+        .await
+        .unwrap();
+    let (node, follow) =
+        app_node_configured("source", dir.path(), &source, |cfg| cfg.no_alarms = true)
+            .await
+            .unwrap();
+    ready(&node).await;
+    bootstrapped(&source).await;
+    let pending = node.service.accept_job_run(JOB, REQUEST).await.unwrap()["job"]["active"].clone();
+    assert!(!pending.is_null());
+    assert_eq!(probe(&node, "POST", "durable").await, "1");
+    probe(&node, "POST", "alarm?at=12345").await;
+    assert_eq!(probe(&node, "GET", "alarm").await, "12345");
+    stop(node, follow, dir.path()).await;
+    seal_app(
+        &whole(&source),
+        &StateRoot::new(PREFIX, "default", "shop"),
+        &live,
+        Use::SealedOnly,
+    )
+    .await;
+    secrets(&source)
+        .change(std::slice::from_ref(&live), &live, |set| {
+            set.set("probe", "TOKEN", "original")?;
+            set.set(
+                CONNECTION_SCOPE,
+                "db",
+                "postgres://app:example@example.org/db",
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let create = command(&[
+        "create",
+        "--bucket",
+        "s3://source/wk/prod",
+        "--to",
+        "s3://archive",
+        "--app",
+        "default/shop",
+        "--secrets-key",
+        live_file,
+    ]);
+    let backup = wasmkeep_cli::backup::execute_with_stores(
+        &create,
+        &whole(&source),
+        PREFIX,
+        &archive,
+        "",
+        Duration::ZERO,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let original = listing(&source).await;
+    let archived = listing(&archive).await;
+    for trial in [true, false] {
+        let target: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut args = vec![
+            "restore",
+            "--bucket",
+            "s3://target/wk/prod",
+            "--from",
+            "s3://archive",
+            "--app",
+            "default/shop",
+            "--run",
+            &backup,
+            "--secrets-key",
+        ];
+        let key = if trial {
+            args.extend([
+                scratch_file.to_str().unwrap(),
+                "--from-secrets-key",
+                live_file,
+                "--trial",
+            ]);
+            &scratch
+        } else {
+            args.push(live_file);
+            &live
+        };
+        wasmkeep_cli::backup::execute_with_stores(
+            &command(&args),
+            &archive,
+            "",
+            &whole(&target),
+            PREFIX,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        let pinned = listing(&archive).await;
+        let mut data = pinned.clone();
+        assert!(data.remove(&format!("restoring/{backup}")).is_some());
+        assert_eq!(data, archived);
+        let app = app_ref(&target);
+        let current = app.current().await.unwrap().unwrap();
+        assert_eq!(
+            current.trial.as_ref().map(|t| &t.run),
+            trial.then_some(&backup)
+        );
+        if trial {
+            assert!(
+                !listing(&target)
+                    .await
+                    .keys()
+                    .any(|k| k.starts_with("apps/default/shop/secrets/"))
+            );
+            let before = wasmkeep_cluster::upgrade::this_minor()
+                .unwrap()
+                .previous()
+                .unwrap();
+            let old_dir = tempfile::tempdir().unwrap();
+            let (old, f) =
+                super::app_delete::app_node_configured("old", old_dir.path(), &target, |cfg| {
+                    let cluster = cfg.cluster.as_mut().unwrap();
+                    cluster.version = Some(format!("{before}.0"));
+                    cluster.sealing.secrets = vec![key.clone()];
+                })
+                .await
+                .unwrap();
+            let why = old.service.node_id_checked().await.unwrap_err();
+            assert!(why.contains("older than the floor"), "{why}");
+            f.abort();
+            drop(old);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (_, set) = secrets(&target)
+            .read_current(std::slice::from_ref(key))
+            .await
+            .unwrap();
+        assert_eq!(set.connection("db").is_none(), trial);
+        let (node, follow) = app_node_configured("restored", dir.path(), &target, |cfg| {
+            cfg.egress.allow.push("127.0.0.1/32".parse().unwrap());
+            cfg.secrets = set;
+            let cluster = cfg.cluster.as_mut().unwrap();
+            cluster.sealing.secrets = vec![key.clone()];
+            cluster.restore_wait = Some(Duration::from_millis(50));
+            cluster.alarm_sweep = Duration::from_millis(200);
+        })
+        .await
+        .unwrap();
+        ready(&node).await;
+        assert_eq!(probe(&node, "POST", "durable").await, "2");
+        let webhook = probe(&node, "POST", "webhook").await;
+        let token = probe(&node, "GET", "env?name=TOKEN").await;
+        if trial {
+            assert!(webhook.contains("trial"), "{webhook}");
+            let file = "/actor/blob/x/b/example";
+            assert_eq!(
+                super::blobs::call(node.addr, "PUT", file, "", b"scratch")
+                    .await
+                    .status,
+                200
+            );
+            assert_eq!(
+                super::blobs::call(node.addr, "GET", file, "", b"")
+                    .await
+                    .body,
+                "scratch"
+            );
+            assert_eq!(token, "(none) wasi=unset");
+            secrets(&target)
+                .change(std::slice::from_ref(key), key, |s| {
+                    s.set("probe", "TOKEN", "test")
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            let next = app
+                .deploy_changes(
+                    &deploy_runtime(),
+                    Changes {
+                        config: vec![(
+                            "worker".into(),
+                            Some(wasmkeep_server::env::parse("A=1\n").unwrap()),
+                        )],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .current;
+            assert_eq!(next.trial, current.trial);
+            runs_deploy(&node.service, next.seq).await;
+            assert!(probe(&node, "POST", "webhook").await.contains("trial"));
+            let rolled = app.rollback(false).await.unwrap().current;
+            assert_eq!(rolled.trial, current.trial);
+            runs_deploy(&node.service, rolled.seq).await;
+            assert_eq!(probe(&node, "GET", "fired").await, "0");
+            assert_eq!(probe(&node, "GET", "alarm").await, "12345");
+            assert!(calls(&node, "after").await.is_empty());
+            assert!(seen.is_empty());
+        } else {
+            assert_eq!(token, "original wasi=unset");
+            assert_eq!(webhook, "204");
+            seen.try_recv().unwrap();
+            received(&node, "after", &pending).await;
+            eventually("ordinary alarm fires", async || {
+                probe(&node, "GET", "fired").await == "1"
+            })
+            .await;
+        }
+        stop(node, follow, dir.path()).await;
+        if trial {
+            super::app_delete::delete(&target).await.unwrap();
+            let left = listing(&target).await;
+            assert!(left.contains_key("apps/default/shop/deleted"));
+            assert!(!left.contains_key("apps/default/shop/current"));
+            assert!(left.contains_key("formats/default/shop/floor"));
+            assert!(!left.keys().any(|k| k.starts_with("state/default/shop/")));
+        }
+        assert_eq!(original, listing(&source).await);
+        assert_eq!(pinned, listing(&archive).await);
+    }
+    server.abort();
 }

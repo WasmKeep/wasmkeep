@@ -198,6 +198,7 @@ Usage: `wasmkeep backup restore [OPTIONS] --from <FROM> --app <APP> --bucket <BU
 | `--run <RUN>` |  | The run to restore, by its id from `backup list`. |
 | `--app <APP>` |  | The app to restore, TENANT/APP |
 | `--bucket <BUCKET>` |  | The bucket to restore into, s3://BUCKET[/PREFIX] |
+| `--trial` |  | Restore to an empty root without sealed secrets, outbound calls, alarms or schedules |
 | `--in-place` |  | Replace the state the app has there, after a backup of it in the archive (the undo run). |
 | `--abort` |  | Cancel an empty-root restore before opening; in-place restores only in prepare |
 | `--deploy <DEPLOY>` |  | Which code and secrets the app has afterwards: those in the backup, or the ones it has now. One of: backup, keep. |
