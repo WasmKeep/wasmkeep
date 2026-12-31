@@ -568,9 +568,9 @@ given up only if it waits for that node.
   right store, stop here.
 - At a terminal it then asks. Without a `yes` nothing is given up, and it exits
   with 1.
-- **Without a terminal it does not ask: it gives the writes up at once, with or
-  without `--yes`.** That is so in a pipe, a cron job or `ssh host wasmkeep ...`.
-  To see first what it would give up, run it at a terminal and answer no.
+- `--yes` gives them up without the question. **Without a terminal it is
+  needed**: in a pipe, a cron job or `ssh host wasmkeep ...`. There, without it,
+  the command shows what it would give up, gives up nothing, and exits with 1.
 - It leaves alone an actor that a live node has, one whose record changed or
   cannot be read, and one whose history in the bucket is not whole. Run it again
   for those.

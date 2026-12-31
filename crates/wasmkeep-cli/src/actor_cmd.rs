@@ -118,8 +118,8 @@ pub(super) struct AcceptLossArgs {
     #[arg(long, value_parser = parse_app)]
     app: Option<(String, String)>,
 
-    /// Give the writes up without the question that the command asks at a
-    /// terminal (a script without one is never asked). What would be given up
+    /// Give the writes up without the question that the command asks. Needed
+    /// without a terminal, where nobody can answer it. What would be given up
     /// is shown either way.
     #[arg(long, short)]
     yes: bool,
@@ -597,12 +597,17 @@ pub(super) fn actor_accept_loss(args: &AcceptLossArgs) -> anyhow::Result<()> {
     // Each change is printed as it is made: an error at a later actor must
     // not hide what was already given up, which cannot be undone. A line
     // that cannot be written stops the command before the next actor.
-    // Asked of a person only: a script that ran without a terminal before the
-    // question existed goes on as it did.
+    // Without a terminal nobody can answer: then only --yes gives anything up.
     let person = std::io::IsTerminal::is_terminal(&std::io::stdin())
         && std::io::IsTerminal::is_terminal(&std::io::stderr());
     let mut ask = || {
         use std::io::Write as _;
+        if !person {
+            return Err(std::io::Error::other(
+                "there is no terminal to ask in: nothing given up. To give these writes up, run \
+                 it again with --yes",
+            ));
+        }
         eprint!("Give them up? This cannot be undone. Type yes: ");
         std::io::stderr().flush()?;
         let mut answer = String::new();
@@ -618,11 +623,7 @@ pub(super) fn actor_accept_loss(args: &AcceptLossArgs) -> anyhow::Result<()> {
         },
         // Beside what a script reads, as every warning is.
         say: &mut |line| eprintln!("{line}"),
-        ask: if person && !args.yes {
-            Some(&mut ask)
-        } else {
-            None
-        },
+        ask: if args.yes { None } else { Some(&mut ask) },
     };
     let history = wasmkeep_cli::open_bucket_once(&args.bucket)?;
     rt.block_on(accept_loss_recorded(

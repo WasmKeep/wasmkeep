@@ -205,7 +205,8 @@ pub struct Prune {
     /// The archive that `backup create` wrote, s3://BUCKET[/PREFIX].
     #[arg(long)]
     from: String,
-    /// Keep the newest N complete runs, plus latest, recent runs and pins.
+    /// Keep the newest N complete runs, and the newest N without failed actors, plus latest,
+    /// recent runs and pins.
     #[arg(long)]
     keep_runs: usize,
 }
@@ -267,7 +268,8 @@ pub struct Restore {
     /// The archive's AWS_* settings, for an archive under other credentials, region or endpoint than the target, which keeps the environment's.
     #[arg(long, value_name = "FILE")]
     from_env: Option<PathBuf>,
-    /// The run to restore, by its id from `backup list`. Default: the latest.
+    /// The run to restore, by its id from `backup list`. Default: the latest, unless that is
+    /// the undo run of a restore, which is only taken by its id.
     #[arg(long)]
     run: Option<String>,
     /// The app to restore, TENANT/APP.
@@ -296,7 +298,8 @@ pub struct Restore {
     /// Restore a run in which actors of the app are provisional: these may lack the last writes that a node had told, or hold a branch that the app left out.
     #[arg(long)]
     accept_provisional: bool,
-    /// Allow old nodes and a partial undo backup, with a warning; never live nodes.
+    /// Allow old nodes and a partial undo backup, to make it or to restore it, with a warning;
+    /// never live nodes.
     #[arg(long)]
     force: bool,
     #[command(flatten)]
@@ -802,7 +805,7 @@ impl ActorArchive {
     pub async fn run_id(&self, id: Option<&str>) -> anyhow::Result<String> {
         match id {
             Some(id) => Ok(id.to_owned()),
-            None => latest(&self.store, &self.prefix)
+            None => latest_to_restore(&self.store, &self.prefix)
                 .await?
                 .context("backup has no complete run"),
         }
@@ -1012,6 +1015,20 @@ fn run_began_ms(id: &str) -> Option<i64> {
     let (time, _) = id.split_once('-')?;
     let time = chrono::NaiveDateTime::parse_from_str(time, "%Y%m%dT%H%M%SZ").ok()?;
     Some(time.and_utc().timestamp_millis())
+}
+/// [`latest`], for a restore that names no run. A restore in place leaves its undo run there:
+/// that is the state which was replaced, and is only taken by its id.
+async fn latest_to_restore(store: &Store, prefix: &str) -> anyhow::Result<Option<String>> {
+    let id = latest(store, prefix).await?;
+    if let Some(id) = &id {
+        ensure!(
+            !prune::is_undo(store, prefix, id).await?,
+            "the latest run of the archive, {id}, is the undo run of a restore: it holds the state \
+             that this restore replaced. To bring that state back, give --run {id}. For a backup, \
+             give --run with its id from `wasmkeep backup list`. Nothing was changed"
+        );
+    }
+    Ok(id)
 }
 async fn latest(store: &Store, prefix: &str) -> anyhow::Result<Option<String>> {
     let Some(bytes) = optional(store, &key(prefix, "latest")).await? else {
@@ -3903,6 +3920,18 @@ async fn carry_keys(
         );
     }
     let found = read.has_file_keys(app, &copied.under).await;
+    // A key that is there and does not open has lost nothing: no file is to be deleted for it.
+    if let Err(e) = &found
+        && e.is::<reading::NotOpened>()
+    {
+        return found.with_context(|| {
+            format!(
+                "{}. The data key is there, and so is the file: delete neither. Give each secrets \
+                 key that the app has had with --secrets-key, and run it again",
+                failed()
+            )
+        });
+    }
     found.with_context(|| {
         format!(
             "{}. Bring that data key back, from a backup or from versions the bucket kept, or \
@@ -4201,7 +4230,7 @@ async fn export_actor_in(
 ) -> anyhow::Result<ActorExport> {
     let id = match run_id {
         Some(id) => id.to_owned(),
-        None => latest(store, prefix)
+        None => latest_to_restore(store, prefix)
             .await?
             .context("backup has no complete run")?,
     };

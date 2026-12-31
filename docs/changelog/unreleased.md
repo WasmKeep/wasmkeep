@@ -13,7 +13,35 @@
 
 ### Changed
 
+- **`actor accept-loss` without a terminal needs `--yes`.** Before, in a script,
+  a pipe or `ssh host wasmkeep ...`, it gave the writes up at once and without a
+  question. Now it shows them, gives up nothing and exits with 1. Add `--yes` to
+  a script that runs it.
+- **A restore without `--run` does not take an undo run.** After
+  `backup restore --in-place`, the latest run of the archive is the backup of
+  the state that was replaced. `backup restore` and `actor restore --from` took
+  it without a word, and put that state back. They now refuse and name it: give
+  `--run` with the ID that you want.
+- **`backup restore` into another place refuses if the app has code or secrets
+  there.** It replaced them, and an abort then deleted them. Give
+  `--deploy keep`, or `--in-place --deploy backup`, which makes a backup of them
+  first.
+
 ### Fixed
+
+- **`backup create` could tell you to delete a good file.** It did so when the
+  data key of an encrypted file was there, but the secrets key that you gave did
+  not open it. It now asks for the right secrets key.
+- **`backup restore --abort` before anything was copied deletes nothing.** It
+  deleted the code and the secrets that the app had there before.
+- **`backup prune --keep-runs N` keeps N backups that can be restored.** Runs
+  with failed actors counted too, so the good ones could be removed. The newest
+  N runs are still kept as well, whatever they hold.
+- **An undo run that lacks some actors can be restored after the restore is
+  done,** with `--force`. It was refused for good, although `--force` had made
+  it. The command names the actors that are missing.
+- **`backup restore` says which secrets key the restored secrets need,** unless
+  you gave that key.
 
 - **A request forwarded to a node that refused the connection could wait 30 s
   and then get `504`.** It happened, rarely, when the connection ended at the

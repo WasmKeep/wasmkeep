@@ -856,6 +856,70 @@ async fn emergency_commands_try_once_before_the_first_write() {
     assert_eq!(bucket.taken().len(), before + 1);
 }
 
+/// Without a terminal nobody answers the question: only `--yes` gives writes up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accept_loss_without_a_terminal_needs_yes() {
+    use wasmkeep_cluster::app_format::floor;
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
+    let bucket = s3::S3::start("example", "us-east-1").await;
+    let put = async |at: String, body: Vec<u8>| {
+        bucket.store.put(&at.into(), body.into()).await.unwrap();
+    };
+    put(
+        floor::relative_key("acme", "shop"),
+        floor::encode(floor::OLDEST),
+    )
+    .await;
+    let tail = Tail {
+        node: NodeName::new("n3").unwrap(),
+        store: StoreId([3; 16]),
+        generation: 4,
+    };
+    let record = OwnerRecord {
+        holder: None,
+        generation: 5,
+        recorded: Some(RecordedHead {
+            tail: Some(tail),
+            ..RecordedHead::UNKNOWN
+        }),
+    };
+    let at = "state/acme/shop/owners/c/a";
+    put(at.to_owned(), record.encode()).await;
+    let now = async || {
+        let got = bucket.store.get(&at.into()).await.unwrap();
+        OwnerRecord::decode(&got.bytes().await.unwrap()).unwrap()
+    };
+    let args = ["actor", "accept-loss", "c/a", "--app", "acme/shop"];
+    let run = |yes: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
+            .env_clear()
+            .envs(bucket.settings())
+            .args(args)
+            .args(yes)
+            .args(["--bucket", "s3://example"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let out = run(&[]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("c/a: writes of generation 4 on n3"), "{err}");
+    assert!(
+        err.contains("--yes") && err.contains("nothing given up"),
+        "{err}"
+    );
+    assert_eq!(now().await, record);
+    let out = run(&["--yes"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_ne!(now().await, record);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn state_records_the_copy_check_but_no_key_or_rotation_preview() {
     use wasmkeep_server::secrets::SecretsKey;
