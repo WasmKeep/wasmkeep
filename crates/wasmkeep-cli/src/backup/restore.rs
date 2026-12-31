@@ -1648,6 +1648,11 @@ async fn execute_in(
             }
         }
         check_scheduler_sequence(required, archived_seq)?;
+        // The mark is in the deploy: without one, a later deploy would be an ordinary one.
+        ensure!(
+            !args.trial || served_version.is_some(),
+            "a trial needs a backup with a deploy"
+        );
         if let Some(served) = &served_version {
             let index = manifest_versions
                 .iter()

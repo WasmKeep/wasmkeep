@@ -196,7 +196,13 @@ async fn poll_inner(
     if matches!(args.to, Target::Postgres) {
         let app =
             wasmkeep_server::apps::AppRef::new(store.clone(), prefix, &args.app.0, &args.app.1);
-        app.check_not_deleted().await?;
+        match app.check_not_deleted().await {
+            Err(wasmkeep_server::apps::DeployError::Deleted(_)) => {
+                eprintln!("{}", postgres::NOTHING_TO_READ);
+                return Ok(2);
+            }
+            stands => stands?,
+        }
         // An empty deployment could be a trial whose copy has not published
         // current yet. Only the implicit app has no deploy or restore fence.
         if args.app.0 != "default" || args.app.1 != "default" {

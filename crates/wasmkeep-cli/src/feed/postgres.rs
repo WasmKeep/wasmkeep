@@ -160,6 +160,8 @@ pub(super) async fn poll(
     .await
 }
 
+pub(super) const NOTHING_TO_READ: &str = "app is restoring or deleted; poll writes nothing";
+
 #[allow(clippy::too_many_arguments)]
 async fn poll_dsn(
     args: &Args,
@@ -214,7 +216,7 @@ async fn poll_dsn(
         );
     }
     if markers[0].is_some() || markers[1].is_some() {
-        eprintln!("app is restoring or deleted; poll writes nothing");
+        eprintln!("{NOTHING_TO_READ}");
         return Ok(2);
     }
     let incarnation = serde_json::to_string(&markers[2..])?;

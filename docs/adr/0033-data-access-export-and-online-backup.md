@@ -1655,3 +1655,7 @@ connectors, alarms and jobs. A command-line switch could be forgotten.
 Older nodes treat `restored` as opaque and would still serve. They reject
 the new pointer even within the same minor. A separate object would need
 another read and an absent one could silently open the app.
+
+A start without the bucket never reads the pointer, so the node also marks
+the app's folder in its data directory (`.trial`). A start that is no trial
+refuses such a folder, and a trial refuses one with data of the app itself.

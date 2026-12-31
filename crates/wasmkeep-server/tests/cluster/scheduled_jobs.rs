@@ -733,6 +733,15 @@ async fn trial_restores_real_work_without_sending_it() {
         }
         stop(node, follow, dir.path()).await;
         if trial {
+            // The folder is a trial's, also for a start without the bucket, which knows
+            // nothing of the trial.
+            let mut config = ActorConfig::new(dir.path());
+            (config.tenant, config.app) = ("default".into(), "shop".into());
+            let why = ActorService::new(deploy_runtime(), config, vec![])
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(why.contains("holds the data of a trial"), "{why}");
             super::app_delete::delete(&target).await.unwrap();
             let left = listing(&target).await;
             assert!(left.contains_key("apps/default/shop/deleted"));

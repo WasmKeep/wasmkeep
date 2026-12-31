@@ -265,6 +265,8 @@ impl ActorService {
             c.data_dir_held = held;
             crate::data_home::before_a_cluster(&app_dir).map_err(Error::LocalLayout)?;
         }
+        crate::data_home::keep_trials_apart(&app_dir, config.egress.trial)
+            .map_err(Error::LocalLayout)?;
         // The data directory's marker first: a layout written by a later
         // version refuses the start before anything reads it.
         crate::local_layout::mark(&config.storage.data_dir)?;

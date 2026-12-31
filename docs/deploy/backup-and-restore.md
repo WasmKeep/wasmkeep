@@ -669,7 +669,9 @@ copy holds real personal data and costs as much as a full copy. Plain
 configuration, files, rows and code can all contain credentials.
 
 For an encrypted app, make a separate key for the copy. Keep the live
-key on the machine that runs the restore.
+key on the machine that runs the restore. The copy keeps the live app's
+data keys, sealed under `trial.key`: whoever has that key and the copy
+can also open the live app's encrypted objects. Guard it like the live key.
 
 ```sh
 wasmkeep backup create --bucket s3://live/prod --app acme/shop \
@@ -705,8 +707,14 @@ Alarms and schedules stay pending. There is no manual alarm trigger and
 `app jobs run` is refused. A browser can still follow links or run scripts
 from the copy. Use a separate browser profile and isolate its network.
 
-Deploy, rollback and secret changes keep the trial. Stop the node and run
-`wasmkeep app delete --app acme/shop --bucket s3://scratch/t42`.
+Deploy, rollback and secret changes keep the trial. Its data directory is
+the trial's too: no other start takes it. Use commands of the same version
+as the node: an older `wasmkeep feed` does not know of trials.
+
+When you are done, stop the node and run
+`wasmkeep app delete --app acme/shop --bucket s3://scratch/t42`. Then remove
+the data directory, `trial.key` and, with your bucket's own tool, all that
+is left under the prefix.
 To restore normally, use the original backup and another empty prefix.
 A restore over the trial is refused.
 
