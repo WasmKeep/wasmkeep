@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live poll</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: light dark; --accent: light-dark(#7a3e9d, #cfa3ea); --line: light-dark(#d5d0d9, #433c48); --card: light-dark(#fff, #221e25); --bar: light-dark(#eadcf3, #4a345a); }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: light-dark(#f8f6f9, #161318); font: 16px/1.5 system-ui, sans-serif; }
+  main { max-width: 34rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
+  h1 { overflow-wrap: anywhere; }
+  form { display: grid; gap: 1rem; }
+  label { font-weight: 600; }
+  input, select, textarea, button { font: inherit; width: 100%; min-height: 2.75rem; padding: .5rem .7rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--card); color: inherit; }
+  input, select, textarea { font-weight: 400; }
+  button { cursor: pointer; font-weight: 600; }
+  form button { background: var(--accent); color: light-dark(#fff, #26122f); border-color: transparent; }
+  #options { display: grid; gap: .6rem; }
+  /* The bar is the button's own background, as wide as its share of the votes. */
+  #options button { display: flex; justify-content: space-between; gap: 1rem; text-align: left; font-weight: 400; overflow-wrap: anywhere; background: linear-gradient(var(--bar) 0 0) no-repeat 0 / var(--share) 100% var(--card); transition: background-size .3s; }
+  #options button:disabled { color: inherit; opacity: 1; cursor: default; }
+  #options button[aria-pressed=true] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); font-weight: 600; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  a { color: var(--accent); }
+  [hidden] { display: none; }
+  @media (prefers-reduced-motion: reduce) { #options button { transition: none; } }
+</style>
+</head>
+<body>
+<main>
+  <noscript>This page needs JavaScript.</noscript>
+  <section id="new" hidden>
+    <h1>Ask a question</h1>
+    <form id="make">
+      <label>Question <input id="question" maxlength="200" required></label>
+      <label>Answers, one on each line <textarea id="answers" rows="4" required></textarea></label>
+      <label>Closes after <select id="seconds"><option value="300">5 minutes</option><option value="3600" selected>1 hour</option><option value="86400">1 day</option><option value="604800">1 week</option></select></label>
+      <button>Make the poll</button>
+    </form>
+  </section>
+  <section id="poll" hidden>
+    <h1 id="title"></h1>
+    <div id="options"></div>
+    <p id="total" aria-live="polite"></p>
+    <p><a href="/">Ask another question</a></p>
+  </section>
+  <p id="status" role="status"></p>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const say = (text) => { $('status').textContent = text; };
+const id = /^\/p\/([0-9a-f]{16})$/.exec(location.pathname)?.[1];
+let yours = null;
+
+async function ask(path, body) {
+  try {
+    const answer = await fetch('/api/polls' + path, body && { method: 'POST', body: JSON.stringify(body) });
+    const said = await answer.json().catch(() => ({ error: answer.status === 429 ? 'Too many requests, wait a minute.' : 'Try again.' }));
+    return { ok: answer.ok, status: answer.status, said };
+  } catch {
+    return { ok: false, status: 0, said: { error: 'No answer. Try again.' } };
+  }
+}
+
+function show(poll) {
+  if (poll.yours !== undefined) yours = poll.yours;
+  const total = poll.options.reduce((sum, option) => sum + option.votes, 0);
+  $('title').textContent = document.title = poll.question;
+  poll.options.forEach((option, i) => {
+    // The same buttons each time: a new vote does not take the focus away.
+    const button = $('options').children[i] ?? $('options').appendChild(document.createElement('button'));
+    button.type = 'button';
+    button.disabled = poll.closed || yours !== null;
+    button.setAttribute('aria-pressed', yours === i);
+    button.style.setProperty('--share', (total ? 100 * option.votes / total : 0) + '%');
+    button.replaceChildren(...[option.text, String(option.votes)].map((text) => Object.assign(document.createElement('span'), { textContent: text })));
+    button.onclick = async () => {
+      const { ok, said } = await ask('/' + id + '/vote', { option: i });
+      say(ok ? '' : said.error);
+      if (ok) show(said);
+      else if (said.yours !== undefined) load();
+    };
+  });
+  $('total').textContent = total + (total === 1 ? ' vote. ' : ' votes. ') + (poll.closed ? 'This poll is closed.' : 'Open until ' + new Date(poll.closesAt).toLocaleString() + '.');
+}
+
+async function load() {
+  const { ok, status, said } = await ask('/' + id);
+  if (ok) { $('poll').hidden = false; show(said); say(''); return true; }
+  say(said.error);
+  return status !== 404;
+}
+
+// Each message is the whole poll, so a page that comes back has missed nothing.
+function follow(wait = 1000) {
+  const socket = new WebSocket(location.origin.replace(/^http/, 'ws') + '/api/polls/' + id + '/live');
+  socket.onmessage = (event) => { wait = 1000; show(JSON.parse(event.data)); };
+  socket.onclose = () => setTimeout(() => follow(Math.min(wait * 2, 30000)), wait * (0.5 + Math.random()));
+}
+
+$('make').onsubmit = async (event) => {
+  event.preventDefault();
+  const options = $('answers').value.split('\n').map((line) => line.trim()).filter(Boolean);
+  const { ok, said } = await ask('', { question: $('question').value, options, seconds: Number($('seconds').value) });
+  if (ok) location.href = '/p/' + said.id;
+  else say(said.error);
+};
+if (id) load().then((there) => there && follow());
+else $('new').hidden = false;
+</script>
+</body>
+</html>

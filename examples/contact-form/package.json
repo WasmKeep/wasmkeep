@@ -1,0 +1,14 @@
+{
+  "name": "wasmkeep-example-contact-form",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:front": "wasmkeep-ts build src/front.ts --world front -o front.wasm",
+    "build:form": "wasmkeep-ts build src/form.ts -o form.wasm",
+    "build": "npm run build:front && npm run build:form",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@wasmkeep/sdk": "file:../../sdks/typescript"
+  }
+}

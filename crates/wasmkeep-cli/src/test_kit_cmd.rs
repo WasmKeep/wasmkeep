@@ -597,7 +597,7 @@ impl Kit {
     fn arm(&mut self, death: Death) {
         let (class, name) = death.actor.split_once('/').unwrap_or_default();
         self.bucket.trap(Some(Trap {
-            folder: wasmkeep_server::history_folder(&self.root(), class, name),
+            folder: folder_in_bucket(&wasmkeep_server::history_folder(&self.root(), class, name)),
             skip: 0,
             landed: death.at == At::AfterSave,
         }));
@@ -661,6 +661,12 @@ impl Kit {
         self.target.send_replace(Some(addr));
         Ok(())
     }
+}
+
+/// A history's folder as the bucket's keys have it: the store escapes the `%` of a name that is
+/// encoded already, such as `room-1%3A2027-03-12`.
+fn folder_in_bucket(folder: &str) -> String {
+    format!("{}/", object_store::path::Path::from(folder))
 }
 
 /// Whether two runs saved the same: each actor as often. Two actors at work at once save in
@@ -816,7 +822,14 @@ fn value_files(
 async fn deploy(project: &Project, bucket: &Server, secret: &str) -> anyhow::Result<()> {
     let mut command = Command::new(this_binary()?);
     command
-        .args(["test-kit-deploy", "--bucket", BUCKET_URL, "--project"])
+        // `--yes`: nobody is there to be asked about the static files.
+        .args([
+            "test-kit-deploy",
+            "--yes",
+            "--bucket",
+            BUCKET_URL,
+            "--project",
+        ])
         .arg(&project.path);
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("AWS_") {
@@ -1114,6 +1127,15 @@ mod tests {
         drop(listener);
         let said = who_is_ready(&client, &url, "test-kit-1", START).await;
         assert_eq!(said, Asked::NotYet(None));
+    }
+
+    /// A node dies at the save of an actor whose name the bucket's keys do not have as it is.
+    #[test]
+    fn the_folder_of_a_name_that_is_encoded() {
+        let root = wasmkeep_server::StateRoot::new("", "acme", "booking");
+        let folder = |name| folder_in_bucket(&wasmkeep_server::history_folder(&root, "day", name));
+        assert!(folder("room-1").ends_with("/day/room-1/"));
+        assert!(folder("room-1:2027-03-12").ends_with("/day/room-1%253A2027-03-12/"));
     }
 
     /// Two actors that work at once save in one order and in the other. Each save has

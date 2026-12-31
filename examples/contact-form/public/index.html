@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Contact us</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<main>
+  <h1>Contact us</h1>
+  <!-- A plain form: it works without JavaScript, and in a page of any other site. -->
+  <form method="post" action="/f/contact">
+    <label>Name <input name="name" maxlength="100" autocomplete="name" required></label>
+    <label>Email <input name="email" type="email" maxlength="200" autocomplete="email" required></label>
+    <label>Message <textarea name="message" rows="7" maxlength="5000" required></textarea></label>
+    <!-- The honeypot: out of sight, and out of the way of a keyboard and a screen reader. -->
+    <div class="website" aria-hidden="true"><label>Leave this empty <input name="website" tabindex="-1" autocomplete="off"></label></div>
+    <button>Send</button>
+  </form>
+</main>
+</body>
+</html>

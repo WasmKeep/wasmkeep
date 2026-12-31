@@ -1,0 +1,14 @@
+{
+  "name": "wasmkeep-example-booking",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:front": "wasmkeep-ts build src/front.ts --world front -o front.wasm",
+    "build:booking": "wasmkeep-ts build src/booking.ts -o booking.wasm",
+    "build": "npm run build:front && npm run build:booking",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@wasmkeep/sdk": "file:../../sdks/typescript"
+  }
+}

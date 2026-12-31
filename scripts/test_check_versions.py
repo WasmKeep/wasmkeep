@@ -9,7 +9,8 @@ import unittest
 SCRIPTS = pathlib.Path(__file__).resolve().parent
 PACKAGE = 'sdks/typescript/package.json'
 LOCK = 'sdks/typescript/package-lock.json'
-EXAMPLES = ('ts-counter', 'ts-chat-room', 'ts-big-room', 'ts-page-views', 'ts-jobs', 'ts-scheduled-job', 'ts-workflows', 'ts-db', 'ts-pg', 'ts-redis', 'ts-sharded-kv', 'react-todos')
+EXAMPLES = ('ts-counter', 'ts-chat-room', 'ts-big-room', 'ts-page-views', 'ts-jobs', 'ts-scheduled-job', 'ts-workflows', 'ts-db', 'ts-pg', 'ts-redis', 'ts-sharded-kv', 'react-todos',
+            'booking', 'contact-form', 'live-poll', 'short-links')
 
 
 class Versions(unittest.TestCase):

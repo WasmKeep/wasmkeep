@@ -1,0 +1,14 @@
+{
+  "name": "wasmkeep-example-live-poll",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:front": "wasmkeep-ts build src/front.ts --world front -o front.wasm",
+    "build:poll": "wasmkeep-ts build src/poll.ts -o poll.wasm",
+    "build": "npm run build:front && npm run build:poll",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@wasmkeep/sdk": "file:../../sdks/typescript"
+  }
+}
