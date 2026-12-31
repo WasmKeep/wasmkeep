@@ -318,6 +318,9 @@ pub struct ClusterConfig {
     /// its last history. A day by default, never below two hours from
     /// the command line; tests shorten it.
     pub ended_record_age: Duration,
+    /// How long to keep unused copies of existing actors. None disables
+    /// their reclaim, including under disk pressure.
+    pub local_copy_retention: Option<Duration>,
     /// How long no owner may have called about a tenure held on this
     /// node's witness store before its sweep asks the bucket about it (ADR
     /// 0046, amendments of 2026-12-12 and 2026-12-23): an hour. No flag
@@ -485,6 +488,7 @@ impl ClusterConfig {
             expiry_every: Duration::from_millis(wasmkeep_cluster::expiry::PASS_EVERY_MS),
             expiry_budget: wasmkeep_cluster::expiry::Budget::default(),
             expiry_alarm_pages: wasmkeep_cluster::expiry::ALARM_PAGES_PER_PASS,
+            local_copy_retention: Some(Duration::from_secs(7 * 86400)),
             ended_record_age: Duration::from_millis(wasmkeep_cluster::removal::DEFAULT_AGE_MS),
             witness_sweep_age: crate::cluster::witness::SWEEP_AGE,
             witness_owed_after: Duration::from_secs(15),
@@ -914,6 +918,7 @@ pub(crate) struct Cluster {
     pub(crate) expiry_alarm_pages: usize,
     /// [`ClusterConfig::ended_record_age`].
     ended_record_age: Duration,
+    pub(crate) local_copy_retention: Option<Duration>,
     /// [`ClusterConfig::witness_sweep_age`].
     pub(crate) witness_sweep_age: Duration,
     /// [`ClusterConfig::witness_owed_after`].
@@ -1239,6 +1244,14 @@ impl Cluster {
     pub(crate) fn new(config: &ClusterConfig, root: &StateRoot) -> Result<Arc<Self>, crate::Error> {
         let serves = format!("{}/{}", root.tenant(), root.app());
         let serves = serves.as_str();
+        if config
+            .local_copy_retention
+            .is_some_and(|age| age < Duration::from_secs(3600))
+        {
+            return Err(crate::Error::Config(
+                "local copy retention must be at least one hour".into(),
+            ));
+        }
         let invalid_id =
             |e: InvalidNodeId| crate::Error::InvalidNodeId(config.node_id.clone(), e.to_string());
         // Every bucket request this node makes goes through here (leases,
@@ -1537,6 +1550,7 @@ impl Cluster {
             expiry_budget: config.expiry_budget,
             expiry_alarm_pages: config.expiry_alarm_pages.max(1),
             ended_record_age: config.ended_record_age,
+            local_copy_retention: config.local_copy_retention,
             witness_sweep_age: config.witness_sweep_age,
             witness_owed_after: config.witness_owed_after,
             witness_patience: config.witness_patience,

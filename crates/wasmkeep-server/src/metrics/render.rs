@@ -1063,17 +1063,17 @@ pub(super) fn render_page(
         "Ownership records of ended actors removed with their last history (ADR 0054), by who removed them: the removal pass, idle expiry, or a finisher of a removal another node left.",
         &m.records_removed,
     );
-    counter(
+    family(
         &mut out,
         "wasmkeep_local_reclaimed_total",
-        "Removed actors whose local files this node reclaimed: actors it held before another node removed them (ADR 0054).",
-        m.local_reclaimed.load(Ordering::Relaxed),
+        "Local copies reclaimed on this node, by reason.",
+        &m.local_reclaimed,
     );
-    counter(
+    family(
         &mut out,
         "wasmkeep_local_reclaimed_bytes_total",
-        "Bytes of the local files of removed actors this node reclaimed.",
-        m.local_reclaimed_bytes.load(Ordering::Relaxed),
+        "Bytes of local copies reclaimed on this node, by reason.",
+        &m.local_reclaimed_bytes,
     );
     counter(
         &mut out,

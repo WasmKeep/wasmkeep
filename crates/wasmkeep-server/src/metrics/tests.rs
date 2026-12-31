@@ -668,6 +668,16 @@ fn bounded_families_are_on_the_page_at_zero_from_the_start() {
             "read",
             &SWEEP_UNREADABLE_READS[..],
         ),
+        (
+            "wasmkeep_local_reclaimed_total",
+            "reason",
+            &RECLAIM_REASONS[..],
+        ),
+        (
+            "wasmkeep_local_reclaimed_bytes_total",
+            "reason",
+            &RECLAIM_REASONS[..],
+        ),
         ("wasmkeep_actor_deletes_total", "how", &DELETE_HOWS[..]),
         (
             "wasmkeep_expiry_kept_total",

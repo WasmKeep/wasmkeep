@@ -304,6 +304,18 @@ impl Drop for Live {
 /// at the hold's barrier (ADR 0034, section 6).
 impl Drop for ActorState {
     fn drop(&mut self) {
+        // A use that wrote nothing moved no file's time: its end does, for
+        // the reclaim of unused copies. Not for a job that took no hold.
+        if (self.event_hold.is_some() || self.acquired || self.held.is_some())
+            && self
+                .cluster
+                .as_ref()
+                .is_some_and(|c| c.local_copy_retention.is_some())
+            && let Some(inner) = self.service.get().and_then(std::sync::Weak::upgrade)
+            && let Some(monitor) = &inner.local_copies
+        {
+            monitor.used(&self.address);
+        }
         // A batched hold is parked or released only at the barrier its step
         // before the drop found; otherwise it is dropped now, never parked:
         // after a panic (the mailbox's `CatchUnwind` drops the state outside

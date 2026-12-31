@@ -1,11 +1,17 @@
-//! The reclaim of a removed actor's local files on every node ([ADR 0054],
-//! amendment 25, #719).
+//! Each node sweeps its own copies of actors that ended or went idle.
+//! See [ADR 0054], amendments 25 and 36.
 //!
-//! A removal runs on one node, which removes its own files of the actor;
-//! every other node that held the actor before keeps its copy, and an
-//! empty history would only set that copy aside if the node ever woke the
-//! actor again. Short-lived actors are never woken again: their copies
-//! stayed for good. So each node sweeps its own app folder.
+//! **What the bucket holds.** A copy of an actor that still exists goes only
+//! if it is what the bucket says the actor is now: its ownership record
+//! names the copy's exact position with the copy's checksum, and the listed
+//! history makes a whole plan that ends there, with nothing left out (ADR
+//! 0035, ADR 0068). The record's checksum is what compares the content
+//! (amendment 33); no object of the history is read for it. A bucket put back to an earlier point
+//! counts its generations over the same numbers, but not over the same
+//! checksums. A write only a witness held, or one that was given up, is not
+//! what the record names. A copy of an actor that was written elsewhere
+//! since is older than the record: nothing here proves that the later
+//! history was built on it once its links are collected, so it stays.
 //!
 //! **This bucket root only.** A sidecar records a position, not the bucket
 //! it is a position of, and the app folder is the same whatever bucket or
@@ -18,51 +24,21 @@
 //! `backup restore`), writes the marker again, dated after every file in
 //! the folder, so no copy written before is ever reclaimed. A marker never
 //! outlives a stay elsewhere: one of another place is removed at the
-//! node's start and at every pass, and one is removed at every pass that
-//! finds the app below the upgrade floor of 0.15 ([`forget_marker`]), all
-//! with no request.
+//! node's start and at every pass ([`forget_marker`]).
 //!
-//! **The pass** ([`reclaim_loop`]), every expiry period (or
-//! `ended_record_age`, if shorter, as in tests), on every node, while its
-//! node lease is valid and the app is neither deleted nor restoring and
-//! still at this runtime's epoch, once the app is at the removal's floors
-//! ([`Cluster::reclaim_floor`]: its upgrade floor at 0.15 and a generation
-//! floor above 0). It walks a listing of the app folder taken once a cycle
-//! and sorted, at most [`FILES_PER_PASS`] databases a pass. A database is
-//! a candidate only if its name can be told back (not shortened with a
-//! hash), it is unmodified for `ended_record_age` and the skew bound, its
-//! sidecar parses at a generation at or below the floor and was written
-//! after the marker's time, and no copy a restore set aside is beside it
-//! (all from the listing in hand and two `stat`s). A sidecar left without
-//! its database (a reclaim cut short) is a candidate too. Then one HEAD of
-//! the ownership record: only one absent goes on, to a job, and only while
-//! the node has resident room to spare (a job never makes room by evicting
-//! an actor). A verdict that keeps a file is remembered by the file's
-//! state (sizes and times): one that only the file can change (changed
-//! since its sidecar) until it changes; one the bucket can change (a
-//! record, a history) for [`RECHECK_PASSES`] passes.
+//! Every expiry period the pass examines up to FILES_PER_PASS entries.
+//! It remembers a refusal that only the file can change until the file
+//! changes, one that the bucket can change for an hour, and one of an actor
+//! that exists for a day, or until the walk comes round again. Each job runs in the actor's mailbox and acquires
+//! nothing. An absent record still needs an empty history and a positive
+//! generation floor covering the copy (amendment 25). A live record must
+//! name neither a witness nor a tail (ADR 0046). In either case the exact
+//! local copy goes first and its sidecar last.
 //!
-//! **The job** ([`ActorState::reclaim_local`]), in the actor's mailbox, so
-//! no acquisition, restore or delete on this node runs beside it; it
-//! acquires nothing. Kept if the actor is resident, held, parked, has a
-//! socket, or its database is open. Otherwise the record is read again
-//! (still absent), the history listed (empty), the node lease and the
-//! app's markers checked again, and the file checked to be the exact copy
-//! its sidecar records (no WAL pending, the checksum:
-//! `wasmkeep_storage::local_is_at`), with no copy set aside: then the set
-//! goes, the sidecar last ([`wasmkeep_storage::ActorFiles::reclaim`]).
-//!
-//! Why that is safe: the copy holds what this node's replication last
-//! recorded for that position, which the bucket's history (or, for a
-//! `peer-held` class, a witness the record names) held. A record absent
-//! with an empty history means nothing holds the actor here or anywhere:
-//! no head for the copy to be, no tail on a witness. A later incarnation
-//! is seeded above the floor, and a restore over an empty history would
-//! set the copy aside, never adopt it. The floor itself only keeps copies
-//! newer than the bucket (a root behind them); the marker binds copies to
-//! this root. A file without a sidecar, one changed since it (writes never
-//! recorded), and copies set aside may be data found nowhere else: kept,
-//! as a restore keeps them.
+//! **Used** is the newest time of the database, its WAL and its sidecar. A
+//! wake that wrote nothing moves none of them, so the end of every use
+//! moves the database's ([`ActorFiles::used`]). It decides only when a copy
+//! goes, never whether it may.
 //!
 //! [ADR 0054]: ../../../../docs/adr/0054-ownership-records-that-are-removed.md
 
@@ -71,6 +47,9 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use super::*;
+use wasmkeep_cluster::local_heads::Requirement;
+use wasmkeep_cluster::recorded_head::Position;
+use wasmkeep_cluster::replication::{Listing, Plan, SegmentId, segment_key, snapshot_key};
 use wasmkeep_storage::files::{ActorFiles, SIDECAR, WAL, sidecar};
 
 /// Databases (or lone sidecars) a pass examines, at most.
@@ -79,12 +58,19 @@ pub(crate) const FILES_PER_PASS: usize = 1_000;
 /// Jobs at once.
 const PARALLEL: usize = 4;
 
+/// Objects of one actor whose first bytes are read at once.
+const PEEKS: usize = 8;
+
 /// How long a pass waits for one job.
 const RECLAIM_WAIT: Duration = Duration::from_secs(60);
 
 /// Passes a verdict the bucket can change (a record there, a history not
 /// empty) keeps a file from being examined again.
 pub(crate) const RECHECK_PASSES: u32 = 6;
+
+/// The same for the copy of an actor that exists: a day. It stays what it is
+/// until somebody uses the actor.
+const LIVE_RECHECK_PASSES: u32 = 144;
 
 /// Resident slots a job leaves free: below that, no job this pass.
 const ROOM_KEPT: usize = 2;
@@ -95,67 +81,175 @@ pub(crate) const MARKER: &str = ".reclaim";
 
 /// What a reclaim job did.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Reclaimed {
+enum Reclaimed {
     /// Every file of the set removed: the bytes they held.
-    Removed(u64),
+    Removed(u64, &'static str),
     /// Not removed (why).
     Kept(&'static str),
 }
 
 /// What a job needs to know of the pass that started it.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Bounds {
+struct Bounds {
     /// The generation floor the pass read.
-    pub(super) floor: u64,
+    floor: u64,
     /// The marker's time (ms since the epoch): sidecars written after it
     /// only.
-    pub(super) since_ms: u64,
+    since_ms: u64,
+}
+
+/// What this pass can take. The times are inclusive cutoffs, already
+/// reduced by the clock skew. An unrepresentable cutoff takes nothing.
+#[derive(Clone)]
+struct Pass {
+    bounds: Bounds,
+    root: Arc<str>,
+    removed: Option<SystemTime>,
+    unused: Option<SystemTime>,
+    low: bool,
+}
+
+impl Pass {
+    /// The cutoff of an actor whose record is gone, if the copy is old enough
+    /// and the app's generation floor covers it.
+    fn takes_removed(&self, at: sidecar::Sidecar, stamp: Stamp) -> Option<SystemTime> {
+        self.removed
+            .filter(|t| at.generation <= self.bounds.floor && stamp.old(*t))
+    }
 }
 
 impl ActorState {
-    /// The reclaim job: the actor's local files removed if it is not in
-    /// use here and the bucket has neither its record nor its history, and
-    /// they are an exact copy within `bounds`, with no copy set aside.
-    pub(super) async fn reclaim_local(&mut self, bounds: Bounds, epoch: Arc<str>) -> Reclaimed {
+    async fn reclaim_local(&mut self, pass: Pass, at: sidecar::Sidecar, stamp: Stamp) -> Reclaimed {
         let Some(cluster) = self.cluster.clone() else {
             return Reclaimed::Kept("not in a cluster");
         };
-        if self.held.is_some() || self.live.is_some() || self.db.is_some() {
+        let Some(inner) = self.service.get().and_then(std::sync::Weak::upgrade) else {
+            return Reclaimed::Kept("stopped");
+        };
+        let address = self.address.clone();
+        let storage = self.storage.clone();
+        let path = storage.db_path(address.class(), address.name());
+        let Some(lease) = cluster.lease_epoch_if_valid() else {
+            return Reclaimed::Kept("app");
+        };
+        let idle = {
+            let (cluster, path) = (cluster.clone(), path.clone());
+            let (inner, address) = (inner.clone(), address.clone());
+            move || {
+                cluster.lease_epoch_if_valid() == Some(lease)
+                    && cluster.app_refusal().is_none()
+                    && !inner.mailboxes.is_closed()
+                    && inner.mailboxes.waiting(&address) == 0
+                    && !cluster.local_copy_in_use(&address)
+                    && !inner.rebalance.closing(&address)
+                    && !inner
+                        .restoring
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .contains_key(&address)
+                    && inner.sockets.reserved_by(&address) == 0
+                    && !storage.is_open(&path)
+            }
+        };
+        if self.held.is_some() || self.live.is_some() || self.db.is_some() || !idle() {
             return Reclaimed::Kept("active");
         }
-        if cluster.is_parked(&self.address)
-            || cluster.holds_here(&self.address)
-            || self.sockets.reserved_by(&self.address) > 0
+
+        let owner = || {
+            tokio::time::timeout(
+                cluster.lease_attempt,
+                cluster.owner_record_listed(&self.address),
+            )
+        };
+        let Ok(Ok(before)) = owner().await else {
+            return Reclaimed::Kept("failed");
+        };
+        // As before an acquisition: a node that took no actor since its start
+        // does not know yet whether the app is encrypted.
+        if before.is_some() && cluster.sealing().gate(lease).await.is_err() {
+            return Reclaimed::Kept("failed");
+        }
+        let sealing = cluster.sealing().current();
+        let (reason, cutoff) = match &before {
+            None => {
+                // ADR 0054, amendment 25. Only removal raises the floor
+                // before deleting the record. A live actor can be the
+                // first one in the app, with the floor still zero.
+                let Some(cutoff) = pass.takes_removed(at, stamp) else {
+                    return Reclaimed::Kept("record");
+                };
+                match removal::history_keys(&cluster, &self.address).await {
+                    Ok(keys) if keys.is_empty() => {}
+                    Ok(_) => return Reclaimed::Kept("history"),
+                    Err(_) => return Reclaimed::Kept("failed"),
+                }
+                ("removed", cutoff)
+            }
+            Some((_, Some(record))) => {
+                // Too young for an actor that lives: it may be one that ended,
+                // whose record is about to go.
+                let Some(cutoff) = pass.unused else {
+                    return Reclaimed::Kept("record");
+                };
+                let Some(floor) = Requirement::of_record(record).filter(|_| !record.carries())
+                else {
+                    return Reclaimed::Kept("live record");
+                };
+                if !names(&floor, at) {
+                    return Reclaimed::Kept("live record");
+                }
+                match bucket_has(&cluster, &self.address, at, &floor).await {
+                    Some(true) => {}
+                    Some(false) => return Reclaimed::Kept("live history"),
+                    None => return Reclaimed::Kept("failed"),
+                }
+                ("unused", cutoff)
+            }
+            _ => return Reclaimed::Kept("record"),
+        };
+        // Bracket the listing with the same record (including its
+        // version). A release, acquisition or a new tail means try later.
+        if cluster.app_epoch_is(&self.epoch).await.is_err()
+            || !matches!(read_root(&cluster).await, Ok(Some(id)) if format!("{} {id}", place_of(&cluster)) == *pass.root)
+            || !matches!(owner().await, Ok(Ok(after)) if after == before)
+            || !idle()
         {
-            return Reclaimed::Kept("active");
-        }
-        let path = self
-            .storage
-            .db_path(self.address.class(), self.address.name());
-        if self.storage.is_open(&path) {
-            return Reclaimed::Kept("open");
-        }
-        match record_absent(&cluster, &self.address).await {
-            Some(true) => {}
-            Some(false) => return Reclaimed::Kept("record"),
-            None => return Reclaimed::Kept("failed"),
-        }
-        match removal::history_keys(&cluster, &self.address).await {
-            Ok(keys) if keys.is_empty() => {}
-            Ok(_) => return Reclaimed::Kept("history"),
-            Err(_) => return Reclaimed::Kept("failed"),
-        }
-        if !cluster.node_lease_valid() || cluster.app_epoch_is(&epoch).await.is_err() {
             return Reclaimed::Kept("app");
         }
-        // An accepted job runs to its end even if the pass stops waiting
-        // (`Mailboxes::submit_wait`), so the mailbox takes no other job of
-        // the actor before this blocking task returns.
-        let removed = tokio::task::spawn_blocking(move || remove_set(&path, bounds)).await;
+        // An accepted job stays in the mailbox through the blocking
+        // delete, even if the pass stops waiting.
+        let removed = tokio::task::spawn_blocking(move || {
+            let still_idle = || {
+                if !stamp.old(cutoff) || Stamp::of(&path) != Some(stamp) {
+                    return false;
+                }
+                if reason == "unused"
+                    && (cluster.sealing().blocked()
+                        || cluster.sealing().current() != sealing
+                        || (pass.low && !disk_low(&inner)))
+                {
+                    return false;
+                }
+                let Some(dir) = path.parent().and_then(Path::parent) else {
+                    return false;
+                };
+                std::fs::read_to_string(dir.join(MARKER))
+                    .ok()
+                    .and_then(|s| Marker::decode(&s))
+                    .is_some_and(|m| {
+                        m.root == *pass.root
+                            && m.since_ms == pass.bounds.since_ms
+                            && m.max_floor >= pass.bounds.floor
+                    })
+                    && idle()
+            };
+            remove_checked(&path, pass.bounds, Some(at), reason, still_idle)
+        })
+        .await;
         match removed {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(e)) => {
-                tracing::warn!(app = %crate::logging::app(&self.address), actor = %crate::logging::actor(&self.address), error = %e, "reclaiming a removed actor's local files failed");
+                tracing::warn!(app = %crate::logging::app(&self.address), actor = %crate::logging::actor(&self.address), error = %e, "reclaiming local files failed");
                 Reclaimed::Kept("failed")
             }
             Err(_) => Reclaimed::Kept("failed"),
@@ -163,36 +257,153 @@ impl ActorState {
     }
 }
 
-/// Removes the set of files of the database at `path` if it is the exact
-/// copy its sidecar records (parses, at or below `bounds.floor`, written
-/// after `bounds.since_ms`, no WAL pending, its checksum) and no copy was
-/// set aside: what it removed. A sidecar left without its database goes
-/// alone. Anything else may hold writes never recorded, and is kept, as a
-/// restore keeps it.
+/// Whether the bucket holds all of the copy at `at`, which `floor`, the
+/// actor's record, names: listed now, and each object of the plan one
+/// that the app takes. `None`: no answer.
+async fn bucket_has(
+    cluster: &Cluster,
+    address: &ActorAddress,
+    at: sidecar::Sidecar,
+    floor: &Requirement,
+) -> Option<bool> {
+    let prefix = format!("{}/", cluster.history_key(address));
+    let listing = crate::replica::list_listed(&cluster.store, &prefix, Some(cluster.lease_attempt));
+    let listed = tokio::time::timeout(cluster.lease_attempt, listing)
+        .await
+        .ok()?
+        .ok()?;
+    let Some((plan, listing)) = plan_to(at, floor, listed.iter().map(|(k, _)| k.as_str())) else {
+        return Some(false);
+    };
+    if !cluster.sealing().encrypts()? {
+        return Some(true);
+    }
+    // The first bytes of each say under which key it is sealed. A
+    // restore opens no other.
+    let keys: std::collections::HashSet<String> = listing
+        .segments
+        .iter()
+        .filter(|s| plan.segments.contains(&s.id))
+        .map(segment_key)
+        .chain(plan.snapshot.map(snapshot_key))
+        .collect();
+    let mut places = Vec::new();
+    for (key, meta) in &listed {
+        if keys.contains(key) {
+            places.push(&meta.location);
+        }
+    }
+    if places.len() != plan.segments.len() + usize::from(plan.snapshot.is_some()) {
+        return Some(false);
+    }
+    let all_taken = async {
+        for some in places.chunks(PEEKS) {
+            let mut looks = Vec::new();
+            for at in some {
+                looks.push(cluster.sealing().takes(&*cluster.store, at));
+            }
+            let taken = futures_util::future::try_join_all(looks).await?;
+            if taken.contains(&false) {
+                return Ok(false);
+            }
+        }
+        Ok::<_, object_store::Error>(true)
+    };
+    tokio::time::timeout(cluster.lease_attempt, all_taken)
+        .await
+        .ok()?
+        .ok()
+}
+
+/// Whether the record behind `floor` names the exact copy at `at`: its
+/// position, and its content by the checksum.
+fn names(floor: &Requirement, at: sidecar::Sidecar) -> bool {
+    floor.head
+        == Position::Known {
+            generation: at.generation,
+            txid: at.txid,
+            checksum: at.checksum,
+        }
+}
+
+/// The plan of a restore from the history listed as `keys`, if it is whole,
+/// leaves nothing out and ends at the copy at `at`, which `floor` names.
+fn plan_to<'a>(
+    at: sidecar::Sidecar,
+    floor: &Requirement,
+    keys: impl ExactSizeIterator<Item = &'a str>,
+) -> Option<(Plan, Listing)> {
+    use wasmkeep_cluster::{ancestry, tenure};
+    let count = keys.len();
+    let mut listing = Listing::from_keys(keys);
+    if !names(floor, at)
+        || at.txid == 0
+        || at.generation == 0
+        || listing.snapshots.len() + listing.segments.len() != count
+        || ancestry::leave_out(&mut listing, Some(floor)) != 0
+    {
+        return None;
+    }
+    let plan = tenure::judge::<()>(&listing, Some(floor), tenure::Asked::default())
+        .ok()?
+        .plan;
+    let copy = SegmentId {
+        generation: at.generation,
+        txid: at.txid,
+    };
+    (plan.head() == copy).then_some((plan, listing))
+}
+
+#[cfg(test)]
 fn remove_set(path: &Path, bounds: Bounds) -> Result<Reclaimed, String> {
+    remove_checked(path, bounds, None, "removed", || true)
+}
+
+fn remove_checked(
+    path: &Path,
+    bounds: Bounds,
+    expected: Option<sidecar::Sidecar>,
+    reason: &'static str,
+    ready: impl FnOnce() -> bool,
+) -> Result<Reclaimed, String> {
     let files = ActorFiles::new(path);
     let Some(at) = sidecar::read(&files) else {
         return Ok(Reclaimed::Kept("sidecar"));
     };
-    if at.generation > bounds.floor || !written_after(&files.with(SIDECAR), bounds.since_ms) {
+    if expected.is_some_and(|e| e != at)
+        || (reason == "removed" && at.generation > bounds.floor)
+        || !written_after(&files.with(SIDECAR), bounds.since_ms)
+    {
         return Ok(Reclaimed::Kept("sidecar"));
+    }
+    let db = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        _ => return Ok(Reclaimed::Kept("failed")),
+    };
+    if db {
+        if wasmkeep_storage::local_is_at(path, at.generation, at.txid)
+            .is_none_or(|sum| sum.value() != at.checksum)
+        {
+            return Ok(Reclaimed::Kept("changed"));
+        }
+    } else if !matches!(std::fs::symlink_metadata(files.with(WAL)),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+    {
+        return Ok(Reclaimed::Kept("changed"));
     }
     if !files.copies().map_err(|e| e.to_string())?.is_empty() {
         return Ok(Reclaimed::Kept("copies"));
     }
-    let db_there = std::fs::symlink_metadata(path).is_ok();
-    if !db_there {
-        if std::fs::symlink_metadata(files.with(WAL)).is_ok() {
-            return Ok(Reclaimed::Kept("changed"));
-        }
-        let bytes = files.reclaim_sidecar().map_err(|e| format!("{e:#}"))?;
-        return Ok(Reclaimed::Removed(bytes));
+    if sidecar::read(&files) != Some(at) || !ready() {
+        return Ok(Reclaimed::Kept("busy"));
     }
-    if wasmkeep_storage::local_is_at(path, at.generation, at.txid).is_none() {
-        return Ok(Reclaimed::Kept("changed"));
+    let bytes = if db {
+        files.reclaim()
+    } else {
+        files.reclaim_sidecar()
     }
-    let bytes = files.reclaim().map_err(|e| format!("{e:#}"))?;
-    Ok(Reclaimed::Removed(bytes))
+    .map_err(|e| format!("{e:#}"))?;
+    Ok(Reclaimed::Removed(bytes, reason))
 }
 
 /// Whether `path` was last written after `since_ms` (ms since the epoch).
@@ -202,18 +413,6 @@ fn written_after(path: &Path, since_ms: u64) -> bool {
         .ok()
         .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
         .is_some_and(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX) > since_ms)
-}
-
-/// Whether `address`'s ownership record is absent from the bucket:
-/// `None` without an answer.
-async fn record_absent(cluster: &Cluster, address: &ActorAddress) -> Option<bool> {
-    use object_store::ObjectStoreExt as _;
-    let path = cluster.location(&cluster.owner_key(address));
-    match tokio::time::timeout(cluster.lease_attempt, cluster.store.head(&path)).await {
-        Ok(Ok(_)) => Some(false),
-        Ok(Err(object_store::Error::NotFound { .. })) => Some(true),
-        _ => None,
-    }
 }
 
 /// The marker's content ([`MARKER`]).
@@ -374,22 +573,26 @@ struct Entry {
 }
 
 /// What a file looked like when a verdict kept it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Stamp(Vec<Option<(u64, SystemTime)>>);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp([Option<(u64, SystemTime)>; 3]);
 
 impl Stamp {
-    fn of(db: &Path) -> Self {
+    fn of(db: &Path) -> Option<Self> {
         let files = ActorFiles::new(db);
-        Self(
-            [db.to_owned(), files.with(WAL), files.with(SIDECAR)]
-                .iter()
-                .map(|p| {
-                    std::fs::symlink_metadata(p)
-                        .ok()
-                        .and_then(|m| Some((m.len(), m.modified().ok()?)))
-                })
-                .collect(),
-        )
+        let stat = |p: &Path| match std::fs::symlink_metadata(p) {
+            Ok(m) if m.is_file() => Some(Some((m.len(), m.modified().ok()?))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+            _ => None,
+        };
+        Some(Self([
+            stat(db)?,
+            stat(&files.with(WAL))?,
+            stat(&files.with(SIDECAR))?,
+        ]))
+    }
+
+    fn old(&self, cutoff: SystemTime) -> bool {
+        self.0[2].is_some() && self.0.iter().flatten().all(|(_, t)| *t <= cutoff)
     }
 }
 
@@ -446,18 +649,63 @@ pub(super) async fn count_copies_loop(service: std::sync::Weak<ServiceInner>, di
 
 /// Every pass period: one pass. Runs until the service is dropped or
 /// stops.
-pub(super) async fn reclaim_loop(
-    service: std::sync::Weak<ServiceInner>,
-    cluster: Arc<Cluster>,
-    storage: Storage,
-    epoch: String,
-) {
+pub(super) async fn reclaim_loop(service: std::sync::Weak<ServiceInner>, cluster: Arc<Cluster>) {
     let every = cluster
         .expiry_every
         .min(cluster.ended_record_age())
         .max(Duration::from_millis(100));
-    let epoch: Arc<str> = Arc::from(epoch);
     let mut sweep = Sweep::default();
+    loop {
+        {
+            let Some(inner) = service.upgrade() else {
+                return;
+            };
+            if inner.mailboxes.is_closed() {
+                return;
+            }
+            run_pass(&inner, &cluster, &mut sweep).await;
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl ActorService {
+    /// Run a fresh pass with the reclaim clock advanced, independently of leases.
+    #[doc(hidden)]
+    pub async fn reclaim_for_tests(&self, ahead: Duration, low: bool) -> Vec<Option<u64>> {
+        let mut sweep = Sweep::default();
+        if let (Some(m), Some(c)) = (&self.inner.local_copies, &self.inner.cluster) {
+            m.ahead
+                .store(ahead.as_secs(), std::sync::atomic::Ordering::Release);
+            m.low.store(low, std::sync::atomic::Ordering::Release);
+            run_pass(&self.inner, c, &mut sweep).await;
+        }
+        let waits = |k: &Kept| k.until.map(|until| until - sweep.passes);
+        sweep.kept.values().map(waits).collect()
+    }
+}
+
+fn disk_low(inner: &ServiceInner) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    #[cfg(feature = "test-hooks")]
+    if inner
+        .local_copies
+        .as_ref()
+        .is_some_and(|m| m.low.load(Acquire))
+    {
+        return true;
+    }
+    inner.disk_low.load(Acquire)
+        && now_ms().saturating_sub(inner.disk_sampled_ms.load(Acquire))
+            <= disk::DISK_SAMPLE_STALE.as_millis() as u64
+}
+
+async fn run_pass(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, sweep: &mut Sweep) {
+    let Some(monitor) = &inner.local_copies else {
+        return;
+    };
+    let storage = &monitor.storage;
     let dir = storage.config().data_dir.join(&storage.state().dir);
     let held = crate::cluster::witness::folder_of(
         &storage.config().data_dir,
@@ -467,72 +715,61 @@ pub(super) async fn reclaim_loop(
             cluster.state_root().app()
         ),
     );
-    // The root, read once (the process serves one); the first pass at
-    // once, so the marker is written (or kept) before this node writes any
-    // sidecar under this root, once the app is at the upgrade floor of
-    // 0.15.
-    let mut root: Option<String> = None;
-    let mut first = true;
-    loop {
-        if !first {
-            tokio::time::sleep(every).await;
-        }
-        first = false;
-        let Some(inner) = service.upgrade() else {
-            return;
-        };
-        if inner.mailboxes.is_closed() {
-            return;
-        }
-        // A marker of another place goes first, with no request.
-        let place = place_of(&cluster);
-        let forgot = {
-            let (dir, place) = (dir.clone(), place.clone());
-            tokio::task::spawn_blocking(move || forget_marker(&dir, Some(&place))).await
-        };
-        if !matches!(forgot, Ok(Ok(_))) {
-            continue;
-        }
-        let Ok((removals, floor)) = cluster.reclaim_floor().await else {
-            continue;
-        };
-        // A fenced node, or an app deleted, restoring or of another epoch,
-        // reads and writes nothing more (no root id is created).
-        if cluster.app_refusal().is_some() || !cluster.node_lease_valid() {
-            continue;
-        }
-        if cluster.app_epoch_is(&epoch).await.is_err() {
-            continue;
-        }
-        let root = match &root {
-            Some(root) => root.clone(),
-            None => match root_name(&cluster).await {
-                Ok(name) => root.insert(name).clone(),
-                Err(e) => {
-                    tracing::debug!(error = %e, "reclaim: the bucket root's id");
-                    continue;
-                }
-            },
-        };
-        let since = {
-            let (dir, held) = (dir.clone(), held.clone());
-            tokio::task::spawn_blocking(move || marker_since(&dir, Some(&held), &root, floor)).await
-        };
-        let since_ms = match since {
-            Ok(Ok(Some(since))) => since,
-            Ok(Ok(None)) => continue,
-            Ok(Err(e)) => {
-                tracing::warn!(error = %e, "reclaim: writing the marker of the bucket root failed");
-                continue;
-            }
-            Err(_) => continue,
-        };
-        if !removals {
-            continue;
-        }
-        let bounds = Bounds { floor, since_ms };
-        reclaim_pass(&inner, &cluster, dir.clone(), bounds, &epoch, &mut sweep).await;
+    let place = place_of(cluster);
+    let d = dir.clone();
+    if !matches!(
+        tokio::task::spawn_blocking(move || forget_marker(&d, Some(&place))).await,
+        Ok(Ok(_))
+    ) {
+        return;
     }
+    let Ok((removals, floor)) = cluster.reclaim_floor().await else {
+        return;
+    };
+    if cluster.app_refusal().is_some()
+        || !cluster.node_lease_valid()
+        || cluster.removal_app_epoch_ok().await.is_err()
+    {
+        return;
+    }
+    let root = match root_name(cluster).await {
+        Ok(root) => root,
+        Err(e) => {
+            tracing::debug!(error=%e,"reclaim: the bucket root's id");
+            return;
+        }
+    };
+    let (d, r) = (dir.clone(), root.clone());
+    let since = tokio::task::spawn_blocking(move || marker_since(&d, Some(&held), &r, floor)).await;
+    let since_ms = match since {
+        Ok(Ok(Some(since))) => since,
+        Ok(Err(e)) => {
+            tracing::warn!(error=%e,"reclaim: writing the marker of the bucket root failed");
+            return;
+        }
+        _ => return,
+    };
+    let low = disk_low(inner);
+    let now = monitor.now();
+    let skew = Duration::from_millis(cluster.lease_config.max_skew_ms());
+    let cutoff = |age: Duration| now.checked_sub(age.saturating_add(skew));
+    let unused = cluster
+        .local_copy_retention
+        .and_then(|keep| cutoff(if low { Duration::from_secs(3600) } else { keep }));
+    let removed = removals
+        .then(|| cutoff(cluster.ended_record_age()))
+        .flatten();
+    if unused.is_none() && removed.is_none() {
+        return;
+    }
+    let pass = Pass {
+        bounds: Bounds { floor, since_ms },
+        root: root.into(),
+        unused,
+        removed,
+        low,
+    };
+    reclaim_pass(inner, cluster, dir, pass, sweep).await;
 }
 
 /// What an absent ownership record must rest on for the witness store's
@@ -585,36 +822,43 @@ pub(crate) const ROOT_ID: &str = "reclaim-root";
 /// Its body's first line.
 const ROOT_ID_HEADER: &str = "wasmkeep-reclaim-root 1";
 
-/// The bucket root this node reclaims for: the store, the prefix, the app,
-/// and the root's own id ([`ROOT_ID`], read, or written if absent). `Err`:
-/// no answer, or a body this node cannot read.
-async fn root_name(cluster: &Cluster) -> Result<String, String> {
-    use object_store::{ObjectStoreExt as _, PutMode, PutOptions, PutPayload};
+fn root_path(cluster: &Cluster) -> object_store::path::Path {
     let root = cluster.state_root();
-    let path = object_store::path::Path::from(format!(
+    object_store::path::Path::from(format!(
         "{}apps/{}/{}/{ROOT_ID}",
         root.prefix(),
         root.tenant(),
         root.app()
-    ));
-    let read = async || -> Result<Option<String>, String> {
-        let got = tokio::time::timeout(cluster.lease_attempt, async {
-            match cluster.store.get(&path).await {
-                Ok(got) => got.bytes().await.map(|b| Some(b.to_vec())),
-                Err(object_store::Error::NotFound { .. }) => Ok(None),
-                Err(e) => Err(e),
-            }
-        })
-        .await
-        .map_err(|_| "reading the root's id: no answer".to_owned())?
-        .map_err(|e| format!("reading the root's id: {e}"))?;
-        let Some(body) = got else {
-            return Ok(None);
-        };
-        let text = String::from_utf8(body).map_err(|_| "the root's id is not text".to_owned())?;
-        root_id_of(&text).map(Some)
+    ))
+}
+
+/// Recheck without ever creating a missing id in a job.
+async fn read_root(cluster: &Cluster) -> Result<Option<String>, String> {
+    use object_store::ObjectStoreExt as _;
+    let path = root_path(cluster);
+    let got = tokio::time::timeout(cluster.lease_attempt, async {
+        match cluster.store.get(&path).await {
+            Ok(got) => got.bytes().await.map(|b| Some(b.to_vec())),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    })
+    .await
+    .map_err(|_| "reading the root's id: no answer".to_owned())?
+    .map_err(|e| format!("reading the root's id: {e}"))?;
+    let Some(body) = got else {
+        return Ok(None);
     };
-    let id = match read().await? {
+    let text = String::from_utf8(body).map_err(|_| "the root's id is not text".to_owned())?;
+    root_id_of(&text).map(Some)
+}
+
+/// The bucket root this node reclaims for: the store, the prefix, the app,
+/// and the root's own id (read, or written if absent).
+async fn root_name(cluster: &Cluster) -> Result<String, String> {
+    use object_store::{PutMode, PutOptions, PutPayload};
+    let path = root_path(cluster);
+    let id = match read_root(cluster).await? {
         Some(id) => id,
         None => {
             let id = crate::blobs::random_id().map_err(|e| format!("{e:?}"))?;
@@ -632,7 +876,7 @@ async fn root_name(cluster: &Cluster) -> Result<String, String> {
             match put {
                 Ok(_) => id,
                 // Another node wrote it first: its id.
-                Err(object_store::Error::AlreadyExists { .. }) => read()
+                Err(object_store::Error::AlreadyExists { .. }) => read_root(cluster)
                     .await?
                     .ok_or_else(|| "the root's id went away".to_owned())?,
                 Err(e) => return Err(format!("writing the root's id: {e}")),
@@ -674,8 +918,7 @@ async fn reclaim_pass(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
     dir: PathBuf,
-    bounds: Bounds,
-    epoch: &Arc<str>,
+    pass: Pass,
     sweep: &mut Sweep,
 ) {
     sweep.passes += 1;
@@ -692,37 +935,40 @@ async fn reclaim_pass(
     let end = (sweep.at + FILES_PER_PASS).min(sweep.listing.len());
     let slice = sweep.listing[sweep.at..end].to_vec();
     sweep.at = end;
-    let skew = Duration::from_millis(cluster.lease_config.max_skew_ms());
-    let unmodified_for = cluster.ended_record_age().saturating_add(skew);
-    let kept = sweep.kept.clone();
     let passes = sweep.passes;
-    let Ok(found) = tokio::task::spawn_blocking(move || {
-        candidates(slice, &kept, passes, bounds, unmodified_for)
-    })
-    .await
+    let checks = pass.clone();
+    // Move only the verdicts in this slice, not a clone of the whole app.
+    let kept: HashMap<_, _> = slice
+        .iter()
+        .filter_map(|e| sweep.kept.get(&e.db).map(|k| (e.db.clone(), k.clone())))
+        .collect();
+    let Ok(found) =
+        tokio::task::spawn_blocking(move || candidates(slice, &kept, passes, &checks)).await
     else {
         return;
     };
     for batch in found.chunks(PARALLEL) {
-        let verdicts = futures_util::future::join_all(
-            batch
-                .iter()
-                .map(|c| examine(inner, cluster, c, bounds, epoch)),
-        )
-        .await;
+        let verdicts =
+            futures_util::future::join_all(batch.iter().map(|c| examine(inner, cluster, c, &pass)))
+                .await;
         for (c, verdict) in batch.iter().zip(verdicts) {
             let until = match verdict {
-                // Only the file can change these.
-                Some("changed" | "sidecar" | "copies") => None,
-                // The bucket can.
-                Some("record" | "history") => Some(passes + u64::from(RECHECK_PASSES)),
+                Some("changed" | "sidecar") => None,
+                Some("record" | "history" | "failed" | "app") => {
+                    Some(passes + u64::from(RECHECK_PASSES))
+                }
+                Some("live record" | "live history") => {
+                    Some(passes + u64::from(LIVE_RECHECK_PASSES))
+                }
                 _ => continue,
             };
-            let db = c.db.clone();
-            let stamp = tokio::task::spawn_blocking(move || Stamp::of(&db)).await;
-            if let Ok(stamp) = stamp {
-                sweep.kept.insert(c.db.clone(), Kept { stamp, until });
-            }
+            sweep.kept.insert(
+                c.entry.db.clone(),
+                Kept {
+                    stamp: c.stamp,
+                    until,
+                },
+            );
         }
     }
 }
@@ -785,54 +1031,50 @@ fn listing(dir: &Path) -> Vec<Entry> {
     out
 }
 
-/// The entries of `slice` worth a HEAD: no copy set aside, no verdict
-/// still standing, unmodified for `unmodified_for`, a sidecar at or below
-/// the floor written after the marker's time.
+struct Candidate {
+    entry: Entry,
+    stamp: Stamp,
+    at: sidecar::Sidecar,
+}
+
 fn candidates(
     slice: Vec<Entry>,
     kept: &HashMap<PathBuf, Kept>,
-    pass: u64,
-    bounds: Bounds,
-    unmodified_for: Duration,
-) -> Vec<Entry> {
-    let now = SystemTime::now();
+    number: u64,
+    pass: &Pass,
+) -> Vec<Candidate> {
     slice
         .into_iter()
-        .filter(|e| {
-            if e.copies {
-                return false;
+        .filter_map(|entry| {
+            if entry.copies {
+                return None;
             }
-            if let Some(k) = kept.get(&e.db)
-                && k.until.is_none_or(|until| pass < until)
-                && k.stamp == Stamp::of(&e.db)
+            let stamp = Stamp::of(&entry.db)?;
+            if kept
+                .get(&entry.db)
+                .is_some_and(|k| k.until.is_none_or(|until| number < until) && k.stamp == stamp)
             {
-                return false;
+                return None;
             }
-            let files = ActorFiles::new(&e.db);
-            // The database, or the sidecar of one that is gone.
-            let newest = [e.db.clone(), files.with(SIDECAR)]
-                .iter()
-                .filter_map(|p| std::fs::symlink_metadata(p).ok()?.modified().ok())
-                .max();
-            let old_enough = newest
-                .and_then(|at| now.duration_since(at).ok())
-                .is_some_and(|age| age >= unmodified_for);
-            old_enough
-                && sidecar::read(&files).is_some_and(|at| at.generation <= bounds.floor)
-                && written_after(&files.with(SIDECAR), bounds.since_ms)
+            let files = ActorFiles::new(&entry.db);
+            let at = sidecar::read(&files)?;
+            let removed = pass.takes_removed(at, stamp).is_some();
+            let unused = pass.unused.is_some_and(|t| stamp.old(t));
+            if !(removed || unused) || !written_after(&files.with(SIDECAR), pass.bounds.since_ms) {
+                return None;
+            }
+            Some(Candidate { entry, stamp, at })
         })
         .collect()
 }
 
-/// One candidate: a HEAD of its record, and the job if it is absent. The
-/// verdict if one kept it.
 async fn examine(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
-    c: &Entry,
-    bounds: Bounds,
-    epoch: &Arc<str>,
+    candidate: &Candidate,
+    pass: &Pass,
 ) -> Option<&'static str> {
+    let c = &candidate.entry;
     if !read(&inner.classes).contains_key(&c.class) {
         return None;
     }
@@ -849,22 +1091,20 @@ async fn examine(
     {
         return None;
     }
-    match record_absent(cluster, &address).await {
-        Some(true) => {}
-        Some(false) => return Some("record"),
-        None => return None,
-    }
+    let mut pass = pass.clone();
+    pass.unused = pass.unused.filter(|t| candidate.stamp.old(*t));
     // A job never makes room by evicting a resident actor.
     let share = inner.mailboxes.resident_share();
     if share.residents + ROOM_KEPT > share.cap || share.process + ROOM_KEPT > share.limit {
         return None;
     }
-    let epoch = Arc::clone(epoch);
+    let at = candidate.at;
+    let stamp = candidate.stamp;
     let job =
         inner
             .mailboxes
             .submit_wait(&address, ADMISSION_WAIT, move |state: &mut ActorState| {
-                Box::pin(state.reclaim_local(bounds, epoch))
+                Box::pin(state.reclaim_local(pass, at, stamp))
             });
     let outcome = match tokio::time::timeout(RECLAIM_WAIT, job).await {
         Ok(Ok(outcome)) => outcome,
@@ -875,9 +1115,9 @@ async fn examine(
         inner.mailboxes.hibernate(&address);
     }
     match outcome {
-        Reclaimed::Removed(bytes) => {
-            crate::metrics::local_reclaimed(bytes);
-            tracing::info!(app = %crate::logging::app(&address), actor = %crate::logging::actor(&address), bytes, "reclaimed a removed actor's local files");
+        Reclaimed::Removed(bytes, reason) => {
+            crate::metrics::local_reclaimed(bytes, reason);
+            tracing::info!(app = %crate::logging::app(&address), actor = %crate::logging::actor(&address), bytes, reason, "reclaimed local files");
             None
         }
         Reclaimed::Kept(why) => {
@@ -941,12 +1181,47 @@ mod tests {
     }
 
     #[test]
+    fn the_newest_file_counts_and_a_verdict_expires_or_loses_its_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = replicated(&dir, 3, None);
+        let entries = listing(f.db().parent().unwrap().parent().unwrap());
+        let cutoff = SystemTime::now() + Duration::from_secs(10);
+        let pass = Pass {
+            bounds: at(0),
+            root: "r".into(),
+            removed: None,
+            unused: Some(cutoff),
+            low: false,
+        };
+        let found =
+            |kept: &HashMap<PathBuf, Kept>, n| candidates(entries.clone(), kept, n, &pass).len();
+        let kept = HashMap::from([(
+            f.db().to_owned(),
+            Kept {
+                stamp: Stamp::of(f.db()).unwrap(),
+                until: Some(7),
+            },
+        )]);
+        assert_eq!(found(&kept, 6), 0);
+        assert_eq!(found(&kept, 7), 1);
+        std::fs::write(f.with(WAL), []).unwrap();
+        assert_eq!(found(&kept, 6), 1);
+        for path in [f.with(WAL), f.with(SIDECAR), f.db().to_owned()] {
+            let file = std::fs::File::open(&path).unwrap();
+            file.set_modified(cutoff + Duration::from_secs(1)).unwrap();
+            assert_eq!(found(&kept, 7), 0);
+            file.set_modified(cutoff).unwrap();
+            assert_eq!(found(&kept, 7), 1);
+        }
+    }
+
+    #[test]
     fn an_exact_copy_at_or_below_the_floor_is_removed_whole() {
         let dir = tempfile::tempdir().unwrap();
         let files = replicated(&dir, 2, None);
         assert!(matches!(
             remove_set(files.db(), at(2)),
-            Ok(Reclaimed::Removed(n)) if n > 0
+            Ok(Reclaimed::Removed(n,"removed")) if n > 0
         ));
         assert!(!any_file(&files), "files left");
     }
@@ -1020,7 +1295,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let files = replicated(&dir, 2, None);
         std::fs::remove_file(files.db()).unwrap();
-        assert!(matches!(remove_set(files.db(), at(5)), Ok(Reclaimed::Removed(n)) if n > 0));
+        assert!(
+            matches!(remove_set(files.db(), at(5)), Ok(Reclaimed::Removed(n,"removed")) if n > 0)
+        );
         assert!(!any_file(&files), "files left");
     }
 
@@ -1131,5 +1408,81 @@ mod tests {
                 ("c".to_owned(), "c".to_owned(), false),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use wasmkeep_cluster::recorded_head::{Completeness, Position};
+    use wasmkeep_cluster::replication::{Segment, segment_key, snapshot_key};
+
+    fn id(generation: u64, txid: u64) -> SegmentId {
+        SegmentId { generation, txid }
+    }
+    fn wal(id: SegmentId, parent_generation: u64) -> String {
+        segment_key(&Segment {
+            id,
+            parent_generation,
+        })
+    }
+
+    fn whole(copy: SegmentId, sum: u64, end: SegmentId, stamp: u64, keys: &[String]) -> bool {
+        let at = sidecar::Sidecar {
+            generation: copy.generation,
+            txid: copy.txid,
+            checksum: sum,
+            in_bucket: true,
+        };
+        let floor = Requirement {
+            head: Position::Known {
+                generation: end.generation,
+                txid: end.txid,
+                checksum: 42,
+            },
+            set_at: stamp,
+            completeness: Completeness::Complete,
+            in_bucket: None,
+        };
+        plan_to(at, &floor, keys.iter().map(String::as_str)).is_some()
+    }
+
+    #[test]
+    fn only_a_whole_history_that_ends_at_the_copy_lets_it_go() {
+        let (a, b, c) = (id(1, 1), id(1, 2), id(2, 3));
+        let all = [snapshot_key(a), wal(b, 1), wal(c, 1)];
+        assert!(whole(c, 42, c, 2, &all));
+        // Collected below a snapshot at the head.
+        assert!(whole(c, 42, c, 2, &[snapshot_key(c)]));
+        // A hole, a history short of the record, an object nobody knows.
+        assert!(!whole(c, 42, c, 2, &[snapshot_key(a), wal(c, 1)]));
+        assert!(!whole(c, 42, c, 2, &all[..2]));
+        assert!(!whole(c, 42, c, 2, &[]));
+        let unknown = [all.as_slice(), &["unknown".to_owned()]].concat();
+        assert!(!whole(c, 42, c, 2, &unknown));
+        // Written since: the bucket is past the copy and its record.
+        let later = [all.as_slice(), &[wal(id(3, 4), 2)]].concat();
+        assert!(!whole(c, 42, c, 2, &later));
+        assert!(!whole(c, 42, c, 3, &later));
+    }
+
+    #[test]
+    fn a_copy_the_record_does_not_name_stays() {
+        let (a, b, c) = (id(1, 1), id(1, 2), id(2, 3));
+        let all = [snapshot_key(a), wal(b, 1), wal(c, 1)];
+        // Older, though every link back to it is listed.
+        assert!(!whole(b, 42, c, 2, &all));
+        // The same position with other content: a bucket put back, its
+        // generations counted again.
+        assert!(!whole(c, 41, c, 2, &all));
+        // A late upload beside the history that was chosen.
+        let fork = [
+            snapshot_key(a),
+            wal(b, 1),
+            wal(id(2, 2), 1),
+            wal(id(3, 3), 2),
+        ];
+        assert!(!whole(b, 42, id(3, 3), 3, &fork));
+        assert!(!whole(id(3, 3), 42, id(3, 3), 3, &fork));
     }
 }

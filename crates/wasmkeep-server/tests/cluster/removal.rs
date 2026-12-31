@@ -1278,12 +1278,24 @@ async fn a_removed_actors_files_on_a_node_that_held_it_before_are_reclaimed() {
     // Counted once (the nodes share the process: `a` removed its own files
     // with the removal, not by a reclaim), after the last file went.
     within("the reclaim counted", Duration::from_secs(20), async || {
-        metric(&metrics_page().await, "wasmkeep_local_reclaimed_total") > 0
+        metric(
+            &metrics_page().await,
+            "wasmkeep_local_reclaimed_total{reason=\"removed\"}",
+        ) > 0
     })
     .await;
     let page = metrics_page().await;
-    assert_eq!(metric(&page, "wasmkeep_local_reclaimed_total"), 1, "{page}");
-    assert!(metric(&page, "wasmkeep_local_reclaimed_bytes_total") > 0);
+    assert_eq!(
+        metric(&page, "wasmkeep_local_reclaimed_total{reason=\"removed\"}"),
+        1,
+        "{page}"
+    );
+    assert!(
+        metric(
+            &page,
+            "wasmkeep_local_reclaimed_bytes_total{reason=\"removed\"}"
+        ) > 0
+    );
 }
 
 /// This process's metrics page.
@@ -1416,8 +1428,8 @@ async fn a_new_actor_starts_just_above_a_floor_far_above_any_history() {
 /// leaves it); `t/rec` lost its history but still has its record;
 /// `t/dirty` was written on `b` after its last upload
 /// (a write the bucket never had), then deleted and removed; `t/gone` was
-/// deleted and removed. Once `b` reclaimed `t/gone`'s files, and a few
-/// passes more, the other two are still there.
+/// deleted and removed. After reclaiming `t/gone` and running another
+/// pass, `b` still has the other three.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_with_a_history_or_writes_never_uploaded_is_kept() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -1455,7 +1467,9 @@ async fn a_copy_with_a_history_or_writes_never_uploaded_is_kept() {
             && keys_under(&store, &dirty).await.is_empty()
     })
     .await;
-    tokio::time::sleep(PASS * 8).await;
+    b.service
+        .reclaim_for_tests(Duration::from_secs(10), false)
+        .await;
     assert!(
         keeps_files_of(db.path(), "hist"),
         "b's copy of t/hist, whose history is still in the bucket, was removed"
@@ -1501,7 +1515,9 @@ async fn a_copy_written_to_another_bucket_root_is_kept() {
         async || !keeps_files_of(db.path(), "gone"),
     )
     .await;
-    tokio::time::sleep(PASS * 8).await;
+    b.service
+        .reclaim_for_tests(Duration::from_secs(10), false)
+        .await;
     assert!(owners_key(&store, "t", "x").await.is_none());
     assert!(
         keeps_files_of(db.path(), "x"),
@@ -1513,7 +1529,7 @@ async fn a_copy_written_to_another_bucket_root_is_kept() {
 /// still live (written on `a` since). A removal raises the app's
 /// generation floor above `b`'s copy, as the removal of `t/gone` (held by
 /// `b` too) does here: once `b` reclaimed `t/gone`'s files, so its sweep
-/// passed over both, `t/live`'s copy is still there.
+/// passed over both, `t/live`'s copy is still within its keep time.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_live_actors_stale_copy_on_another_node_is_kept() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -1547,8 +1563,10 @@ async fn a_live_actors_stale_copy_on_another_node_is_kept() {
         async || !keeps_files_of(db.path(), "gone"),
     )
     .await;
-    // A few passes more, over `t/live`'s copy too.
-    tokio::time::sleep(PASS * 5).await;
+    // Old enough for a removed actor, still young for a live one.
+    b.service
+        .reclaim_for_tests(Duration::from_secs(10), false)
+        .await;
     assert!(
         generation_floor(&store).await > b_generation,
         "the floor never rose above b's copy of t/live"
@@ -1605,7 +1623,9 @@ async fn back_on_the_first_root(on_second: impl AsyncFnOnce(&Path) -> Node) {
         async || !keeps_files_of(db.path(), "gone"),
     )
     .await;
-    tokio::time::sleep(PASS * 8).await;
+    b.service
+        .reclaim_for_tests(Duration::from_secs(10), false)
+        .await;
     assert!(owners_key(&first, "t", "x").await.is_none());
     assert!(
         keeps_files_of(db.path(), "x"),

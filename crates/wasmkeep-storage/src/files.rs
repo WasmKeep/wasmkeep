@@ -339,6 +339,31 @@ impl ActorFiles {
         self.with(RESTORE)
     }
 
+    /// Notes that the database was in use until `at`, by its modification
+    /// time. By name, never through a descriptor: closing one would drop the
+    /// locks that SQLite holds on the file in this process. A hint, so a
+    /// failure is ignored: the copy only goes, and is downloaded again, sooner.
+    pub fn used(&self, at: std::time::SystemTime) {
+        use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_OMIT, utimensat};
+        let Ok(at) = at.duration_since(std::time::SystemTime::UNIX_EPOCH) else {
+            return;
+        };
+        let Ok(tv_sec) = at.as_secs().try_into() else {
+            return;
+        };
+        let times = Timestamps {
+            last_access: Timespec {
+                tv_sec: 0,
+                tv_nsec: UTIME_OMIT,
+            },
+            last_modification: Timespec {
+                tv_sec,
+                tv_nsec: at.subsec_nanos().into(),
+            },
+        };
+        let _ = utimensat(CWD, &self.db, &times, AtFlags::SYMLINK_NOFOLLOW);
+    }
+
     /// Clears the database's place for a file a restore built, and says
     /// what it did with the database that was there.
     ///
@@ -378,7 +403,7 @@ impl ActorFiles {
         Ok(MadeWay::SetAside)
     }
 
-    /// Removes a removed actor's copy (ADR 0054, amendment 25), whose
+    /// Removes a local copy (ADR 0054, amendment 25), whose
     /// database the caller found to be an exact copy with no copy set
     /// aside beside it: a restore's temporary file, the sidecar's, the
     /// WAL, the shared memory and the database, the directory fsynced,
@@ -392,9 +417,17 @@ impl ActorFiles {
         let io = |path: PathBuf| move |source| StorageError::Io { path, source };
         let mut bytes = 0;
         for suffix in [RESTORE, SIDECAR_TMP, WAL, SHM, ""] {
+            #[cfg(feature = "fault-injection")]
+            if suffix.is_empty() && crate::faults::take("reclaim:companions") {
+                return Err(io(self.db.clone())(std::io::Error::other("injected")));
+            }
             bytes += self.remove_counted(suffix).map_err(io(self.with(suffix)))?;
         }
         self.sync_own_dir().map_err(io(self.db.clone()))?;
+        #[cfg(feature = "fault-injection")]
+        if crate::faults::take("reclaim:database") {
+            return Err(io(self.db.clone())(std::io::Error::other("injected")));
+        }
         Ok(bytes + self.reclaim_sidecar()?)
     }
 

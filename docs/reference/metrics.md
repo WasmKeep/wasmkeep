@@ -120,8 +120,8 @@ See [Monitoring](../monitoring.md#live-app-usage) for the counting points and ex
 | `wasmkeep_expiry_due` | gauge | none | Ownership records past their class's idle limit, with no alarm entry in the part of the index read and none armed on this node, in the windows the last idle-expiry pass of this node listed (at most ten pages of each class, from where the pass before stopped); 0 while the node does not collect. |
 | `wasmkeep_expiry_kept_total` | counter | `reason` (`changed`, `alarm`, `sharded_map`, `aggregation_tree`, `large_room`, `directory`, `socket`, `active`, `limit`, `deleted`, `failed`) | Idle-expiry candidates kept. |
 | `wasmkeep_records_removed_total` | counter | `by` (`pass`, `expiry`, `finisher`) | Ownership records of ended actors removed with their last history (ADR 0054). |
-| `wasmkeep_local_reclaimed_total` | counter | none | Removed actors whose local files this node reclaimed (ADR 0054, amendment 25). |
-| `wasmkeep_local_reclaimed_bytes_total` | counter | none | Bytes those reclaimed files held. |
+| `wasmkeep_local_reclaimed_total` | counter | `reason` | Copies reclaimed for a removed actor (`removed`) or after the keep time (`unused`). |
+| `wasmkeep_local_reclaimed_bytes_total` | counter | `reason` | Bytes reclaimed for the same two reasons. |
 | `wasmkeep_local_copies` | gauge | app | Older databases of the app's actors that restores set aside on this node's disk, counted at the start and every hour (ADR 0054, amendment 33). |
 | `wasmkeep_local_copies_bytes` | gauge | app | Bytes those copies take. |
 | `wasmkeep_local_copies_not_in_use` | gauge | app | [Local copies not in use](../monitoring.md#local-copies-not-in-use) on this node at the last complete walk. Absent until a first walk has ended. |

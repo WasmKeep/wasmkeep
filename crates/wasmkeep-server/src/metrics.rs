@@ -819,10 +819,9 @@ pub(crate) struct Metrics {
     /// Records of ended actors removed (ADR 0054), by `by`: the removal
     /// `pass`, idle `expiry` inline, or a `finisher` of a stale mark.
     pub(crate) records_removed: Family<AtomicU64>,
-    /// Removed actors whose local files this node reclaimed (ADR 0054,
-    /// amendment 25), and the bytes those files held.
-    pub(crate) local_reclaimed: AtomicU64,
-    pub(crate) local_reclaimed_bytes: AtomicU64,
+    /// Local copies reclaimed and their bytes, by reason (ADR 0054).
+    pub(crate) local_reclaimed: Family<AtomicU64>,
+    pub(crate) local_reclaimed_bytes: Family<AtomicU64>,
     /// The copies restores set aside on this node's disk, and their bytes,
     /// at the last hourly count (ADR 0054, amendment 33).
     pub(crate) local_copies: Family<AtomicU64>,
@@ -1441,12 +1440,13 @@ pub(crate) fn record_removed(by: &str) {
     inc(&METRICS.records_removed.get(&[("by", by)]));
 }
 
-/// Counts a removed actor whose local files this node reclaimed, and the
-/// `bytes` they held (ADR 0054, amendment 25).
-pub(crate) fn local_reclaimed(bytes: u64) {
-    inc(&METRICS.local_reclaimed);
+/// Counts a reclaimed copy and its bytes.
+pub(crate) fn local_reclaimed(bytes: u64, reason: &str) {
+    let labels = &[("reason", reason)];
+    inc(&METRICS.local_reclaimed.get(labels));
     METRICS
         .local_reclaimed_bytes
+        .get(labels)
         .fetch_add(bytes, Ordering::Relaxed);
 }
 
@@ -1996,6 +1996,7 @@ pub(crate) const EXPIRY_KEPT_REASONS: [&str; 11] = [
     "deleted",
     "failed",
 ];
+pub(crate) const RECLAIM_REASONS: [&str; 2] = ["removed", "unused"];
 /// `by` of `wasmkeep_records_removed_total` (ADR 0054).
 pub(crate) const RECORDS_REMOVED_BY: [&str; 3] = ["pass", "expiry", "finisher"];
 /// `read` of `wasmkeep_websocket_sweep_unreadable_total`.
@@ -2154,6 +2155,8 @@ impl Metrics {
         one(&m.actor_deletes, "how", &DELETE_HOWS);
         one(&m.actor_delete_failures, "how", &DELETE_HOWS);
         one(&m.expiry_kept, "reason", &EXPIRY_KEPT_REASONS);
+        one(&m.local_reclaimed, "reason", &RECLAIM_REASONS);
+        one(&m.local_reclaimed_bytes, "reason", &RECLAIM_REASONS);
         one(&m.records_removed, "by", &RECORDS_REMOVED_BY);
         one(
             &m.websocket_sweep_unreadable,

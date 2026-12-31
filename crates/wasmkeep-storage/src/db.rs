@@ -309,7 +309,11 @@ impl Storage {
         file: &Path,
         config: &StorageConfig,
     ) -> Result<Option<(String, String, String, u64)>, StorageError> {
-        let mut db = ActorDb::open(file, config)?;
+        // Never made here: it may have gone since the folder was listed.
+        let mut db = match ActorDb::open_with(file, config, OpenFlags::empty()) {
+            Err(_) if !file.exists() => return Ok(None),
+            opened => opened?,
+        };
         #[cfg(feature = "fault-injection")]
         crate::faults::pause("alarm_scan");
         let meta_err = |source| StorageError::Meta {
@@ -914,15 +918,22 @@ fn expected_sqlite(id: &str, unchanged: bool) -> Result<Sqlite, SqlError> {
 
 impl ActorDb {
     fn open(path: &Path, config: &StorageConfig) -> Result<Self, StorageError> {
+        Self::open_with(path, config, OpenFlags::SQLITE_OPEN_CREATE)
+    }
+
+    /// `create`: the flag that makes an absent file, or none.
+    fn open_with(
+        path: &Path,
+        config: &StorageConfig,
+        create: OpenFlags,
+    ) -> Result<Self, StorageError> {
         let max_db_bytes = config.max_db_bytes;
         let open_err = |source| StorageError::Open {
             path: path.to_owned(),
             source,
         };
         // No URI filenames, no shared cache; one connection per actor.
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | create | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let mut conn = Connection::open_with_flags(path, flags).map_err(open_err)?;
 
         conn.pragma_update(None, "journal_mode", "WAL")
@@ -2951,6 +2962,18 @@ mod tests {
         std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(prepare_data_root(&loose).unwrap(), DataRoot::Loose(0o755));
         assert_eq!(mode(&loose), 0o755);
+    }
+
+    /// The start's scan for alarms lists the folder, then opens each file. One
+    /// that went in between (a copy that the node no longer needs) has no
+    /// alarm, and does not come back as an empty database.
+    #[test]
+    fn the_alarm_scan_never_makes_a_database_that_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("gone.db");
+        let config = StorageConfig::new(tmp.path());
+        assert_eq!(Storage::alarm_of(&file, &config).unwrap(), None);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 
     #[test]

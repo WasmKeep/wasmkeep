@@ -32,7 +32,11 @@ async fn turn() {
 }
 
 pub(super) struct Monitor {
-    storage: Storage,
+    pub(super) storage: Storage,
+    #[cfg(feature = "test-hooks")]
+    pub(super) ahead: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "test-hooks")]
+    pub(super) low: std::sync::atomic::AtomicBool,
     scan: Mutex<LocalScan>,
     stop: tokio::sync::watch::Sender<bool>,
 }
@@ -41,9 +45,26 @@ impl Monitor {
     pub(super) fn new(storage: Storage) -> Self {
         Self {
             storage,
+            #[cfg(feature = "test-hooks")]
+            ahead: Default::default(),
+            #[cfg(feature = "test-hooks")]
+            low: Default::default(),
             scan: Mutex::default(),
             stop: tokio::sync::watch::Sender::new(false),
         }
+    }
+
+    pub(super) fn now(&self) -> SystemTime {
+        let now = SystemTime::now();
+        #[cfg(feature = "test-hooks")]
+        let now = now + Duration::from_secs(self.ahead.load(std::sync::atomic::Ordering::Acquire));
+        now
+    }
+
+    /// The end of a use of `address` here, on its database's time.
+    pub(super) fn used(&self, address: &ActorAddress) {
+        let path = self.storage.db_path(address.class(), address.name());
+        wasmkeep_storage::ActorFiles::new(path).used(self.now());
     }
 
     pub(super) fn snapshot(&self) -> LocalScan {
