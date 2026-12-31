@@ -11,7 +11,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension as _, TransactionBehavior, params};
+use wasmkeep_storage::private;
 use wasmkeep_wit::wasmkeep::actor::blobs::{BlobError, BlobInfo, Condition};
 
 use super::streams::{Source, Spooled};
@@ -219,7 +220,7 @@ impl Disk {
             let size = body.len() as u64;
             (|| {
                 use std::io::Write as _;
-                let mut f = std::fs::File::create_new(&tmp)?;
+                let mut f = private::create_new(&tmp)?;
                 f.write_all(&body)?;
                 f.sync_all()
             })()
@@ -321,10 +322,13 @@ fn open(dir: &Path, opened: &Mutex<HashSet<PathBuf>>) -> Result<Connection, Blob
     let mut opened = opened.lock().unwrap_or_else(|p| p.into_inner());
     let first = !opened.contains(dir);
     if first {
-        std::fs::create_dir_all(dir.join(FILES)).map_err(io)?;
-        std::fs::create_dir_all(dir.join(TMP)).map_err(io)?;
+        private::create_dir_all(&dir.join(FILES)).map_err(io)?;
+        private::create_dir_all(&dir.join(TMP)).map_err(io)?;
     }
-    let conn = Connection::open(dir.join(INDEX)).map_err(io)?;
+    let index = dir.join(INDEX);
+    private::prepare_database(&index);
+    let flags = OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE;
+    let conn = Connection::open_with_flags(index, flags).map_err(io)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(io)?;
     conn.execute_batch(

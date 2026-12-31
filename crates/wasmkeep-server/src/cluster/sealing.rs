@@ -44,6 +44,7 @@ use wasmkeep_cluster::sealed_state::standing::{
 };
 use wasmkeep_cluster::sealed_state::{Pass, SealedState, Writing};
 use wasmkeep_cluster::upgrade::{FILES_SEALING_BUILT, STATE_SEALING_BUILT};
+use wasmkeep_storage::private;
 
 use super::*;
 use crate::sealed::{self, Accept, DataKey, Form, ObjectName, SealedError};
@@ -1752,11 +1753,11 @@ fn write_file(path: &Path, body: &[u8]) -> std::io::Result<()> {
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
     let folder = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
-    std::fs::create_dir_all(folder)?;
+    private::create_dir_all(folder)?;
     let temp = format!(".{}.{}.{n}.tmp", name.to_string_lossy(), std::process::id());
     let temp = folder.join(temp);
     let written = (|| {
-        let mut file = std::fs::File::create_new(&temp)?;
+        let mut file = private::create_new(&temp)?;
         file.write_all(body)?;
         file.sync_all()?;
         std::fs::rename(&temp, path)

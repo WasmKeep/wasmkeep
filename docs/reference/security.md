@@ -283,9 +283,11 @@ files of `backup` and `actor restore`, and the files given to `secrets set` and
 lists: look at them with `getfacl`.
 
 **What the node writes** is private to its user. It creates `--data-dir` with mode
-0700, and warns if an existing one is open to others. Compiled code in
-`--cache-dir` is used only if nobody else can write it. The change feed's files
-follow your umask, unless the app is encrypted.
+0700, and warns if an existing one is open to others. All that it creates in there
+is 0600, or 0700 for a directory, from the start, whatever the umask. What was
+there before keeps its rights. Compiled code in `--cache-dir` is used only if
+nobody else can write it. The change feed's files follow your umask, unless the
+app is encrypted.
 
 ### Secrets
 

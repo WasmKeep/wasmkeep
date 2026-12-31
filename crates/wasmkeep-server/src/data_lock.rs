@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use wasmkeep_storage::private;
+
 /// Where the locks are, beside the apps' folders: an app's own is removed with it.
 const FOLDER: &str = ".locks";
 /// How long a start waits for a process that is ending.
@@ -110,9 +112,9 @@ pub(crate) fn while_free(
 
 fn open(at: &Path) -> io::Result<File> {
     if let Some(dir) = at.parent() {
-        std::fs::create_dir_all(dir)?;
+        private::create_dir_all(dir)?;
     }
-    File::options()
+    private::options()
         .create(true)
         .truncate(false)
         .write(true)

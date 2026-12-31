@@ -347,6 +347,8 @@ async fn an_actor_keeps_files_in_the_bucket_with_conditions_and_listings_on(
     }
     let r = call(a.addr, "GET", &format!("{A}/b/docs/a"), "", b"").await;
     assert_eq!((r.status, r.body.as_str()), (404, "none"));
+    all_private(d1.path());
+    all_private(d2.path());
 
     // Keys outside the alphabet or the segment rule never reach the bucket.
     for key in ["a//b", "..", "a/../b", "%2E%2E"] {
@@ -540,6 +542,7 @@ async fn a_node_alone_keeps_files_on_its_disk_across_a_restart() {
     assert_eq!(r.body, "ok 300000");
     stop_listening(node).await;
 
+    all_private(d.path());
     let node = blob_node_with(None, d.path()).await;
     for (path, body) in [("/actor/blob/alice/b/k", "alice"), ("/b/k", "front")] {
         let r = call(node.addr, "GET", path, "", b"").await;

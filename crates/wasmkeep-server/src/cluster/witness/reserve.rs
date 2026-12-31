@@ -137,7 +137,7 @@ impl Reserve {
             ring::rand::SystemRandom::new()
                 .fill(&mut bytes)
                 .map_err(|_| std::io::Error::other("no randomness"))?;
-            let mut file = File::create(&temp)?;
+            let mut file = wasmkeep_storage::private::create_anew(&temp)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
             fs::rename(&temp, &path)?;

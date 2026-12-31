@@ -274,6 +274,26 @@ async fn local_clean_stop_writes_the_live_counters() {
     );
     service.app_keys().await.unwrap();
     writer.finish().await;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut left = vec![(dir.path().join("usage"), 0o700)];
+        let mut files = 0;
+        while let Some((path, rights)) = left.pop() {
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, rights, "{}", path.display());
+            if path.is_file() {
+                files += 1;
+                continue;
+            }
+            for entry in std::fs::read_dir(path).unwrap() {
+                let path = entry.unwrap().path();
+                let rights = if path.is_dir() { 0o700 } else { 0o600 };
+                left.push((path, rights));
+            }
+        }
+        assert_eq!(files, 1);
+    }
     let store = local(dir.path()).unwrap();
     let text = report::read(
         &args(&["--app", "test/writer", "--data-dir", "d", "--json"]),

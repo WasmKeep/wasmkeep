@@ -1525,6 +1525,9 @@ async fn fence_or_tombstone(tombstoned: bool) {
             held_segments(&store) > 0,
             "the fence removed acknowledged writes"
         );
+        for dir in &t._dirs {
+            all_private(dir.path());
+        }
     }
 }
 

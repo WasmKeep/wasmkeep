@@ -277,7 +277,7 @@ impl Cache {
     }
     fn register(&self, dir: &std::path::Path, labels: &Arc<str>) -> std::io::Result<()> {
         use std::io::Read;
-        std::fs::create_dir_all(dir)?;
+        wasmkeep_storage::private::create_dir_all(dir)?;
         let first_start = self.lock().registered.insert(dir.to_path_buf());
         for file in std::fs::read_dir(dir)? {
             let file = file?;
@@ -429,8 +429,10 @@ impl Cache {
         if let Some(pin) = self.hit(&path, content)? {
             return open_pinned(&path, pin).await;
         }
-        tokio::fs::create_dir_all(&state.dir)
+        let dir = state.dir.clone();
+        tokio::task::spawn_blocking(move || wasmkeep_storage::private::create_dir_all(&dir))
             .await
+            .map_err(|e| FetchError::Disk(std::io::Error::other(e)))?
             .map_err(FetchError::Disk)?;
         // The slot comes first: a request refused for lack of one evicts nothing.
         let _slot = self
@@ -691,7 +693,7 @@ impl State {
         if self.current.is_none() && self.previous.is_none() && !self.record().exists() {
             return Ok(());
         }
-        std::fs::create_dir_all(&self.dir)?;
+        wasmkeep_storage::private::create_dir_all(&self.dir)?;
         let mut bytes = Vec::new();
         for index in [
             self.current.as_ref().map(|d| &d.index),

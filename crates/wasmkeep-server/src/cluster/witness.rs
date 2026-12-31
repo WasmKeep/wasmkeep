@@ -17,7 +17,7 @@
 //! and an older store is set aside ([`NodeStore::set_aside`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,6 +33,7 @@ use wasmkeep_cluster::witness::{
     beat::{self, Beat, Older, Said, Says},
     codec::{Message, REQUEST_BYTES},
 };
+use wasmkeep_storage::private;
 use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
 
 use super::{APP, Cluster, SIGNATURE_WINDOW_MS, Signed, body_sha256, now_ms};
@@ -226,7 +227,7 @@ fn install(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
         return Err(std::io::ErrorKind::InvalidInput.into());
     };
     let temp = parent.join(format!(".{}.pending", name.to_string_lossy()));
-    let mut f = File::create(&temp)?;
+    let mut f = private::create_anew(&temp)?;
     f.write_all(bytes)?;
     f.sync_all()?;
     fs::rename(&temp, file)?;
@@ -962,7 +963,7 @@ impl Witness {
         // The tenures first, the epoch after: cut between the two, the
         // next start under a recorded epoch removes them again.
         let parent = file.parent().ok_or_else(|| odd(&file))?;
-        fs::create_dir_all(parent).map_err(io("creating", parent))?;
+        private::create_dir_all(parent).map_err(io("creating", parent))?;
         let sync = |dir: &Path| File::open(dir).and_then(|d| d.sync_all());
         let written = install(&file, epoch.epoch.as_bytes())
             // And the directories this may have created, into the data
@@ -2534,13 +2535,13 @@ impl RealDisk {
         // A directory left without its id by an interrupted first start
         // is opened again: `Store::open` draws an id only over a directory
         // with no files, and refuses one that holds files without an id.
-        match fs::create_dir(&root) {
+        match private::create_dir(&root) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(io("creating", &root)(e)),
         }
         let path = root.join(".lock");
-        let lock = OpenOptions::new()
+        let lock = private::options()
             .create(true)
             .truncate(false)
             .write(true)
@@ -2774,7 +2775,7 @@ impl RealDisk {
             dir = dir.parent().ok_or_else(|| Unstaged::Other(odd(&key)))?;
         }
         for dir in missing.into_iter().rev() {
-            match fs::create_dir(&dir) {
+            match private::create_dir(&dir) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(unstaged("creating", &dir)(e)),
@@ -2782,12 +2783,7 @@ impl RealDisk {
             self.unsynced.push(dir);
         }
         let temp = parent.join(".pending");
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temp)
-            .map_err(unstaged("opening", &temp))?;
+        let mut file = private::create_anew(&temp).map_err(unstaged("opening", &temp))?;
         file.write_all(bytes).map_err(|e| {
             // What was written of it takes room that somebody else needs.
             let _ = fs::remove_file(&temp);

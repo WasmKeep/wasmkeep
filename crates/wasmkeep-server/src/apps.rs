@@ -32,6 +32,7 @@ use object_store::path::Path as StorePath;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion};
 use sha2::{Digest, Sha256};
 use wasmkeep_runtime::Runtime;
+use wasmkeep_storage::private;
 
 mod assets_deploy;
 #[cfg(test)]
@@ -1239,10 +1240,10 @@ impl AppRef {
             crate::blobs::epoch(markers[0].1.as_ref().map(|(body, _)| body.as_slice()), None);
         if stale {
             remove("the app was recreated or restored since this node last ran it")?;
-            std::fs::create_dir_all(local).map_err(bucket)?;
+            private::create_dir_all(local).map_err(bucket)?;
             for (file, value) in markers {
                 if let Some((body, _)) = value {
-                    std::fs::write(local.join(file), body).map_err(bucket)?;
+                    private::write(&local.join(file), &body).map_err(bucket)?;
                 }
             }
         }
@@ -1250,8 +1251,8 @@ impl AppRef {
         // that did not get as far as the store.
         let evidence = local.join(RECREATED_SINCE);
         if recreated_since {
-            std::fs::create_dir_all(local).map_err(bucket)?;
-            std::fs::write(&evidence, b"").map_err(bucket)?;
+            private::create_dir_all(local).map_err(bucket)?;
+            private::write(&evidence, b"").map_err(bucket)?;
         }
         let recreated_since = recreated_since || evidence.exists();
         let witness = WitnessEpoch {

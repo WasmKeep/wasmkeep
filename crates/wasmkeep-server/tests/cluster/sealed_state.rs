@@ -177,6 +177,9 @@ async fn a_sealed_app_is_restored_taken_over_and_moved() {
     assert!(sealed.iter().all(|object| now.contains(object)));
     assert!(now.len() > sealed.len());
     assert!(now.iter().all(|(_, body)| body.starts_with(b"WKSEAL")));
+    for dir in &dirs {
+        all_private(dir.path());
+    }
 }
 
 /// The history of a sealed app read while its owner is only suspected dead (ADR

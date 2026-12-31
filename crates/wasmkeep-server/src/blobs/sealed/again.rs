@@ -276,7 +276,7 @@ impl Bucket {
             return Ok(Again::Changed);
         };
         let said = |e| format!("{e:?}");
-        let spool = Spool::create(self.spool_path(), file.meta.size, held, true).await;
+        let spool = Spool::create(self.spool_path(), file.meta.size, held).await;
         let spool = spool.map_err(said)?;
         let mut body = got.into_stream();
         while let Some(more) = body.next().await {

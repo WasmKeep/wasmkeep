@@ -301,15 +301,11 @@ fn local_key_with(
     ring::rand::SystemRandom::new()
         .fill(&mut k)
         .map_err(|_| "no randomness".to_owned())?;
-    std::fs::create_dir_all(app_dir).map_err(|e| e.to_string())?;
+    wasmkeep_storage::private::create_dir_all(app_dir).map_err(|e| e.to_string())?;
     let id = super::random_id().map_err(|_| "no randomness".to_owned())?;
     let tmp = app_dir.join(format!(".blob-link-key.{id}.tmp"));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let write = |at: &std::path::Path| {
-        options.open(at).and_then(|mut f| {
+        wasmkeep_storage::private::create_new(at).and_then(|mut f| {
             use std::io::Write as _;
             f.write_all(&k).and_then(|()| f.sync_all())
         })

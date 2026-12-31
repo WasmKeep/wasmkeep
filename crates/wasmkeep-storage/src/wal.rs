@@ -794,36 +794,13 @@ impl std::fmt::Debug for Restorer {
 }
 
 impl Restorer {
-    /// Creates `path` (which must not exist).
+    /// Creates `path` (which must not exist), readable and writable by this
+    /// account alone from the moment it exists.
     ///
     /// # Errors
     /// The file exists or cannot be created.
     pub fn create(path: &Path, max_bytes: u64) -> Result<Self, RestoreError> {
-        Self::create_with(path, max_bytes, std::fs::OpenOptions::new())
-    }
-
-    /// [`Restorer::create`], readable and writable by this account alone
-    /// (0600 on Unix) from the moment the file exists.
-    ///
-    /// # Errors
-    /// The file exists or cannot be created.
-    pub fn create_private(path: &Path, max_bytes: u64) -> Result<Self, RestoreError> {
-        #[allow(unused_mut)] // only Unix sets a mode
-        let mut options = std::fs::OpenOptions::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        Self::create_with(path, max_bytes, options)
-    }
-
-    fn create_with(
-        path: &Path,
-        max_bytes: u64,
-        mut options: std::fs::OpenOptions,
-    ) -> Result<Self, RestoreError> {
-        let file = options
+        let file = crate::private::options()
             .read(true)
             .write(true)
             .create_new(true)
@@ -1100,7 +1077,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("actor.db");
-        let _restorer = Restorer::create_private(&path, 1 << 20).unwrap();
+        let _restorer = Restorer::create(&path, 1 << 20).unwrap();
         // Read before anything else touches it: no chmod after the fact.
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);

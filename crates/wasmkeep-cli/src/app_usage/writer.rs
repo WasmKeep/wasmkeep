@@ -3,9 +3,10 @@ use super::*;
 #[path = "tests.rs"]
 mod tests;
 use chrono::Months;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::sync::oneshot;
 use wasmkeep_server::metrics::{usage_snapshot, usage_store};
+use wasmkeep_storage::private;
 
 const INTERVAL_MS: u64 = INTERVAL as u64 * 1000;
 const DELETE_LIMIT: usize = 1000;
@@ -90,6 +91,9 @@ struct App {
     sampled_at: i64,
     // A failed last PUT of a day is immutable until it lands.
     pending: Vec<(NaiveDate, Record)>,
+    /// The data directory, where the store is that. Its files are written
+    /// without the store, which would create them with the umask's rights.
+    local: Option<PathBuf>,
 }
 
 impl App {
@@ -104,6 +108,7 @@ impl App {
             sampled_at: start.timestamp(),
             current: Record::new(start.timestamp()),
             pending: Vec::new(),
+            local: None,
         }
     }
 
@@ -149,10 +154,14 @@ impl App {
             .join(self.tenant.as_str())
             .join(self.app.as_str());
         let file = format!("{}-{:032x}", self.node, self.token);
+        let local = self.local.as_deref();
         let put = |day: NaiveDate, record: &Record| {
             let key = folder.clone().join(day.to_string()).join(file.clone());
             let body = record.encode();
             async move {
+                if let Some(dir) = local {
+                    return put_local(dir, &key, body.as_bytes());
+                }
                 tokio::time::timeout(Duration::from_secs(30), store.put(&key, body.into()))
                     .await??;
                 anyhow::Ok(())
@@ -187,6 +196,26 @@ impl App {
     }
 }
 
+/// Writes the file of `key` under `dir`: whole, and on the disk once this returns.
+/// It blocks, which this worker's own thread may.
+fn put_local(dir: &Path, key: &Key, body: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let dir = &dir.canonicalize()?;
+    let store = object_store::local::LocalFileSystem::new_with_prefix(dir)?;
+    let file = store.path_to_filesystem(key)?;
+    let folder = file.parent().context("a key without a folder")?;
+    wasmkeep_storage::files::create_dir_all_synced(folder, dir)?;
+    // A name that the store's listings leave out.
+    let mut temp = file.clone().into_os_string();
+    temp.push("#1");
+    let mut staged = private::create_anew(temp.as_ref())?;
+    staged.write_all(body)?;
+    staged.sync_all()?;
+    std::fs::rename(&temp, &file)?;
+    std::fs::File::open(folder)?.sync_all()?;
+    Ok(())
+}
+
 async fn work(
     apps: Vec<App>,
     destination: Option<(Store, String)>,
@@ -211,6 +240,11 @@ async fn turns(
     clock: impl Fn() -> DateTime<Utc>,
 ) {
     let remote = destination.is_some();
+    if !remote {
+        for app in &mut apps {
+            app.local = Some(dir.clone());
+        }
+    }
     let mut collector = Collector::default();
     // All apps in this process share a random start id.
     let Some(first) = apps.first() else { return };
@@ -245,7 +279,7 @@ async fn turns(
         // meets a slow store. Unsent final records stay in pending.
         let result = tokio::time::timeout(Duration::from_secs(120), async {
             if destination.is_none() {
-                std::fs::create_dir_all(&dir)?;
+                private::create_dir_all(&dir)?;
                 destination = Some((local(&dir)?, String::new()));
             }
             let (store, prefix) = destination.as_ref().context("no usage store")?;
