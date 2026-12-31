@@ -873,6 +873,12 @@ pub(crate) struct Metrics {
     pub(crate) batched_waits: Family<AtomicU64>,
     /// How long a batched `flush` (or `exec-durable`'s flush) took.
     pub(crate) flush_seconds: Histogram,
+    /// How long an answer of a gated actor waited for the bucket before
+    /// it was told (ADR 0067).
+    pub(crate) gated_answer_wait_seconds: Histogram,
+    /// Answers of gated actors told "unknown" in place of what the guest
+    /// answered, by `reason` ([`crate::replica::SHUT_REASONS`]).
+    pub(crate) gated_answers_unknown: Family<AtomicU64>,
     /// Front requests (ADR 0023), by outcome (`ok`, `busy`,
     /// `unconfigured`, `cpu_budget`, `wall`, `trap`, `no_response`); rendered with
     /// the node's tenant and app.
@@ -1484,6 +1490,25 @@ pub(crate) fn parked_released(reason: &str, n: usize) {
             .get(&[("reason", reason)])
             .fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
+}
+
+/// An answer of a gated actor left the gate after waiting `d` there.
+pub(crate) fn gated_answer_waited(d: Duration) {
+    METRICS.gated_answer_wait_seconds.observe(d);
+}
+
+/// An answer of a gated actor was told "unknown", for `reason`.
+pub(crate) fn gated_answer_unknown(reason: &str) {
+    inc(&METRICS.gated_answers_unknown.get(&[("reason", reason)]));
+}
+
+/// The answers `wasmkeep_gated_answers_unknown_total` counted for `reason`
+/// in this process.
+pub fn gated_answers_unknown_by(reason: &str) -> u64 {
+    METRICS
+        .gated_answers_unknown
+        .get(&[("reason", reason)])
+        .load(Ordering::Relaxed)
 }
 
 /// Every event counted by `wasmkeep_plain_events_dropped_total` in this
@@ -2166,6 +2191,11 @@ impl Metrics {
         one(&m.parked_releases, "reason", &PARKED_RELEASE_REASONS);
         one(&m.plain_events_dropped, "reason", &PLAIN_DROP_REASONS);
         one(&m.batched_waits, "reason", &BATCHED_WAIT_REASONS);
+        one(
+            &m.gated_answers_unknown,
+            "reason",
+            &crate::replica::SHUT_REASONS,
+        );
         m
     }
 }

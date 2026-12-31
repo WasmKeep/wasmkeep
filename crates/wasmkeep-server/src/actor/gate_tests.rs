@@ -264,6 +264,11 @@ async fn the_gate_counts_what_it_holds() {
             assert!(gate.has_room());
             let mut big = gate.hold(crate::replica::ACTOR_BYTES - 1);
             assert!(gate.has_room());
+            // What the node's gauges show.
+            assert_eq!(
+                crate::replica::held_by_process(),
+                (1, crate::replica::ACTOR_BYTES - 1)
+            );
             big.add(1);
             assert!(!gate.has_room(), "4 MiB held");
             let freed = gate.freed();

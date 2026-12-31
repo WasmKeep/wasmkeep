@@ -241,6 +241,10 @@ See [Monitoring](../monitoring.md#live-app-usage) for the counting points and ex
 | `wasmkeep_segment_upload_retries_total` | counter | none | PUTs of a segment sent again after an error, a stall or a race. |
 | `wasmkeep_segment_upload_failures_total` | counter | none | Segment uploads given up without an acknowledgement. |
 | `wasmkeep_flush_seconds` | histogram | none | How long a batched flush took. |
+| `wasmkeep_gated_answers` | gauge | none | Answers of gated actors held on this node now, until the bucket has the writes they can speak of. |
+| `wasmkeep_gated_answer_bytes` | gauge | none | Bytes of those held answers: heads and the parts of bodies read so far. The node holds at most 64 MiB, one actor 4 MiB and 1,024 answers. |
+| `wasmkeep_gated_answer_wait_seconds` | histogram | none | How long an answer of a gated actor waited for the bucket before it was told. Answers that became "unknown" and callers that left are not observed. |
+| `wasmkeep_gated_answers_unknown_total` | counter | `reason` (`hold_ended`, `upload_failed`, `lease_lost`, `capture_restarted`) | Answers of gated actors told "unknown" (503 with `x-wasmkeep-outcome: unknown`) in place of what the guest answered, and bodies that broke off, because the bucket did not confirm their writes. |
 | `wasmkeep_witness_bytes` | gauge | none | Bytes held for other nodes on this process's witness disks, including orphaned apps. |
 | `wasmkeep_witness_orphan_bytes` | gauge | none | Held bytes belonging to apps no longer served here. Counted only; no sweep. |
 | `wasmkeep_witness_no_room_total` | counter | none | Appends refused for capacity (the node, the app's share, the tenure or the replay record) or while the witness drains. |

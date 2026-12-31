@@ -39,6 +39,7 @@ pub(crate) const BODY_BYTES: u64 = 1 << 20;
 /// What every gate of the process holds, and a count of the times some of
 /// it was freed.
 struct Process {
+    answers: AtomicUsize,
     bytes: AtomicU64,
     freed: watch::Sender<u64>,
 }
@@ -46,6 +47,7 @@ struct Process {
 fn process() -> &'static Process {
     static PROCESS: std::sync::OnceLock<Process> = std::sync::OnceLock::new();
     PROCESS.get_or_init(|| Process {
+        answers: AtomicUsize::new(0),
         bytes: AtomicU64::new(0),
         freed: watch::Sender::new(0),
     })
@@ -83,12 +85,48 @@ struct Marks {
 /// Why a wait at the gate failed: for a log and a metric, never for the
 /// caller, who is told "unknown".
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Shut(pub(crate) Arc<str>);
+pub(crate) struct Shut {
+    /// One of [`SHUT_REASONS`]: the `reason` of
+    /// `wasmkeep_gated_answers_unknown_total`.
+    pub(crate) reason: &'static str,
+    text: Arc<str>,
+}
+
+/// Why a held answer could not be told: the hold ended first (a stop, a
+/// move, a delete, a give-up), an upload failed for good, the hold's lease
+/// ran out, or the capture started again before the boundary was
+/// acknowledged.
+pub(crate) const SHUT_REASONS: [&str; 4] = [
+    "hold_ended",
+    "upload_failed",
+    "lease_lost",
+    "capture_restarted",
+];
+
+impl Shut {
+    fn new(reason: &'static str, text: impl AsRef<str>) -> Self {
+        debug_assert!(SHUT_REASONS.contains(&reason));
+        Self {
+            reason,
+            text: Arc::from(text.as_ref()),
+        }
+    }
+}
 
 impl std::fmt::Display for Shut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.text)
     }
+}
+
+/// Answers and bytes every gate of this process holds now: the gauges
+/// `wasmkeep_gated_answers` and `wasmkeep_gated_answer_bytes`.
+pub(crate) fn held_by_process() -> (usize, u64) {
+    let p = process();
+    (
+        p.answers.load(Ordering::Acquire),
+        p.bytes.load(Ordering::Acquire),
+    )
 }
 
 /// The gate's state, in what a replica shares with its upload tasks.
@@ -153,7 +191,7 @@ impl Cell {
             if shut.is_some() {
                 return false;
             }
-            *shut = Some(Shut(Arc::from(why)));
+            *shut = Some(Shut::new("hold_ended", why));
             true
         });
     }
@@ -273,12 +311,12 @@ impl Gate {
             return Some(shut.clone());
         }
         if let Some(stop) = &*self.shared.failure.borrow() {
-            return Some(Shut(Arc::from(format!(
-                "replication stopped: {}",
-                stop.reason
-            ))));
+            return Some(Shut::new(
+                "upload_failed",
+                format!("replication stopped: {}", stop.reason),
+            ));
         }
-        (!self.lease.is_valid()).then(|| Shut(Arc::from("the hold's lease ran out")))
+        (!self.lease.is_valid()).then(|| Shut::new("lease_lost", "the hold's lease ran out"))
     }
 
     /// Waits until the gate is open to `position`: `Ok` once the bucket has
@@ -330,9 +368,10 @@ impl Gate {
                 && gate.acked.borrow().closed.contains(&b.0)
                 && !self.covered(b)
             {
-                return Err(Shut(Arc::from(
+                return Err(Shut::new(
+                    "capture_restarted",
                     "the capture restarted before this boundary was acknowledged",
-                )));
+                ));
             }
             tokio::select! {
                 _ = marks.changed() => {}
@@ -350,6 +389,7 @@ impl Gate {
     /// dropped.
     pub(crate) fn hold(&self, bytes: u64) -> HeldBytes {
         self.cell().answers.fetch_add(1, Ordering::AcqRel);
+        process().answers.fetch_add(1, Ordering::AcqRel);
         let mut held = HeldBytes {
             shared: Arc::clone(&self.shared),
             bytes: 0,
@@ -368,7 +408,7 @@ impl Gate {
     }
 
     /// Answers and bytes this gate holds.
-    #[cfg_attr(not(test), allow(dead_code))] // read by the metrics
+    #[cfg(test)]
     pub(crate) fn held(&self) -> (usize, u64) {
         let cell = self.cell();
         (
@@ -430,6 +470,7 @@ impl Drop for HeldBytes {
     fn drop(&mut self) {
         self.sub(self.bytes);
         self.shared.gate.answers.fetch_sub(1, Ordering::AcqRel);
+        process().answers.fetch_sub(1, Ordering::AcqRel);
         self.shared.gate.freed.send_modify(|n| *n += 1);
         process().freed.send_modify(|n| *n += 1);
     }

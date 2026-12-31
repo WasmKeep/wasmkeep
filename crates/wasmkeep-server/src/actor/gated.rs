@@ -85,9 +85,13 @@ async fn carried<B>(
         Ok(Outcome::Failed(text)) => {
             let position = gate.position();
             let _held = gate.hold(HEAD_BYTES);
+            let waited = Waited::start();
             let outcome = tokio::select! {
                 opened = gate.wait(position) => match opened {
-                    Ok(()) => Outcome::Failed(text),
+                    Ok(()) => {
+                        waited.told();
+                        Outcome::Failed(text)
+                    }
                     Err(why) => unknown(&why),
                 },
                 () = to.closed() => return,
@@ -109,9 +113,13 @@ async fn carried<B>(
             };
             let position = gate.position();
             let _held = gate.hold(HEAD_BYTES);
+            let waited = Waited::start();
             let outcome = tokio::select! {
                 opened = gate.wait(position) => match opened {
-                    Ok(()) => Outcome::Refused(super::routing::unanswered(Ok(Ok(Some(ended))), false)),
+                    Ok(()) => {
+                        waited.told();
+                        Outcome::Refused(super::routing::unanswered(Ok(Ok(Some(ended))), false))
+                    }
                     Err(why) => unknown(&why),
                 },
                 () = to.closed() => return,
@@ -131,6 +139,7 @@ async fn carried<B>(
     // The body is read on while the head waits, up to its room in the
     // gate: each frame gets the position it had when the guest wrote it.
     let mut pieces = Pieces::new(body);
+    let waited = Waited::start();
     let opened = loop {
         tokio::select! {
             biased;
@@ -143,6 +152,7 @@ async fn carried<B>(
         let _ = to.send(unknown(&why));
         return;
     }
+    waited.told();
     let (frames, released) = mpsc::channel(1);
     let body = Released(released).boxed_unsync();
     if to
@@ -155,10 +165,26 @@ async fn carried<B>(
     pieces.release(&gate, &mut held, frames).await;
 }
 
+/// How long an answer's head waits at the gate, for
+/// `wasmkeep_gated_answer_wait_seconds`: observed when it is told, not
+/// when the caller left or it became "unknown".
+struct Waited(std::time::Instant);
+
+impl Waited {
+    fn start() -> Self {
+        Self(std::time::Instant::now())
+    }
+
+    fn told(self) {
+        crate::metrics::gated_answer_waited(self.0.elapsed());
+    }
+}
+
 /// The host's answer in place of one that may not be told (G7): guest code
 /// ran, so never "not run".
 fn unknown<B>(why: &crate::replica::Shut) -> Outcome<B> {
     tracing::debug!(%why, "an answer held for its write failed");
+    crate::metrics::gated_answer_unknown(why.reason);
     Outcome::Served(crate::cluster::outcome_unknown(
         "the actor's writes behind this answer are not known to be saved",
     ))
@@ -244,6 +270,7 @@ impl Pieces {
                         Ok(()) => frame,
                         Err(why) => {
                             tracing::debug!(%why, "a body held for its write breaks off");
+                            crate::metrics::gated_answer_unknown(why.reason);
                             Err(BodyError::from(ErrorCode::InternalError(Some(
                                 "the actor's writes behind this body are not known to be saved"
                                     .into(),

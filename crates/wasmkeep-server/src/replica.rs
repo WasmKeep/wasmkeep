@@ -42,7 +42,9 @@ pub(crate) use batched::{
 pub(crate) use batched::{Applied, UploadFailure};
 #[cfg(test)]
 pub(crate) use gate::{ACTOR_ANSWERS, ACTOR_BYTES};
-pub(crate) use gate::{BODY_BYTES, Gate, HeldBytes, Position as GatePosition, Shut};
+pub(crate) use gate::{
+    BODY_BYTES, Gate, HeldBytes, Position as GatePosition, SHUT_REASONS, Shut, held_by_process,
+};
 mod collect;
 mod early;
 mod peer;
