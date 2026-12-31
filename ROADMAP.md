@@ -3,7 +3,7 @@
 WasmKeep is **alpha**: releases suit side projects,
 internal tools and staging
 ([what it is good for today](README.md#what-it-is-good-for-today)). The latest
-published release is [0.30.0](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.30.0).
+published release is [0.31.0](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.31.0).
 
 <a id="built"></a>
 <a id="m0-hello-component"></a>

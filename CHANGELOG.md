@@ -6,12 +6,16 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+[Full notes](docs/changelog/unreleased.md)
+
+## 0.31.0 (2026-12-31)
+
 - **A new way for a class to write, as a preview: `writes = "gated"`.** Many callers write to one actor, none is told "saved" before the bucket has the write, and the actor goes on meanwhile. Opt in per class, once the app's upgrade floor is 0.31.
 - **Read before you switch a class to it:** `exec-durable` returns before the bucket has the write, and the answer waits instead. Commit before you call out, and before you stream an answer of 1 MiB or more.
 - **An outcome that nobody knows is said so:** `503` with `x-wasmkeep-outcome: unknown`. Four metrics show the answers that wait, and the operator's pages say that they show what the bucket has.
 - **Repaired in a `batched` class:** `exec-durable` called while a component starts could make the node give the actor up, and an event queued behind a failed upload could be lost, such as the end of a WebSocket.
 
-[Full notes](docs/changelog/unreleased.md)
+[Full notes](docs/changelog/0.31.0.md)
 
 ## 0.30.0 (2026-12-31)
 
@@ -175,17 +179,9 @@ Tagged, and never published: all of it comes with 0.20.1.
 
 [Full notes](docs/changelog/0.19.1.md)
 
-## 0.19.0 (2026-12-25)
-
-- **Breaking:** go through the table of the [upgrade page](https://github.com/WasmKeep/wasmkeep/blob/v0.26.1/docs/deploy/upgrading-to-0.19.md) first. `actor restore` needs every node on 0.19 and the actor then waits 31 seconds, names that start with `WASMKEEP_HOST_` are refused, and a single server's data directory no longer joins a cluster by itself.
-- What a restore, a delete, a rollback or a file write answers holds, also when a node or an answer of the bucket is lost at the wrong moment. SQL limits now stop a statement inside one row and one sort.
-- After a clean stop, a node of a cluster of three was ready in 4 seconds instead of 20. `wasmkeep serve --project` puts a project on one server without a bucket.
-- 0.19 is the last version that takes over apps from older ones: finalize each app at 0.19 before you install 0.20.
-
-[Full notes](docs/changelog/0.19.0.md)
-
 ## Older versions
 
+- [0.19.0](docs/changelog/0.19.0.md) (2026-12-25, breaking): Go through the table of the [upgrade page](https://github.com/WasmKeep/wasmkeep/blob/v0.26.1/docs/deploy/upgrading-to-0.19.md) first. `actor restore` needs every node on 0.19 and the actor then waits 31 seconds, names that start with `WASMKEEP_HOST_` are refused, and a single server's data directory no longer joins a cluster by itself. What a restore, a delete, a rollback or a file write answers holds, also when a node or an answer of the bucket is lost at the wrong moment. SQL limits now stop a statement inside one row and one sort.
 - [0.18.7](docs/changelog/0.18.7.md) (2026-12-25): Upgrade soon if you run a cluster: after an event was cut at one exact moment, a later `flush` could say that everything is durable though that event's writes were not in the bucket. A failover then lost them. Classes with strict writes, the default. We know of no case outside our tests.
 - [0.18.6](docs/changelog/0.18.6.md) (2026-12-25): Upgrade soon: this version closes a group of faults that could lose data in rare moments, such as a node that dies or an answer of the bucket that is lost at one exact point. Found by reading; we know of no case outside our tests.
 - [0.18.5](docs/changelog/0.18.5.md) (2026-12-24): Upgrade soon if a class has `writes = "peer-held"`: since 0.13, an actor that one node held for over an hour could answer `503` for good after that node was lost. No write was lost, and an actor that is stuck answers again once a node runs this version.
