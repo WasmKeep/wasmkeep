@@ -375,8 +375,12 @@ pub(crate) struct App {
     /// cannot be read (which is no error here: nodes refuse it).
     pub(crate) front: Option<bool>,
     /// The deployed version's manifest format number (5 for a batched
-    /// class, 6 for a rate limit); `None` as for `front`.
+    /// class, 6 for a rate limit, 12 for a gated class); `None` as for
+    /// `front`.
     pub(crate) manifest_format: Option<u8>,
+    /// The deployed version's classes with `writes = "gated"` (ADR 0067), a
+    /// preview: their answers wait for the bucket.
+    pub(crate) gated: Vec<String>,
     /// Its bindings with a pool total (ADR 0055): binding, total, whether
     /// several classes share it (a part is then at least 2) and whether it
     /// lists `_front` (a drained node then counts).
@@ -709,6 +713,10 @@ async fn read_apps(
             };
             let front = manifest.as_ref().map(|m| m.front.is_some());
             let manifest_format = manifest.as_ref().map(|m| m.format_number());
+            let gated = manifest
+                .as_ref()
+                .map(|m| m.gated.iter().cloned().collect())
+                .unwrap_or_default();
             let pool_totals = manifest
                 .as_ref()
                 .map(|m| {
@@ -730,6 +738,7 @@ async fn read_apps(
                 current,
                 front,
                 manifest_format,
+                gated,
                 pool_totals,
                 certificates,
                 listed_ms,
@@ -1324,6 +1333,10 @@ impl Report {
                 if let Ok(Some(c)) = &a.current && let Some(t) = &c.trial {
                     app["trial"] = json!(format!("trial of {}", t.run));
                     app["trial_started_ms"] = json!(t.started_ms);
+                }
+                // Only of a version that has one (ADR 0067).
+                if !a.gated.is_empty() {
+                    app["gated"] = json!(a.gated);
                 }
                 // ADR 0040, section 14: `balanced`, `rebalancing` or
                 // `paused` (with why); null without a node publishing it.
@@ -2253,6 +2266,7 @@ mod tests {
             current: Ok(None),
             front: None,
             manifest_format: None,
+            gated: Vec::new(),
             jobs: None,
             listed_ms: None,
             certificates: Ok(Vec::new()),

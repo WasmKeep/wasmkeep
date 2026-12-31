@@ -201,7 +201,8 @@ pub(super) fn parse(text: &str) -> Result<Manifest, String> {
             _ => return Err(format!("unknown manifest line for {}", label(line))),
         }
     }
-    if manifest.jobs.is_empty() {
+    // Manifest 12 says it for a `gated` class, with or without jobs.
+    if manifest.jobs.is_empty() && manifest.gated.is_empty() {
         return Err("manifest 11 needs at least one job".into());
     }
     let used: BTreeSet<_> = manifest.jobs.values().map(|job| &job.timezone).collect();

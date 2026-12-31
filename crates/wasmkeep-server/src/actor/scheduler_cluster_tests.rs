@@ -249,6 +249,7 @@ fn install(svc: &ActorService, loaded: &DeployedVersion) {
         &version.requires,
         &version.batched,
         &version.peer_held,
+        &version.gated,
         &version.placing,
         None,
         &version.limits,

@@ -583,28 +583,24 @@ fn parse_access(s: &str) -> Result<(String, String), String> {
 
 /// The `--access` rules, refusing one for a class that is not served (a
 /// typo would otherwise leave the class open).
-/// `serve --writes`: the batched classes and the `peer-held` ones (ADR
-/// 0046) among those `served` (given with --actor). Refused for a class
+/// `serve --writes`: the batched classes, the `peer-held` ones (ADR
+/// 0046) and the `gated` ones (ADR 0067) among those `served` (given with
+/// --actor). Refused for a class
 /// not served, and with --app (`app`), whose version names its classes'
 /// modes.
 pub(crate) fn serve_writes(
     writes: &[(String, wasmkeep_server::apps::Writes)],
     served: &[&str],
     app: bool,
-) -> anyhow::Result<(
-    std::collections::BTreeSet<String>,
-    std::collections::BTreeSet<String>,
-)> {
+) -> anyhow::Result<[std::collections::BTreeSet<String>; 3]> {
     use wasmkeep_server::apps::Writes;
     anyhow::ensure!(
         writes.is_empty() || !app,
         "--writes cannot be used with --app: the deployed version names each class's mode \
          (wasmkeep deploy --writes CLASS=MODE)"
     );
-    let (mut batched, mut peer_held) = (
-        std::collections::BTreeSet::new(),
-        std::collections::BTreeSet::new(),
-    );
+    let [mut batched, mut peer_held, mut gated] =
+        [(); 3].map(|()| std::collections::BTreeSet::new());
     for (class, mode) in writes {
         anyhow::ensure!(
             served.contains(&class.as_str()),
@@ -613,6 +609,7 @@ pub(crate) fn serve_writes(
         );
         batched.remove(class);
         peer_held.remove(class);
+        gated.remove(class);
         match mode {
             Writes::Strict => {}
             Writes::Batched => {
@@ -621,9 +618,12 @@ pub(crate) fn serve_writes(
             Writes::PeerHeld => {
                 peer_held.insert(class.clone());
             }
+            Writes::Gated => {
+                gated.insert(class.clone());
+            }
         }
     }
-    Ok((batched, peer_held))
+    Ok([batched, peer_held, gated])
 }
 
 pub(crate) fn access_rules(

@@ -165,11 +165,15 @@ pub(super) struct DeployArgs {
 
     /// How a class's plain writes reach the bucket, as CLASS=MODE: `strict`
     /// (each event's writes before the next event, the default), `batched`
-    /// (several events to a segment, ADR 0034) or `peer-held` (a write is
+    /// (several events to a segment, ADR 0034), `peer-held` (a write is
     /// acknowledged once another node holds it, ADR 0046; needs the app's
     /// upgrade floor at 0.12, every live node announcing `witness` and the
-    /// recorded-head format). Part of the version; classes not named keep
-    /// theirs. Repeatable.
+    /// recorded-head format) or `gated` (a preview, ADR 0067: writes share
+    /// uploads and every answer of the actor waits until the bucket has
+    /// them; `exec-durable` returns once committed on the node; needs the
+    /// app's upgrade floor at 0.30, every live node announcing `gated` and
+    /// a component of WASI 0.2). Part of the version; classes not named
+    /// keep theirs. Repeatable.
     #[arg(long = "writes", value_name = "CLASS=MODE", value_parser = parse_writes)]
     pub(super) writes: Vec<(String, wasmkeep_server::apps::Writes)>,
 

@@ -461,6 +461,16 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&["jobs"]),
         "malformed_job_lines_name_the_job",
     ),
+    // A class whose answers wait for their write to be durable
+    // (`writes <class> gated`, ADR 0067). Written only for a version that
+    // has such a line. Its history is a batched class's: only the manifest
+    // and the word are new.
+    row(
+        "wasmkeep-manifest 12",
+        GATED_RELEASE,
+        Rule::Gate(&[crate::membership::GATED_WORD]),
+        "manifests_with_unknown_or_inconsistent_lines_are_refused",
+    ),
     row(
         "wasmkeep-trial 1",
         m(0, 30),
@@ -833,6 +843,10 @@ pub const OLD_FILES_SEALING_BUILT: bool = true;
 
 /// The release that does: the `since` of the row of that line.
 pub const OLD_FILES_SEALING_RELEASE: Minor = m(0, 27);
+
+/// The release that has `writes = "gated"` (ADR 0067): the `since` of the manifest that
+/// names such a class, and from which a node says [`crate::membership::GATED_WORD`].
+pub const GATED_RELEASE: Minor = m(0, 30);
 
 /// The row of the one gate of ADR 0068.
 pub const HISTORY_BY_RECORD: &str = "an actor's history, by its ownership record";

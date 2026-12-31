@@ -678,8 +678,12 @@ impl AppRef {
                     std::collections::BTreeSet::new()
                 }
             };
-        let (mut batched, mut peer_held) = match &base {
-            Some((_, m, _)) => (kept_modes(&m.batched), kept_modes(&m.peer_held)),
+        let (mut batched, mut peer_held, mut gated) = match &base {
+            Some((_, m, _)) => (
+                kept_modes(&m.batched),
+                kept_modes(&m.peer_held),
+                kept_modes(&m.gated),
+            ),
             None => Default::default(),
         };
         for (class, writes) in changes.writes {
@@ -691,6 +695,7 @@ impl AppRef {
             }
             batched.remove(&class);
             peer_held.remove(&class);
+            gated.remove(&class);
             match writes {
                 Writes::Strict => {}
                 Writes::Batched => {
@@ -698,6 +703,9 @@ impl AppRef {
                 }
                 Writes::PeerHeld => {
                     peer_held.insert(class);
+                }
+                Writes::Gated => {
+                    gated.insert(class);
                 }
             }
         }
@@ -778,6 +786,7 @@ impl AppRef {
             expire,
             batched,
             peer_held,
+            gated,
             placing,
             connections,
             limits: changes.limits.clone().unwrap_or_else(|| {
@@ -889,7 +898,7 @@ impl AppRef {
         }
         if !unchanged && !recreate {
             self.check_readers(&manifest).await?;
-            self.check_imports(&imports, &kept).await?;
+            self.check_imports(&imports, &kept, &manifest.gated).await?;
         } else if recreate && !manifest.jobs.is_empty() {
             // Refuse form 11 before recording intent or lifting the tombstone.
             self.check_recreated_readers(&manifest).await?;
@@ -908,7 +917,7 @@ impl AppRef {
             } else {
                 self.check_readers(&manifest).await?;
             }
-            self.check_imports(&imports, &kept).await?;
+            self.check_imports(&imports, &kept, &manifest.gated).await?;
         }
         let version = self
             .propose(read.as_ref().map(|r| &r.0), unchanged, None)
@@ -920,7 +929,7 @@ impl AppRef {
             self.check_not_deleted().await?;
             recreated = self.recreated().await?;
             self.check_readers(&manifest).await?;
-            self.check_imports(&imports, &kept).await?;
+            self.check_imports(&imports, &kept, &manifest.gated).await?;
         }
         // Accepted, and before it writes anything of the app: a fresh app is
         // born finalized (ADR 0043, section 3).
@@ -1532,7 +1541,7 @@ impl AppRef {
         if back.front.is_some() {
             kept.push((previous.clone(), FRONT.to_owned()));
         }
-        self.check_imports(&[], &kept).await?;
+        self.check_imports(&[], &kept, &back.gated).await?;
         let mut copies: Vec<(String, String)> = kept
             .into_iter()
             .map(|(from, class)| (from, format!("{class}.wasm")))

@@ -167,6 +167,7 @@ impl ActorService {
             requires,
             batched,
             peer_held,
+            &std::collections::BTreeSet::new(),
             &wasmkeep_cluster::placement::Asked::default(),
             front,
             limits,
@@ -189,6 +190,7 @@ impl ActorService {
         requires: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
         batched: &std::collections::BTreeSet<String>,
         peer_held: &std::collections::BTreeSet<String>,
+        gated: &std::collections::BTreeSet<String>,
         placing: &wasmkeep_cluster::placement::Asked,
         front: Option<&crate::front::DeployedFront>,
         limits: &crate::apps::limits::Policies,
@@ -275,7 +277,8 @@ impl ActorService {
                 secrets.class(&name),
             );
             let required = Arc::new(requires.get(&name).cloned().unwrap_or_default());
-            let writes = writes_of(batched, peer_held, &name);
+            let writes = writes_of(batched, peer_held, gated, &name);
+            let writes = super::classes::runnable_writes(&class, &name, writes);
             let apart = placing.companion(&names, &name);
             let spread = placing.spreads(&names, &name);
             built.insert(
@@ -989,6 +992,7 @@ mod binding_swap_tests {
                     &Default::default(),
                     &Default::default(),
                     &Default::default(),
+                    &Default::default(),
                     None,
                     &Default::default(),
                     Some(bindings(u16::try_from(seq).unwrap())),
@@ -1036,6 +1040,7 @@ mod rate_review_tests {
                 Some(assets),
                 1,
                 &[],
+                &Default::default(),
                 &Default::default(),
                 &Default::default(),
                 &Default::default(),

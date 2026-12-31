@@ -480,8 +480,10 @@ pub(super) struct ServeArgs {
 
     /// How a class given with --actor writes, as CLASS=MODE: `strict` (the
     /// default), `batched` (ADR 0034: plain writes are uploaded behind the
-    /// events) or `peer-held` (ADR 0046: a write is acknowledged once
-    /// another node holds it, when the app's gate is open). Not with --app:
+    /// events), `peer-held` (ADR 0046: a write is acknowledged once
+    /// another node holds it, when the app's gate is open) or `gated` (a
+    /// preview, ADR 0067: every answer waits until the bucket has the
+    /// actor's writes, which share uploads). Not with --app:
     /// a deployed version names its classes' modes. Repeatable.
     #[arg(long = "writes", value_name = "CLASS=MODE", value_parser = parse_writes)]
     pub(super) writes: Vec<(String, wasmkeep_server::apps::Writes)>,
@@ -991,6 +993,7 @@ fn serve_on(
             config.requires = deployed.requires;
             config.batched = deployed.batched;
             config.peer_held = deployed.peer_held;
+            config.gated = deployed.gated;
             config.connections = deployed.connections;
             config.placing = deployed.placing;
             config.limits = deployed.limits;
@@ -1101,7 +1104,8 @@ fn serve_on(
             None if project.is_some() => {}
             None => {
                 config.access = access_rules(&args.access, &served)?;
-                (config.batched, config.peer_held) = serve_writes(&args.writes, &served, false)?;
+                [config.batched, config.peer_held, config.gated] =
+                    serve_writes(&args.writes, &served, false)?;
             }
             Some(deployed) => {
                 serve_writes(&args.writes, &served, true)?;

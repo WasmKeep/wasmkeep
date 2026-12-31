@@ -1535,8 +1535,8 @@ fn every_format_constant_has_a_row_in_the_gate_table() {
         "format constants with no row in wasmkeep_cluster::upgrade::FORMATS (ADR 0043, \
          section 2): {missing:#?}"
     );
-    // The manifest's writer formats its number: 1 to 11 are its decoder's.
-    for number in 1..=11 {
+    // The manifest's writer formats its number: 1 to 12 are its decoder's.
+    for number in 1..=12 {
         assert!(seen.contains(&format!("wasmkeep-manifest {number}")));
     }
     for row in FORMATS {
@@ -1878,6 +1878,30 @@ fn manifest_11_needs_the_floor_and_every_node_to_run_jobs() {
     assert!(matches!(gate(eleven, floor.clone(), [&ready, &preview]),
         Err(Blocked::Nodes { word: "jobs", nodes, .. }) if nodes == ["preview"]));
     gate(eleven, floor, [&ready]).unwrap();
+}
+
+/// ADR 0067, "Beside 0.26": a version with a `gated` class is written only
+/// behind the floor of the release that has the mode, and while every live
+/// node says `gated`.
+#[test]
+fn manifest_12_needs_the_floor_and_every_node_to_say_gated() {
+    let twelve = manifest_format(12).unwrap();
+    assert_eq!(twelve.since, v(0, 30));
+    let ready = node("ready", "0.30.0", "live", "gated jobs");
+    let silent = node("silent", "0.30.0", "live", "jobs");
+    let old = node("old", "0.29.0", "live", "gated");
+    let floor = Ok(Some(v(0, 30)));
+    assert!(matches!(
+        gate(twelve, Ok(Some(v(0, 29))), [&ready]),
+        Err(Blocked::Floor { .. })
+    ));
+    assert!(matches!(
+        gate(twelve, floor.clone(), [&old]),
+        Err(Blocked::OlderNodes { .. })
+    ));
+    assert!(matches!(gate(twelve, floor.clone(), [&ready, &silent]),
+        Err(Blocked::Nodes { word: "gated", nodes, .. }) if nodes == ["silent"]));
+    gate(twelve, floor, [&ready]).unwrap();
 }
 
 /// ADR 0068, section 6. The app's floor is asked, and every live node: one below the floor

@@ -191,20 +191,27 @@ pub enum Writes {
     /// `storage.flush` still waits for the bucket. A tenure without a
     /// witness is strict throughout.
     PeerHeld,
+    /// Opt in, a preview (ADR 0067): writes share uploads as in a batched
+    /// class, and every answer of the actor waits until the bucket has the
+    /// writes it can speak of. `exec-durable` returns once committed on
+    /// this node; `storage.flush` still waits for the bucket.
+    Gated,
 }
 
 impl Writes {
-    /// As the project file writes it: `strict`, `batched` or `peer-held`.
+    /// As the project file writes it: `strict`, `batched`, `peer-held` or
+    /// `gated`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Strict => "strict",
             Self::Batched => "batched",
             Self::PeerHeld => "peer-held",
+            Self::Gated => "gated",
         }
     }
 
-    /// `strict`, `batched` or `peer-held`.
+    /// `strict`, `batched`, `peer-held` or `gated`.
     ///
     /// # Errors
     /// Anything else, with what is accepted.
@@ -213,8 +220,9 @@ impl Writes {
             "strict" => Ok(Self::Strict),
             "batched" => Ok(Self::Batched),
             "peer-held" => Ok(Self::PeerHeld),
+            "gated" => Ok(Self::Gated),
             _ => Err(format!(
-                "{s:?} is not a mode of writes (strict, batched, peer-held)"
+                "{s:?} is not a mode of writes (strict, batched, peer-held, gated)"
             )),
         }
     }
@@ -1507,6 +1515,7 @@ impl AppRef {
             expire: manifest.expire.clone(),
             batched: manifest.batched.clone(),
             peer_held: manifest.peer_held.clone(),
+            gated: manifest.gated.clone(),
             placing: manifest.placing.clone(),
             limits: manifest.limits.clone(),
             front,

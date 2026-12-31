@@ -314,15 +314,37 @@ pub(super) fn link_class(
 pub(super) fn writes_of(
     batched: &std::collections::BTreeSet<String>,
     peer_held: &std::collections::BTreeSet<String>,
+    gated: &std::collections::BTreeSet<String>,
     class: &str,
 ) -> crate::apps::Writes {
     if batched.contains(class) {
         crate::apps::Writes::Batched
     } else if peer_held.contains(class) {
         crate::apps::Writes::PeerHeld
+    } else if gated.contains(class) {
+        crate::apps::Writes::Gated
     } else {
         crate::apps::Writes::Strict
     }
+}
+
+/// The mode a class runs with, from the one it was given. A deploy refuses
+/// `gated` for a component of WASI 0.3 (ADR 0067, "Beside 0.26": its answer
+/// takes a path that has no gate), so only a class given to the node itself
+/// can ask for it: that one runs strict, which holds every answer behind
+/// its upload as well, and the node says so.
+pub(super) fn runnable_writes(
+    class: &ActorClass,
+    name: &str,
+    writes: crate::apps::Writes,
+) -> crate::apps::Writes {
+    if writes == crate::apps::Writes::Gated
+        && super::wasi3::targets(class.pre.engine(), class.pre.component())
+    {
+        crate::traces::warn!(class = %crate::logging::named(name), "writes = \"gated\" needs a component of WASI 0.2: this class is built for WASI 0.3 and runs strict");
+        return crate::apps::Writes::Strict;
+    }
+    writes
 }
 
 /// `class`'s values, by name, last wins: the deployed configuration, the
@@ -436,9 +458,12 @@ mod tests {
         use crate::apps::Writes;
         let named: std::collections::BTreeSet<String> = ["rooms".to_owned()].into();
         let held: std::collections::BTreeSet<String> = ["counter".to_owned()].into();
-        assert_eq!(super::writes_of(&named, &held, "rooms"), Writes::Batched);
-        assert_eq!(super::writes_of(&named, &held, "counter"), Writes::PeerHeld);
-        assert_eq!(super::writes_of(&named, &held, "other"), Writes::Strict);
+        let gated = std::collections::BTreeSet::from(["ledger".to_owned()]);
+        let of = |class| super::writes_of(&named, &held, &gated, class);
+        assert_eq!(of("rooms"), Writes::Batched);
+        assert_eq!(of("counter"), Writes::PeerHeld);
+        assert_eq!(of("ledger"), Writes::Gated);
+        assert_eq!(of("other"), Writes::Strict);
     }
 
     /// A class's unset required values: how to set them, and how to stop

@@ -20,6 +20,7 @@ fn two_classes() -> Manifest {
         expire: BTreeMap::new(),
         batched: std::collections::BTreeSet::new(),
         peer_held: std::collections::BTreeSet::new(),
+        gated: std::collections::BTreeSet::new(),
         placing: Default::default(),
         limits: Default::default(),
         connections: BTreeMap::new(),
@@ -175,6 +176,7 @@ fn version_debug_shows_no_value() {
         expire: BTreeMap::new(),
         batched: std::collections::BTreeSet::new(),
         peer_held: std::collections::BTreeSet::new(),
+        gated: std::collections::BTreeSet::new(),
         placing: Default::default(),
         limits: Default::default(),
         front: None,
@@ -557,15 +559,21 @@ fn rate_limits_manifest_identity_and_legacy_bytes() {
 
 #[test]
 fn modes_of_writes_parse_and_print() {
-    for w in [Writes::Strict, Writes::Batched, Writes::PeerHeld] {
+    for w in [
+        Writes::Strict,
+        Writes::Batched,
+        Writes::PeerHeld,
+        Writes::Gated,
+    ] {
         assert_eq!(Writes::parse(w.as_str()), Ok(w));
     }
     assert_eq!(Writes::PeerHeld.as_str(), "peer-held");
+    assert_eq!(Writes::Gated.as_str(), "gated");
     assert_eq!(Writes::default(), Writes::Strict);
     assert!(
-        Writes::parse("gated")
+        Writes::parse("held")
             .unwrap_err()
-            .contains("strict, batched, peer-held")
+            .contains("strict, batched, peer-held, gated")
     );
 }
 
@@ -599,6 +607,162 @@ fn a_peer_held_class_makes_format_9_and_reads_back() {
     let mut eight = two_classes();
     eight.placing.spread.insert("chat".into(), true);
     assert_eq!(eight.format_number(), 8);
+}
+
+/// ADR 0067: a `gated` class makes format 12 and reads back, beside every
+/// line a lower format carries, jobs included; without one the version
+/// keeps its format, bytes and id.
+#[test]
+fn a_gated_class_makes_format_12_and_reads_back() {
+    let mut m = two_classes();
+    let before = m.format();
+    m.gated.insert("counter".into());
+    assert_eq!(m.format_number(), 12);
+    let text = m.format();
+    assert!(text.starts_with("wasmkeep-manifest 12\n"), "{text}");
+    assert!(text.ends_with("writes counter gated\n"), "{text}");
+    assert_eq!(Manifest::parse(&text), Some(m.clone()));
+    m.batched.insert("chat".into());
+    m.expire.insert("chat".into(), 7 * 86_400);
+    m.placing.apart.insert("chat".into(), "counter".into());
+    let modes = ["counter", "chat", "other"].map(|class| m.writes(class));
+    assert_eq!(modes, [Writes::Gated, Writes::Batched, Writes::Strict]);
+    let text = m.format();
+    assert!(text.starts_with("wasmkeep-manifest 12\n"), "{text}");
+    assert_eq!(Manifest::parse(&text), Some(m.clone()));
+    // With the jobs of manifest 11: its lines follow the table, as there.
+    let eleven = Manifest::parse(ELEVEN).unwrap();
+    let mut twelve = eleven.clone();
+    let class = twelve.classes.keys().next().unwrap().clone();
+    twelve.gated.insert(class);
+    let text = twelve.format();
+    assert!(text.starts_with("wasmkeep-manifest 12\n"), "{text}");
+    assert_eq!(Manifest::decode(text.as_bytes()), Ok(twelve));
+    assert_eq!(
+        eleven.format(),
+        ELEVEN,
+        "a version without one keeps its bytes"
+    );
+    m.gated.clear();
+    m.batched.clear();
+    m.expire.clear();
+    m.placing = Default::default();
+    assert_eq!(m.format(), before);
+}
+
+#[test]
+fn gated_lines_are_refused_where_they_do_not_belong() {
+    let ok = "wasmkeep-manifest 12\nclass chat 11\nwrites chat gated\n";
+    assert!(Manifest::parse(ok).is_some());
+    for bad in [
+        // Below format 12.
+        "wasmkeep-manifest 11\nclass chat 11\nwrites chat gated\n",
+        "wasmkeep-manifest 9\nclass chat 11\nwrites chat gated\n",
+        "wasmkeep-manifest 5\nclass chat 11\nwrites chat gated\n",
+        // Format 12 says it for a `gated` class.
+        "wasmkeep-manifest 12\nclass chat 11\n",
+        "wasmkeep-manifest 12\nclass chat 11\nwrites chat batched\n",
+        // Twice, two modes, an unknown class, a later number.
+        "wasmkeep-manifest 12\nclass chat 11\nwrites chat gated\nwrites chat gated\n",
+        "wasmkeep-manifest 12\nclass chat 11\nwrites chat batched\nwrites chat gated\n",
+        "wasmkeep-manifest 12\nclass chat 11\nwrites chat peer-held\nwrites chat gated\n",
+        "wasmkeep-manifest 12\nclass chat 11\nwrites other gated\n",
+        "wasmkeep-manifest 13\nclass chat 11\nwrites chat gated\n",
+    ] {
+        assert_eq!(Manifest::parse(bad), None, "{bad}");
+    }
+}
+
+/// ADR 0067, "Beside 0.26": a version with a `gated` class is refused below
+/// the floor of the release that has the mode, and beside a live node that
+/// does not say `gated`, each naming what blocks.
+#[tokio::test]
+async fn format_12_names_the_floor_and_the_node() {
+    use wasmkeep_cluster::app_format::floor;
+    let since = wasmkeep_cluster::upgrade::manifest_format(12)
+        .unwrap()
+        .since;
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    finalized(&store).await;
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop").as_version(since);
+    let mut m = two_classes();
+    m.gated.insert("counter".into());
+    let e = app.check_readers(&m).await.unwrap_err().to_string();
+    assert!(
+        e.contains("wasmkeep-manifest 12") && e.contains(&since.to_string()),
+        "{e}"
+    );
+    let key = "formats/default/shop/floor".into();
+    store.put(&key, floor::encode(since).into()).await.unwrap();
+    let node = |id: &'static str, words: &'static str| {
+        let store = Arc::clone(&store);
+        async move {
+            let body = format!(
+                "wasmkeep-node 3\nlive test\n{}\n{id}\nhttp://10.0.0.9:8080\n{since}.0\ndefault/shop\n\n\nserving\nsecrets\n{words}\n",
+                crate::alarm::now_ms_i64(),
+            );
+            let key = format!("nodes/{id}");
+            store
+                .put(&key.as_str().into(), body.into_bytes().into())
+                .await
+                .unwrap();
+        }
+    };
+    let every = "take front handoff ends flush rate_limits assets blobs apart recorded-head";
+    node(
+        "n",
+        "take front handoff ends flush rate_limits assets blobs apart recorded-head gated",
+    )
+    .await;
+    node("silent", every).await;
+    let e = app.check_readers(&m).await.unwrap_err().to_string();
+    assert!(
+        e.contains("silent") && e.contains("gated") && !e.contains("n ("),
+        "{e}"
+    );
+    node(
+        "silent",
+        "take front handoff ends flush rate_limits assets blobs apart recorded-head gated",
+    )
+    .await;
+    app.check_readers(&m).await.unwrap();
+    // Without the line the version is not format 12.
+    node("silent", every).await;
+    app.check_readers(&two_classes()).await.unwrap();
+}
+
+/// ADR 0067, "Beside 0.26": a class of `writes = "gated"` is refused with a
+/// component of WASI 0.3, whatever the nodes say; another class of the same
+/// version may be one.
+#[tokio::test]
+async fn a_gated_class_is_refused_with_a_component_of_wasi_0_3() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
+    let p3 = StorageImports {
+        wasi3: true,
+        ..StorageImports::default()
+    };
+    let given = [
+        ("counter".to_owned(), p3),
+        ("rooms".to_owned(), StorageImports::default()),
+    ];
+    let gated = |class: &str| std::collections::BTreeSet::from([class.to_owned()]);
+    let e = app
+        .check_imports(&given, &[], &gated("counter"))
+        .await
+        .unwrap_err();
+    let text = e.to_string();
+    assert!(
+        matches!(e, DeployError::Refused(_))
+            && text.contains("counter")
+            && text.contains("WASI 0.2"),
+        "{text}"
+    );
+    // The other class is gated: nothing of this refusal (no node is live,
+    // so the word `wasi3` is asked of nobody).
+    app.check_imports(&given, &[], &gated("rooms"))
+        .await
+        .unwrap();
 }
 
 #[test]
@@ -756,6 +920,7 @@ fn a_front_makes_format_3_and_a_new_version() {
         expire: BTreeMap::new(),
         batched: std::collections::BTreeSet::new(),
         peer_held: std::collections::BTreeSet::new(),
+        gated: std::collections::BTreeSet::new(),
         placing: Default::default(),
         limits: Default::default(),
         connections: BTreeMap::new(),

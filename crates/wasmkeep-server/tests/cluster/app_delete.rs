@@ -153,9 +153,13 @@ pub(super) async fn app_node_configured(
     adjust(&mut config);
     let cluster_port = cluster_listener(&mut config).await;
     let cluster_addr = listening_on(&cluster_port);
-    let service = ActorService::new_deployed(runtime, config, classes, snapshot)
-        .await
-        .unwrap();
+    // Boxed: the configuration is large, and so is every future of a test
+    // that would hold it.
+    let service = Box::pin(ActorService::new_deployed(
+        runtime, config, classes, snapshot,
+    ))
+    .await
+    .unwrap();
     let follow = tokio::spawn(app.follow(service.clone(), Duration::from_millis(200)));
     let (stop, stopped) = oneshot::channel::<()>();
     let served = spawn_serve(listener, cluster_port, service.clone(), async {
