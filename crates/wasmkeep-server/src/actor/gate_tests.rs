@@ -403,6 +403,50 @@ async fn an_answer_is_carried_head_first_and_each_frame_at_its_position() {
     .await;
 }
 
+/// Two answers of two events, the second behind a later commit: each is
+/// told when its own segment is in the bucket, not the second with the
+/// first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_answer_is_told_at_its_own_segment_not_at_the_first() {
+    let f = fixture().await;
+    let gated = Arc::clone(&f.gated);
+    on_gated(&f, "later", move |s, gate| {
+        Box::pin(async move {
+            gated.open.send_replace(false);
+            write_settled(s).await;
+            capture(s).await;
+            gated.upload_at_the_gate().await;
+            let (to, mut first) = oneshot::channel::<Outcome<NoBody>>();
+            let one = super::gated::carry(gate.clone(), to);
+            let (frames, response) = answer_of_frames();
+            drop(frames);
+            assert!(one.answer.send(Outcome::Served(response)).is_ok());
+            // The carrier has taken the first answer at its position.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            write_settled(s).await;
+            let (to, mut second) = oneshot::channel::<Outcome<NoBody>>();
+            let two = super::gated::carry(gate.clone(), to);
+            let (frames, response) = answer_of_frames();
+            drop(frames);
+            assert!(two.answer.send(Outcome::Served(response)).is_ok());
+            assert!(waits(&mut first).await, "told before its write");
+            // The first segment lands; the second is captured and held.
+            gated.passes.send_replace(1);
+            assert!(matches!(first.await, Ok(Outcome::Served(_))));
+            assert!(
+                waits(&mut second).await,
+                "the later answer was told when the first segment landed"
+            );
+            gated.open.send_replace(true);
+            assert!(matches!(second.await, Ok(Outcome::Served(_))));
+            let _ = one.ended.send(None);
+            let _ = two.ended.send(None);
+            assert_eq!(s.flush_to_barrier(None).await, Some(Barrier::Flushed));
+        })
+    })
+    .await;
+}
+
 /// G3, G7 and G9: with the hold lost, a head that waited is answered once,
 /// by the host's `503` that says "unknown"; a body that had begun breaks
 /// off after the frames that went.

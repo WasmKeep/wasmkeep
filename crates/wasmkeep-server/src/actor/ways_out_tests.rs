@@ -594,3 +594,86 @@ async fn a_start_function_that_calls_out_waits_for_what_the_hold_committed() {
     })
     .await;
 }
+
+/// What the host takes from the guest after any statement has the next
+/// boundary as its position: after `exec`, after a `query` (a statement
+/// given to it may write), after `set-alarm` and after `clear-alarm`. So
+/// an answer taken then waits for the bucket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_taken_after_any_statement_waits_for_what_it_wrote() {
+    use wasmkeep_wit::wasmkeep::actor::alarms;
+    let f = fixture().await;
+    let gated = Arc::clone(&f.gated);
+    on_gated(&f, "after", move |s, gate| {
+        Box::pin(async move {
+            gate.base_settled();
+            let mut host = host_of(s, Some(gate.clone()));
+            for call in ["exec", "query", "set-alarm", "clear-alarm"] {
+                // Open to all that is there, before the call.
+                gate.wait(gate.position()).await.unwrap();
+                gated.open.send_replace(false);
+                match call {
+                    "exec" => sql(&mut host, "INSERT INTO t VALUES (1)").await,
+                    "query" => {
+                        storage::Host::query(
+                            &mut host,
+                            "INSERT INTO t VALUES (2) RETURNING v".into(),
+                            vec![],
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    }
+                    "set-alarm" => alarms::Host::set_alarm(&mut host, 1).await.unwrap(),
+                    _ => alarms::Host::clear_alarm(&mut host).await.unwrap(),
+                }
+                {
+                    let mut told = Box::pin(gate.wait(gate.position()));
+                    assert!(
+                        waits(&mut told).await,
+                        "what was taken after `{call}` was told before the bucket had its write"
+                    );
+                    gated.open.send_replace(true);
+                    host.leaving(ways_out::ACTORS, "call").await.unwrap();
+                    told.await.unwrap();
+                }
+            }
+            s.db = host.db.take();
+        })
+    })
+    .await;
+}
+
+/// An answer set inside an open transaction waits for the commit, and for
+/// the bucket to have it: no boundary can be marked where it was set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_set_inside_an_open_transaction_waits_for_its_commit() {
+    let f = fixture().await;
+    let gated = Arc::clone(&f.gated);
+    on_gated(&f, "in-tx", move |s, gate| {
+        Box::pin(async move {
+            gate.base_settled();
+            let mut host = host_of(s, Some(gate.clone()));
+            sql(&mut host, "BEGIN").await;
+            sql(&mut host, "INSERT INTO t VALUES (1)").await;
+            host.answer_set().await;
+            let mut told = Box::pin(gate.wait(gate.position()));
+            assert!(
+                waits(&mut told).await,
+                "an answer set inside a transaction was told before the commit"
+            );
+            gated.open.send_replace(false);
+            sql(&mut host, "COMMIT").await;
+            assert!(
+                waits(&mut told).await,
+                "an answer set inside a transaction was told before the bucket had the commit"
+            );
+            assert!(gated.segments("in-tx").await.is_empty());
+            gated.open.send_replace(true);
+            told.await.unwrap();
+            assert_eq!(gated.segments("in-tx").await.len(), 1);
+            s.db = host.db.take();
+        })
+    })
+    .await;
+}
