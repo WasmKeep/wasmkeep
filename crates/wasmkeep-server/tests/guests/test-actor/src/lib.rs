@@ -76,6 +76,11 @@
 //!   `query`, answers `ok:ROWS` or `err:KIND` (`&exec`: with `exec`,
 //!   answers `ok:CHANGED`)
 //! - `START_SQL` in its `env`: what a start function of it runs ([`_initialize`])
+//! - `POST /alarm-rows?n=N`: `on-alarm` then runs a query that counts to N
+//! - `POST /sql-mix?rounds=R&rows=N&short=K&spin=S&ms=MS&to=CLASS/NAME`: in one
+//!   event, R times a query that counts to N, K short ones, S turns of a loop, a wait of MS
+//!   and, with `to`, a call that has that actor count to N too; then one short
+//!   query. Answers `ok`, or the first error
 //! - `POST /env-long?mb=M`: `env.get` of a name of M MiB
 //! - `POST /body-len`: reads the whole body (up to 64 MB) and answers its
 //!   length, or `unreadable`
@@ -347,6 +352,14 @@ impl Actor for TestActor {
                 return Ok(());
             }
             _ => {}
+        }
+        let rows = get("alarm_rows");
+        if rows > 0 {
+            let count = format!(
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c \
+                 WHERE x < {rows}) SELECT count(*) FROM c"
+            );
+            storage::query(&count, &[]).map_err(|e| e.to_string())?;
         }
         // Reschedule for now, then fail (a handler draining a backlog).
         let resched = get("resched_fail");
@@ -785,6 +798,10 @@ impl http::Guest for TestActor {
                 set("on_alarm_do", mode);
                 set("on_alarm_at", num("at"));
                 set("on_alarm_left", num("n").max(1));
+                "ok".to_owned()
+            }
+            (Method::Post, "/alarm-rows") => {
+                set("alarm_rows", num("n"));
                 "ok".to_owned()
             }
             (Method::Get, "/observed") => {
@@ -1275,6 +1292,52 @@ impl http::Guest for TestActor {
                         Ok(rows) => format!("ok:{}", rows.values.len()),
                         Err(e) => format!("err:{:?}", e.kind),
                     }
+                }
+            }
+            (Method::Post, "/sql-mix") => {
+                let rows = num("rows");
+                let count = format!(
+                    "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c \
+                     WHERE x < {rows}) SELECT count(*) FROM c"
+                );
+                let short = "SELECT 1";
+                let query = |sql: &str| {
+                    let ran = storage::query(sql, &[]);
+                    ran.map(drop).map_err(|e| format!("err:{:?}", e.kind))
+                };
+                let to = query_param(&full, "to").map(|t| percent_decode(&t));
+                let round = || {
+                    query(&count)?;
+                    for _ in 0..num("short") {
+                        query(short)?;
+                    }
+                    // Computing, which no wait interrupts.
+                    let mut n = 0i64;
+                    for i in 0..num("spin") {
+                        n = std::hint::black_box(n ^ i.wrapping_mul(7919));
+                    }
+                    let ns = u64::try_from(num("ms")).unwrap_or(0) * 1_000_000;
+                    if ns > 0 {
+                        wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(ns).block();
+                    }
+                    if let Some(to) = &to {
+                        let request = actors::Request {
+                            method: "POST".into(),
+                            path: format!("/sql-mix?rounds=1&rows={rows}"),
+                            headers: Vec::new(),
+                            body: Vec::new(),
+                        };
+                        let answered = answer(actors::call(to, &request));
+                        if answered != "200:ok" {
+                            return Err(answered);
+                        }
+                    }
+                    Ok(())
+                };
+                let ran = (0..num("rounds")).try_for_each(|_| round());
+                match ran.and_then(|()| query(short)) {
+                    Ok(()) => "ok".to_owned(),
+                    Err(e) => e,
                 }
             }
             (Method::Post, "/body-len") => match http::read_body(&request, 64 << 20) {

@@ -160,7 +160,10 @@ async fn process_limited(
                     ..RuntimeConfig::default()
                 })
                 .map_err(|e| e.to_string())?;
-                let mut config = ActorConfig::new(&data);
+                let mut config = match pool.clone() {
+                    Some(pool) => ActorConfig::one_of(2, pool, &data),
+                    None => ActorConfig::new(&data),
+                };
                 config.tenant = d.tenant.into();
                 config.app = d.app.into();
                 config.app_limits = d.limits.unwrap_or_default();
@@ -172,7 +175,6 @@ async fn process_limited(
                 config.mailbox.idle_timeout = Duration::from_secs(30);
                 if let Some(pool) = pool {
                     config.mailbox.max_resident = pool.limit();
-                    config.resident_pool = Some(pool);
                     config.min_resident = d.min_resident;
                 }
                 let mut cluster =

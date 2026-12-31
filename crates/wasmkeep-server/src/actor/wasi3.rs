@@ -209,6 +209,7 @@ impl ActorState {
             let _ = response_tx.send(Outcome::Failed("actor not ready".into()));
             return None;
         };
+        let (ends, waits) = (live.ends, live.waits());
         let outcome = async {
             // This future starts after the limiter's replica-lock wait.
             if let Some(refused) = admission.and_then(|check| check.refusal()) {
@@ -217,7 +218,7 @@ impl ActorState {
             Ok(serve(&mut live.store, service, req).await)
         };
         let mut ended = None;
-        let result = match limit(self.limits.wall, self.held.as_ref(), outcome).await {
+        let result = match limit(ends, waits, self.held.as_ref(), outcome).await {
             Ok(Ok(Ok(response))) => {
                 let _ = response_tx.send(Outcome::Served(response));
                 Ok(())

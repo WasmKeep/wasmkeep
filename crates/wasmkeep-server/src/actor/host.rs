@@ -34,11 +34,59 @@ impl std::fmt::Display for Cut {
 /// capture (ADR 0067, section 1).
 const BOUNDARY_WAIT: Duration = Duration::from_millis(100);
 
+/// When an event is to end. Read once, for all that stop it then: two clocks
+/// started one after the other would have it over for one and not the other.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Ends {
+    at: tokio::time::Instant,
+    wall: Duration,
+}
+
+impl Ends {
+    /// An event that begins now and may take `wall`.
+    pub(super) fn after(wall: Duration) -> Self {
+        let now = tokio::time::Instant::now();
+        // Without an end, as good as: a year.
+        let year = Duration::from_secs(365 * 24 * 3600);
+        let at = now.checked_add(wall).unwrap_or_else(|| now + year);
+        Self { at, wall }
+    }
+}
+
+/// Sees what a guest's event waits for, each time its future is pending: its
+/// SQL, or nothing but to go on computing, or something else, and then
+/// another event may have its turn ([`wasmkeep_storage::LongTurns`]).
+#[derive(Debug)]
+pub(super) struct Waits(Option<(wasmkeep_runtime::CpuMeter, wasmkeep_storage::EventSql)>);
+
+impl Waits {
+    pub(super) fn new(meter: &wasmkeep_runtime::CpuMeter, host: &ActorHost) -> Self {
+        let sql = host.db.as_ref().map(|db| db.event_sql());
+        Self(sql.map(|sql| (meter.clone(), sql)))
+    }
+
+    /// For what has no SQL.
+    #[cfg(test)]
+    pub(super) fn nothing() -> Self {
+        Self(None)
+    }
+
+    /// The event's future is pending.
+    fn pending(&self) {
+        if let Some((meter, sql)) = &self.0
+            && !meter.gave_way()
+        {
+            sql.waits();
+        }
+    }
+}
+
 /// Runs a guest call under the wall-clock limit and, in a cluster, only
 /// while this node holds the actor's lease. Dropping the call stops the
 /// guest; callers treat a cut like a trap and discard the instance.
 pub(super) async fn limit<F: std::future::Future>(
-    wall: Duration,
+    ends: Ends,
+    waits: Waits,
     held: Option<&Held>,
     f: F,
 ) -> Result<F::Output, Cut> {
@@ -78,6 +126,11 @@ pub(super) async fn limit<F: std::future::Future>(
                 Err(Cut::Stop)
             }
             r = f => Ok(r),
+            // After the guest: asked only if that is pending.
+            () = std::future::poll_fn(|_| {
+                waits.pending();
+                std::task::Poll::Pending
+            }) => unreachable!("it never ends"),
         }
     };
     let lease_gone = async move {
@@ -86,9 +139,8 @@ pub(super) async fn limit<F: std::future::Future>(
             None => std::future::pending().await,
         }
     };
-    let deadline = tokio::time::Instant::now().checked_add(wall);
-    let guest = crate::sql_queue::DEADLINE.scope(deadline, f);
-    limit_with_failure(wall, may_act, lease_gone, flag, guest).await?
+    let guest = crate::sql_queue::DEADLINE.scope(Some(ends.at), f);
+    limit_with_failure(ends, may_act, lease_gone, flag, guest).await?
 }
 
 /// What ends the guest is looked at before the guest, each time the event is
@@ -98,7 +150,7 @@ pub(super) async fn limit<F: std::future::Future>(
 /// guest can be polled before the runtime has fired the timer of the lease's
 /// end. All of them end the event, so none can keep the guest from running.
 async fn limit_with_failure<F: std::future::Future>(
-    wall: Duration,
+    ends: Ends,
     may_act: impl Fn() -> bool,
     lease_gone: impl std::future::Future<Output = ()>,
     flag: Option<tokio::sync::watch::Receiver<Option<crate::replica::Stop>>>,
@@ -136,7 +188,7 @@ async fn limit_with_failure<F: std::future::Future>(
             cut("lease");
             Err(Cut::Lease)
         }
-        r = tokio::time::timeout(wall, guest) => match r {
+        r = tokio::time::timeout_at(ends.at, guest) => match r {
             Ok(Some(done)) => Ok(done),
             Ok(None) => {
                 cut("lease");
@@ -144,7 +196,7 @@ async fn limit_with_failure<F: std::future::Future>(
             }
             Err(_) => {
                 cut("wall");
-                Err(Cut::Wall(wall))
+                Err(Cut::Wall(ends.wall))
             }
         },
     }
@@ -209,11 +261,17 @@ pub(super) async fn with_db<T: Send + 'static>(
     store.data_mut().with_db(f).await
 }
 
-type SqlSlot = Option<tokio::sync::OwnedSemaphorePermit>;
+/// What a call that runs the guest's SQL holds until its worker is done.
+struct SqlRight {
+    /// Of the app's share of the node's threads.
+    _thread: crate::sql_threads::SqlThread,
+    /// One of the app's own, if it has a cap (`max-sql-in-flight`).
+    _slot: Option<tokio::sync::OwnedSemaphorePermit>,
+}
 
 enum DbWork {
     Host,
-    Guest(SqlSlot),
+    Guest(SqlRight),
 }
 
 type ResponseResult =
@@ -303,7 +361,10 @@ impl ActorHost {
         // the commit is not fsynced locally as well. A node trusts a local
         // file again only if it is exactly the bucket's head
         // (`Replica::restore`), so nothing rests on what the disk kept.
-        let permit = self.sql_slot().await?;
+        //
+        // The right to run first: what waits for the replica does not wait
+        // for that too. The replica may stop meanwhile: it is asked below.
+        let right = self.sql_right().await?;
         let mut replica = slot.lock().await;
         if let Some(reason) = replica.failed() {
             // The local database may be ahead of the bucket: run nothing
@@ -316,7 +377,7 @@ impl ActorHost {
         // A transaction allows only COMMIT here. Read the host's alarm
         // rows after the guest worker has returned its slot.
         let changed = match self
-            .guest_with_slot(permit, move |db| db.exec_commit(&sql, &params))
+            .guest_with_right(right, move |db| db.exec_commit(&sql, &params))
             .await?
         {
             Ok(n) => n,
@@ -768,6 +829,7 @@ impl ActorHost {
             batched: None,
             open_bodies: std::collections::BTreeSet::new(),
             egress,
+            sql_threads: crate::sql_threads::SqlThreads::default(),
             env: Arc::default(),
             blob: crate::blobs::host::Caller::new(
                 None,
@@ -775,6 +837,15 @@ impl ActorHost {
                 crate::blobs::host::Gate::Unheld,
             ),
             pg_tx: crate::connect::pg_tx::EventTransactions::default(),
+        }
+    }
+
+    /// An event, or an instance's start, begins: its SQL stops at `ends`,
+    /// whether [`limit`], given the same, has run by then or not.
+    pub(super) fn begins(&mut self, ends: Ends) {
+        if let Some(db) = self.db.as_mut() {
+            let now = tokio::time::Instant::now();
+            db.event_ends_in(ends.at.saturating_duration_since(now));
         }
     }
 
@@ -799,15 +870,16 @@ impl ActorHost {
         // Captures may start an upload from this blocking worker. Carry the
         // initiating event explicitly; Tokio task locals do not cross it.
         let context = crate::traces::current();
+        db.event_sql().used(true);
         let work = Unrun::new(db);
         self.pending_db = Some(tokio::task::spawn_blocking(move || {
             let mut db = work.run();
             // Cancellation can win after dispatch but before this thread
             // starts. Host cleanup must still run. A running guest keeps
-            // its slot through the last instruction of the job.
-            let _slot = match kind {
+            // its slot and its thread through the last instruction of the job.
+            let _right = match kind {
                 DbWork::Guest(_) if result.is_closed() => return db,
-                DbWork::Guest(slot) => slot,
+                DbWork::Guest(right) => Some(right),
                 DbWork::Host => None,
             };
             let out = crate::traces::with_context(context, || f(&mut db));
@@ -818,11 +890,24 @@ impl ActorHost {
         Ok(received.await?)
     }
 
-    async fn sql_slot(&mut self) -> wasmtime::Result<SqlSlot> {
-        match &self.sql_queue {
-            Some(queue) => Ok(Some(queue.acquire().await?)),
-            None => Ok(None),
-        }
+    /// Waits for what a call that runs the guest's SQL needs: the app's own
+    /// slot first, then a thread of its share. Always in this order, and a turn
+    /// ([`wasmkeep_storage::LongTurns`]) only on that thread: whoever has one of
+    /// the three never waits for an earlier one. So a call that waits for a slot
+    /// takes no thread from the other apps, and an event that keeps its turn from
+    /// its last statement leaves it while it waits here ([`Waits`]).
+    async fn sql_right(&mut self) -> wasmtime::Result<SqlRight> {
+        // A call that was cut may still have this event's slot.
+        self.drain_db().await?;
+        let slot = match &self.sql_queue {
+            Some(queue) => Some(queue.acquire().await?),
+            None => None,
+        };
+        let likely_long = self.db.as_ref().is_some_and(|db| db.likely_long());
+        Ok(SqlRight {
+            _thread: self.sql_threads.thread(likely_long).await,
+            _slot: slot,
+        })
     }
 
     /// [`Self::with_db`] for a call that runs the guest's SQL: cancelled (its
@@ -835,20 +920,27 @@ impl ActorHost {
         f: impl FnOnce(&mut ActorDb) -> T + Send + 'static,
     ) -> futures_util::future::BoxFuture<'_, wasmtime::Result<T>> {
         Box::pin(async move {
-            let slot = self.sql_slot().await?;
-            self.guest_with_slot(slot, f).await
+            let right = self.sql_right().await?;
+            self.guest_with_right(right, f).await
         })
     }
 
-    async fn guest_with_slot<T: Send + 'static>(
+    /// [`Self::with_guest_db`], once it may run.
+    async fn guest_with_right<T: Send + 'static>(
         &mut self,
-        slot: SqlSlot,
+        right: SqlRight,
         f: impl FnOnce(&mut ActorDb) -> T + Send + 'static,
     ) -> wasmtime::Result<T> {
         self.drain_db().await?;
         // Dropped with this future, it stops the statement.
         let cut = self.db.as_mut().map(|db| db.statement_cut());
-        let out = self.dispatch_db(DbWork::Guest(slot), f).await;
+        let out = self.dispatch_db(DbWork::Guest(right), f).await;
+        // The event's time is over: no more of the guest is to run, to
+        // answer as if it were not. Its [`limit`] drops this future, now
+        // or when it gets to run.
+        if self.db.as_ref().is_some_and(|db| db.event_is_over()) {
+            std::future::pending::<()>().await;
+        }
         if let Some(cut) = cut {
             cut.finished();
         }
@@ -899,7 +991,9 @@ impl ActorHost {
             // Borrow the handle: cancelling this await must leave it here.
             let completed = pending.await;
             self.pending_db = None;
-            self.db = Some(completed?);
+            let db = completed?;
+            db.event_sql().used(false);
+            self.db = Some(db);
         }
         Ok(())
     }
@@ -1979,7 +2073,7 @@ mod batched_failure_tests {
         };
         assert!(matches!(
             limit_with_failure(
-                Duration::from_secs(1),
+                Ends::after(Duration::from_secs(1)),
                 || true,
                 std::future::pending(),
                 Some(flag),
@@ -2006,7 +2100,7 @@ mod batched_failure_tests {
             };
             assert_eq!(
                 limit_with_failure(
-                    Duration::from_secs(1),
+                    Ends::after(Duration::from_secs(1)),
                     || true,
                     std::future::pending(),
                     Some(flag),
@@ -2045,9 +2139,14 @@ mod batched_failure_tests {
                     let _ = ended.await;
                 };
                 let may_act = || timer || !gone.load(Ordering::SeqCst);
-                let cut =
-                    limit_with_failure(Duration::from_secs(1), may_act, lease_gone, None, event)
-                        .await;
+                let cut = limit_with_failure(
+                    Ends::after(Duration::from_secs(1)),
+                    may_act,
+                    lease_gone,
+                    None,
+                    event,
+                )
+                .await;
                 assert!(matches!(cut, Err(Cut::Lease)), "timer {timer}: {cut:?}");
                 assert!(!ran_on.load(Ordering::SeqCst), "the guest ran on");
             }

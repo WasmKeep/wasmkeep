@@ -8,6 +8,14 @@
 
 ### Changed
 
+- **Long SQL of one app slows the other apps of its node less.** Once an event has
+  used 5 ms of SQL CPU, it takes turns with the other long ones of its app, two at
+  once for each processor. With many of them it can take longer, and the wait
+  counts in the event's 30 s. An app also has a share of the node's threads for
+  SQL, so its queries no longer make the others wait for one
+  ([limits](../reference/limitations.md#long-sql),
+  [#995](https://github.com/WasmKeep/wasmkeep/pull/995)).
+
 ### Fixed
 
 - **An actor could go on in its old mode of writes after a deploy changed it.** A

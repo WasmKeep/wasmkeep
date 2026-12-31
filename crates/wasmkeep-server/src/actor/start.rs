@@ -413,6 +413,7 @@ impl ActorService {
         let factory_epoch: Arc<str> = config.blob_epoch.as_str().into();
         let factory_moves_outer = Arc::clone(&moves);
         let factory_egress = Arc::new(config.egress.clone());
+        let factory_sql_threads = config.sql_threads.clone();
         // Holds the app's line budget while the service lives (its front,
         // with the same label, shares it).
         let factory_guest_log = config.guest_log.for_app(&app_name);
@@ -444,6 +445,7 @@ impl ActorService {
                 let sockets = Arc::clone(&factory_sockets);
                 let cluster = factory_cluster.clone();
                 let egress = Arc::clone(&factory_egress);
+                let sql_threads = factory_sql_threads.clone();
                 let guest_log = factory_guest_log.clone();
                 let secrets_blocked = Arc::clone(&factory_blocked);
                 let factory_moves = Arc::clone(&factory_moves_outer);
@@ -494,6 +496,7 @@ impl ActorService {
                         activation_interrupted: false,
                         waiting: None,
                         egress: Arc::clone(&egress),
+                        sql_threads,
                         guest_log,
                         residency,
                         collecting: Arc::default(),

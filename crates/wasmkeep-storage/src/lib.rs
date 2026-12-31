@@ -21,6 +21,7 @@ pub mod ltx;
 mod path;
 pub mod private;
 pub mod readonly;
+mod turns;
 mod value;
 pub mod wal;
 mod wal_index;
@@ -33,6 +34,8 @@ pub use db::{
 };
 pub use error::{SqlError, SqlErrorKind, StorageError};
 pub use files::ActorFiles;
+pub use guest_functions::EventSql;
 pub use local::{claimed, local_is_at};
 pub use path::{decode_segment, encode_segment};
+pub use turns::LongTurns;
 pub use value::{Rows, SqlValue};

@@ -36,6 +36,8 @@ An event is one request, message or alarm that an actor handles.
 | CPU of a front request | 50 ms | `--front-cpu-budget-ms` |
 | CPU of SQL in an event | 2 s | `--sql-cpu-budget-ms` |
 | Time of an event, with waiting | 30 s | Fixed |
+| Events of an app with [long SQL](#long-sql) that run at once | 2 for each processor, the others take turns | Fixed |
+| SQL calls of an app at once, the others wait | 384 divided by the apps of the node, 16 at least | `max-sql-in-flight`, to lower it |
 | Events that wait for one actor | 1,024, then `429` | Fixed |
 | Memory | 128 MiB for each of 2 memories at most, and 32 core instances | Fixed |
 | Host objects held at once | 4,096, then the event fails | Fixed |
@@ -43,6 +45,13 @@ An event is one request, message or alarm that an actor handles.
 | Time before an idle actor leaves memory | 30 s | `--idle-timeout-secs` |
 | Wait before a failed alarm runs again | 1 s, doubled each time, 5 min at most | Fixed |
 | Log lines per second | 50 for an actor, 1,000 for an app, 5,000 for the node, 4,096 bytes each | `--guest-log-rate`, for an actor |
+
+#### Long SQL
+
+Once the SQL of an event has used 5 ms of CPU, the event takes turns with the
+other long ones of its app: 20 ms each while others wait. So it takes longer when
+many run at once, and the wait counts in its 30 s, not in its 2 s of SQL. Short
+events do not wait for these turns, and each app of a node has its own.
 
 ### Database of an actor
 

@@ -183,13 +183,17 @@ pub struct ActorConfig {
     /// The process's resident pool when it serves several apps (ADR 0038,
     /// section 8): this app's residents count against it, and
     /// `mailbox.max_resident` stays this app's own cap.
-    pub resident_pool: Option<Arc<wasmkeep_runtime::ResidentPool>>,
+    /// Set by [`Self::one_of`].
+    pub(crate) resident_pool: Option<Arc<wasmkeep_runtime::ResidentPool>>,
     /// This app's floor in `resident_pool` (`min-resident`); by default the
     /// pool's limit divided by twice its apps.
     pub min_resident: Option<usize>,
     /// Which addresses actors' outbound HTTP may reach: public ones, plus
     /// the ranges this allows.
     pub egress: crate::egress::EgressPolicy,
+    /// The app's share of the threads that actors' SQL may hold at once: a
+    /// part of them, set by [`Self::one_of`], when the process serves several.
+    pub(crate) sql_threads: crate::sql_threads::SqlThreads,
     /// Which addresses the app's connections may reach (ADR 0032, section
     /// 9): public ones, plus the `--allow-connection` ranges; never the
     /// outbound ranges.
@@ -330,6 +334,7 @@ impl std::fmt::Debug for ActorConfig {
             resident_pool,
             min_resident,
             egress,
+            sql_threads,
             connect,
             connection_urls,
             connections,
@@ -386,6 +391,7 @@ impl std::fmt::Debug for ActorConfig {
             .field("resident_pool", resident_pool)
             .field("min_resident", min_resident)
             .field("egress", egress)
+            .field("sql_threads", sql_threads)
             .field("connect", connect)
             .field(
                 "connection_urls",
@@ -432,6 +438,21 @@ impl std::fmt::Debug for ActorConfig {
 }
 
 impl ActorConfig {
+    /// [`Self::new`] for one of the `apps` apps that one process serves, with
+    /// what it takes of what they share: its residents from `residents`, and
+    /// its part of the threads for SQL.
+    pub fn one_of(
+        apps: usize,
+        residents: Arc<wasmkeep_runtime::ResidentPool>,
+        data_dir: impl Into<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            resident_pool: Some(residents),
+            sql_threads: crate::sql_threads::SqlThreads::one_of(apps),
+            ..Self::new(data_dir)
+        }
+    }
+
     /// Defaults with the given data directory.
     pub fn new(data_dir: impl Into<std::path::PathBuf>) -> Self {
         Self {
@@ -450,6 +471,7 @@ impl ActorConfig {
             min_resident: None,
             cluster: None,
             egress: crate::egress::EgressPolicy::default(),
+            sql_threads: crate::sql_threads::SqlThreads::default(),
             connect: crate::connect::ConnectPolicy::default(),
             connection_urls: std::collections::BTreeMap::new(),
             connections: std::collections::BTreeMap::new(),
@@ -2099,6 +2121,8 @@ pub(crate) struct ActorHost {
     replica_stop: Option<tokio::sync::watch::Receiver<Option<crate::replica::Stop>>>,
     /// Sends the guest's outbound HTTP under the node's egress policy.
     egress: crate::egress::EgressHooks,
+    /// Where a call that runs the guest's SQL waits for a thread.
+    sql_threads: crate::sql_threads::SqlThreads,
     /// The class's `env` values.
     env: Arc<crate::env::Vars>,
     /// In a cluster: where to list a pending alarm before `exec-durable`
