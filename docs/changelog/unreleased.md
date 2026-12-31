@@ -12,7 +12,8 @@
   used 5 ms of SQL CPU, it takes turns with the other long ones of its app, two at
   once for each processor. With many of them it can take longer, and the wait
   counts in the event's 30 s. An app also has a share of the node's threads for
-  SQL, so its queries no longer make the others wait for one
+  SQL, so one app no longer takes them all. With more than 24 busy apps on a node,
+  an app can still wait for a thread
   ([limits](../reference/limitations.md#long-sql),
   [#995](https://github.com/WasmKeep/wasmkeep/pull/995)).
 

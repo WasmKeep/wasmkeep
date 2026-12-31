@@ -51,7 +51,14 @@ An event is one request, message or alarm that an actor handles.
 Once the SQL of an event has used 5 ms of CPU, the event takes turns with the
 other long ones of its app: 20 ms each while others wait. So it takes longer when
 many run at once, and the wait counts in its 30 s, not in its 2 s of SQL. Short
-events do not wait for these turns, and each app of a node has its own.
+events do not wait for these turns, and each app of a node has its own. All of them
+still share the processors.
+
+SQL also needs a thread of the node. An event known to be long leaves half of its
+app's threads to the others. That is known once it has used 5 ms, or if the actor's
+last event was long: the first heavy query of many actors at once can take all of
+them, and short events of that app then wait. With more than 24 busy apps on a node,
+an app can wait for the threads of another.
 
 ### Database of an actor
 
