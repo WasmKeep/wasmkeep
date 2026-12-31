@@ -1226,7 +1226,11 @@ impl ActorDb {
             .internal(|conn| conn.pragma_query_value(None, "page_size", |r| r.get(0)))
             .map_err(|e| CaptureError::Sql(e.to_string()))?;
         let page_size = u32::try_from(page_size).unwrap_or(4096);
-        let capture = WalCapture::start(&self.path, page_size)?;
+        let mut capture = WalCapture::start(&self.path, page_size)?;
+        // Everything is in the main file: the count of commits is the one
+        // of the captured position.
+        capture.set_limit(self.log_limit());
+        capture.note_change();
         // What read the capture before this one reads it no more.
         if let Some(mut before) = self.locked() {
             before.end_reader();
@@ -1298,8 +1302,19 @@ impl ActorDb {
     }
 
     /// The capture, locked: against a reader that captures.
+    ///
+    /// Each time, the capture is told how far the log is committed as this
+    /// connection's wal-index has it: its scans for commits end there, and
+    /// not at what the file's frames alone would say.
     fn locked(&self) -> Option<MutexGuard<'_, WalCapture>> {
-        self.capture.as_ref().map(lock)
+        let mut capture = self.capture.as_ref().map(lock)?;
+        capture.set_limit(self.log_limit());
+        Some(capture)
+    }
+
+    fn log_limit(&self) -> crate::wal::Limit {
+        crate::wal_index::read(&self.conn)
+            .map_or(crate::wal::Limit::Unknown, crate::wal::Limit::Index)
     }
 
     /// Whether batched capture is on, under a hold that still lives.
@@ -1404,6 +1419,7 @@ impl ActorDb {
             .clone()
             .ok_or(CaptureError::Sql("capture not started".into()))?;
         let mut capture = lock(&shared);
+        capture.set_limit(self.log_limit());
         if capture.has_uncaptured_commits()? {
             return Err(CaptureError::BoundariesPending);
         }
@@ -1555,6 +1571,7 @@ impl ActorDb {
             .clone()
             .ok_or(CaptureError::Sql("capture not started".into()))?;
         let mut capture = lock(&shared);
+        capture.set_limit(self.log_limit());
         let changes = match capture.capture() {
             // Exactly one restart (SQLite adds one to salt-1 at each). Any
             // other change is someone else's doing and stays an error.
@@ -1590,7 +1607,10 @@ impl ActorDb {
     /// `wait`, a reader is not waited for (the busy timeout).
     fn try_checkpoint(&mut self, wait: bool) -> Result<bool, CaptureError> {
         let shared = self.capture.clone();
-        let capture = shared.as_ref().map(lock);
+        let mut capture = shared.as_ref().map(lock);
+        if let Some(capture) = capture.as_deref_mut() {
+            capture.set_limit(self.log_limit());
+        }
         self.try_checkpoint_under(capture.as_deref(), wait)
     }
 

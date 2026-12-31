@@ -37,6 +37,10 @@ event commits, the replicator reads the WAL frames appended since its last
 position, keeps the last version of each page up to the last commit frame,
 and encodes one LTX file (ADR 0005) for the next transaction id. Pre- and
 post-apply checksums come from per-page checksums kept in memory.
+*(Corrected 2026-12-30.)* "The last commit frame" is the last frame of the
+connection's wal-index header, not the last one the file's salts and
+checksums show: a commit that failed after its frames were written leaves
+such frames behind (ADR 0034, section 3).
 *(Corrected 2026-11-15.)* The replicator checkpoints (`TRUNCATE`) after a
 capture, before the upload, once the WAL file reaches 4 MiB (or the WAL
 cap if lower) with no transaction open (`ActorDb::take_changes`), and

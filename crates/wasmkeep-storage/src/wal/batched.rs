@@ -145,6 +145,8 @@ struct Cursor {
     offset: u64,
     header: Option<WalHeader>,
     running: (u32, u32),
+    /// The wal-index's count of commits here, once known.
+    change: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -188,11 +190,7 @@ impl WalCapture {
     /// A read-only mark returns the last pending boundary without adding one.
     pub fn mark_boundary(&mut self) -> Result<Option<WalBoundary>, CaptureError> {
         if self.scan.events.is_empty() {
-            self.scan.cursor = Cursor {
-                offset: self.offset,
-                header: self.header,
-                running: self.running,
-            };
+            self.scan.cursor = self.captured();
         }
         let Some((pages, commit, cursor)) = self.scan_since(self.scan.cursor)? else {
             return Ok(self.scan.events.back().map(|e| e.boundary));
@@ -232,24 +230,14 @@ impl WalCapture {
         if self.has_pending_boundaries() {
             return Ok(true);
         }
-        Ok(self
-            .scan_since(Cursor {
-                offset: self.offset,
-                header: self.header,
-                running: self.running,
-            })?
-            .is_some())
+        Ok(self.scan_since(self.captured())?.is_some())
     }
 
     /// Whether a commit follows the last boundary (or, with none pending,
     /// the captured position): committed and not marked yet.
     pub fn has_unmarked_commits(&self) -> Result<bool, CaptureError> {
         let cursor = if self.scan.events.is_empty() {
-            Cursor {
-                offset: self.offset,
-                header: self.header,
-                running: self.running,
-            }
+            self.captured()
         } else {
             self.scan.cursor
         };
@@ -463,6 +451,7 @@ impl WalCapture {
         self.offset = cursor.offset;
         self.header = cursor.header;
         self.running = cursor.running;
+        self.change = cursor.change;
         self.scan.events.drain(..count);
         // Counts must now be relative to the new captured position, including
         // pages rewritten both before and after it.
@@ -510,9 +499,52 @@ impl WalCapture {
         )
     }
 
+    /// The captured position.
+    fn captured(&self) -> Cursor {
+        Cursor {
+            offset: self.offset,
+            header: self.header,
+            running: self.running,
+            change: self.change,
+        }
+    }
+
+    /// The commits after `cursor`, up to where the connection's wal-index
+    /// says the log ends ([`WalCapture::reach`]): frames past it were left by
+    /// a commit that failed, and a log that does not get there is not the one
+    /// that was written.
+    fn scan_since(&self, cursor: Cursor) -> Result<Option<Scanned>, CaptureError> {
+        let reach = self.reach(cursor.offset, cursor.header, cursor.running, cursor.change)?;
+        let end = match reach {
+            Reach::Nothing => return Ok(None),
+            // Nothing restarts the log of a batched capture but its own
+            // checkpoint, which starts the capture again.
+            Reach::Restarted => return Err(CaptureError::Lost("the WAL header changed")),
+            Reach::To(end, _) => end,
+            Reach::File | Reach::Unknown => u64::MAX,
+        };
+        let mut commits = 0;
+        let scanned = self.scan_file(cursor, end, &mut commits)?;
+        if let (Reach::To(_, index), Some((_, _, at))) = (reach, &scanned)
+            && at.header.is_some_and(|h| h.salt != index.salt)
+        {
+            return Err(CaptureError::Lost("the log differs from its index"));
+        }
+        let found = scanned
+            .as_ref()
+            .map(|(_, commit, at)| (at.offset, at.running, *commit));
+        let change = Self::arrived(reach, found, commits, cursor.change)?;
+        Ok(scanned.map(|(pages, commit, at)| (pages, commit, Cursor { change, ..at })))
+    }
+
     // Read only appended frames. Keep speculative frames local: a rollback
     // may overwrite them with another transaction using the same WAL salts.
-    fn scan_since(&self, mut cursor: Cursor) -> Result<Option<Scanned>, CaptureError> {
+    fn scan_file(
+        &self,
+        mut cursor: Cursor,
+        end: u64,
+        commits: &mut u32,
+    ) -> Result<Option<Scanned>, CaptureError> {
         let io = |source: std::io::Error| {
             if matches!(
                 source.kind(),
@@ -560,7 +592,7 @@ impl WalCapture {
         let mut pending = BTreeMap::new();
         let mut pages = BTreeMap::new();
         let mut committed = None;
-        while cursor.offset + frame.len() as u64 <= len {
+        while cursor.offset + frame.len() as u64 <= len.min(end) {
             reader.read_exact(&mut frame).map_err(io)?;
             if (be32(&frame[8..]), be32(&frame[12..])) != header.salt {
                 break;
@@ -577,6 +609,7 @@ impl WalCapture {
             if commit != 0 {
                 pages.append(&mut pending);
                 committed = Some((commit, cursor));
+                *commits = commits.wrapping_add(1);
             }
         }
         Ok(committed.map(|(commit, cursor)| (pages, commit, cursor)))

@@ -227,6 +227,17 @@ flight wait in the WAL, uncaptured, and the next segment takes them all.
   an event: a restore therefore always gives the state after some event
   or flush point of one owner, as today (`exec-durable` already cut
   events at its call).
+  *Amended:* the scan, like strict capture's, ends at the last frame of
+  the connection's wal-index header (its frame count, running checksum,
+  database size, salts), read from the connection's own mapping, and not
+  at what the file's salts and checksums alone show. SQLite writes a
+  commit's frames before it enters them in the index; a commit that
+  fails in between (a sync, the growth of the `-shm` file, memory) is
+  rolled back and leaves frames that look committed, which the next
+  commit overwrites at the same place. A log that does not reach the
+  index's last frame, or whose commits the index counted and the log no
+  longer holds (someone else's checkpoint), is a lost capture, never
+  "nothing new".
 - **Capture when the uploader is idle.** At a boundary, if nothing is in
   flight and something is uncaptured, the node captures up to the last
   boundary within the byte cap, encodes the segment at the next txid on
