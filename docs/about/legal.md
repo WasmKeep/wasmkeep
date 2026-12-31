@@ -22,7 +22,7 @@ inherit when you give an actor to somebody else.
   available under Apache-2.0.
 - **Authorship:** written by Julien Turbide with AI models, under his direction
   and review. See [Authors](../../README.md#authors) and
-  [History and use of AI](../../README.md#history-and-use-of-ai).
+  [How WasmKeep is made](how-it-is-made.md).
 
 The implementation is original. What comes from other projects is used as
 published, under its own licence:

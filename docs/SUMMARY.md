@@ -106,6 +106,7 @@
 - [Usage ping](about/telemetry.md)
 - [Language support policy](about/language-support.md)
 - [How we release](about/releasing.md)
+- [How WasmKeep is made](about/how-it-is-made.md)
 
 # Inside WasmKeep
 

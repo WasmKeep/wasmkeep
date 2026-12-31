@@ -2,7 +2,7 @@
 
 What WasmKeep protects, from whom, and what it does not protect.
 
-> **Alpha. Run only code that you trust, or code from people you trust.**
+> **Run only code that you trust, or code from people you trust.**
 > The sandbox protects a node from an actor with bugs. It is no promise against
 > somebody who attacks it on purpose: all actors of a node share one process,
 > and side channels such as Spectre are not covered. There has been no

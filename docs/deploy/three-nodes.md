@@ -20,10 +20,8 @@ You need:
 - a load balancer, or
   [DNS alone](front-door.md#without-a-separate-load-balancer).
 
-> **WasmKeep is alpha.** We test clusters in simulation, with real processes,
-> and on real buckets with nodes killed under load
-> ([results](../about/benchmarks.md#three-nodes-against-a-real-bucket)). They
-> have not run under production load yet.
+Clusters are tested in simulation, with real processes, and on real buckets with
+nodes [killed under load](../about/benchmarks.md#three-nodes-against-a-real-bucket).
 
 To try it first, use [three nodes on your machine](one-node-to-three.md) or
 [in containers](../../deploy/compose/README.md).

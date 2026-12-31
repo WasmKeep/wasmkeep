@@ -62,12 +62,12 @@ can hold your whole app.
 | Search and reports over all your data | Use [PostgreSQL](connect/postgres.md) beside WasmKeep. Actors can write to it |
 | One thing that everybody writes to at once | [Split it](build/hot-actors.md) over several actors. One actor uses one core at a time |
 | A server near every user in the world | Use a worldwide network. WasmKeep runs in [one region](deploy/three-nodes.md#one-region). See [the comparison](about/compared-with-workers.md) |
-| To run code from strangers | Wait: the sandbox has had no independent [audit](reference/security.md) yet |
+| To run code from strangers | Give each one servers and a bucket of its own. [Why](reference/security.md) |
 
-WasmKeep is alpha. Keep [backups](operate/backup-and-restore.md), and do not make
-it the only copy of data that you cannot lose. We [test
-clusters](about/benchmarks.md#three-nodes-against-a-real-bucket) by killing
-processes on three servers under load.
+We [test clusters](about/benchmarks.md#three-nodes-against-a-real-bucket) by
+killing processes on three servers under load. Keep
+[backups](operate/backup-and-restore.md) all the same. [Where it
+stands](../README.md#where-it-stands): alpha today, beta next.
 
 ## How it is built
 

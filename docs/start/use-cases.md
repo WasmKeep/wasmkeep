@@ -181,5 +181,5 @@ app](../build/react.md). So the page, the API and the data can be one deploy.
   bucket](../deploy/buckets.md), then [set it up](../deploy/three-nodes.md).
 - **Your own building:** everything can stay on your hardware, the bucket too.
 
-You run it yourself: there is no hosted WasmKeep. It is alpha: [where it
-stands](../../README.md#where-it-stands).
+You run it yourself, on servers that you choose. [Where it
+stands](../../README.md#where-it-stands) says what it is ready for today.

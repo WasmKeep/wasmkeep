@@ -3,9 +3,10 @@
 The numbers that your app can meet, how to change them, and what WasmKeep does
 not do yet.
 
-**WasmKeep is alpha.** It is good for side projects, internal tools and staging,
-with code that you trust. It does not promise yet to be ready for production, or
-safe against hostile code. See the [security model](security.md).
+[Where WasmKeep stands](../../README.md#where-it-stands) says what it is ready
+for today. It has not run under heavy production traffic yet, and its clusters
+are not tested on AWS S3. Run code that you trust: see the [security
+model](security.md).
 
 ## The numbers
 

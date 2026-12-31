@@ -12,8 +12,7 @@ You need:
 - an app with a `wasmkeep.toml`. The examples use `my-team/hits` from
   [your first actor](../start/first-actor.md).
 
-> **WasmKeep is alpha.** It is fine for side projects and staging. Keep a backup
-> of any data you care about.
+Keep a [backup](../operate/backup-and-restore.md) of any data you care about.
 
 **Decide now if you want a bucket.** A bucket copies each write off the machine.
 There is no command yet that moves the data of a server without a bucket into

@@ -11,13 +11,11 @@ few settings you have to choose.
 | Deploy a version of your app | [Deploying](../deploy/deploying.md) |
 | Upgrade the `wasmkeep` program | [Upgrading WasmKeep](upgrading.md) |
 
-> **Alpha.** Failover is tested in simulations and on Cloudflare R2 and
-> OVHcloud Object Storage, with nodes killed under load and no acknowledged
-> durable write lost
-> ([measured](../about/benchmarks.md#three-nodes-against-a-real-bucket)).
-> It has not run under heavy production traffic, nor on AWS S3. Keep
-> [backups](backup-and-restore.md), try a restore once, and read the
-> [current limits](../reference/limitations.md).
+We test failover in simulations and on Cloudflare R2 and OVHcloud Object
+Storage, with nodes killed under load: [no acknowledged durable write was
+lost](../about/benchmarks.md#three-nodes-against-a-real-bucket). AWS
+S3 is not in these tests yet. Keep [backups](backup-and-restore.md), and try a
+restore once.
 
 ## How it works
 

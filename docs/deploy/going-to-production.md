@@ -4,11 +4,11 @@ Go through this list before real users depend on your cluster. Each item links
 to the page that explains it. Do the steps in order, and check each one before
 the next.
 
-> **WasmKeep is alpha.** Clusters are tested in simulation and on real buckets
-> with nodes killed under load
-> ([results](../about/benchmarks.md#three-nodes-against-a-real-bucket)), but not
-> yet under production load. Read the
-> [known gaps](../reference/security.md#known-gaps) first.
+This list takes you from a cluster that works to one that you can rely on. We
+test clusters by [killing nodes under
+load](../about/benchmarks.md#three-nodes-against-a-real-bucket). Read the [known
+gaps](../reference/security.md#known-gaps) first, and [where WasmKeep
+stands](../../README.md#where-it-stands).
 
 - [ ] [The bucket](#1-the-bucket) passes its check
 - [ ] [The machines](#2-the-machines) are set up right

@@ -17,35 +17,15 @@ you choose.
 
 | | |
 | --- | --- |
-| **Good for** | Chat, live pages, rate limits, orders, reminders, device state, AI agents |
+| **Good for** | Chat, live pages, rate limits, orders, reminders, AI agents. [When to use it](#when-to-use-it) |
 | **Runs too** | APIs and functions that keep nothing, static sites, React apps |
 | **Works with** | PostgreSQL, MySQL, Redis, NATS, S3, and the app you already have |
 | **You write** | Rust, TypeScript, Python, Go, C or Zig, built to WebAssembly |
 | **You run** | One program on one Linux server, or on several with an S3-compatible bucket |
-| **Status** | Alpha. Ready for side projects, internal tools and staging. [What that means](#where-it-stands) |
+| **Status** | In use, with a new release every few days. Alpha today, [beta next](#where-it-stands) |
 
 [wasmkeep.dev](https://wasmkeep.dev) is a WasmKeep app
 ([its source](https://github.com/WasmKeep/website)).
-
-## When to use it
-
-Use WasmKeep when your app has many things that each keep their own state, and
-each needs one place that decides.
-
-| You are building | One actor for each | Start from |
-| --- | --- | --- |
-| Chat, a live document, a game lobby | room | [Chat room](examples/chat-room), [thousands in one room](examples/ts-big-room) |
-| A page that updates while people look at it | list or board | [React todos](examples/react-todos) |
-| Rate limits, quotas, credits | API key or customer | [Rate limiter](examples/rate-limiter) |
-| Orders, payments, webhooks | order | [Shop](examples/shop), [workflows](examples/ts-workflows) |
-| An AI assistant that remembers | conversation | [Agent](examples/agent) |
-| Uptime checks, reminders, nightly jobs | site or task | [Uptime monitor](examples/watch), [scheduled job](examples/ts-scheduled-job) |
-| An app with sign-in and private data | user | [Todo app](examples/ts-todo-front) |
-| An API, a webhook receiver, a website | none needed | [Hello](examples/hello), [static site](docs/build/static-site.md) |
-
-You get this without a cache, a queue, a cron server or a lock service.
-[All examples](examples/README.md), in every language, and [four apps step by
-step](docs/start/use-cases.md#four-apps-step-by-step).
 
 ## Install
 
@@ -109,18 +89,52 @@ counts are still there.
 [Your first actor](docs/start/first-actor.md) goes on from here: three nodes,
 a killed server, a backup and a restore. It takes about an hour.
 
+## When to use it
+
+Use WasmKeep when your app has many things that each keep their own state, and
+each needs one place that decides.
+
+| You are building | One actor for each | Start from |
+| --- | --- | --- |
+| Chat, a live document, a game lobby | room | [Chat room](examples/chat-room), [thousands in one room](examples/ts-big-room) |
+| A page that updates while people look at it | list or board | [React todos](examples/react-todos) |
+| Rate limits, quotas, credits | API key or customer | [Rate limiter](examples/rate-limiter) |
+| Orders, payments, webhooks | order | [Shop](examples/shop), [workflows](examples/ts-workflows) |
+| An AI assistant that remembers | conversation | [Agent](examples/agent) |
+| Uptime checks, reminders, nightly jobs | site or task | [Uptime monitor](examples/watch), [scheduled job](examples/ts-scheduled-job) |
+| An app with sign-in and private data | user | [Todo app](examples/ts-todo-front) |
+| An API, a webhook receiver, a website | none needed | [Hello](examples/hello), [static site](docs/build/static-site.md) |
+
+You get this without a cache, a queue, a cron server or a lock service.
+[All examples](examples/README.md), in every language, and [four apps step by
+step](docs/start/use-cases.md#four-apps-step-by-step).
+
+## What you get today
+
+A complete platform in one program:
+
+- **Build:** HTTP, WebSockets, alarms, scheduled jobs, queues, workflows,
+  files, and a page in front. `wasmkeep dev` rebuilds on each save.
+- **Keep data safe:** each write copied to your bucket, backups while the app
+  runs, restore of one actor or a whole app, encryption with your own key.
+- **Run it:** automatic HTTPS, secrets, rollback, limits for each app,
+  upgrades one server at a time, a web page to look inside, metrics and alerts.
+- **Trust it:** more than 8,000 automated tests, and servers
+  [killed under load](#when-a-server-dies), with the results published.
+
 ## Where it stands
 
-WasmKeep is **alpha**, and ready for side projects, internal tools, prototypes
-and staging. We release often, and [kill servers under
-load](#when-a-server-dies) to test it. Until 1.0:
+**Use it now** for side projects, internal tools, prototypes and staging. It
+runs [wasmkeep.dev](https://wasmkeep.dev). Development is fast: more than 60
+releases since November 2026. **Beta is next, then 1.0 for production**: the
+[roadmap](ROADMAP.md) says what is left.
 
-- Keep [backups](docs/operate/backup-and-restore.md), and test a restore.
-  Do not keep your only copy of important data in it.
-- Run only code you trust. Actors on a node share a process, and there has
-  been no independent [security](docs/reference/security.md) audit.
-- A new version can change an interface or a stored format. Read the
-  [upgrade guide](docs/operate/upgrading.md) first.
+Until then, WasmKeep is **alpha**, so:
+
+- Keep [backups](docs/operate/backup-and-restore.md) of data that matters.
+- Run code that you trust. An outside [security](docs/reference/security.md)
+  review comes before 1.0.
+- Read the [upgrade guide](docs/operate/upgrading.md) before a new version.
 
 **It scales by splitting.** One actor handles one event at a time; many actors
 use all your cores and servers. For search, reports and joins over everything,
@@ -221,47 +235,10 @@ with or endorsed by any of them.
 - **Kimi** (Moonshot AI): implementation and reviews, as second opinions
   on designs and code.
 
-## History and use of AI
+## How it is made
 
-I wanted a Durable Objects-style platform I could run myself, with actors
-in languages with WASI 0.2 component toolchains and their data in a bucket
-I own, without a WasmKeep service fee. WasmKeep is that, and it is also an
-experiment: how far infrastructure software can go when
-AI writes most of the code under a human's design and review.
-
-It started from a design document I wrote: the architecture, the
-guarantees, the milestones and the rules of the codebase. Its decisions are
-recorded in the [ADRs](docs/adr). It is written with AI models: Claude in
-Claude Code wrote most of it, Codex built many of its features and
-reviewed much of the rest, and Kimi helped with parts and reviews. I set the direction
-and the priorities, take the decisions the ADRs record, and review and
-merge every change; the models write most of the code, the tests and the
-docs.
-
-What keeps that honest is the same as for any codebase, applied
-strictly:
-
-- **Finished changes land in batches.** Several reviewed changes are tested
-  together and go to `main` as one pull request, with the required hosted checks
-  on its last commit; each change keeps its own tests and docs. Full CI runs
-  after the merge and on release branches, adding the other Linux architecture,
-  S3, PostgreSQL and language suites; macOS runs nightly. A release requires the
-  full-suite gate on its selected commit, or on its parent when the release
-  commit changes only version numbers and notes
-  ([the validation flow](CONTRIBUTING.md)). Some tests
-  remain sensitive to timing on shared runners; a passing subset is not
-  presented as a full run.
-- **A bug fix starts with a failing test**; anything about ordering,
-  leases or failover gets a simulation case.
-- **Risky changes get adversarial reviews**: independent reviewers that
-  try to break a design or a diff, each finding checked before it counts.
-  The lease redesign in [ADR 0020](docs/adr/0020-one-lease-per-node.md)
-  went through several rounds.
-- **Numbers come from files** written by the benchmark scripts, never
-  from memory, and the docs say what was not measured.
-- **Decisions are written down** in the ADRs, including the ones revised
-  after a mistake.
-
-Branch commits and release tags are signed with my key; pull requests
-are squash-merged, so commits on main carry GitHub's signature. They are
-in my name: I answer for every one of them.
+One person decides the design and answers for every change. AI models write
+most of the code, the tests and the docs, under strict rules: a bug fix starts
+with a failing test, risky changes get adversarial reviews, and every number
+comes from a file. [How WasmKeep is made](docs/about/how-it-is-made.md) has the
+whole story.
