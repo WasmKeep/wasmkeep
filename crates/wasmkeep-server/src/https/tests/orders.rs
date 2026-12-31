@@ -874,7 +874,7 @@ async fn two_nodes_told_of_two_authorities_come_to_an_end() {
     }
 }
 
-/// A node set to try things out leaves a real certificate as it is, also when that is due;
+/// A node set to try things out leaves a real certificate as it is, also when that has ended;
 /// and says so once, with what to do. Set to another real one, it renews there, in time.
 #[tokio::test(start_paused = true)]
 async fn a_real_certificate_is_not_replaced_by_one_of_a_trial() {
@@ -884,7 +884,7 @@ async fn a_real_certificate_is_not_replaced_by_one_of_a_trial() {
     looks_until_served(&world, &world.node("a"), "real").await;
     let trial = world.another(STAGING);
     let node = world.node_of("b", &trial, STAGING);
-    for look in looks_for(&node, 88 * DAY).await {
+    for look in looks_for(&node, 120 * DAY).await {
         assert_eq!(look.outcome, Outcome::NotDue);
     }
     assert_eq!(trial.asked(Step::Directory), 0);

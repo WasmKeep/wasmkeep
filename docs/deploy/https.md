@@ -107,7 +107,7 @@ authority = "letsencrypt-staging"
 
 Take the line out when `cluster status` shows a certificate, and restart each node. The
 trial certificate is replaced at once. The other way does not happen: a node set to
-staging leaves a real certificate alone, and its log says so.
+staging leaves a real certificate alone, even one that has ended, and its log says so.
 
 Our tests order from an authority of their own, over real connections, not yet from
 Let's Encrypt itself: if something differs, please
