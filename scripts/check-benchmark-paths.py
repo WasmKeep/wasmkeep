@@ -118,6 +118,9 @@ REVIEWED_PATHS = {
     "bench/kill/README.md": {"/start"},
     "bench/kill/collect.py": {"/actor/class_/{path}"},
     "bench/kill/extra.py": {"/actor/class_/{actor}?t={op}", "/actor/room/"},
+    # Gated ledger socket and the call that records a numbered receipt.
+    "bench/kill/gated.py": {"/actor/ledger/"},
+    "bench/ledger/src/lib.rs": {"/op?id={pair}"},
     "bench/kill/relay.py": {"/pass", "/rule", "/rule?from=IP&how=HOW"},
     "bench/kill/getprobe/src/main.rs": {"/wal/"},
     "bench/kill/sample.py": {"/metrics"},

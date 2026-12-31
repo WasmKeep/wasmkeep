@@ -19,6 +19,8 @@ wasmkeep-sdk = { path = "../../crates/wasmkeep-sdk" }
 # `POST` returns only once the token is durable (`exec-durable`), as the
 # counter's `durable` feature does for its increment.
 durable = []
+# Additional ways out for bench/kill/gated.py only.
+gated = []
 
 [profile.release]
 opt-level = "s"

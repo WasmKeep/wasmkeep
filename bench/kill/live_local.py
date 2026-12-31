@@ -72,13 +72,22 @@ def local(args):
         test = ROOT / "crates/wasmkeep-server/tests/guests/test-actor/target/wasm32-wasip2/release/test_actor.wasm"
         subprocess.run([args.binary, "app", "format", "--enable", "--app", "kill/main", "--bucket", args.bucket],
                        env=env, cwd=out, check=True, timeout=60)
+        gated = args.cell == "gated"
+        if gated:
+            args.metrics = port(*args.nodes.values())
+            args.receiver = f"{host}:{port(host)}"
+            (out / "receiver.env").write_text(f"RECEIVER={args.receiver}\n")
+            classes = ["--writes", "ledger=gated", "--config", "ledger=receiver.env"]
+        else:
+            classes = ["--actor", f"ledgerb={ledger}", "--actor", f"ledgerh={ledger}",
+                       "--actor", f"t={test}", "--writes", "ledgerb=batched", "--writes", "ledgerh=peer-held"]
         subprocess.run([args.binary, "deploy", "--no-project", "--app", "kill/main", "--bucket", args.bucket,
-                        "--actor", f"ledger={ledger}", "--actor", f"ledgerb={ledger}", "--actor", f"ledgerh={ledger}",
-                        "--actor", f"t={test}", "--writes", "ledgerb=batched", "--writes", "ledgerh=peer-held"],
+                        "--actor", f"ledger={ledger}", *classes],
                        env=env, cwd=out, check=True, timeout=60)
         python = [sys.executable, "-IB"]
-        launch("relay", (a, args.relay), [*python, HERE / "uploads.py", "--listen", f"{a}:{endpoint}",
-               "--control", f"{a}:{args.relay}", "--allow", host, "--events", "uploads.jsonl"])
+        if not gated:
+            launch("relay", (a, args.relay), [*python, HERE / "uploads.py", "--listen", f"{a}:{endpoint}",
+                   "--control", f"{a}:{args.relay}", "--allow", host, "--events", "uploads.jsonl"])
         for node, ip in args.nodes.items():
             clock = []
             if node == "a" and args.cell == "clock":
@@ -86,14 +95,15 @@ def local(args):
                                 HERE / "clock.c", "-o", out / "clock.so"], env=env, check=True)
                 clock = ["--clock", str(out / "clock.so")]
             listen = f"{ip}:{args.http}"
+            extra = ["--metrics-listen", f"{ip}:{args.metrics}", "--allow-outbound", host] if gated else []
             launch(f"control-{node}", (ip, args.ctl),
                    [*python, HERE / "node.py", "--listen", f"{ip}:{args.ctl}", "--allow", host,
                     "--events", f"events-{node}.jsonl", "--log", f"node-{node}.log", *clock, "--",
                     args.binary, "serve", "--bucket", args.bucket, "--app", "kill/main", "--node-id", node,
                     "--data-dir", f"data-{node}", "--cache-dir", "cache", "--no-placement", "--blob-links", "node",
                     "--listen", listen, "--advertise", f"http://{listen}", "--cluster-listen", f"{ip}:{cluster}",
-                    "--cluster-advertise", f"https://{ip}:{cluster}"],
-                   **({"AWS_ENDPOINT": f"http://{a}:{endpoint}"} if node == "a" else {}))
+                    "--cluster-advertise", f"https://{ip}:{cluster}", *extra],
+                   **({"AWS_ENDPOINT": f"http://{a}:{endpoint}"} if node == "a" and not gated else {}))
         # CLI reads and independent ownership probes go straight to Moto.
         with contextlib.chdir(out):
             old = os.environ.copy()
