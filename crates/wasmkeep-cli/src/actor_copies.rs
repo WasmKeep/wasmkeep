@@ -218,7 +218,7 @@ impl Args {
             &root,
             &actor,
             archive.as_ref().map(|a| (&a.store, a.prefix.as_str())),
-            self.feed.as_deref(),
+            self.feed.as_deref().map(|out| (self.bucket.as_str(), out)),
             self.data_dir.as_deref(),
         )
         .await;
@@ -233,13 +233,14 @@ impl Args {
     }
 }
 
-/// Read the same stores as the command, including in a cluster test.
+/// Read the same stores as the command, including in a cluster test. `feed`: the live
+/// bucket's URL and the output of a feed of it.
 pub async fn inspect(
     store: &Store,
     root: &StateRoot,
     actor: &ActorAddress,
     archive: Option<(&Store, &str)>,
-    feed: Option<&Path>,
+    feed: Option<(&str, &Path)>,
     data: Option<&Path>,
 ) -> Report {
     let mut report = Report {
@@ -344,7 +345,7 @@ pub async fn inspect(
     report.record(
         "feed",
         match feed {
-            Some(dir) => crate::feed::copies(dir, root, actor),
+            Some((bucket, dir)) => crate::feed::copies(dir, bucket, root, actor),
             None => Ok(Found::unknown("Give --out DIR.")),
         },
         "Check the feed output and state paths and retry between polls.",

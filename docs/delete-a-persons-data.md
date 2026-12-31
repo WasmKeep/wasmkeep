@@ -37,6 +37,8 @@ and the Parquet output directory. The command also checks the state directory
 named by that output. Run between polls. Repeat for each archive, feed and
 node disk, including volumes of retired nodes. The bucket only knows nodes
 whose heartbeats it still has. No node needs to be running.
+A feed of another bucket is refused. The command compares bucket names, not
+endpoints: with two S3 services, take the feed of the right one.
 
 - **there** includes names and metadata. Check the counts, bytes and newest
   time. A reset can be there with no user rows. A later write may be a

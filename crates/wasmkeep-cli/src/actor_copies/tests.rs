@@ -101,7 +101,7 @@ async fn omitted_sources_are_unknown_and_errors_are_distinct() {
         &root,
         &actor,
         Some((&store, "archive")),
-        Some(&missing),
+        Some(("s3://live", &missing)),
         Some(&missing),
     )
     .await
