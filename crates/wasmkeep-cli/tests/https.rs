@@ -135,11 +135,26 @@ impl Drop for Running {
     }
 }
 
+/// What follows `mark` in the log, once it is there: a node says each of its ports by itself,
+/// the HTTPS one after the public one.
+fn said_after(log: &Path, mark: &str) -> String {
+    let started = std::time::Instant::now();
+    loop {
+        let text = std::fs::read_to_string(log).unwrap();
+        // Whole only once something ends it.
+        if let Some((_, rest)) = text.split_once(mark)
+            && let Some(end) = rest.find(|c: char| c.is_whitespace() || c == '\u{1b}')
+        {
+            return rest[..end].to_owned();
+        }
+        assert!(started.elapsed() < LIMIT, "no `{mark}`: {text}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The address of the HTTPS port, from the log.
-fn https_of(log: &str) -> SocketAddr {
-    let at = log.split("listening on https://").nth(1).unwrap();
-    let end = at.find(|c: char| c.is_whitespace() || c == '\u{1b}');
-    at[..end.unwrap()].parse().unwrap()
+fn https_of(log: &Path) -> SocketAddr {
+    said_after(log, "listening on https://").parse().unwrap()
 }
 
 async fn asked(setup: &Setup, at: SocketAddr, path: &str) -> (u16, String) {
@@ -177,7 +192,7 @@ async fn it_serves_and_its_key_is_in_no_log_and_no_error() {
     let mut child = Running(setup.serve(&plain).spawn().unwrap());
     let log = setup.dir.path().join("serve.log");
     support::listening_on(&mut child.0, &log, LIMIT);
-    let at = https_of(&setup.log());
+    let at = https_of(&log);
     assert_eq!(asked(&setup, at, "/actor/counter/a").await.0, 200);
     // A client that does not know the certificate, and one that speaks no TLS.
     assert!(reqwest::get(format!("https://{at}/")).await.is_err());
@@ -268,7 +283,7 @@ async fn the_key_is_in_no_bucket_and_no_backup() {
     let mut child = Running(setup.serve(&args).spawn().unwrap());
     let log = setup.dir.path().join("serve.log");
     support::listening_on(&mut child.0, &log, LIMIT);
-    let at = https_of(&setup.log());
+    let at = https_of(&log);
     assert_eq!(asked(&setup, at, "/actor/counter/a").await.0, 200);
     let cache = setup.path("backup-cache");
     let backup = [
@@ -404,7 +419,7 @@ async fn two_nodes_order_one_certificate_and_both_serve_it() {
     }
     let begun = std::time::Instant::now();
     for id in ["a", "b"] {
-        let at = https_of(&log(id));
+        let at = https_of(Path::new(&path(&format!("{id}.log"))));
         while get(at).await.ok() != Some(200) {
             let both = format!("{}\n{}", log("a"), log("b"));
             assert!(begun.elapsed() < LIMIT, "{id} does not serve it: {both}");
@@ -430,7 +445,7 @@ async fn two_nodes_order_one_certificate_and_both_serve_it() {
     drop(nodes);
     let mut node = start(0, true);
     support::listening_on(&mut node.0, dir.path().join("a.log").as_path(), LIMIT);
-    assert_eq!(get(https_of(&log("a"))).await.unwrap(), 200);
+    assert_eq!(get(https_of(Path::new(&path("a.log")))).await.unwrap(), 200);
     assert_eq!(authority.issued().len(), 1);
     drop(node);
 
@@ -494,7 +509,7 @@ async fn the_guides_hook_brings_a_renewed_certificate() {
     let mut child = Running(setup.serve(&args).spawn().unwrap());
     let log = setup.dir.path().join("serve.log");
     support::listening_on(&mut child.0, &log, LIMIT);
-    let https = https_of(&setup.log());
+    let https = https_of(&log);
     // As `curl -k`: it is its own authority, which no client takes.
     let any = reqwest::Client::builder()
         .no_proxy()
@@ -506,9 +521,7 @@ async fn the_guides_hook_brings_a_renewed_certificate() {
     let of = Path::new(&webroot).join(".well-known/acme-challenge");
     std::fs::create_dir_all(&of).unwrap();
     std::fs::write(of.join("token"), "token.thumbprint").unwrap();
-    let said = setup.log();
-    let http = said.split("clients of http://").nth(1).unwrap();
-    let http = http.split_whitespace().next().unwrap();
+    let http = said_after(&log, "clients of http://");
     let url = format!("http://{http}/.well-known/acme-challenge/token");
     let answer = reqwest::get(url).await.unwrap().text().await.unwrap();
     assert_eq!(answer, "token.thumbprint");
