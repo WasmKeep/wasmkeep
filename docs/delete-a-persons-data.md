@@ -42,6 +42,7 @@ whose heartbeats it still has. No node needs to be running.
   time. A reset can be there with no user rows. A later write may be a
   new actor or a fence. The first write time, when shown, is when the
   first snapshot or segment reached the bucket. Older history can be missing.
+  If the actor was used again after a delete, the line `ended index` says so.
 - **gone** means the check found nothing of that kind at this address.
 - **expected gone by** gives the expiry time. Running app nodes clear
   expired requests and outcomes on control passes. Check again after that.
