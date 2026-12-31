@@ -3962,7 +3962,7 @@ dependencies = [
 
 [[package]]
 name = "wasmkeep-aggload"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "clap",
  "rustix",
@@ -3972,7 +3972,7 @@ dependencies = [
 
 [[package]]
 name = "wasmkeep-cli"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4021,7 +4021,7 @@ dependencies = [
 
 [[package]]
 name = "wasmkeep-cluster"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "event-listener",
  "futures-util",
@@ -4033,7 +4033,7 @@ dependencies = [
 
 [[package]]
 name = "wasmkeep-compare"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "rustix",
  "wasmkeep-server",
@@ -4041,7 +4041,7 @@ dependencies = [
 
 [[package]]
 name = "wasmkeep-ledgerload"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "clap",
  "http-body-util",
@@ -4053,7 +4053,7 @@ dependencies = [
 
 [[package]]
 name = "wasmkeep-roomload"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "clap",
  "futures-util",
@@ -4063,7 +4063,7 @@ dependencies = [
 
 [[package]]
 name = "wasmkeep-runtime"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "criterion",
  "rustix",
@@ -4079,7 +4079,7 @@ dependencies = [
 
 [[package]]
 name = "wasmkeep-sdk"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -4091,7 +4091,7 @@ dependencies = [
 
 [[package]]
 name = "wasmkeep-server"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4153,7 +4153,7 @@ dependencies = [
 
 [[package]]
 name = "wasmkeep-shardload"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "clap",
  "rustix",
@@ -4163,7 +4163,7 @@ dependencies = [
 
 [[package]]
 name = "wasmkeep-sim"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "madsim",
  "wasmkeep-cluster",
@@ -4171,7 +4171,7 @@ dependencies = [
 
 [[package]]
 name = "wasmkeep-storage"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "lz4_flex",
  "rusqlite",
@@ -4184,7 +4184,7 @@ dependencies = [
 
 [[package]]
 name = "wasmkeep-wit"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "tokio",
  "wasmkeep-runtime",

@@ -542,6 +542,15 @@ def refused(apps, text, side='new'):
 # What a node says that finds the other one, or its floor. Another reason is another fault.
 BESIDE, RAISED = 'runs only beside', 'older than the floor'
 RUNS, GAVE_WAY = 'nodes of another version run', 'upgrade floor is now'
+# What a node says that raised the floor.
+RAISES = "raised this app's upgrade floor"
+
+
+def asks_for_the_floor(label):
+    """Whether a node of this release reads the floor before it runs an actor: from 0.28 on (ADR 0068).
+    One that serves, and finds the floor raised since its start, then runs none. An older one goes on."""
+    major, minor = map(int, label.split('.')[:2])
+    return (major, minor) >= (0, 28)
 
 
 def race_state(app, says):
@@ -596,6 +605,26 @@ def race(args):
 
     bucket, _, prefix = args.bucket.removeprefix('s3://').partition('/')
 
+    def alone(app, node):
+        """The writes there once `node`, the only one that serves, was asked for one. Where the other
+        node raised the floor before it gave way, an old one may say no, for that reason alone."""
+        raised = RAISES in app.log('f').read_text(errors='replace')
+        if node == 'f' or not raised or not asks_for_the_floor(args.old_label):
+            write(app, node, 1)
+            return 1
+        status, text = app.ask('POST', node, '/actor/t/race/durable', secs=3)
+        check(f'{app.app}: {app.label(node)} runs no actor over the raised floor', status == 503, (status, text[:200]))
+        failed = [line for line in app.log(node).read_text(errors='replace').splitlines() if 'restore failed' in line]
+        check(f'{app.app}: {app.label(node)} says why', failed and all(RAISED in line for line in failed), failed[-3:])
+        return 0
+
+    def then_new(app, there):
+        """What the upgrade guide says to do after this: stop both, start the new version."""
+        app.stop_race()
+        app.start('f', 'new')
+        serves(app, 'f')
+        write(app, 'f', there + 1)
+
     def lease(app, node):
         return FILES.Store(args.endpoint, bucket).list(f'{prefix}/nodes/{node + app.again}')
 
@@ -626,7 +655,7 @@ def race(args):
     serves(app, 'e')
     app.proxy['f'].shut = ()
     stops(app, 'f', GAVE_WAY)
-    write(app, 'e', 1)
+    then_new(app, alone(app, 'e'))
     app.stop_race()
 
     app = step('unseen', 'the new node serves, and its lease is not renewed while the old one starts')
@@ -661,8 +690,9 @@ def race(args):
         for node, reasons in (('e', (BESIDE, RAISED)), ('f', (BESIDE, RUNS, GAVE_WAY))):
             if node not in served:
                 stops(app, node, *reasons)
-        for node in served:
-            write(app, node, 1)
+        there = sum(alone(app, node) for node in served)
+        if 'f' not in served:
+            then_new(app, there)
         app.stop_race()
 
 

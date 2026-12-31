@@ -6,12 +6,16 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+[Full notes](docs/changelog/unreleased.md)
+
+## 0.30.0 (2026-12-31)
+
 - **HTTPS without a proxy, certificates included:** nodes order and renew them by themselves, from Let's Encrypt or another authority. Turn it on once every node runs this version.
 - **Change things from the local page:** drain a node or go back one deploy, each shown before it happens and confirmed in your terminal. Sites of files get their own headers and redirects.
 - **Try a change on a copy** of an app that reaches nobody, and ask **whether a person's data is gone** everywhere it could be.
 - **Repaired:** a write that failed on a full disk could be backed up in place of the next good one. And a slow disk for the log no longer stops a node.
 
-[Full notes](docs/changelog/unreleased.md)
+[Full notes](docs/changelog/0.30.0.md)
 
 ## 0.29.0 (2026-12-30)
 
@@ -175,16 +179,9 @@ Tagged, and never published: all of it comes with 0.20.1.
 
 [Full notes](docs/changelog/0.19.0.md)
 
-## 0.18.7 (2026-12-25)
-
-- Upgrade soon if you run a cluster: after an event was cut at one exact moment, a later `flush` could say that everything is durable though that event's writes were not in the bucket. A failover then lost them. Classes with strict writes, the default. We know of no case outside our tests.
-- An alarm set in the first moments after a node started could fire late, above all on a single server. It fires on time now.
-- There is nothing to do but upgrade.
-
-[Full notes](docs/changelog/0.18.7.md)
-
 ## Older versions
 
+- [0.18.7](docs/changelog/0.18.7.md) (2026-12-25): Upgrade soon if you run a cluster: after an event was cut at one exact moment, a later `flush` could say that everything is durable though that event's writes were not in the bucket. A failover then lost them. Classes with strict writes, the default. We know of no case outside our tests.
 - [0.18.6](docs/changelog/0.18.6.md) (2026-12-25): Upgrade soon: this version closes a group of faults that could lose data in rare moments, such as a node that dies or an answer of the bucket that is lost at one exact point. Found by reading; we know of no case outside our tests.
 - [0.18.5](docs/changelog/0.18.5.md) (2026-12-24): Upgrade soon if a class has `writes = "peer-held"`: since 0.13, an actor that one node held for over an hour could answer `503` for good after that node was lost. No write was lost, and an actor that is stuck answers again once a node runs this version.
 - [0.18.4](docs/changelog/0.18.4.md) (2026-12-24): Act now if a class of an aggregation tree or of a large room has `expire-after-idle`: that limit deletes their parts one by one, and with them totals and messages. Take the limit off with a deploy, then upgrade.

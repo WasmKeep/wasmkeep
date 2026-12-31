@@ -122,14 +122,14 @@ plain values.
 | `storage.query(sql, *params)` | Rows as dicts, by column name |
 | `storage.delete_self()` | Deletes this actor when the event ends |
 | `storage.delete_self_durable()` | Deletes this actor now; returns once the delete is durable (raises `SqlError`) |
-| `wasmkeep.blobs` (imported by name) | [Files](https://github.com/WasmKeep/wasmkeep/blob/v0.29.0/docs/files.md): `put` (`content_type=`, `if_absent=`, `if_match=`), `get`, `head`, `delete`, `list`, `list_all`, `open_read`, `open_write`, `link_download`, `link_upload`; they raise `BlobError` (`kind`, `detail`) |
-| `wasmkeep.pg`, `wasmkeep.pg_transactions` (imported by name) | [PostgreSQL](https://github.com/WasmKeep/wasmkeep/blob/v0.29.0/docs/connect-postgres.md) through a connection of the app: `query`, `exec`, `batch`; `begin` (a `Transaction`, also a `with` block). They raise `PgError` (`kind`, `sqlstate`, `unknown_outcome`, `safe_to_retry`) |
-| `wasmkeep.mysql` (imported by name) | [MySQL and MariaDB](https://github.com/WasmKeep/wasmkeep/blob/v0.29.0/docs/connect-mysql.md), the same way: `query`, `exec` (a `Changed`, with the `AUTO_INCREMENT` value), `batch`; `MysqlError` has `code` |
-| `wasmkeep.redis` (imported by name) | [Redis and Valkey](https://github.com/WasmKeep/wasmkeep/blob/v0.29.0/docs/connect-redis.md), the same way: `command`, `pipeline`, `atomic`, `text`; they raise `RedisError` |
-| `wasmkeep.nats` (imported by name) | [NATS](https://github.com/WasmKeep/wasmkeep/blob/v0.29.0/docs/connect-nats.md), the same way: `publish`, `publish_to_stream`, `request`; they raise `NatsError` |
+| `wasmkeep.blobs` (imported by name) | [Files](https://github.com/WasmKeep/wasmkeep/blob/v0.30.0/docs/files.md): `put` (`content_type=`, `if_absent=`, `if_match=`), `get`, `head`, `delete`, `list`, `list_all`, `open_read`, `open_write`, `link_download`, `link_upload`; they raise `BlobError` (`kind`, `detail`) |
+| `wasmkeep.pg`, `wasmkeep.pg_transactions` (imported by name) | [PostgreSQL](https://github.com/WasmKeep/wasmkeep/blob/v0.30.0/docs/connect-postgres.md) through a connection of the app: `query`, `exec`, `batch`; `begin` (a `Transaction`, also a `with` block). They raise `PgError` (`kind`, `sqlstate`, `unknown_outcome`, `safe_to_retry`) |
+| `wasmkeep.mysql` (imported by name) | [MySQL and MariaDB](https://github.com/WasmKeep/wasmkeep/blob/v0.30.0/docs/connect-mysql.md), the same way: `query`, `exec` (a `Changed`, with the `AUTO_INCREMENT` value), `batch`; `MysqlError` has `code` |
+| `wasmkeep.redis` (imported by name) | [Redis and Valkey](https://github.com/WasmKeep/wasmkeep/blob/v0.30.0/docs/connect-redis.md), the same way: `command`, `pipeline`, `atomic`, `text`; they raise `RedisError` |
+| `wasmkeep.nats` (imported by name) | [NATS](https://github.com/WasmKeep/wasmkeep/blob/v0.30.0/docs/connect-nats.md), the same way: `publish`, `publish_to_stream`, `request`; they raise `NatsError` |
 | `storage.flush()` | Returns once everything committed so far is durable (raises `SqlError`) |
 | `alarms.set(at_ms)`, `alarms.get()`, `alarms.clear()` | The actor's single alarm, in ms since the Unix epoch |
-| `env.get(name, default=None)` | The class's configuration value or secret (`deploy --config`, `secrets set`, `serve --env`; last wins; see [`env`](https://github.com/WasmKeep/wasmkeep/blob/v0.29.0/docs/reference/api.md#interface-env)), or `default` |
+| `env.get(name, default=None)` | The class's configuration value or secret (`deploy --config`, `secrets set`, `serve --env`; last wins; see [`env`](https://github.com/WasmKeep/wasmkeep/blob/v0.30.0/docs/reference/api.md#interface-env)), or `default` |
 | `actors.self_address()` | This actor's `ActorAddress` (`tenant`, `class_name`, `name`) |
 | `caller(req)` | Who sent the request, a `Caller`: `kind` is `"front"` (the app's front), `"actor"` (another actor: `address`) or `"outside"` (a client). A client cannot forge it: `if caller(req).kind != "front": return Response("forbidden\n", 403)` |
 | `host(req)`, `scheme(req)`, `unavailable(error)` | The request's authority, or `None`; `"https"` or `"http"`; and the answer to a call that failed: 503 with `Retry-After: 1` when trying again may work, else 500. A client chooses the first two: never decide by them what a request may do |
@@ -214,9 +214,9 @@ only unless the operator allows more, and not the ports browsers block.
 ## Key-value and queues
 
 `wasmkeep.kv` and `wasmkeep.queue` are clients for key-value shards and
-queues built from actors ([ADR 0015](https://github.com/WasmKeep/wasmkeep/blob/v0.29.0/docs/adr/0015-kv-and-queues-as-sdk-patterns.md)).
+queues built from actors ([ADR 0015](https://github.com/WasmKeep/wasmkeep/blob/v0.30.0/docs/adr/0015-kv-and-queues-as-sdk-patterns.md)).
 The shard and queue classes are the Rust SDK's: deploy the components of
-[`examples/jobs`](https://github.com/WasmKeep/wasmkeep/tree/v0.29.0/examples/jobs)
+[`examples/jobs`](https://github.com/WasmKeep/wasmkeep/tree/v0.30.0/examples/jobs)
 as classes `kv` and `queue` (a release carries them already built, `kv.wasm`
 and `queue.wasm`). These clients speak their protocol over `actors.call`, byte for byte like the
 Rust and TypeScript clients, so all of them share the same data.
@@ -259,14 +259,14 @@ WitWorld, IncomingHandler = App.exports()
 Failures raise `kv.KvError` (`.kind`: conflict, key-too-long, storage, call,
 refused with `.status`) and `queue.QueueError` (storage, call, refused);
 numbers outside Rust's `u32`/`u64` raise `ValueError`. The
-[guide](https://github.com/WasmKeep/wasmkeep/blob/v0.29.0/docs/kv-and-queues.md#python) covers the semantics and
-limits; [`examples/py-jobs`](https://github.com/WasmKeep/wasmkeep/tree/v0.29.0/examples/py-jobs) is a working app.
+[guide](https://github.com/WasmKeep/wasmkeep/blob/v0.30.0/docs/kv-and-queues.md#python) covers the semantics and
+limits; [`examples/py-jobs`](https://github.com/WasmKeep/wasmkeep/tree/v0.30.0/examples/py-jobs) is a working app.
 
 ## A database kept by one actor
 
 `wasmkeep.db` sends SQL to an actor that keeps an app's shared tables. That
 class is `db.wasm` of a release, or one written in Rust or TypeScript
-([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.29.0/docs/database.md)); only the client is in Python.
+([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.30.0/docs/database.md)); only the client is in Python.
 
 ```python
 from wasmkeep import db
@@ -286,8 +286,8 @@ have been kept). Bind every value as a parameter; never pass SQL from a request.
 The callers of the scaling patterns (ADR 0047, ADR 0049). The
 classes are a release's components or Rust (maps), Rust or TypeScript (trees); these speak their frozen `v1` wire,
 and their tests read the shared vectors in
-[`conformance/patterns`](https://github.com/WasmKeep/wasmkeep/blob/v0.29.0/conformance/patterns/README.md)
-([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.29.0/docs/kv-and-queues.md#python)).
+[`conformance/patterns`](https://github.com/WasmKeep/wasmkeep/blob/v0.30.0/conformance/patterns/README.md)
+([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.30.0/docs/kv-and-queues.md#python)).
 
 | Module | |
 | --- | --- |
@@ -295,19 +295,19 @@ and their tests read the shared vectors in
 | `aggregate` | `Client(tree, route=)`: `add`, `add_durable`, `read`, `list`, `setup`, `stats`; routes `Leaves(n)`, `Snapshot(map)`, `Directory()`. An add the leaf never ran (its queue full, `429`, or `503` without `x-wasmkeep-outcome: unknown`) goes to the next leaf once; nothing else is resent |
 | `kv` | `MapClient(class, map, route=, retry_for_ms=)`: `get`, `put`, `put_with`, `compare_and_set`, `delete`, `delete_if`, `list`. A shard's refusal is followed (the hint once, then the map) for `retry_for_ms`, then `KvError` "closed"; a failed call is never resent |
 | `shard` | `Admin(class, map)`: `setup`, `split`, `merge`, `move_boundary`, `summary`, `source`, `sizes`, `status`, `cancel`; `Operator(class, map)`: `check`, `repair`, `clear_aside`; routes `Shape(n)`, `Snapshot(map)`, `Directory()` |
-| `room` | `Client(address)`: `publish`, `history`, `history_json`: the client of a [big room](https://github.com/WasmKeep/wasmkeep/blob/v0.29.0/docs/designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream) |
+| `room` | `Client(address)`: `publish`, `history`, `history_json`: the client of a [big room](https://github.com/WasmKeep/wasmkeep/blob/v0.30.0/docs/designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream) |
 
-See [`examples/py-sharded-kv`](https://github.com/WasmKeep/wasmkeep/tree/v0.29.0/examples/py-sharded-kv).
+See [`examples/py-sharded-kv`](https://github.com/WasmKeep/wasmkeep/tree/v0.30.0/examples/py-sharded-kv).
 
 ## Workflows
 
-Use `wasmkeep.steps` to write [named steps](https://github.com/WasmKeep/wasmkeep/blob/v0.29.0/docs/named-steps.md).
+Use `wasmkeep.steps` to write [named steps](https://github.com/WasmKeep/wasmkeep/blob/v0.30.0/docs/named-steps.md).
 Call `steps.init_handler()` in `init` and `steps.handle` in `fetch`.
 
 `wasmkeep.workflow` starts and follows durable workflows
-([ADR 0019](https://github.com/WasmKeep/wasmkeep/blob/v0.29.0/docs/adr/0019-workflows-as-an-sdk-pattern.md)): the
+([ADR 0019](https://github.com/WasmKeep/wasmkeep/blob/v0.30.0/docs/adr/0019-workflows-as-an-sdk-pattern.md)): the
 workflow class is written with the Rust SDK's runner (as
-[`examples/workflows/orders`](https://github.com/WasmKeep/wasmkeep/tree/v0.29.0/examples/workflows/orders),
+[`examples/workflows/orders`](https://github.com/WasmKeep/wasmkeep/tree/v0.30.0/examples/workflows/orders),
 which a release carries already built, `workflows-orders.wasm`), one actor
 per instance, and this client speaks its protocol over `actors.call`, like
 the Rust `workflow::Client`.
@@ -331,13 +331,13 @@ orders.cancel("order-42")
 | `Status` | `state` (`"running"`, `"waiting"`, `"completed"`, `"failed"`, `"cancelled"`), `wake_at`, `waiting_for`, `output`, `error`, `positions`, `is_finished` |
 
 Failures raise `workflow.WorkflowError` (`.kind`: unknown, finished, call,
-refused with `.status`). The [guide](https://github.com/WasmKeep/wasmkeep/blob/v0.29.0/docs/workflows.md#python) covers
+refused with `.status`). The [guide](https://github.com/WasmKeep/wasmkeep/blob/v0.30.0/docs/workflows.md#python) covers
 the semantics.
 
 ## Writing a front
 
 A front is an app's stateless component
-([ADR 0023](https://github.com/WasmKeep/wasmkeep/blob/v0.29.0/docs/adr/0023-the-front.md)):
+([ADR 0023](https://github.com/WasmKeep/wasmkeep/blob/v0.30.0/docs/adr/0023-the-front.md)):
 it gets every request outside `/actor/` and `/_wasmkeep/`, routes, signs users in,
 and calls the app's actors as an inside caller, so their classes can be `internal`.
 Subclass `Front` in the place of `Actor`, and export one name:
@@ -370,15 +370,15 @@ wasmkeep serve front.wasm --actor todos=todos.wasm --front-env front.env
 | `is_websocket(req)`, `hand_off(class_name, name, path)` | A client's WebSocket upgrade, and the answer that opens it on an actor. Check the client and the name first: an `internal` class trusts the path |
 | `is_channel_handshake(req)`, `accept_channels(req, paths, keep)` | A channel socket, which carries several actors, and the answer that accepts it |
 | `is_channel(req)` | One channel of it, to `hand_off` or refuse. `is_websocket` is False for it |
-| `room.serve(req, path, who, message, origins)` | Answers a page's three requests to a room (`@wasmkeep/sdk/browser`): you say who may do what ([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.29.0/docs/designing-for-hot-actors.md#the-fronts-half)) |
+| `room.serve(req, path, who, message, origins)` | Answers a page's three requests to a room (`@wasmkeep/sdk/browser`): you say who may do what ([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.30.0/docs/designing-for-hot-actors.md#the-fronts-half)) |
 | `room.Client(address).join(directory, client, after)` | The answer that hands a client to the edge of a big room that has it |
 
 A front also has `env`, `http`, `caller`, `host`, `scheme`, and the clients: `kv`,
 `queue`, `workflow`, `room`, `aggregate`, `directory`, and the database and broker
 modules. Each request gets a new instance, so it has no `storage`, `alarms` or
 `sockets`: using one raises an error that says so. CPython starts for each request
-too: [which language to take for a front](https://github.com/WasmKeep/wasmkeep/blob/v0.29.0/docs/languages.md#which-language-for-a-front).
-[`examples/py-todo-front`](https://github.com/WasmKeep/wasmkeep/tree/v0.29.0/examples/py-todo-front)
+too: [which language to take for a front](https://github.com/WasmKeep/wasmkeep/blob/v0.30.0/docs/languages.md#which-language-for-a-front).
+[`examples/py-todo-front`](https://github.com/WasmKeep/wasmkeep/tree/v0.30.0/examples/py-todo-front)
 is a whole one.
 
 ## Tests in which a node dies
@@ -386,15 +386,15 @@ is a whole one.
 `wasmkeep.test_kit` runs your project on a real node, in unittest, pytest or another, and kills
 the node before or after a save of an actor that you name: `TestApp`, `node_dies`,
 `send_until_answered`, and `every_death`, which tries each. It is for your machine, not for a
-component. See [test what a death leaves](https://github.com/WasmKeep/wasmkeep/blob/v0.29.0/docs/build/testing.md).
+component. See [test what a death leaves](https://github.com/WasmKeep/wasmkeep/blob/v0.30.0/docs/build/testing.md).
 
 ## From a clone
 
-The [examples](https://github.com/WasmKeep/wasmkeep/tree/v0.29.0/examples) build
+The [examples](https://github.com/WasmKeep/wasmkeep/tree/v0.30.0/examples) build
 against the SDK in the repository, with the same command
-(`examples/py-counter/build.sh`): [counter](https://github.com/WasmKeep/wasmkeep/tree/v0.29.0/examples/py-counter),
-[chat room](https://github.com/WasmKeep/wasmkeep/tree/v0.29.0/examples/py-chat-room),
-[jobs](https://github.com/WasmKeep/wasmkeep/tree/v0.29.0/examples/py-jobs)
+(`examples/py-counter/build.sh`): [counter](https://github.com/WasmKeep/wasmkeep/tree/v0.30.0/examples/py-counter),
+[chat room](https://github.com/WasmKeep/wasmkeep/tree/v0.30.0/examples/py-chat-room),
+[jobs](https://github.com/WasmKeep/wasmkeep/tree/v0.30.0/examples/py-jobs)
 (key-value, queues and workflow orders). The protocol code
 (`wasmkeep/wire.py`) imports no host bindings, so the SDK's unit tests run
 under plain CPython, without componentize-py:
@@ -404,7 +404,7 @@ sdks/python/test/run.sh          # python3 -m unittest discover -s test
 ```
 
 Python components are large (about 19 MB, CPython included) and slower than
-Rust: see [languages](https://github.com/WasmKeep/wasmkeep/blob/v0.29.0/docs/languages.md).
+Rust: see [languages](https://github.com/WasmKeep/wasmkeep/blob/v0.30.0/docs/languages.md).
 
 ## License
 
