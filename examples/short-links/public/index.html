@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Short links</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: light dark; --accent: light-dark(#9a4a14, #f0b088); --line: light-dark(#dad3cd, #453d37); --card: light-dark(#fff, #24201d); }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: light-dark(#f9f7f5, #171412); font: 16px/1.5 system-ui, sans-serif; }
+  main { max-width: 36rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
+  form { display: grid; gap: 1rem; }
+  label { font-weight: 600; }
+  input, select, button { font: inherit; width: 100%; min-height: 2.75rem; padding: .5rem .7rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--card); color: inherit; }
+  input, select { font-weight: 400; }
+  button { cursor: pointer; font-weight: 600; }
+  #make button { background: var(--accent); color: light-dark(#fff, #2c1608); border-color: transparent; }
+  .row { display: flex; gap: .5rem; }
+  .row button { width: auto; }
+  h2 { overflow-wrap: anywhere; margin-top: 2rem; }
+  a { color: var(--accent); }
+  #link { overflow-wrap: anywhere; }
+  table { width: 100%; border-collapse: collapse; }
+  td, th { text-align: left; padding: .4rem 0; border-bottom: 1px solid var(--line); }
+  td:last-child, th:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  [hidden] { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Short links</h1>
+  <noscript>This page needs JavaScript.</noscript>
+  <form id="make">
+    <label>Token <input id="token" type="password" autocomplete="current-password" required></label>
+    <label>Address <input id="url" type="url" maxlength="2000" placeholder="https://example.com/a/long/page" required></label>
+    <label>Short name, if you want to choose it <input id="slug" pattern="[a-z0-9][a-z0-9\-]{2,31}" title="3 to 32 of a-z, 0-9 and -" autocapitalize="none" autocomplete="off"></label>
+    <label>Ends after <select id="seconds"><option value="">Never</option><option value="86400">1 day</option><option value="604800">1 week</option><option value="2592000">30 days</option></select></label>
+    <button>Make the link</button>
+  </form>
+  <h2>Clicks</h2>
+  <form id="look" class="row"><input id="name" aria-label="Short name" placeholder="spring-sale" autocapitalize="none" autocomplete="off" required><button>Show</button></form>
+  <p id="status" role="status"></p>
+  <section id="link" hidden>
+    <h2><a id="short"></a></h2>
+    <p>Goes to <span id="to"></span>. <span id="ends"></span></p>
+    <table><thead><tr><th>Day (UTC)</th><th>Clicks</th></tr></thead><tbody id="days"></tbody></table>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+async function ask(path, init = {}) {
+  $('status').textContent = '';
+  try {
+    const answer = await fetch('/api/links' + path, { ...init, headers: { authorization: 'Bearer ' + $('token').value.trim() } });
+    if (answer.status === 429) throw new Error('Too many requests. Wait a minute.');
+    const said = await answer.json().catch(() => ({ error: 'No answer. Try again.' }));
+    if (!answer.ok) throw new Error(answer.status === 401 ? 'This is not the token.' : said.error);
+    return said;
+  } catch (e) {
+    $('link').hidden = true;
+    $('status').textContent = e instanceof TypeError ? 'No answer. Try again.' : e.message;
+  }
+}
+async function look(slug) {
+  const link = await ask('/' + encodeURIComponent(slug));
+  if (!link) return;
+  // textContent everywhere: an address is text, never HTML.
+  $('short').textContent = $('short').href = location.origin + '/' + slug;
+  $('to').textContent = link.url;
+  $('ends').textContent = link.endsAt ? 'Ends on ' + new Date(link.endsAt).toLocaleString() + '.' : '';
+  $('days').replaceChildren(...[...link.days, { day: 'Total', clicks: link.total }].map(({ day, clicks }) => {
+    const row = document.createElement('tr');
+    row.append(...[day, clicks].map((text) => Object.assign(document.createElement('td'), { textContent: text })));
+    return row;
+  }));
+  $('link').hidden = false;
+}
+$('make').onsubmit = async (event) => {
+  event.preventDefault();
+  const seconds = Number($('seconds').value) || undefined;
+  const made = await ask('', { method: 'POST', body: JSON.stringify({ url: $('url').value, slug: $('slug').value, seconds }) });
+  if (made) { $('name').value = made.slug; look(made.slug); }
+};
+$('look').onsubmit = (event) => { event.preventDefault(); look($('name').value.trim()); };
+</script>
+</body>
+</html>

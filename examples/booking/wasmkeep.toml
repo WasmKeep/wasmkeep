@@ -1,0 +1,36 @@
+# The project file (docs/reference/project-file.md): `wasmkeep dev` runs this app
+# locally, `wasmkeep deploy` deploys it.
+
+[app]
+tenant = "acme"
+name = "booking"
+
+[front]
+component = "front.wasm"
+build = "npm run build:front"
+watch = ["src/front.ts"]
+
+# One actor for each room and day. Only the front can reach it.
+[classes.booking]
+component = "booking.wasm"
+build = "npm run build:booking"
+watch = ["src/booking.ts"]
+
+[assets]
+dir = "public"
+
+# Bookings and cancellations from one address. Pages that only look are not counted.
+[limits.book]
+match = "POST /api/*"
+key = "ip"
+rate = "30/m"
+burst = 20
+
+[limits.cancel]
+match = "DELETE /api/*"
+key = "ip"
+rate = "30/m"
+burst = 20
+
+[dev]
+port = 8080
