@@ -37,15 +37,18 @@
 //! - `POST /burn` and `POST /on-alarm?do=burn` run the same finite busy loop.
 //! - `POST /sleep?ms=MS`: waits MS on the host clock (no CPU used), counts
 //!   in `slept`; `GET /slept`
-//! - `POST /durable`: adds 1 to `durable` with `exec-durable`; answers the
-//!   new value; `GET /durable`
+//! - `POST /durable[?alarm=MS][&park=MS][&then=clear|trap]`: adds 1 to
+//!   `durable` with `exec-durable` (after an alarm MS from now with
+//!   `alarm`), waits `park` ms, then clears the alarm or panics; answers
+//!   the new value; `GET /durable`
 //! - `POST /plain`: adds 1 to `plain` with a plain `exec` (uploaded after
 //!   the answer: lost with its node if not uploaded yet); answers the new
 //!   value; `GET /plain`
 //! - `POST /flush?n=N[&alarm=MS][&tx][&twice][&after=K]`: N plain `exec`
 //!   increments of `plain` (default none), an alarm MS from now with
 //!   `alarm`, then `flush` (inside BEGIN ... ROLLBACK with `tx`; twice
-//!   with `twice`), then K more plain increments; answers each flush as
+//!   with `twice`), a wait of `park` ms, then K more plain increments;
+//!   answers each flush as
 //!   `ok:PLAIN` (`plain` at the flush) or `err:KIND:MESSAGE`, joined by
 //!   ` | `
 //! - `POST /durable-twice`: two `exec-durable` increments in one event;
@@ -353,6 +356,14 @@ impl Actor for TestActor {
     }
 }
 
+/// Waits `ms` milliseconds inside the event.
+fn park(ms: i64) {
+    if ms > 0 {
+        let ns = u64::try_from(ms).unwrap_or(0) * 1_000_000;
+        wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(ns).block();
+    }
+}
+
 /// A call's result: `STATUS:BODY` (trimmed), or the error.
 fn answer(result: Result<actors::Response, CallError>) -> String {
     match result {
@@ -578,6 +589,10 @@ impl http::Guest for TestActor {
                     &[],
                 );
             };
+            // `alarm`: set before the write, that many ms from now.
+            if query_param(&full, "alarm").is_some() {
+                alarms::set_alarm(now_ms() + u64::try_from(num("alarm")).unwrap_or(0));
+            }
             add();
             http::respond(
                 out,
@@ -860,6 +875,15 @@ impl http::Guest for TestActor {
                      ON CONFLICT (key) DO UPDATE SET value = value + 1",
                     &[],
                 );
+                // After the durable write: `park` waits that many ms before
+                // the event ends, `then=clear` clears the alarm, `then=trap`
+                // ends the event trapped.
+                park(num("park"));
+                match query_param(&full, "then").as_deref() {
+                    Some("clear") => alarms::clear_alarm(),
+                    Some("trap") => panic!("trap requested after a durable write"),
+                    _ => {}
+                }
                 match r {
                     Ok(_) => get("durable").to_string(),
                     Err(e) => {
@@ -958,6 +982,8 @@ impl http::Guest for TestActor {
                     })
                     .collect::<Vec<_>>()
                     .join(" | ");
+                // `park`: that many ms between the flush and the event's end.
+                park(num("park"));
                 for _ in 0..num("after") {
                     let _ = storage::exec(
                         "INSERT INTO config (key, value) VALUES ('plain', 1)

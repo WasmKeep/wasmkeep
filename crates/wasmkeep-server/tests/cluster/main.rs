@@ -92,6 +92,8 @@ mod guests;
 mod skips;
 
 // The tests, by theme; this file keeps what they share.
+#[path = "alarm_early.rs"]
+mod alarm_early;
 #[path = "alarms.rs"]
 mod alarms;
 #[path = "apart.rs"]

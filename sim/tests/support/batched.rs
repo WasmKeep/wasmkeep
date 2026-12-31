@@ -109,6 +109,11 @@ pub(crate) enum Switch {
     /// when the alarm moves by less than the window either way, so also
     /// when it moves earlier, leaving an entry later than its alarm.
     KeepLaterEntry,
+    /// A boundary inside an event marked before the alarm that the event
+    /// set is named: the entry is named at the event's end only, and a
+    /// segment that ends at the earlier boundary carries an alarm that no
+    /// entry lists (ADR 0009, amendment of 2026-12-31).
+    BoundaryUnnamed,
 }
 
 /// The handover kind that is a hibernation, in the order the sites are
@@ -139,8 +144,9 @@ pub(crate) enum Violation {
     /// from the index (a sweep) of that time.
     OrphanLeft,
     /// A restorable state whose alarm is listed only under an entry due
-    /// after it (or a window or more before it): a sweep would deliver the
-    /// alarm late (ADR 0009, amendment of 2026-12-18).
+    /// after it (or a window or more before it), or under none: a sweep
+    /// would deliver the alarm late (ADR 0009, amendment of 2026-12-18),
+    /// or never.
     EntryLate,
     /// A periodic snapshot of rows a reset on its node erased, created in
     /// the bucket after that reset: deleted data left behind.
@@ -698,6 +704,8 @@ impl World {
             && let (Some(named), Some(at)) = (named, alarm)
             && named.at.abs_diff(at) < window
         {
+            false
+        } else if self.rule == Switch::BoundaryUnnamed && self.rng.below(2) == 0 {
             false
         } else {
             alarm_index::needs_publish_within(named, alarm, window)

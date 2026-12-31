@@ -349,7 +349,7 @@ out, and gain nothing.
 | 6. Barriers | The same table. Each `Flushed` finds an empty gate, each `GaveUp` closes it. |
 | 7. Snapshots and resets | Not touched. The snapshot off the mailbox comes with it, where `strict` still waits for one in 64 writes. |
 | 8. "An answer already set cannot be recalled" | **No longer true,** and that is the point. The places that ask the failure flag today are the list of places that must flush. The file functions do not ask it, and must be added. |
-| 9. Alarms | Not touched. The entry is written before its segment. |
+| 9. Alarms | The entry is written before its segment. **Amended 2026-12-31:** the alarm is named before each boundary that the hold marks inside an event, as before a flush ([ADR 0009](0009-alarms-in-a-cluster.md), amendment of 2026-12-31). |
 | 10. The clean stop | The same deadline. A new count: answers that failed there. |
 | 12. What becomes observable | Of its eight points three stay: a stalled bucket fails many events at once, a write that failed may be kept all the same, and the history has fewer positions |
 

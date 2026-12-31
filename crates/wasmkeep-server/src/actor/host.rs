@@ -498,40 +498,7 @@ impl ActorHost {
             .await
             .map_err(|e| uploads::FlushError::Stopped(format!("{e:#}")).to_sql())?;
         let (alarm, indexed) = read.map_err(from_db_error)?;
-        if let Some((cluster, _)) = self.alarm_index.clone()
-            && alarm_index::needs_publish_within(
-                indexed.as_ref(),
-                alarm,
-                super::alarm_delivery::keep_window(&cluster),
-            )
-        {
-            let generation = slot.lock().await.generation();
-            let entry = match alarm {
-                Some(at) => match cluster.name_alarm_entry(at, generation) {
-                    Ok(entry) => Some(entry),
-                    Err(e) => {
-                        slot.lock().await.fail(format!("alarm index: {e}"));
-                        return Err(
-                            uploads::FlushError::Stopped(format!("alarm index: {e}")).to_sql()
-                        );
-                    }
-                },
-                None => None,
-            };
-            let value = alarm_index::to_meta(entry.as_ref());
-            let wrote = self
-                .with_db(move |db| db.set_meta(ALARM_INDEXED_KEY, &value))
-                .await;
-            if !matches!(wrote, Ok(Ok(()))) {
-                slot.lock()
-                    .await
-                    .fail("alarm index: recording the entry failed");
-                return Err(uploads::FlushError::Stopped(
-                    "alarm index: recording the entry failed".into(),
-                )
-                .to_sql());
-            }
-        }
+        self.name_alarm_entry(&slot, alarm, indexed).await?;
         let (until, completion) = match &self.batched {
             Some(b) => (b.flush_until, Some(b.completion.clone())),
             None => (tokio::time::Instant::now(), None),
@@ -548,6 +515,47 @@ impl ActorHost {
             .flush_seconds
             .observe(started.elapsed());
         flushed.map_err(|e| e.to_sql())
+    }
+
+    /// Before a boundary of a batched hold inside an event (a `flush`, or
+    /// one of a gated hold's own): the entry for the committed alarm `alarm`
+    /// is named and recorded in `ALARM_INDEXED_KEY`, where the database
+    /// names `indexed` and that does not list it (as the event's end does,
+    /// with the same window). The boundary marked next then names it, and
+    /// its segment's upload task lists it before the segment (ADR 0034,
+    /// section 9): the bucket never holds an alarm that no entry lists,
+    /// whether the event ends or not. No request, and nothing at all while
+    /// the alarm is where its entry says. A failure stops replication.
+    async fn name_alarm_entry(
+        &mut self,
+        slot: &SharedReplica,
+        alarm: Option<u64>,
+        indexed: Option<alarm_index::Entry>,
+    ) -> Result<(), SqlError> {
+        let Some((cluster, _)) = self.alarm_index.clone() else {
+            return Ok(());
+        };
+        let window = super::alarm_delivery::keep_window(&cluster);
+        if !alarm_index::needs_publish_within(indexed.as_ref(), alarm, window) {
+            return Ok(());
+        }
+        let generation = slot.lock().await.generation();
+        let named = alarm.map(|at| cluster.name_alarm_entry(at, generation));
+        let failed = match named.transpose() {
+            Ok(entry) => {
+                let value = alarm_index::to_meta(entry.as_ref());
+                let wrote = self
+                    .with_db(move |db| db.set_meta(ALARM_INDEXED_KEY, &value))
+                    .await;
+                if matches!(wrote, Ok(Ok(()))) {
+                    return Ok(());
+                }
+                "alarm index: recording the entry failed".to_owned()
+            }
+            Err(e) => format!("alarm index: {e}"),
+        };
+        slot.lock().await.fail(failed.clone());
+        Err(uploads::FlushError::Stopped(failed).to_sql())
     }
 
     /// The gate of the running event's hold, if it is gated (ADR 0067).
@@ -595,6 +603,26 @@ impl ActorHost {
             return;
         };
         if self.drain_db().await.is_err() || self.db.as_ref().is_none_or(|db| db.in_transaction()) {
+            return;
+        }
+        // An alarm this event set or moved is named before the boundary, as
+        // a flush names it: the segment that ends here can land, and open
+        // the gate for an answer, while the event runs on, and the node can
+        // die before the event's end would have named it (ADR 0009,
+        // amendment of 2026-12-31). Unreadable, nothing may ship.
+        let read = self
+            .with_db(|db| {
+                let indexed = db.meta(ALARM_INDEXED_KEY);
+                indexed.and_then(|indexed| Ok((db.alarm()?, indexed)))
+            })
+            .await;
+        let Ok(Ok((alarm, indexed))) = read else {
+            let unreadable = "alarm index: the alarm or its entry is unreadable";
+            slot.lock().await.fail(unreadable);
+            return;
+        };
+        let indexed = indexed.as_deref().and_then(alarm_index::parse_meta);
+        if self.name_alarm_entry(&slot, alarm, indexed).await.is_err() {
             return;
         }
         // The guest waits here for no upload, and for room in the node's
