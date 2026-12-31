@@ -134,6 +134,32 @@ async fn scheduled_backups_need_no_history_rights() {
     }
 }
 
+/// The bucket did what `cluster drain` and `cluster undrain` asked, and its answer was lost:
+/// the request is not sent again. A repeat minutes later would undo what another operator
+/// did since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drain_marker_is_written_and_deleted_once() {
+    let bucket = S3::start("live", "us-east-1").await;
+    let key = "prod/control/drain/a";
+    for (command, request) in [("drain", "PUT"), ("undrain", "DELETE")] {
+        bucket.lose_next_answer(key);
+        let args = [
+            "cluster",
+            command,
+            "a",
+            "--force",
+            "--bucket",
+            "s3://live/prod",
+        ];
+        succeeded(&wasmkeep(&bucket.settings(), &args));
+        let sent = format!("{request} {key}");
+        let sent = bucket.taken().into_iter().filter(|r| *r == sent).count();
+        assert_eq!(sent, 1, "{command}: {:#?}", bucket.taken());
+        let there = bucket.keys().await.iter().any(|k| k == key);
+        assert_eq!(there, command == "drain");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_backup_restores_into_a_bucket_of_another_account_and_region() {
     let dir = tempfile::tempdir().unwrap();
