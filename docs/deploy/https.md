@@ -66,6 +66,9 @@ ExecStart=/usr/local/bin/wasmkeep serve --bucket s3://my-bucket/prod \
   --node-file /etc/wasmkeep/wasmkeep-node.toml
 ```
 
+In a cluster, turn this on once every node runs this version: another one does not
+answer the authority when that asks it on port 80.
+
 **4. Restart, and look:**
 
 ```bash
@@ -161,8 +164,8 @@ its life is left. So there are weeks to mend something. The
 after a day.
 
 To change from one real authority to another, change `authority` on every node. Each
-certificate then moves when it is due. To move one at once, add `--replace` to
-`certificate retry`; so also if its private key may have been read by others.
+certificate then moves when it is due. To move one before that, add `--replace` to
+`certificate retry`: the nodes order it within an hour. So also if its private key may have been read by others.
 
 ## A certificate that you bring
 

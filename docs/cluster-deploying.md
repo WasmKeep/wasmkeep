@@ -394,7 +394,9 @@ wasmkeep secrets list --bucket s3://acme-wasmkeep/prod --app acme/shop --key sec
   lost, [have others ordered](deploy/https.md#when-it-does-not-work). On a bucket with object
   versioning, the deleted objects stay as noncurrent versions until a
   lifecycle rule removes them.
-- **Finish with the version that rotated, never with an older one.** The
+- **For every step, use the `wasmkeep` of the version that the nodes run**, and finish
+  with the version that rotated, never with an older one. A command of another version
+  may pass over what it does not know: a certificate that nodes ordered, for one. The
   secrets key also wraps the data keys of an app whose state you
   [encrypted](deploy/encrypting-an-app.md).
   `rotate-key` wraps them again under the new key, with `--all` in every app

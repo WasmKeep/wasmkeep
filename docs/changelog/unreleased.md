@@ -15,7 +15,8 @@
   and all serve it, after a restart at once. Turn it on once every node runs this version. Without a node file:
   `--auto-certificates NAME` ([HTTPS without a proxy](../deploy/https.md#automatic-certificates)).
 - `wasmkeep cluster status` shows each hostname whose certificate the nodes order: when it ends, the last try, and why it
-  failed. `wasmkeep certificate retry` has them try again at once. Two metrics and an alert,
+  failed. `wasmkeep certificate retry` ends the wait: they try again within a minute, or within an hour if you have a good
+  certificate replaced. Two metrics and an alert,
   `WasmKeepCertificateNotOrdered`, tell of it too.
 - **Drain a node or roll back a deploy from the local page.** `wasmkeep inspect --manage` shows what a change would do,
   and makes it once you type the name in your terminal ([the inspector](../inspector.md#make-changes-from-the-page)).
@@ -23,7 +24,9 @@
 - **Headers and redirects for a site of files**, in `wasmkeep.toml`: a `Content-Security-Policy` for every page, or an old
   address that leads to the new one. And `/about` finds `about.html`, as SvelteKit and Next.js write it
   ([static assets](../static-assets.md#headers-and-redirects)). They need an app's upgrade floor at this version; deploy
-  the files again after it.
+  the files again after it. **For a single-page app:** once the upgrade is finalized and the files are deployed again,
+  `/about` answers with `about.html` if there is such a file, where your app's `index.html` answered before. If `/about`
+  is a route of the app, set `html-extension = false` under `[assets]`.
 
 ### Changed
 
@@ -35,8 +38,8 @@
 ### Fixed
 
 - A slow disk or an unread log pipe could stop a node from answering requests
-  or renewing its lease. The node now keeps serving and reports how many log
-  lines it left out when writing resumes.
+  or renewing its lease. The node now keeps serving. When lines did not fit in its queue, the log says how many;
+  the metric `wasmkeep_log_lines_dropped_total` also counts those that could not be written.
 - **Tests with the test kit that run side by side could mix up their nodes.** When two chose the same port, one test asked
   the other's node: it failed, with an answer such as "not found" for something just saved. Each kit now knows its own node.
 - A write that failed because the disk was full or no memory was left, at one moment of its commit,
