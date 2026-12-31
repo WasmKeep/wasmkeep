@@ -37,6 +37,15 @@ pub(super) fn log_table_full(app: &str, address: &ActorAddress, event: &str, e: 
     }
 }
 
+/// How what is told of a start that failed once guest code ran goes out,
+/// under a gated hold (ADR 0067).
+pub(super) struct GuestRan {
+    /// The gate of the hold it ran under, which may have ended since.
+    pub(super) gate: crate::replica::Gate,
+    /// How the start functions ended, if they did not return.
+    ended: Option<Ended>,
+}
+
 /// How an actor event answered a request.
 pub(super) enum Outcome<B> {
     /// The guest's response.
@@ -186,10 +195,11 @@ pub(super) struct ActorState {
     /// Set while the actor is made ready ([`Self::ensure_ready`]): an event
     /// that ends meanwhile is a start that failed.
     pub(super) starting: Option<super::alarm_delivery::Start>,
-    /// Whether the last [`Self::ensure_ready`] failed with what `on-init`
-    /// said, not with a failure of the host before guest code ran: under a
-    /// gated hold those words wait for what `on-init` wrote (ADR 0067).
-    pub(super) init_spoke: bool,
+    /// Set under a gated hold if the last [`Self::ensure_ready`] failed once
+    /// guest code ran (a start function, or `on-init`), not with a failure
+    /// of the host before: what is told of it waits for what that code read
+    /// and wrote (ADR 0067).
+    pub(super) guest_ran: Option<GuestRan>,
     /// The latest alarm time this actor ran `on-alarm` for, with the lease
     /// generation of the hold that ran it (`None` on a single node): a
     /// local delivery of that time again, once the alarm moved, need not
@@ -1401,16 +1411,20 @@ impl ActorState {
             } else {
                 Outcome::Failed(e)
             };
-            // `on-init` ran, and what it says of its failure can come from
-            // rows it wrote: under a gated hold that waits as an answer
-            // does (ADR 0067, section 2). What the host says itself, of a
-            // start that failed before guest code ran, goes at once.
-            let gate = self.held.as_ref().and_then(Held::gate);
-            match gate.filter(|_| self.init_spoke) {
-                Some(gate) => {
-                    let _ = super::gated::carry(gate, self.left(), response_tx)
-                        .answer
-                        .send(outcome);
+            // A start function or `on-init` ran, and what it says of its
+            // failure can come from rows: under a gated hold that waits as
+            // an answer does (ADR 0067, section 2), and is never "not run".
+            // What the host says itself, of a start that failed before
+            // guest code ran, goes at once.
+            match self.guest_ran.take() {
+                Some(GuestRan { gate, ended }) => {
+                    let carried = super::gated::carry(gate, self.left(), response_tx);
+                    if let Some(ended) = ended {
+                        drop(carried.answer);
+                        let _ = carried.ended.send(Some(ended));
+                    } else {
+                        let _ = carried.answer.send(outcome);
+                    }
                 }
                 None => {
                     let _ = response_tx.send(outcome);
@@ -1517,7 +1531,6 @@ impl ActorState {
                 }
             }
         };
-        use super::routing::Ended;
         let limited = limit(self.limits.wall, self.held.as_ref(), outcome).await;
         let (result, ended) = match limited {
             Ok(Ok(())) => (Ok(()), (!answered).then_some(Ended::NoResponse)),
@@ -1525,9 +1538,9 @@ impl ActorState {
                 log_table_full(&self.app_name, &self.address, "fetch", &e);
                 // The caller gets the trap, in one line: the guest's
                 // backtrace is in this node's log (below).
-                let trap = e.root_cause().to_string().replace('\n', " ");
+                let trap = Ended::trapped(&e);
                 let e = format!("{e:#}");
-                (Err(e), (!answered).then_some(Ended::Trapped(trap)))
+                (Err(e), (!answered).then_some(trap))
             }
             Err(cut) => (
                 Err(format!("event {cut}")),
@@ -2435,6 +2448,36 @@ impl ActorState {
         self.db = store.data_mut().db.take();
     }
 
+    /// An instance whose start functions ran and that is not made: its
+    /// database is kept, and under a gated hold the rest is done as at the
+    /// end of an event, since what is told of it waits for that (ADR 0067):
+    /// what is open is rolled back, a new alarm gets its entry in the index,
+    /// and what was committed is marked.
+    async fn start_failed(&mut self, store: wasmtime::Store<ActorHost>) {
+        self.keep_store_db(store).await;
+        let gate = self.held.as_ref().and_then(Held::gate);
+        if let (Some(gate), Some(slot), Some(db)) = (gate, self.batched_replica(), self.db.as_mut())
+        {
+            let at = match db.end_event().and_then(|_| db.alarm()) {
+                Ok(at) => at,
+                Err(e) => {
+                    self.abandon(&format!("rolling back a failed start: {e}"));
+                    return;
+                }
+            };
+            gate.not_deleting();
+            self.publish_alarm(at, self.alarm_keep_window()).await;
+            self.replicate_batched(slot).await;
+        }
+    }
+
+    /// Guest code runs next: under a gated hold what is told of its failure
+    /// goes through the gate that the hold has now.
+    fn guest_runs(&mut self) {
+        let gate = self.held.as_ref().and_then(Held::gate);
+        self.guest_ran = gate.map(|gate| GuestRan { gate, ended: None });
+    }
+
     /// No old code on newer data (ADR 0008): an actor whose database a newer
     /// deploy already ran on is refused here until this node catches up;
     /// otherwise the actor records the deploy it now runs.
@@ -2510,13 +2553,10 @@ impl ActorState {
         self.activation_interrupted = false;
         self.waiting = None;
         self.starting = Some(start);
-        self.init_spoke = false;
+        self.guest_ran = None;
         let ready = match self.prepare().await {
             // `on-init`'s own outcome: its event is already finished.
-            Ok(outcome) => {
-                self.init_spoke = outcome.is_err();
-                outcome
-            }
+            Ok(outcome) => outcome,
             Err(e) => {
                 self.finish(false, true).await;
                 self.drop_instance().await;
@@ -2524,6 +2564,9 @@ impl ActorState {
             }
         };
         self.starting = None;
+        if ready.is_ok() {
+            self.guest_ran = None;
+        }
         ready
     }
 
@@ -2673,6 +2716,7 @@ impl ActorState {
                 Arc::clone(&self.usage.actor_ns),
             );
             let started = std::time::Instant::now();
+            self.guest_runs();
             // Instantiation executes guest start functions, which can wait on
             // host I/O just like an event. Keep both the wall and ownership
             // guard active until all those functions return.
@@ -2691,7 +2735,10 @@ impl ActorState {
                 }
                 Ok(Err(e)) => {
                     log_table_full(&self.app_name, &self.address, "instantiate", &e);
-                    self.keep_store_db(store).await;
+                    if let Some(ran) = &mut self.guest_ran {
+                        ran.ended = Some(Ended::trapped(&e));
+                    }
+                    self.start_failed(store).await;
                     return Err(format!("instantiate: {e:#}"));
                 }
                 Err(cut) => {
@@ -2709,6 +2756,9 @@ impl ActorState {
                         Cut::Wall(_) | Cut::Replica => Dropped::Failure,
                     });
                     self.activation_interrupted = true;
+                    if let Some(ran) = &mut self.guest_ran {
+                        ran.ended = Some(Ended::Cut(cut));
+                    }
                     if let Some(service) = self.service.get().and_then(std::sync::Weak::upgrade) {
                         service.mailboxes.hibernate(&self.address);
                     }
@@ -2718,7 +2768,7 @@ impl ActorState {
             let core = match ActorCore::new(&mut store, &instance) {
                 Ok(core) => core,
                 Err(e) => {
-                    self.keep_store_db(store).await;
+                    self.start_failed(store).await;
                     return Err(format!("{e:#}"));
                 }
             };
@@ -2726,7 +2776,7 @@ impl ActorState {
             let proxy = match super::wasi3::Handler::new(&mut store, &instance, wasi3) {
                 Ok(proxy) => proxy,
                 Err(e) => {
-                    self.keep_store_db(store).await;
+                    self.start_failed(store).await;
                     return Err(format!("{e:#}"));
                 }
             };
@@ -2738,6 +2788,7 @@ impl ActorState {
                 proxy,
                 event: None,
             });
+            self.guest_ran = None;
             crate::metrics::inc(&crate::metrics::METRICS.activations);
         }
         // Before every event whose class's sequence this instance has not
@@ -2772,6 +2823,8 @@ impl ActorState {
         }
 
         live.start_event("init");
+        self.guest_runs();
+        let live = self.live.as_mut().ok_or("actor not ready")?;
         let init = limit(
             self.limits.wall,
             self.held.as_ref(),

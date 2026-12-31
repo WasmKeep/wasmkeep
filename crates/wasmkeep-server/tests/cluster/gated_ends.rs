@@ -245,6 +245,29 @@ async fn a_durable_delete_flushes_resets_and_answers() {
     assert_eq!(b_has(&p, "/actor/t/x/plain").await, "0");
 }
 
+/// `delete-self` and `delete-self-durable` in one event, in either order:
+/// the reset is in the bucket when the event ends, so the caller is told
+/// what the guest answered, not "unknown".
+#[tokio::test(flavor = "multi_thread")]
+async fn both_deletes_in_one_event_answer_once_the_reset_is_recorded() {
+    let p = gated_pair(Duration::from_secs(30), |_| {}).await;
+    p.flaky.delay_wal_ms.store(200, Ordering::SeqCst);
+    for path in [
+        "/actor/t/x/delete?durable=1",
+        "/actor/t/x/delete-durable?then=delete",
+    ] {
+        warmed(&p).await;
+        let r = send(p.a.addr, "POST", path, "").await;
+        assert_eq!(
+            (r.status, r.body.trim()),
+            (200, "deleted"),
+            "{path}: {}",
+            r.body
+        );
+    }
+    assert_eq!(b_has(&p, "/actor/t/x/plain").await, "0");
+}
+
 /// The caller leaves: its answer is dropped, and the write stays.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_caller_that_leaves_loses_its_answer_and_not_the_write() {

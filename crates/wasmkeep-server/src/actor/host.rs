@@ -1104,6 +1104,11 @@ impl ActorHost {
         crate::metrics::deleted("self_durable");
         self.delete_requested = true;
         self.deleted = Some(Some(all));
+        // ADR 0067: no reset follows at the event's end, also if the event
+        // called `delete-self` before: what waits for one may go.
+        if let Some(gate) = self.gate() {
+            gate.reset_recorded();
+        }
         Ok(Ok(()))
     }
 
@@ -1219,8 +1224,11 @@ impl storage::Host for ActorHost {
         self.check_replication()?;
         self.delete_requested = true;
         // ADR 0067: what the event answers from now on speaks of the
-        // delete, and waits until the reset is recorded.
-        if let Some(gate) = self.gate() {
+        // delete, and waits until the reset is recorded. After a durable
+        // delete it is, and no other follows.
+        if self.deleted.is_none()
+            && let Some(gate) = self.gate()
+        {
             gate.deleting();
         }
         Ok(())

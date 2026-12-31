@@ -707,11 +707,8 @@ impl ActorState {
     /// The index entry the actor's database names (`ALARM_INDEXED_KEY`):
     /// `Some(None)` for none, `None` if it could not be read.
     pub(super) async fn indexed_entry(&mut self) -> Option<Option<Entry>> {
-        let live = self.live.as_mut()?;
-        let meta = with_db(&mut live.store, |db| db.meta(ALARM_INDEXED_KEY))
-            .await
-            .ok()?
-            .ok()?;
+        let meta = self.db_at().run(|db| db.meta(ALARM_INDEXED_KEY)).await;
+        let meta = meta.ok()??.ok()?;
         Some(meta.as_deref().and_then(alarm_index::parse_meta))
     }
 
@@ -798,13 +795,9 @@ impl ActorState {
             None => None,
         };
         let value = alarm_index::to_meta(entry.as_ref());
-        let recorded = match self.live.as_mut() {
-            Some(live) => {
-                with_db(&mut live.store, move |db| {
-                    db.set_meta(ALARM_INDEXED_KEY, &value)
-                })
-                .await
-            }
+        let record = move |db: &mut ActorDb| db.set_meta(ALARM_INDEXED_KEY, &value);
+        let recorded = match self.db_at().run(record).await.transpose() {
+            Some(recorded) => recorded,
             None if batched && !listed => {
                 return self
                     .index_missed("no database to record the entry in")

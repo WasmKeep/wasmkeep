@@ -21,6 +21,13 @@ pub(crate) enum Ended {
     NoResponse,
 }
 
+impl Ended {
+    /// A trap, in one line: the guest's backtrace is in the node's log.
+    pub(super) fn trapped(trap: &wasmtime::Error) -> Self {
+        Self::Trapped(trap.root_cause().to_string().replace('\n', " "))
+    }
+}
+
 /// Why a call got no answer from its callee's event (#814), as a
 /// [`NotNow`] for [`ServiceInner::not_now`]: `event`, what the event's task
 /// returned (an answer at the mailbox's capacity or a full queue is not

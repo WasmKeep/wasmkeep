@@ -87,7 +87,7 @@ pub(super) fn state(
         alarms: crate::alarm::spawn(|_, _, _| {}),
         alarm_failures: 0,
         starting: None,
-        init_spoke: false,
+        guest_ran: None,
         delivered_alarm: None,
         service: Arc::default(),
         sockets: Arc::default(),

@@ -129,8 +129,9 @@ impl Held {
     }
 
     /// The mode this hold runs a class of `writes` with: `gated` only if
-    /// it may ([`Self::can_gate`]), strict otherwise, which holds every
-    /// answer behind its upload too.
+    /// it may ([`Self::can_gate`]), strict otherwise. Strict promises less
+    /// (the answer to a plain write does not wait for its upload), so a
+    /// deploy is refused where no hold could gate (`upgrade::gated`).
     pub(super) fn mode_for(&self, writes: Writes) -> Writes {
         if writes == Writes::Gated && !self.can_gate {
             Writes::Strict

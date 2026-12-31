@@ -7,10 +7,11 @@
 //! - `POST /fail-next?n=K`: the next K `on-alarm` runs return an error
 //! - `POST /repeat?n=K`: `on-alarm` re-arms itself (+20 ms) until K fired
 //! - `POST /trap`: panics; `POST /delete[?alarm=MS]`: `delete-self`, after an
-//!   alarm MS from now
+//!   alarm MS from now (`?durable`: then `delete-self-durable`, and answers
+//!   `deleted`)
 //! - `POST /delete-durable`: `delete-self-durable`; answers `deleted`, or
-//!   503 with the error (then `?then=sql` runs a `query` after it and
-//!   answers `ok` or `err:KIND`; `?retry=1` calls it twice and answers
+//!   503 with the error (then `?then=delete` calls `delete-self` too;
+//!   `?then=sql` runs a `query` after it and answers `ok` or `err:KIND`; `?retry=1` calls it twice and answers
 //!   `first=ok|err second=ok|err`)
 //! - `POST /delete-on-alarm`: the next `on-alarm` run calls `delete-self`
 //!   (`delete-self-durable` with `?durable`, then returns an error with
@@ -1328,6 +1329,10 @@ impl http::Guest for TestActor {
                     }
                 }
                 Ok(()) if query_param(&full, "then").as_deref() == Some("told") => told(),
+                Ok(()) if query_param(&full, "then").as_deref() == Some("delete") => {
+                    storage::delete_self();
+                    "deleted".to_owned()
+                }
                 Ok(()) => "deleted".to_owned(),
                 Err(e) => {
                     http::respond(out, 503, "text/plain", format!("{e:?}\n").as_bytes());
@@ -1339,7 +1344,14 @@ impl http::Guest for TestActor {
                     alarms::set_alarm(now_ms() + num("alarm") as u64);
                 }
                 storage::delete_self();
-                "ok".to_owned()
+                if query_param(&full, "durable").is_some() {
+                    match storage::delete_self_durable() {
+                        Ok(()) => "deleted".to_owned(),
+                        Err(e) => format!("err:{:?}:{}", e.kind, e.message),
+                    }
+                } else {
+                    "ok".to_owned()
+                }
             }
             (Method::Post, "/fields") => hold_fields(
                 usize::try_from(num("n")).unwrap_or(0),

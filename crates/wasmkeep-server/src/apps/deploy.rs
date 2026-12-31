@@ -938,9 +938,9 @@ impl AppRef {
             None => {
                 self.begin_recorded_heads().await?;
                 let encrypted = self.begin_encrypted(&version).await?;
-                if !manifest.peer_held.is_empty() {
+                if !manifest.peer_held.is_empty() || !manifest.gated.is_empty() {
                     // It was judged by what the app would get. An older node that came
-                    // meanwhile made that floor lower.
+                    // meanwhile made that floor lower, and an actor that came keeps version 1.
                     self.check_readers(&manifest).await?;
                 }
                 encrypted

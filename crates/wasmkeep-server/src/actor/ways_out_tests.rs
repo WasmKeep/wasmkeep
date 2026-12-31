@@ -595,6 +595,170 @@ async fn a_start_function_that_calls_out_waits_for_what_the_hold_committed() {
     .await;
 }
 
+/// Gives `s` a gated class whose component is one start function, which does
+/// what `out` does.
+fn starts_with(
+    s: &mut ActorState,
+    out: impl for<'a> Fn(&'a mut ActorHost) -> futures_util::future::BoxFuture<'a, wasmtime::Result<()>>
+    + Clone
+    + Send
+    + Sync
+    + 'static,
+) {
+    let component = r#"
+        (component
+          (import "out" (func $out))
+          (core func $out (canon lower (func $out)))
+          (core module $m
+            (import "" "out" (func $out))
+            (func $start call $out)
+            (start $start))
+          (core instance (instantiate $m
+            (with "" (instance (export "out" (func $out)))))))
+    "#;
+    let component = s
+        .runtime
+        .compile(&wat::parse_str(component).unwrap())
+        .unwrap();
+    let mut linker = super::classes::actor_linker(&s.runtime).unwrap();
+    linker
+        .root()
+        .func_wrap_async("out", move |mut store, (): ()| {
+            let out = out.clone();
+            Box::new(async move { out(store.data_mut()).await })
+        })
+        .unwrap();
+    let mut class = (*s.class).clone();
+    class.pre = linker.instantiate_pre(&component).unwrap();
+    class.writes = crate::apps::Writes::Gated;
+    s.class = Arc::new(class);
+}
+
+/// A request whose instance does not start: a start function read a row, and
+/// trapped with it in its text. What the caller gets waits until the bucket
+/// has the row, which an earlier event committed or the start function
+/// itself, with no event after it. It is the answer of an event that ran,
+/// and "unknown" if the upload failed: never "not run" (G7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_trap_in_a_start_function_says_waits_for_what_it_read() {
+    use super::gate_tests::write_settled;
+    use super::routing::Ended;
+    use super::state::Outcome;
+    use super::upload_task_tests::capture;
+    type NoBody = http_body_util::Empty<bytes::Bytes>;
+    let f = fixture().await;
+    for (name, writes, fails) in [
+        ("reads", false, false),
+        ("writes", true, false),
+        ("deletes", true, false),
+        ("alarm", true, false),
+        ("fails", false, true),
+    ] {
+        let gated = Arc::clone(&f.gated);
+        on_gated(&f, name, move |s, _| {
+            Box::pin(async move {
+                starts_with(s, move |host| {
+                    Box::pin(async move {
+                        if writes {
+                            sql(host, "INSERT INTO t VALUES (1)").await;
+                        }
+                        let rows = storage::Host::query(host, "SELECT v FROM t".into(), vec![])
+                            .await?
+                            .unwrap();
+                        // Goes with the instance: no reset comes to wait for.
+                        if name == "deletes" {
+                            storage::Host::delete_self(host).await?;
+                        }
+                        if name == "alarm" {
+                            alarms::Host::set_alarm(host, 4_000_000_000_000).await?;
+                        }
+                        Err(wasmtime::format_err!("it read {} row", rows.values.len()))
+                    })
+                });
+                gated.open.send_replace(false);
+                if !writes {
+                    write_settled(s).await;
+                    capture(s).await;
+                    gated.upload_at_the_gate().await;
+                }
+                let (to, mut answer) = tokio::sync::oneshot::channel::<Outcome<NoBody>>();
+                let request = hyper::Request::new(NoBody::new());
+                let ended = s.request(request, to, Arc::from(Vec::new())).await;
+                assert!(ended.is_none(), "{name}");
+                assert!(
+                    waits(&mut answer).await,
+                    "{name}: the trap was told before the bucket had the row it speaks of"
+                );
+                gated
+                    .fails
+                    .store(fails, std::sync::atomic::Ordering::SeqCst);
+                gated.open.send_replace(true);
+                let told = tokio::time::timeout(Duration::from_secs(10), answer)
+                    .await
+                    .unwrap_or_else(|_| panic!("{name}: the answer was never told"))
+                    .unwrap();
+                match told {
+                    Outcome::Ended(Ended::Trapped(why)) if !fails => {
+                        assert_eq!(why, "it read 1 row", "{name}");
+                        assert_eq!(gated.segments(name).await.len(), 1, "{name}");
+                        // In the bucket with what else was committed, so
+                        // listed there too: another node may have to fire it.
+                        use futures_util::StreamExt as _;
+                        let keys = object_store::ObjectStore::list(&*gated, None);
+                        let keys: Vec<_> = keys
+                            .map(|k| k.unwrap().location.to_string())
+                            .collect()
+                            .await;
+                        let listed = keys.iter().filter(|k| k.contains("/alarms/")).count();
+                        assert_eq!(listed, usize::from(name == "alarm"), "{name}: {keys:?}");
+                    }
+                    Outcome::Unknown if fails => {}
+                    _ => panic!("{name}: another answer"),
+                }
+                gated
+                    .fails
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            })
+        })
+        .await;
+    }
+}
+
+/// A start function cut at the event's time limit ran too, and may have
+/// written: the hold is given up, and the caller is told "unknown", not that
+/// nothing ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_function_cut_short_is_not_told_as_not_run() {
+    use super::state::Outcome;
+    type NoBody = http_body_util::Empty<bytes::Bytes>;
+    let f = fixture().await;
+    on_gated(&f, "cut", |s, _| {
+        Box::pin(async move {
+            starts_with(s, |host| {
+                Box::pin(async move {
+                    sql(host, "INSERT INTO t VALUES (1)").await;
+                    std::future::pending().await
+                })
+            });
+            s.limits.wall = Duration::from_millis(300);
+            let (to, answer) = tokio::sync::oneshot::channel::<Outcome<NoBody>>();
+            let request = hyper::Request::new(NoBody::new());
+            s.request(request, to, Arc::from(Vec::new())).await;
+            let told = tokio::time::timeout(Duration::from_secs(10), answer)
+                .await
+                .expect("never told")
+                .unwrap();
+            let told = match told {
+                Outcome::Unknown => "unknown",
+                Outcome::Refused(_) => "refused, as not run",
+                _ => "another answer",
+            };
+            assert_eq!(told, "unknown");
+        })
+    })
+    .await;
+}
+
 /// What the host takes from the guest after any statement has the next
 /// boundary as its position: after `exec`, after a `query` (a statement
 /// given to it may write), after `set-alarm` and after `clear-alarm`. So

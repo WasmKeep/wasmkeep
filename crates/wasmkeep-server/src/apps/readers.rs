@@ -589,8 +589,9 @@ impl AppRef {
     }
 
     /// The app's ownership-format setting (ADR 0035, section 5), read only
-    /// for a manifest with a `peer-held` class (ADR 0046), which needs the
-    /// recorded-head format; `None` for every other manifest.
+    /// for a manifest with a `peer-held` class (ADR 0046) or a `gated` one
+    /// (ADR 0067), which need the recorded-head format; `None` for every
+    /// other manifest.
     ///
     /// # Errors
     /// The bucket did not answer.
@@ -598,7 +599,7 @@ impl AppRef {
         &self,
         manifest: &Manifest,
     ) -> Result<Option<Result<AppFormat, app_format::Unknown>>, DeployError> {
-        if manifest.peer_held.is_empty() {
+        if manifest.peer_held.is_empty() && manifest.gated.is_empty() {
             return Ok(None);
         }
         let format = self.ownership_format().await?;
@@ -659,22 +660,24 @@ impl AppRef {
                 }
             }
         }
+        let records = || {
+            format.clone().ok_or_else(|| {
+                DeployError::Refused(format!(
+                    "{app}: the app's ownership-format setting was not read"
+                ))
+            })
+        };
         // A `peer-held` class (manifest format 9, ADR 0046): the live
         // nodes without `witness` named first, then the app's ownership
         // format, then the rest of the gate, each naming what to do.
         if !manifest.peer_held.is_empty() {
-            let format = format.ok_or_else(|| {
-                DeployError::Refused(format!(
-                    "{app}: the app's ownership-format setting was not read"
-                ))
-            })?;
-            upgrade::peer_held(readers.floor().clone(), readers.live(), format)
+            upgrade::peer_held(readers.floor().clone(), readers.live(), records()?)
                 .map_err(|e| DeployError::Refused(format!("{app}: {e}")))?;
         }
-        let format = upgrade::manifest_format(number)
+        let row = upgrade::manifest_format(number)
             .ok_or_else(|| DeployError::Refused(format!("manifest format {number} has no gate")))?;
         readers
-            .gate(format)
+            .gate(row)
             .map_err(|blocked| DeployError::Refused(format!("{app}: {blocked}")))?;
         // Manifest 12 says `gated` for its class. Its jobs, if it has some,
         // still need what manifest 11 asks.
@@ -685,6 +688,11 @@ impl AppRef {
             readers
                 .gate(eleven)
                 .map_err(|blocked| DeployError::Refused(format!("{app}: {blocked}")))?;
+        }
+        // A `gated` class whose holds would run `strict` is refused: the
+        // answer to a plain write would not wait for the bucket (ADR 0067).
+        if !manifest.gated.is_empty() {
+            upgrade::gated(&records()?).map_err(|e| DeployError::Refused(format!("{app}: {e}")))?;
         }
         // No heartbeat can speak for the writer on an offline restore.
         manifest

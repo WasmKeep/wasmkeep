@@ -278,6 +278,13 @@ impl Gate {
         });
     }
 
+    /// The delete that [`Self::deleting`] waits for does not come: the start
+    /// function that asked for it failed, and its instance is gone. The next
+    /// boundary covers what is taken again.
+    pub(crate) fn not_deleting(&self) {
+        self.cell().marks.send_modify(|m| m.deleting = false);
+    }
+
     /// The reset of the actor is in the bucket, written under this hold
     /// after a flush of all before it: the database is empty, and that is
     /// what the hold stands on from now on, as on what it restored.

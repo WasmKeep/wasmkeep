@@ -427,8 +427,8 @@ pub(super) fn writes_of(
 /// The mode a class runs with, from the one it was given. A deploy refuses
 /// `gated` for a component of WASI 0.3 (ADR 0067, "Beside 0.26": its answer
 /// takes a path that has no gate), so only a class given to the node itself
-/// can ask for it: that one runs strict, which holds every answer behind
-/// its upload as well, and the node says so.
+/// can ask for it: that one runs strict, where the answer to a plain write
+/// does not wait for its upload, and the node says so.
 pub(super) fn runnable_writes(
     class: &ActorClass,
     name: &str,

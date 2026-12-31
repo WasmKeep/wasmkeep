@@ -7,8 +7,9 @@
 A third way for a class to write, as a preview: `gated`. Many callers can write to one actor, none of them is told
 "saved" before the bucket has the write, and the actor does not stand still for each upload.
 
-**Nothing changes for a class that does not ask for it.** A deploy with `writes = "gated"` is refused until the app's
-upgrade floor is 0.31 and every live node knows the mode.
+**A class that does not ask for it keeps its mode.** For such classes this release only repairs three faults of `batched`
+([below](#fixed)). A deploy with `writes = "gated"` is refused until the app's upgrade floor is 0.31, every live node
+knows the mode, and the app writes ownership records with the recorded head.
 
 ### Breaking changes
 
@@ -56,3 +57,7 @@ upgrade floor is 0.31 and every live node knows the mode.
   Its statements were refused and its caller got an error. An event that nobody sends again was lost: an actor
   might never hear that a WebSocket had closed. Such an event now runs on the actor as restored from the bucket.
   No write that was told as durable was affected.
+- **In a `batched` class, a clean stop that began while an actor waited for an upload at the end of an event did not end
+  that wait.** With a bucket that did not answer, the actor could stand past the stop's deadline, and the node then let
+  it go without counting what was lost in `wasmkeep_plain_events_dropped_total`. The wait now ends at the deadline, as
+  one that begins after the stop does.
