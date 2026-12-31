@@ -27,7 +27,9 @@ examples](../../examples/README.md) are listed by app and by language.
 3. It sets an alarm for the day before, which sends the reminder.
 
 No lock, no job table, no double booking. Start from the
-[counter](../../examples/counter).
+[booking example](../../examples/booking). Three more apps of this size: a
+[contact form](../../examples/contact-form), a [live
+poll](../../examples/live-poll) and [short links](../../examples/short-links).
 
 **An online order.** One actor for each order, such as `order/8812`.
 

@@ -6,6 +6,11 @@
 
 ### Added
 
+- **Four more example apps, in TypeScript:** a [booking
+  page](../../examples/booking), a [contact form](../../examples/contact-form),
+  a [live poll](../../examples/live-poll) and [short
+  links](../../examples/short-links). Each has a page and tests.
+
 ### Changed
 
 ### Fixed

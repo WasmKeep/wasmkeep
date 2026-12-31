@@ -8,6 +8,10 @@ pick what is closest to your app.
 
 | App | What it shows | Written in |
 | --- | --- | --- |
+| [Booking page](booking) | Two people want the same hour: one gets it. Reminders, and a secret link to cancel | TypeScript |
+| [Contact form](contact-form) | A form for any website, with a trap for robots, a webhook and an owner's page | TypeScript |
+| [Live poll](live-poll) | One vote for each visitor, results that move on every open page, closes by itself | TypeScript |
+| [Short links](short-links) | Your own link shortener: clicks of each day, links that end | TypeScript |
 | [Todo app with a page](react-todos) | A React page that changes while others edit the same list | TypeScript |
 | [Lobby for thousands](ts-big-room) | One live room, spread over many actors, with a client that reconnects | TypeScript |
 | [AI assistant](agent) | Asks a model, shows the answer as it arrives, keeps the conversation | Rust |
