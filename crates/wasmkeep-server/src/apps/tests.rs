@@ -674,8 +674,9 @@ fn gated_lines_are_refused_where_they_do_not_belong() {
 }
 
 /// ADR 0067, "Beside 0.26": a version with a `gated` class is refused below
-/// the floor of the release that has the mode, and beside a live node that
-/// does not say `gated`, each naming what blocks.
+/// the floor of the release that has the mode, beside a live node that does
+/// not say `gated`, and then in an app that writes ownership records of
+/// version 1, whose holds could not gate: each names what blocks.
 #[tokio::test]
 async fn format_12_names_the_floor_and_the_node() {
     use wasmkeep_cluster::app_format::floor;
@@ -725,6 +726,22 @@ async fn format_12_names_the_floor_and_the_node() {
         "take front handoff ends flush rate_limits assets blobs apart recorded-head gated",
     )
     .await;
+    // An actor is there, so no first deploy gives the app records with a
+    // head, and those that it has are of version 1: `app format --enable`.
+    let owner = "state/default/shop/owners/counter/x".into();
+    store.put(&owner, "x".into()).await.unwrap();
+    let e = app.check_readers(&m).await.unwrap_err().to_string();
+    assert!(
+        e.contains("gated") && e.contains("wasmkeep app format --enable"),
+        "{e}"
+    );
+    // Unreadable setting: refused.
+    let heads = "formats/default/shop/recorded-head".into();
+    store.put(&heads, b"junk".to_vec().into()).await.unwrap();
+    let e = app.check_readers(&m).await.unwrap_err().to_string();
+    assert!(e.contains("gated") && e.contains("unreadable"), "{e}");
+    let enabled = wasmkeep_cluster::app_format::ENABLED_BODY.to_vec();
+    store.put(&heads, enabled.into()).await.unwrap();
     app.check_readers(&m).await.unwrap();
     // Without the line the version is not format 12.
     node("silent", every).await;

@@ -172,8 +172,8 @@ pub(super) struct DeployArgs {
     /// uploads, and everything that leaves the actor waits until the
     /// bucket has them; `exec-durable` returns once committed on the node,
     /// before the bucket has the write; needs the app's upgrade floor at
-    /// 0.31, every live node announcing `gated` and a component of WASI
-    /// 0.2). Part of the version; classes not named
+    /// 0.31, every live node announcing `gated`, the recorded-head format
+    /// and a component of WASI 0.2). Part of the version; classes not named
     /// keep theirs. Repeatable.
     #[arg(long = "writes", value_name = "CLASS=MODE", value_parser = parse_writes)]
     pub(super) writes: Vec<(String, wasmkeep_server::apps::Writes)>,

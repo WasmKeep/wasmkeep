@@ -33,6 +33,15 @@ fn not_run(mut response: Response<HyperOutgoingBody>) -> Response<HyperOutgoingB
     response
 }
 
+/// The host's `500` for an event that started and answered nothing: it may have
+/// written.
+fn ended_unanswered() -> Response<HyperOutgoingBody> {
+    crate::cluster::mark_unknown(text_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "actor error\n",
+    ))
+}
+
 impl ServiceInner {
     /// Counts an event this node cannot run now, by cause, and logs why
     /// at WARN with the actor: the first of each cause in a minute, then
@@ -836,7 +845,9 @@ impl ActorService {
                 // Handed to the guest: acquired here. An access answer
                 // (403, 404) is the client's and carries no mark.
                 // An actor error (500) ran here too (review item 8).
+                // So did an answer of unknown outcome.
                 if response.headers().contains_key(SERVED_BY)
+                    || response.headers().contains_key(crate::cluster::OUTCOME)
                     || response.status() == StatusCode::INTERNAL_SERVER_ERROR
                 {
                     reservation.accepted();
@@ -1043,6 +1054,10 @@ impl ActorService {
                     },
                 )))
             }
+            // It names no node, as an answer that no guest made: a caller over a hop
+            // keeps its outcome.
+            Ok(Outcome::Unknown) => Ok(super::gated::unknown_answer()),
+            Ok(Outcome::Ended(_)) => Ok(ended_unanswered()),
             Ok(Outcome::Missing) => {
                 crate::metrics::refused(crate::metrics::Refusal::Access);
                 Ok(text_response(StatusCode::NOT_FOUND, "no such actor\n"))
@@ -1077,10 +1092,7 @@ impl ActorService {
                 // its wall or a lease lapse, a trap, or a panic (`Gone`:
                 // it may have partly run). A durable write in it may have
                 // landed: the outcome is unknown.
-                _ => crate::cluster::mark_unknown(text_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "actor error\n",
-                )),
+                _ => ended_unanswered(),
             }),
         }
     }

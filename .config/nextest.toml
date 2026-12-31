@@ -61,6 +61,11 @@ filter = 'binary(=actor_restore_large) | binary(=sealed_backup)'
 slow-timeout = { period = "60s", terminate-after = 4 }
 
 [[profile.default.overrides]]
+# Each builds its guests first: some 100 s of a small runner's time where nothing is cached.
+filter = 'binary(=cluster) & test(/^room_versions::/)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[[profile.default.overrides]]
 # Several leases run out in each, one after the other.
 filter = '(binary(=cluster) | binary(=cluster_over_tls)) & test(/::by_record::/)'
 slow-timeout = { period = "60s", terminate-after = 4 }

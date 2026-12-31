@@ -26,6 +26,7 @@ cannot be read is not counted as lost writes.
 | **Paused owner** | whether the former owner can acknowledge after takeover | `live.py paused`, four stops under ledger load, one with uploads in flight |
 | **Moving clock** | what a step or drift changes for owners and alarms | `live.py clock`, one process only, with the driver's clock left alone |
 | **Six nodes** | who takes the actors of one node, and what survives two deaths on one machine | one run of `tenures.sh RUN_DIR six` on the released binary and a real bucket |
+| **Gated answers** | what left an actor before its owner died | `gated.py`, 40 minutes, nine kills |
 
 Killing each node every nine minutes cannot test what happens when an
 actor stays on one node longer than the bucket keeps its history.
@@ -59,6 +60,38 @@ actor stays on one node longer than the bucket keeps its history.
 3. The nodes stop; the bucket is read again; `cluster verify --deep`.
 4. Whatever `verify` calls whole must have answered in step 2. If not, that is a
    failure of its own.
+
+## Gated answers: the gates
+
+Before 0.31, on the candidate, three machines and a fresh bucket prefix.
+One app with recorded heads, floor 0.31 and `writes = "gated"`. Give each
+of four ledgers 32 callers that write again as soon as they hear back. Give
+20 others one caller each, once a second. Send each id just once. Some
+of the latter writes send their number and id on a socket, some call another
+ledger that records the pair, some tell an HTTP listener on the driver.
+Each takes its own way out first, before answering the caller.
+
+- Kill a, b and c in turn, three times round, at equal intervals with
+  one interval left at the end. Keep writing through the survivors.
+  Leave the dead node down for 30 s. Require SIGKILL, a ready restart
+  and three clean final exits. On the short trial, four minutes, once round.
+- **Void** unless at least half the kills (rounded up, at least two)
+  found `wasmkeep_gated_answers` positive on the victim just before the
+  signal. Require evidence from all three other ways out as well as the
+  answers. A loss fails even a trial that missed the gate.
+- **Within 120 s** every request ends in an answer or an error. After
+  each kill every ledger answers a read and takes a new write within
+  120 s and before the next kill.
+- **Every number told stands**, even if the caller got nothing. Check
+  each recovery, the bucket at the end of load, each route and the
+  stopped bucket, including the further writes through all three routes.
+  Compare the receiving ledger's own rows with the sender's. An id with
+  no answer or an unknown outcome and no other report may be there or
+  absent. No id twice, no unsent id, no hole, no change of number.
+  Require deep verification.
+- Report acknowledgements per second for each ledger and answers per
+  segment upload across the nodes, counting each process up to its last
+  sample. Neither rate decides the verdict.
 
 ## Six nodes: the gates
 

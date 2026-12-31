@@ -264,7 +264,9 @@ Each actor owns one SQLite database. Nothing else can read or write it.
   returns only once it is durable: replicated to the bucket in a cluster,
   fsynced on a single node. Use it when you are about to tell someone "done"
   (a payment, an order). It costs about a millisecond more locally, and a
-  bucket round trip in a cluster.
+  bucket round trip in a cluster. One mode differs: in a
+  [`gated` class](what-saved-means.md#opt-in-to-gated-writes) it returns
+  before the bucket has the write, and your answer waits for it instead.
 - Inside a transaction, `exec-durable` takes only the `COMMIT` (or `END`):
   run the transaction's statements with `exec`, then
   `exec-durable("COMMIT")` makes the whole transaction durable. Any other

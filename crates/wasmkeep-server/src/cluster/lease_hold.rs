@@ -1059,7 +1059,7 @@ impl LeaseHold {
     /// Resolves once this node may no longer act as the owner: its lease
     /// ran out, was lost or made invalid, or the hold ended.
     /// The node's clean stop reaching its deadline (ADR 0034, section 10).
-    pub(crate) fn stop_reached(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+    pub(crate) fn stop_reached(&self) -> impl std::future::Future<Output = ()> + Send + use<> {
         self.cluster.stop_reached()
     }
 

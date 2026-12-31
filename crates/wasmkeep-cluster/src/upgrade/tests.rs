@@ -362,7 +362,9 @@ fn a_gate_needs_the_floor_and_every_live_word() {
         .to_string();
     assert_eq!(
         why,
-        "wasmkeep-next 1 needs `place` on every live node; without it: b"
+        "wasmkeep-next 1 needs `place` on every live node; without it: b. Such a node is not \
+         ready yet, or runs without a setting or a key that this needs: wait until it is ready, \
+         restart it with what is missing, or stop it; then try again"
     );
 }
 
@@ -1903,6 +1905,57 @@ fn manifest_12_needs_the_floor_and_every_node_to_say_gated() {
     assert!(matches!(gate(twelve, floor.clone(), [&ready, &silent]),
         Err(Blocked::Nodes { word: "gated", nodes, .. }) if nodes == ["silent"]));
     gate(twelve, floor, [&ready]).unwrap();
+}
+
+/// A `gated` class needs records with a head: without, its holds run
+/// `strict`, where a plain write's answer does not wait for the bucket.
+#[test]
+fn a_gated_deploy_names_the_records_that_block_it() {
+    use crate::app_format::{AppFormat, Unknown};
+    assert_eq!(gated(&Ok(AppFormat::RecordedHead)), Ok(()));
+    let e = gated(&Ok(AppFormat::Version1)).unwrap_err().to_string();
+    assert!(
+        e.contains("gated") && e.contains("wasmkeep app format --enable"),
+        "{e}"
+    );
+    let e = gated(&Err(Unknown { len: 3 })).unwrap_err().to_string();
+    assert!(
+        e.contains("gated") && e.contains("unreadable (3 bytes)"),
+        "{e}"
+    );
+}
+
+/// A node that is new enough and does not say a word: the refusal says what to do about it,
+/// and in words that are true of each word that a format needs.
+#[test]
+fn a_word_that_a_node_does_not_say_is_refused_with_what_to_do() {
+    let mut seen = std::collections::BTreeSet::new();
+    for row in FORMATS {
+        let Rule::Gate(words) = row.rule else {
+            continue;
+        };
+        for word in words {
+            seen.insert(*word);
+            let silent = node("silent", &patch(row.since), "live", "take");
+            let said = gate(row, Ok(Some(row.since)), [&silent])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                said.contains(&format!("`{word}`"))
+                    && said.contains("silent")
+                    && said.contains("restart it with what is missing, or stop it"),
+                "{said}"
+            );
+        }
+    }
+    let words = [
+        "gated",
+        "history-by-record",
+        "jobs",
+        "sealed-state",
+        "witness",
+    ];
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), words);
 }
 
 /// ADR 0068, section 6. The app's floor is asked, and every live node: one below the floor

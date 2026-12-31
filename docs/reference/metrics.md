@@ -108,7 +108,7 @@ See [Monitoring](../monitoring.md#live-app-usage) for the counting points and ex
 | `wasmkeep_requests_abandoned_total` | counter | none | Requests and actor calls not run because their sender had gone while they waited in the actor's queue. |
 | `wasmkeep_mailbox_wait_seconds` | histogram | app, `class` | Time from an accepted enqueue to the start of the mailbox job. |
 | `wasmkeep_mailbox_host_work_seconds` | histogram | app, `class`, `work` | Exclusive mailbox host work time. |
-| `wasmkeep_durable_write_seconds` | histogram | none | `exec-durable`, from the call until the write is durable. |
+| `wasmkeep_durable_write_seconds` | histogram | none | `exec-durable`, from the call until it returns: the write is durable then. In a `gated` class that is the commit on this node; the wait for the bucket is in `wasmkeep_gated_answer_wait_seconds`. |
 | `wasmkeep_alarm_deliveries_total` | counter | app, `class`, `outcome` (`ran`, `stale`, `duplicate`, `deferred`) | Alarm deliveries run in actor mailboxes. |
 | `wasmkeep_alarm_stale_hints_total` | counter | app, `class` | Stale alarm hint clear attempts. |
 | `wasmkeep_alarm_admission_retries_total` | counter | none | Alarm deliveries rescheduled after a mailbox admission refusal. |
@@ -242,7 +242,7 @@ See [Monitoring](../monitoring.md#live-app-usage) for the counting points and ex
 | `wasmkeep_segment_upload_failures_total` | counter | none | Segment uploads given up without an acknowledgement. |
 | `wasmkeep_flush_seconds` | histogram | none | How long a batched flush took. |
 | `wasmkeep_gated_answers` | gauge | none | Answers of gated actors held on this node now, until the bucket has the writes they can speak of. |
-| `wasmkeep_gated_answer_bytes` | gauge | none | Bytes of those held answers: heads and the parts of bodies read so far. The node holds at most 64 MiB, one actor 4 MiB and 1,024 answers. |
+| `wasmkeep_gated_answer_bytes` | gauge | none | Bytes of those held answers: heads and the parts of bodies read so far. The bounds are 64 MiB for the node, and 4 MiB and 1,024 answers for one actor. They are looked at when an event ends: past one, the actor's next event waits. What is under way can pass them. |
 | `wasmkeep_gated_answer_wait_seconds` | histogram | none | How long an answer of a gated actor waited for the bucket before it was told. Answers that became "unknown" and callers that left are not observed. |
 | `wasmkeep_gated_answers_unknown_total` | counter | `reason` (`hold_ended`, `upload_failed`, `lease_lost`, `capture_restarted`) | Answers of gated actors told "unknown" (503 with `x-wasmkeep-outcome: unknown`) in place of what the guest answered, and bodies that broke off, because the bucket did not confirm their writes. |
 | `wasmkeep_witness_bytes` | gauge | none | Bytes held for other nodes on this process's witness disks, including orphaned apps. |

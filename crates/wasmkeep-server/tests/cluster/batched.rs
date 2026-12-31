@@ -10,7 +10,7 @@
 use super::*;
 
 /// a (batched, behind `flaky`) and b (strict, the bucket as it is).
-async fn batched_pair(wall: Duration, adjust: impl FnOnce(&mut ActorConfig)) -> Pair {
+pub(super) async fn batched_pair(wall: Duration, adjust: impl FnOnce(&mut ActorConfig)) -> Pair {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("wasmkeep_server=info")
         .with_test_writer()

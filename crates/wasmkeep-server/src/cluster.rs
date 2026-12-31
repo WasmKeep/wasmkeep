@@ -1707,7 +1707,7 @@ impl Cluster {
     }
 
     /// Resolves at a clean stop's deadline (never without one).
-    pub(crate) fn stop_reached(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+    pub(crate) fn stop_reached(&self) -> impl std::future::Future<Output = ()> + Send + use<> {
         let mut by = self.stop_by.subscribe();
         async move {
             let at = match by.wait_for(Option::is_some).await {

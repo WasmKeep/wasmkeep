@@ -302,6 +302,49 @@ fn in_calls(names: &Names, io: &mut Io<'_>, accepted: &[newer::Newer]) -> Result
     }
     panic!("a repair in parts never ends: {:?}", io.steps)
 }
+/// A commit can bring only part of an accepted range to the named
+/// shard. Its old count and digest no longer match. Allow another stop
+/// only for the exact remainder, with every omitted key accounted for
+/// on the named shard. Never infer this from a truncated sample.
+pub(super) fn remainder(w: &World, old: &Newer, new: &Newer) -> bool {
+    let complete = |n: &Newer| n.keys.len() as u64 == n.gone + n.older + n.other;
+    if !complete(old)
+        || !complete(new)
+        || new.keys.is_empty()
+        || new.keys.len() >= old.keys.len()
+        || (old.shard, old.named, &old.of, &old.named_of)
+            != (new.shard, new.named, &new.of, &new.named_of)
+        || old.keeper_of != new.keeper_of
+        || old.directory_of != new.directory_of
+        || new.serves
+        || new.lo < old.lo
+        || old.hi.is_some_and(|h| new.hi.is_none_or(|end| end > h))
+    {
+        return false;
+    }
+    let here = w.held_by(&shard(old.shard));
+    let there = w.held_by(&shard(old.named));
+    let mut left = Vec::new();
+    for k in &old.keys {
+        let Some((v, value)) = here.get(&k.key) else {
+            return false;
+        };
+        if *v != k.here {
+            return false;
+        }
+        let named = there.get(&k.key);
+        if named.is_some_and(|(t, theirs)| t > v || theirs == value) {
+            continue;
+        }
+        let p = directory::point(&k.key);
+        if named.map(|(t, _)| *t) != k.there || p < new.lo || new.hi.is_some_and(|h| h <= p) {
+            return false;
+        }
+        left.push(k);
+    }
+    left.len() == new.keys.len() && left.iter().all(|k| new.keys.contains(k))
+}
+
 /// An operator who exports what the list names, and goes on with it.
 fn accepting(io: &mut Io<'_>) -> Result<Report, Error> {
     let names = Names::new("kv", "m");
@@ -326,13 +369,18 @@ fn accepting(io: &mut Io<'_>) -> Result<Report, Error> {
                 // them: what they stand beside was shown before that.
                 let confirmed = first && io.steps.iter().any(|s| s.starts_with("raise"));
                 assert!(
-                    !confirmed || parts != io.w.incarnations(),
+                    !confirmed
+                        || parts != io.w.incarnations()
+                        || list
+                            .iter()
+                            .all(|n| accepted.iter().any(|a| remainder(io.w, a, n))),
                     "SHOWN AFTER THE KEEPER WAS CONFIRMED: {list:?} after {:?}",
                     io.steps
                 );
-                // What the repair itself did since makes no other list.
+                // A new clock reading or map version alone is not progress.
                 let but_map = |n: &newer::Newer| newer::Newer {
                     map: 0,
+                    at: 0,
                     ..n.clone()
                 };
                 let twice = |n: &&newer::Newer| accepted.iter().any(|a| but_map(a) == but_map(n));
@@ -1112,11 +1160,11 @@ pub(super) fn repair_first(w: &World) -> Result<(), Error> {
 /// Held, repaired and lifted, until `check` has nothing to say and nothing
 /// moves: how many times that took, or what is left.
 pub(super) fn repair_and_lift(w: &World) -> String {
-    repair_checked(w, true)
+    repair_checked(w, true, |_| {})
 }
 /// [`repair_and_lift`]; `rows`: every row it takes must be served after it at
 /// a higher version, which holds where clients deleted nothing.
-pub(super) fn repair_checked(w: &World, rows: bool) -> String {
+pub(super) fn repair_checked(w: &World, rows: bool, operator: impl FnOnce(&Report)) -> String {
     // A client took it away, and the source its old copy since.
     let deleted = |k: &Vec<u8>, v: u64| w.deletes.borrow().get(k).is_some_and(|d| *d >= v);
     for round in 0..4 {
@@ -1165,6 +1213,7 @@ pub(super) fn repair_checked(w: &World, rows: bool) -> String {
         match r {
             Ok(r) if r.clean() => w.set_hold(None),
             Ok(r) => {
+                operator(&r);
                 let kinds: BTreeSet<String> = r
                     .lines
                     .iter()

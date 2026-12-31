@@ -21,6 +21,13 @@ pub(crate) enum Ended {
     NoResponse,
 }
 
+impl Ended {
+    /// A trap, in one line: the guest's backtrace is in the node's log.
+    pub(super) fn trapped(trap: &wasmtime::Error) -> Self {
+        Self::Trapped(trap.root_cause().to_string().replace('\n', " "))
+    }
+}
+
 /// Why a call got no answer from its callee's event (#814), as a
 /// [`NotNow`] for [`ServiceInner::not_now`]: `event`, what the event's task
 /// returned (an answer at the mailbox's capacity or a full queue is not
@@ -790,6 +797,13 @@ impl ServiceInner {
                         }
                         Err(CallError::Failed(refused.why))
                     }
+                    Ok(Outcome::Ended(ended)) => {
+                        Err(self.no_answer(&target, Ok(Ok(Some(ended))), budget))
+                    }
+                    // As over a hop: the caller must not take it for a refusal.
+                    Ok(Outcome::Unknown) => {
+                        collect_hop_response(super::gated::unknown_answer(), budget, head).await
+                    }
                     Ok(Outcome::Missing) => {
                         crate::metrics::refused(crate::metrics::Refusal::Access);
                         Err(CallError::Failed("no such actor".into()))
@@ -864,19 +878,7 @@ impl ServiceInner {
                             self.not_now(&target, &refused, "call");
                             Err(CallError::Failed(refused.why))
                         }
-                        ended => {
-                            let trap = budget.status_only
-                                && matches!(ended, Ok(Ok(Some(Ended::Trapped(_)))));
-                            let refused = unanswered(ended, self.mailboxes.is_closed());
-                            self.not_now(&target, &refused, "call");
-                            if trap {
-                                return Err(CallError::Failed("target trapped".into()));
-                            }
-                            Err(CallError::Failed(format!(
-                                "callee unavailable: {}",
-                                refused.why
-                            )))
-                        }
+                        ended => Err(self.no_answer(&target, ended, budget)),
                     },
                 };
             }
@@ -884,6 +886,26 @@ impl ServiceInner {
         tokio::time::timeout_at(deadline, call)
             .await
             .unwrap_or(Err(CallError::Timeout))
+    }
+}
+
+impl ServiceInner {
+    /// What the caller reads of a call whose event ran and answered nothing, counted and
+    /// logged by cause.
+    fn no_answer(
+        &self,
+        target: &ActorAddress,
+        ended: Result<Result<Option<Ended>, MailboxError>, tokio::task::JoinError>,
+        budget: &BodyBudget,
+    ) -> CallError {
+        let trap = budget.status_only && matches!(ended, Ok(Ok(Some(Ended::Trapped(_)))));
+        let refused = unanswered(ended, self.mailboxes.is_closed());
+        self.not_now(target, &refused, "call");
+        CallError::Failed(if trap {
+            "target trapped".into()
+        } else {
+            format!("callee unavailable: {}", refused.why)
+        })
     }
 }
 

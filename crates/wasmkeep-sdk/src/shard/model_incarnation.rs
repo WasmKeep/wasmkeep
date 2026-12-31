@@ -1097,6 +1097,7 @@ struct End {
     half: bool,
     /// A source was put back to before it ever served.
     unborn: bool,
+    target_stopped: bool,
     /// The third shard was put back on a map with a policy.
     third: bool,
     trace: Vec<String>,
@@ -1314,6 +1315,7 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
     let mut held_then = Vec::<Held>::new();
     let (mut between, mut half) = (0, false);
     let (mut unborn, mut third_back) = (false, false);
+    let mut third_unborn = false;
     let steps = if cut {
         rng.below(40)
     } else {
@@ -1427,9 +1429,7 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
                 }
                 held_then.push(w.held_by(&source));
                 w.put_back(&source, &past[&source][to].clone());
-                unborn |= bucket_ranges(&past[&source][to])
-                    .iter()
-                    .all(|r| r.version == 0);
+                unborn = story.source == 0 && before_first_service(&past[&source][to]);
                 let scope = rng.chance(0.3);
                 w.actors[&source].borrow_mut().scope += u64::from(scope);
                 let mut what = format!("source put back to {to}, new scope {scope}");
@@ -1461,6 +1461,7 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
                 restored = true;
                 let to = drawn(&mut rng, &past[&third], None);
                 w.put_back(&third, &past[&third][to].clone());
+                third_unborn = third == shard(0) && before_first_service(&past[&third][to]);
                 third_back |= chaos >= 2;
                 format!("the third shard put back to {to}")
             }
@@ -1723,6 +1724,7 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
     };
     let mut repaired = String::from("lost");
     let mut advised = None;
+    let mut target_stopped = false;
     if cut {
         // What is still on its way arrives, or never does.
         w.faults(false);
@@ -1749,7 +1751,12 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
         }
     } else if ledger.lost.is_empty() {
         let before = Ledger::facts(&w);
-        repaired = repair_checked(&w, false);
+        repaired = repair_checked(&w, false, |report| {
+            let put_back =
+                w.actors[&target].borrow().restores > frames[base].incarnations[&target].1;
+            target_stopped =
+                stopped_at_target(report, story.source, story.target, third_unborn && put_back);
+        });
         trace.push(format!("{repaired} {}", show(&w)));
         for (key, value) in ledger.gone(&before, &w) {
             let text = String::from_utf8_lossy;
@@ -1791,6 +1798,7 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
         between,
         half,
         unborn,
+        target_stopped,
         third: third_back,
         trace,
     }
@@ -2240,6 +2248,157 @@ fn chained(seed: u64, third: bool, back: bool) -> Story {
     Story::chained(frames, first, sides, keys)
 }
 
+fn before_first_service(copy: &Snapshot) -> bool {
+    matches!(
+        bucket_ranges(copy).as_slice(),
+        [Range {
+            lo: 0,
+            hi: None,
+            state: State::Closed,
+            version: 0,
+            ..
+        }]
+    )
+}
+
+/// In a chain the third shard can be 0, put back to birth, while the
+/// restored target blocks a different range. Account for both lines.
+fn stopped_at_target(report: &Report, source: u64, target: u64, both_back: bool) -> bool {
+    let blocks: Vec<_> = report.lines.iter().filter(|l| l.blocks()).collect();
+    if blocks.is_empty() {
+        return false;
+    }
+    if blocks.iter().all(|l| matches!(l, Line::Unserved { .. }))
+        || blocks.iter().all(|l| matches!(l, Line::Blocked { .. }))
+    {
+        return true;
+    }
+    if !both_back || blocks.len() != 2 {
+        return false;
+    }
+    let Some(first) = report.map.as_ref().and_then(|m| m.entries.first()) else {
+        return false;
+    };
+    let change = report.shards[source as usize]
+        .as_ref()
+        .and_then(|v| v.change.as_ref());
+    let Some(c) = change else { return false };
+    first.target == shard(0)
+        && first.hi.is_some_and(|hi| hi <= c.lo)
+        && c.source
+        && c.peer == shard(target)
+        && blocks.contains(&&Line::Unserved {
+            lo: 0,
+            hi: first.hi,
+        })
+        && blocks.iter().any(|l| {
+            matches!(l, Line::Blocked { shard, op }
+            if *shard == target && Some(*op) == c.op)
+        })
+}
+
+/// Split twice, then merge 2 back into 1. The directory has committed
+/// the merge but the answer has not reached 2.
+fn merge_without_answer() -> (World, Frame, Frame) {
+    let w = World::new(small(), 1);
+    assert_eq!(w.set_up(), Ok(1));
+    let mut r = Run {
+        w,
+        c: Clients::new(1),
+        trace: Vec::new(),
+        deliver_late: true,
+    };
+    for k in [b"key16".as_slice(), b"key1"] {
+        put_known(&mut r, k, b"old");
+    }
+    let before = r.w.frame();
+    split_half(&mut r);
+    assert!(r.go(5000, 0));
+    let middle = r.w.frame();
+    let at = HALF + HALF / 4;
+    r.start(HALF, Kind::Split { at }).unwrap();
+    assert!(r.go(5000, 0));
+    let keep = directory::Keep::Left;
+    let source = r.start(at, Kind::Merge { keep }).unwrap();
+    faults_off_but(
+        &r.w,
+        Box::new(|_, _, op, _| {
+            if op == "commit" {
+                Fate::LostAfter
+            } else {
+                Fate::Deliver
+            }
+        }),
+    );
+    until(&r.w, &source, "commit", &|| r.w.map().version == 4);
+    r.w.faults(false);
+    r.w.f.borrow_mut().script = None;
+    assert_eq!(r.w.change_row(&source).unwrap().step, Step::Sealed);
+    (r.w, before, middle)
+}
+
+#[test]
+fn a_blocked_merge_can_leave_the_first_shards_range_unserved() {
+    let (w, _, middle) = merge_without_answer();
+    let birth = World::new(small(), 1).bucket_of(&shard(0));
+    w.put_back(&shard(0), &birth);
+    w.put_back(&shard(1), &middle.buckets[&shard(1)]);
+    runs(&w, &shard(0));
+    runs(&w, &shard(1));
+    let report = super::repairs::repair_once(&w).unwrap();
+    assert!(
+        report.lines.contains(&Line::Blocked { shard: 1, op: 3 }),
+        "{:?}",
+        report.lines
+    );
+    assert!(report.lines.contains(&Line::Unserved {
+        lo: 0,
+        hi: Some(HALF)
+    }));
+    assert!(before_first_service(&birth));
+    assert!(!before_first_service(&middle.buckets[&shard(0)]));
+    assert!(stopped_at_target(&report, 2, 1, true));
+    assert!(!stopped_at_target(&report, 2, 1, false));
+    let mut wrong = report;
+    wrong.lines.retain(|l| !matches!(l, Line::Unserved { .. }));
+    wrong.lines.push(Line::Unserved { lo: HALF, hi: None });
+    assert!(!stopped_at_target(&wrong, 2, 1, true));
+}
+
+#[test]
+fn a_merge_can_shorten_the_list_accepted_before_confirmation() {
+    let (w, before, _) = merge_without_answer();
+    let dir = w.dir.borrow().clone();
+    w.dir_back(&dir);
+    for n in [0, 1] {
+        w.put_back(&shard(n), &before.buckets[&shard(n)]);
+    }
+    super::repairs::repair_once(&w).unwrap();
+    let accepted = w.accepted.borrow();
+    let lists: Vec<_> = accepted
+        .iter()
+        .filter(|a| a.shard == 0 && a.named == 1)
+        .collect();
+    assert_eq!(lists.len(), 2);
+    assert_eq!((lists[0].gone, lists[1].gone), (2, 1));
+    assert_eq!(lists[1].keys[0].key, b"key16");
+    assert!(w.held_by(&shard(1)).contains_key(b"key1".as_slice()));
+    let (old, left) = (lists[0], lists[1]);
+    let allowed = |n| super::repairs::remainder(&w, old, n);
+    assert!(allowed(left));
+    assert!(!allowed(old));
+    assert!(!super::repairs::remainder(&w, left, left));
+    let mut changed = left.clone();
+    changed.keys[0].here += 1;
+    assert!(!allowed(&changed));
+    let mut unseen = left.clone();
+    unseen.keys[0].key = b"key27".to_vec();
+    assert!(!allowed(&unseen));
+    let mut truncated = left.clone();
+    truncated.keys.clear();
+    assert!(!allowed(&truncated));
+}
+
 /// Restores nobody held the map for: any number of each side's, new scopes
 /// of the source among them, in a split, a merge back or a split that
 /// reopened. No event but a restore takes the last copy of a value that no
@@ -2297,8 +2456,7 @@ fn restores_with_no_hold_cost_no_row_and_end() {
             // chain the source, which got the range in the first change.
             let got_it = restores.1 > 0 || (restores.0 > 0 && story.first > 0);
             let target = got_it
-                && (e.repaired.starts_with("operator {\"none\"}")
-                    || e.repaired.starts_with("operator {\"blocked\"}")
+                && (e.target_stopped
                     || e.repaired.starts_with("Refused(\"lost")
                     || story.first > 0 && e.repaired.starts_with("Refused(\"stale"));
             // With the map or the keeper put back, more can be left to the

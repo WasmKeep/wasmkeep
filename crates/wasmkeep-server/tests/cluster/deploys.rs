@@ -1366,6 +1366,8 @@ struct AtSwap {
     refuse: Option<&'static str>,
     switches: Option<tokio::sync::Barrier>,
     old_tombstone: bool,
+    /// An actor of the app is there from when the deploy's intent is recorded.
+    actor_at_intent: bool,
     inner: InMemory,
     delete: AtomicBool,
     fail_tombstone: AtomicBool,
@@ -1409,6 +1411,10 @@ impl ObjectStore for AtSwap {
             both.wait().await;
         }
         let put = self.inner.put_opts(p, b, o).await?;
+        if self.actor_at_intent && p.as_ref().starts_with("changes/") {
+            let owner = "state/default/shop/owners/c/x".into();
+            self.inner.put(&owner, "x".into()).await?;
+        }
         if self.repeat_intent && p.as_ref().starts_with("changes/") && !p.as_ref().ends_with(".end")
         {
             return Err(object_store::Error::AlreadyExists {
@@ -2342,6 +2348,57 @@ mod changes_recorded {
         assert!(app.current().await.unwrap().is_none());
         let there: Vec<_> = snapshot(&bucket).await.into_keys().collect();
         assert_eq!(there, ["nodes/n"]);
+    }
+
+    /// The same of a `gated` class (ADR 0067): its first deploy gives the app records with a
+    /// head, and it is judged by those. Once more when the app has what it gets: an actor that
+    /// came meanwhile keeps its records at version 1, whose holds could not gate.
+    #[tokio::test]
+    async fn a_first_deploy_of_a_gated_class_needs_the_records_it_gives_the_app() {
+        use wasmkeep_cluster::app_format::floor;
+        let since = wasmkeep_cluster::upgrade::GATED_RELEASE;
+        let gated = || {
+            let mut next = changes(vec![("counter".into(), counter_wasm().to_vec())]);
+            next.writes = vec![("counter".into(), wasmkeep_server::apps::Writes::Gated)];
+            next
+        };
+        let rt = deploy_runtime();
+        for (case, there, meanwhile) in [
+            ("nothing there", false, false),
+            ("actors", true, false),
+            ("actors that come meanwhile", false, true),
+        ] {
+            let bucket: Arc<dyn ObjectStore> = Arc::new(AtSwap {
+                actor_at_intent: meanwhile,
+                ..Default::default()
+            });
+            if there || meanwhile {
+                let key = "formats/default/shop/floor".into();
+                bucket.put(&key, floor::encode(since).into()).await.unwrap();
+            }
+            if there {
+                let owner = "state/default/shop/owners/c/x".into();
+                bucket.put(&owner, "x".into()).await.unwrap();
+            }
+            let app = AppRef::new(bucket.clone(), "", "default", "shop").as_version(since);
+            let scope = Some(("default", "shop"));
+            let change = Change::new(&bucket, "", scope, Operation::Deploy, None);
+            let app = app.for_operator(change, false);
+            let done = app.deploy_changes(&rt, gated()).await;
+            if !there && !meanwhile {
+                let done = done.unwrap_or_else(|e| panic!("{case}: {e}"));
+                let manifest = app.manifest(&done.current.version).await.unwrap();
+                assert_eq!(manifest.format_number(), 12, "{case}");
+                assert!(snapshot(&bucket).await.contains_key(HEADS), "{case}");
+                continue;
+            }
+            let Err(refused) = done else {
+                panic!("{case}: deployed over records of version 1")
+            };
+            let refused = refused.to_string();
+            assert!(refused.contains("app format --enable"), "{case}: {refused}");
+            assert!(app.current().await.unwrap().is_none(), "{case}");
+        }
     }
 
     /// An app that is there and writes version 1 has to be switched first, also one that no

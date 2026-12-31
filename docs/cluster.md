@@ -492,7 +492,9 @@ Each actor's database follows it from node to node (ADR 0007):
   lets its actors go; an actor whose database work does not return within
   a further half second is let go uncounted, as on a node's death. `storage.exec-durable`
   returns only once the write is in the bucket, uploaded while the node still
-  held the actor's lease: an acknowledged durable write survives any node
+  held the actor's lease (in a [`gated` class](what-saved-means.md#opt-in-to-gated-writes)
+  it returns before, and what the actor answers or sends waits for the
+  bucket instead): an acknowledged durable write survives any node
   failure. The bucket is its only durable copy: the node does not fsync
   it locally as well, and trusts its local file again only after checking
   it against the bucket. So start a node again on the same bucket and
@@ -562,7 +564,8 @@ Each actor's database follows it from node to node (ADR 0007):
   [History in the bucket](#history-in-the-bucket)). An operator deletes
   an actor with `wasmkeep actor delete` ([Deleting one actor](cluster-operations.md#deleting-one-actor)).
 - Inside a transaction, `exec-durable` takes only the `COMMIT`: it returns
-  once the whole transaction is in the bucket. Any other statement there is
+  once the whole transaction is in the bucket (in a `gated` class, once it
+  is committed on the node). Any other statement there is
   refused before it runs, since nothing is durable before `COMMIT`.
 - Pending alarms are listed in the bucket (`alarms/`, by due time). Every
   node reads the overdue part of that list every 10 s and fires alarms

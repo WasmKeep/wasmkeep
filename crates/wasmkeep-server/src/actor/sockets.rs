@@ -99,13 +99,15 @@ impl ActorState {
                     }
                 }
                 if let Err(e) = self.ensure_ready().await {
-                    // What `on-init` said waits for what it wrote, under a
-                    // gated hold (ADR 0067): the refusal is told no sooner
-                    // than a strict class would tell it.
-                    if self.init_spoke
-                        && let Some(gate) = self.held.as_ref().and_then(Held::gate)
+                    // What a start function or `on-init` said waits for what
+                    // it read and wrote, under a gated hold (ADR 0067), and
+                    // is not told if the bucket does not get that.
+                    if let Some(GuestRan { gate, .. }) = self.guest_ran.take()
+                        && let Err(why) = self.wait_at_gate(&gate, gate.position()).await
                     {
-                        let _ = self.wait_at_gate(&gate, gate.position()).await;
+                        return Err(OpenFailure::NotNow(format!(
+                            "the actor did not start, and what it wrote is not durable ({why})"
+                        )));
                     }
                     return Err(OpenFailure::NotNow(e));
                 }

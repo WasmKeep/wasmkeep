@@ -744,12 +744,27 @@ pub(super) async fn hold_at_event_end(
     }
 }
 
+/// Ends when what is on its way to the bucket moves, for a caller that has
+/// just pumped. With nothing on its way it never ends: `moved` alone would
+/// be ready at once, again and again, and the caller's loop would not park.
+async fn upload_moved(slot: &SharedReplica) {
+    let moved = {
+        let replica = slot.lock().await;
+        (!replica.uploader_idle()).then(|| replica.moved())
+    };
+    match moved {
+        Some(moved) => moved.await,
+        None => std::future::pending().await,
+    }
+}
+
 /// The wait at the end of a gated hold's event while its gate is full (ADR
 /// 0067, section 5): 1,024 answers or 4 MiB of one actor, 64 MiB of the
 /// process. So a slow bucket ends in the actor's queue, not in memory.
 /// What the upload task leaves to the mailbox is captured here meanwhile,
-/// or nothing would free the room. Ends at a clean stop's deadline, and
-/// when nothing more opens (the step after gives the actor up).
+/// or nothing would free the room. Ends when nothing more opens (the step
+/// after gives the actor up). The caller ends it at a clean stop's
+/// deadline; `stop`, if one began, bounds the captures.
 pub(super) async fn hold_for_gate_room(
     slot: &SharedReplica,
     db: &mut DbAt<'_>,
@@ -760,24 +775,13 @@ pub(super) async fn hold_for_gate_room(
     loop {
         // Before the look: nothing freed in between is missed.
         let freed = gate.freed();
-        if gate.has_room()
-            || gate.is_stopped()
-            || stop.is_some_and(|at| tokio::time::Instant::now() >= at)
-        {
+        if gate.has_room() || gate.is_stopped() {
             return Ok(());
         }
         pump(slot, db, Some(completion), stop).await?;
-        let moved = slot.lock().await.moved();
-        let stopping = async {
-            match stop {
-                Some(at) => tokio::time::sleep_until(at).await,
-                None => std::future::pending().await,
-            }
-        };
         tokio::select! {
             () = freed => {}
-            () = moved => {}
-            () = stopping => return Ok(()),
+            () = upload_moved(slot) => {}
         }
     }
 }
@@ -1102,9 +1106,11 @@ impl ActorState {
     pub(super) async fn replicate_batched(&mut self, slot: SharedReplica) {
         let completion = self.completion();
         let max_unsent = self.limits.max_unsent_age;
-        // A clean stop's deadline bounds every wait here: past it the
-        // step before the drop gives up, counting what is left (section 10).
+        // A clean stop's deadline bounds every wait here, also of a stop
+        // that begins meanwhile: past it the step before the drop gives up,
+        // counting what is left (section 10).
         let stop = self.stop_deadline();
+        let stopped = self.stop_reached();
         // This boundary gates the next guest event, after this one's
         // answer and event-duration observation. Include capture/budget
         // waits as well as the event-start rule's upload wait, and the
@@ -1119,11 +1125,18 @@ impl ActorState {
         let mut db = self.db_at();
         let done = async {
             mark(&slot, &mut db).await?;
-            pump(&slot, &mut db, Some(&completion), stop).await?;
-            hold_at_event_end(&slot, &mut db, &completion, max_unsent, stop).await?;
-            match &gate {
-                Some(gate) => hold_for_gate_room(&slot, &mut db, &completion, gate, stop).await,
-                None => Ok(()),
+            let waits = async {
+                pump(&slot, &mut db, Some(&completion), stop).await?;
+                hold_at_event_end(&slot, &mut db, &completion, max_unsent, stop).await?;
+                match &gate {
+                    Some(gate) => hold_for_gate_room(&slot, &mut db, &completion, gate, stop).await,
+                    None => Ok(()),
+                }
+            };
+            tokio::select! {
+                biased;
+                done = waits => done,
+                () = stopped => Ok(()),
             }
         }
         .await;
@@ -1151,6 +1164,7 @@ impl ActorState {
         };
         let completion = self.completion();
         let stop = self.stop_deadline();
+        let mut stopped = std::pin::pin!(self.stop_reached());
         let mut opened = std::pin::pin!(gate.wait(position));
         loop {
             let pumped = pump(&slot, &mut self.db_at(), Some(&completion), stop).await;
@@ -1158,18 +1172,11 @@ impl ActorState {
                 self.abandon(&e);
                 return Err(e);
             }
-            let moved = slot.lock().await.moved();
-            let stopping = async {
-                match stop {
-                    Some(at) => tokio::time::sleep_until(at).await,
-                    None => std::future::pending().await,
-                }
-            };
             tokio::select! {
                 biased;
                 opened = &mut opened => return opened.map_err(|why| why.to_string()),
-                () = moved => {}
-                () = stopping => return Err("the node stops".into()),
+                () = upload_moved(&slot) => {}
+                () = &mut stopped => return Err("the node stops".into()),
             }
         }
     }
@@ -1305,6 +1312,18 @@ impl ActorState {
     /// A clean stop's deadline, if one began on this node.
     pub(super) fn stop_deadline(&self) -> Option<tokio::time::Instant> {
         self.held.as_ref()?.lease().stop_deadline()
+    }
+
+    /// Resolves at a clean stop's deadline, also of one that begins only
+    /// later. Never without a hold.
+    fn stop_reached(&self) -> impl Future<Output = ()> + Send + use<> {
+        let reached = self.held.as_ref().map(|held| held.lease().stop_reached());
+        async move {
+            match reached {
+                Some(reached) => reached.await,
+                None => std::future::pending().await,
+            }
+        }
     }
 
     /// A clean stop's deadline passed with the hold not flushed: it ends

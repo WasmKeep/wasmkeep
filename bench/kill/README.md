@@ -158,3 +158,68 @@ driver on the controls. Leave all machines' own clocks synchronized.
    listener. Use the default text log with timestamps. Leave the children
    down. The driver starts and stops them. Keep the logs and events on each
    machine alongside the driver's results.
+
+## Gated answers
+
+Run [the cell](PLAN.md#gated-answers-the-gates) on an isolated test network
+with three servers and a fresh bucket prefix. Allow only the driver to reach
+the controls, the metrics and the open app. Allow only the three servers to
+reach the driver's receiver. Set the usual bucket variables on all four.
+Use the candidate as `BIN` everywhere. From 0.31 a new app starts at that
+floor, with no test version or finalize step.
+
+On the driver, from the root of the same checkout, set `DRIVER` to its
+private IP and `RX` to an unused high port. Use the same values throughout.
+
+```sh
+(cd bench/ledger && cargo build --locked --release --target wasm32-wasip2 --features gated -j6)
+guest=bench/ledger/target/wasm32-wasip2/release/ledger.wasm
+printf 'RECEIVER=%s:%s\n' "$DRIVER" "$RX" >receiver.env
+"$BIN" app format --enable --app kill/main --bucket "$BUCKET"
+"$BIN" deploy --no-project --app kill/main --bucket "$BUCKET" --actor "ledger=$guest" \
+  --config ledger=receiver.env --writes ledger=gated
+```
+
+On each server, with its own `ID` (a, b or c), `IP`, fresh directory and
+absolute binary path, run the following. Keep the ports the same across
+servers. Leave the child down. The driver starts it.
+
+```sh
+python3 -IB bench/kill/node.py --listen "$IP:$CTL" --allow "$DRIVER" \
+  --events "$DIR/events-$ID.jsonl" --log "$DIR/node-$ID.log" -- \
+  "$BIN" serve --app kill/main --bucket "$BUCKET" --node-id "$ID" \
+  --data-dir "$DIR/data" --cache-dir "$DIR/cache" --no-placement --blob-links node \
+  --listen "$IP:$HTTP" --advertise "http://$IP:$HTTP" --metrics-listen "$IP:$METRICS" \
+  --cluster-listen "$IP:$TLS" --cluster-advertise "https://$IP:$TLS" --allow-outbound "$DRIVER"
+```
+
+On the driver, with Python 3.11 or later, give a new directory. Keep it and
+the three sets of logs and events. The first command runs and judges, the
+second replays. Exit 1 means a failure, 3 a void trial.
+
+```sh
+python3 -IB bench/kill/gated.py --out "$RUN" --binary "$BIN" --bucket "$BUCKET" \
+  --node "a=$A" --node "b=$B" --node "c=$C" --http "$HTTP" --ctl "$CTL" \
+  --metrics "$METRICS" --receiver "$DRIVER:$RX"
+python3 -IB bench/kill/gated_check.py "$RUN"
+```
+
+For the short trial from the 0.30 tree only, build the same guest and use
+the test version of `scripts/next-release-suites.sh`. Put `moto_server` on
+PATH. The fixture creates its own bucket and controls, all on loopback.
+
+```sh
+WASMKEEP_TEST_VERSION=0.31.0 cargo build --offline --locked -j6 \
+  -p wasmkeep-cli -p wasmkeep-cluster --features wasmkeep-cluster/test-version
+python3 -IB bench/kill/gated.py --local --out target/gated --seconds 240 --kills 3
+python3 -IB bench/test_gated_check.py
+```
+
+The rate for each actor counts successful load writes over elapsed load
+time including recovery. The ratio counts the driver's numbered replies
+during load, probes included, over successful segment uploads on all nodes
+(including the receiving ledger). A last sample just before a kill can miss
+an upload. Neither measurement is a gate. The test sees numbers received,
+including those in the other ledger that survive until a read. It cannot
+see messages lost in transit, calls leaving no record or a premature answer
+whose upload beats the kill.

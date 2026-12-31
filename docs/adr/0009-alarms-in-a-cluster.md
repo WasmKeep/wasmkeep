@@ -11,6 +11,7 @@
 - Amended 2026-12-23: a strict actor no longer waits for the DELETE of the entry an event replaced; it runs behind the actor once the replacing segment is in the bucket, at most 64 at once for an app on a node. See "Amendment of 2026-12-23" below.
 - Amended 2026-12-23 (2): a swept entry of an actor with nothing in the bucket no longer writes its ownership record at every try, and is removed once no upload that names it can still land. See "Second amendment of 2026-12-23" below.
 - Amended 2026-12-26: an alarm whose actor cannot start waits its pause, one failure counts once, and a deploy or a new secret brings it forward. See "Amendment of 2026-12-26" below.
+- Amended 2026-12-31: in a `gated` class an alarm is named before every boundary inside its event, not only at a flush and at the event's end, so a segment that lands while the event still runs never carries an alarm that no entry lists. See "Amendment of 2026-12-31" below.
 - Date: 2026-11-03
 - Milestone: [M3](../../ROADMAP.md#m3-first-public-release)
 
@@ -829,3 +830,66 @@ deploy does not move it.
 Tests: `cluster/alarms.rs` (`an_alarm_of_an_actor_that_cannot_start_waits_its_pause`,
 `a_deploy_that_mends_a_class_delivers_its_waiting_alarms_soon`,
 `a_new_secret_delivers_the_alarms_that_waited_for_it`), and the timer's own.
+
+## Amendment of 2026-12-31: an alarm that is durable before its event ends
+
+The index exists so that an alarm in the bucket's state can be fired by a node that never ran the actor. That must
+hold for every state that can be restored, and an event can make one before it ends: with `exec-durable` or
+`flush`, and in a `gated` class ([ADR 0067](0067-answers-held-until-their-write-is-durable.md)) where the guest
+sets its answer and at each commit after that. If the node dies before the event's end, the alarm is in the bucket
+and only its entry lets another node fire it.
+
+A `strict` class lists the alarm before the upload of `exec-durable` and of `flush`, and a `batched` class names it
+before the boundary of its flush (ADR 0034, section 9). The boundaries that a gated hold marks by itself did not:
+they read the entry that the database named, which was the one of the event before. A gated event that set an alarm
+and answered early had its answer leave on a segment whose state held the alarm and named no entry for it. With the
+node gone before the event's end, no sweep found the alarm, and it waited for the actor's next event. `gated` was
+not in a release yet.
+
+### The rule
+
+Before a boundary is marked inside an event of a batched or gated hold, the committed alarm is compared with the
+entry the database names, by the rule of the event's end and with the same window. If a new entry is needed, it is
+named and recorded in the database first. The order that must hold, for every boundary:
+
+1. the guest's commit (the alarm is in the local database);
+2. the entry is named, under this hold's generation and a fresh nonce, and recorded in `alarm_indexed`: a local
+   commit, and no request;
+3. the boundary is marked, and the entry that the database names is read with it;
+4. the upload task PUTs that entry, and only when the PUT has returned, the segment that ends at the boundary;
+5. the segment is acknowledged: the gate opens to the boundary, a flush returns, and the entry that the
+   acknowledged head named before is removed.
+
+If step 2 fails, or the alarm or its entry cannot be read, replication stops before the boundary is marked: nothing
+of the event is uploaded, and the actor is restored from the bucket.
+
+### What still holds
+
+- **No request more.** An event that leaves its alarm where its entry says reads two rows of its own database at
+  such a boundary and writes nothing. One that moves it names an entry where the event's end would have, and the
+  end then finds it named.
+- **The event fails after the boundary.** The alarm was committed before the boundary and is in the bucket; its
+  entry stays, and the alarm fires. The end of a trapped event names what is committed then, as before.
+- **Set, made durable, then moved or cleared in the same event.** The end names the new entry, or none. The
+  segment of the end removes the earlier entry once it is acknowledged, never before (ADR 0034, section 9).
+- **The hold is lost between the entry and its segment.** The bucket has an entry and no state that names it: one
+  delivery, which finds it unnamed and removes it. If the bucket has nothing at all for the actor, the entry stays
+  until no upload that names it can still land (second amendment of 2026-12-23).
+- **A request repeated by the bucket client.** Each entry has a key of its own (R1), under the generation of the
+  hold that named it (R3). A PUT that lands late makes an entry that no state names, removed at its delivery. A
+  DELETE that lands late removes a key that no later state can name.
+- **`strict` and `peer-held`** are not touched: their mid-event uploads list the alarm in the bucket before the
+  write goes anywhere, a witness included.
+
+### Tests
+
+`cluster/alarm_early.rs`: the alarm, the durable boundary, and the node cut off while the event still runs, in
+each of `strict`, `batched` and `gated`, with `exec-durable` and with `flush`; under `gated` also with an answer
+set early. Nobody calls the actor, and the other node fires the alarm. The two gated cases failed before the
+change ("no node took the actor for its alarm in 10 s: the bucket's index lists []"). Also: an event that traps
+after the boundary keeps its alarm listed, and an alarm cleared after the boundary leaves no entry.
+`sim/tests/madsim_alarm_index.rs`: `batched_marking_a_boundary_before_naming_its_alarm_is_caught`.
+
+A failure of step 2 at a gated boundary: `a_failed_entry_record_at_a_gated_boundary_ships_no_unlisted_alarm`.
+
+Not covered by a test: `peer-held`.

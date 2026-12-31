@@ -7,10 +7,11 @@
 //! - `POST /fail-next?n=K`: the next K `on-alarm` runs return an error
 //! - `POST /repeat?n=K`: `on-alarm` re-arms itself (+20 ms) until K fired
 //! - `POST /trap`: panics; `POST /delete[?alarm=MS]`: `delete-self`, after an
-//!   alarm MS from now
+//!   alarm MS from now (`?durable`: then `delete-self-durable`, and answers
+//!   `deleted`)
 //! - `POST /delete-durable`: `delete-self-durable`; answers `deleted`, or
-//!   503 with the error (then `?then=sql` runs a `query` after it and
-//!   answers `ok` or `err:KIND`; `?retry=1` calls it twice and answers
+//!   503 with the error (then `?then=delete` calls `delete-self` too;
+//!   `?then=sql` runs a `query` after it and answers `ok` or `err:KIND`; `?retry=1` calls it twice and answers
 //!   `first=ok|err second=ok|err`)
 //! - `POST /delete-on-alarm`: the next `on-alarm` run calls `delete-self`
 //!   (`delete-self-durable` with `?durable`, then returns an error with
@@ -36,15 +37,18 @@
 //! - `POST /burn` and `POST /on-alarm?do=burn` run the same finite busy loop.
 //! - `POST /sleep?ms=MS`: waits MS on the host clock (no CPU used), counts
 //!   in `slept`; `GET /slept`
-//! - `POST /durable`: adds 1 to `durable` with `exec-durable`; answers the
-//!   new value; `GET /durable`
+//! - `POST /durable[?alarm=MS][&park=MS][&then=clear|trap]`: adds 1 to
+//!   `durable` with `exec-durable` (after an alarm MS from now with
+//!   `alarm`), waits `park` ms, then clears the alarm or panics; answers
+//!   the new value; `GET /durable`
 //! - `POST /plain`: adds 1 to `plain` with a plain `exec` (uploaded after
 //!   the answer: lost with its node if not uploaded yet); answers the new
 //!   value; `GET /plain`
 //! - `POST /flush?n=N[&alarm=MS][&tx][&twice][&after=K]`: N plain `exec`
 //!   increments of `plain` (default none), an alarm MS from now with
 //!   `alarm`, then `flush` (inside BEGIN ... ROLLBACK with `tx`; twice
-//!   with `twice`), then K more plain increments; answers each flush as
+//!   with `twice`), a wait of `park` ms, then K more plain increments;
+//!   answers each flush as
 //!   `ok:PLAIN` (`plain` at the flush) or `err:KIND:MESSAGE`, joined by
 //!   ` | `
 //! - `POST /durable-twice`: two `exec-durable` increments in one event;
@@ -352,6 +356,14 @@ impl Actor for TestActor {
     }
 }
 
+/// Waits `ms` milliseconds inside the event.
+fn park(ms: i64) {
+    if ms > 0 {
+        let ns = u64::try_from(ms).unwrap_or(0) * 1_000_000;
+        wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(ns).block();
+    }
+}
+
 /// A call's result: `STATUS:BODY` (trimmed), or the error.
 fn answer(result: Result<actors::Response, CallError>) -> String {
     match result {
@@ -577,8 +589,17 @@ impl http::Guest for TestActor {
                     &[],
                 );
             };
+            // `alarm`: set before the write, that many ms from now.
+            if query_param(&full, "alarm").is_some() {
+                alarms::set_alarm(now_ms() + u64::try_from(num("alarm")).unwrap_or(0));
+            }
             add();
-            http::respond(out, 200, "text/plain", format!("{}\n", get("plain")).as_bytes());
+            http::respond(
+                out,
+                200,
+                "text/plain",
+                format!("{}\n", get("plain")).as_bytes(),
+            );
             let ns = u64::try_from(num("ms")).unwrap_or(0) * 1_000_000;
             wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(ns).block();
             add();
@@ -795,7 +816,22 @@ impl http::Guest for TestActor {
                     headers,
                     body: vec![0x41; usize::try_from(num("body")).unwrap_or(0)],
                 };
-                let call = || answer(actors::call(&to, &request));
+                let call = || {
+                    let got = actors::call(&to, &request);
+                    let marked = num("outcome") == 1
+                        && got.as_ref().is_ok_and(|r| {
+                            let marks = |(k, v): &(String, String)| {
+                                k == "x-wasmkeep-outcome" && v == "unknown"
+                            };
+                            r.headers.iter().any(marks)
+                        });
+                    let said = answer(got);
+                    if marked {
+                        format!("unknown:{said}")
+                    } else {
+                        said
+                    }
+                };
                 (0..num("times").max(1))
                     .map(|_| call())
                     .collect::<Vec<_>>()
@@ -839,6 +875,15 @@ impl http::Guest for TestActor {
                      ON CONFLICT (key) DO UPDATE SET value = value + 1",
                     &[],
                 );
+                // After the durable write: `park` waits that many ms before
+                // the event ends, `then=clear` clears the alarm, `then=trap`
+                // ends the event trapped.
+                park(num("park"));
+                match query_param(&full, "then").as_deref() {
+                    Some("clear") => alarms::clear_alarm(),
+                    Some("trap") => panic!("trap requested after a durable write"),
+                    _ => {}
+                }
                 match r {
                     Ok(_) => get("durable").to_string(),
                     Err(e) => {
@@ -937,6 +982,8 @@ impl http::Guest for TestActor {
                     })
                     .collect::<Vec<_>>()
                     .join(" | ");
+                // `park`: that many ms between the flush and the event's end.
+                park(num("park"));
                 for _ in 0..num("after") {
                     let _ = storage::exec(
                         "INSERT INTO config (key, value) VALUES ('plain', 1)
@@ -1308,6 +1355,10 @@ impl http::Guest for TestActor {
                     }
                 }
                 Ok(()) if query_param(&full, "then").as_deref() == Some("told") => told(),
+                Ok(()) if query_param(&full, "then").as_deref() == Some("delete") => {
+                    storage::delete_self();
+                    "deleted".to_owned()
+                }
                 Ok(()) => "deleted".to_owned(),
                 Err(e) => {
                     http::respond(out, 503, "text/plain", format!("{e:?}\n").as_bytes());
@@ -1319,7 +1370,14 @@ impl http::Guest for TestActor {
                     alarms::set_alarm(now_ms() + num("alarm") as u64);
                 }
                 storage::delete_self();
-                "ok".to_owned()
+                if query_param(&full, "durable").is_some() {
+                    match storage::delete_self_durable() {
+                        Ok(()) => "deleted".to_owned(),
+                        Err(e) => format!("err:{:?}:{}", e.kind, e.message),
+                    }
+                } else {
+                    "ok".to_owned()
+                }
             }
             (Method::Post, "/fields") => hold_fields(
                 usize::try_from(num("n")).unwrap_or(0),

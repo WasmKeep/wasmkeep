@@ -18,6 +18,7 @@ use super::batched_state_tests::restored_as;
 use super::routing::Ended;
 use super::state::Outcome;
 use super::upload_task_tests::{Fixture, capture, fixture, write};
+use super::uploads::{DbAt, hold_for_gate_room};
 use super::*;
 use crate::apps::Writes;
 use crate::replica::{Gate, GatePosition as Position};
@@ -53,12 +54,28 @@ pub(super) async fn waits<T>(wait: &mut (impl Future<Output = T> + Unpin)) -> bo
         .is_err()
 }
 
+/// How often `wait` is polled in a moment, all of which it waits.
+async fn polls<T>(wait: &mut (impl Future<Output = T> + Unpin)) -> usize {
+    let mut polls = 0;
+    let counted = std::future::poll_fn(|cx| {
+        polls += 1;
+        std::pin::Pin::new(&mut *wait).poll(cx)
+    });
+    let waited = tokio::time::timeout(Duration::from_millis(600), counted).await;
+    assert!(waited.is_err(), "it did not wait");
+    polls
+}
+
+/// Far above what a wait that is woken, or looks at the lease now and then, is
+/// polled in that moment, and far below what one that never parks is.
+const A_FEW: usize = 40;
+
 fn at(b: wasmkeep_storage::wal::WalBoundary) -> Position {
     Position::At(Some((b.session, b.sequence)))
 }
 
 /// A boundary and the gate told of it, as the mark at an event's end does.
-async fn write_settled(s: &mut ActorState) -> Position {
+pub(super) async fn write_settled(s: &mut ActorState) -> Position {
     let b = write(s).await;
     s.batched_replica()
         .unwrap()
@@ -327,6 +344,159 @@ async fn the_gate_counts_what_it_holds() {
     .await;
 }
 
+/// Section 5: a full gate with nothing on its way to the bucket (callers
+/// that read slowly, or the other actors of the node, hold the room). The
+/// event's end parks until some of it is freed, or the gate stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wait_for_room_with_nothing_on_its_way_parks() {
+    let f = fixture().await;
+    on_gated(&f, "parks", move |s, gate| {
+        Box::pin(async move {
+            let (slot, completion) = (s.batched_replica().unwrap(), s.completion());
+            assert!(slot.lock().await.uploader_idle());
+            for stopped in [false, true] {
+                let full = gate.hold(crate::replica::ACTOR_BYTES);
+                let mut db = DbAt::Resident(s.db.as_mut().unwrap());
+                let mut room =
+                    Box::pin(hold_for_gate_room(&slot, &mut db, &completion, &gate, None));
+                let polled = polls(&mut room).await;
+                assert!(polled < A_FEW, "polled {polled} times: it does not park");
+                if stopped {
+                    gate.shut("the test shuts it");
+                } else {
+                    drop(full);
+                }
+                tokio::time::timeout(Duration::from_secs(5), room)
+                    .await
+                    .expect("not woken")
+                    .unwrap();
+            }
+        })
+    })
+    .await;
+}
+
+/// The same wait still captures what is left to the mailbox, each time an
+/// upload moves: nothing else would free the room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wait_for_room_captures_what_was_left_to_it() {
+    let f = fixture().await;
+    let gated = Arc::clone(&f.gated);
+    on_gated(&f, "room-pumps", move |s, gate| {
+        Box::pin(async move {
+            gated.open.send_replace(false);
+            write_settled(s).await;
+            capture(s).await;
+            gated.upload_at_the_gate().await;
+            let second = write_settled(s).await;
+            let (slot, completion) = (s.batched_replica().unwrap(), s.completion());
+            // Due as soon as the segment in flight is acknowledged: the
+            // upload task then leaves the second boundary to the mailbox.
+            slot.lock().await.set_snapshot_bytes(1);
+            let full = gate.hold(crate::replica::ACTOR_BYTES);
+            let mut db = DbAt::Resident(s.db.as_mut().unwrap());
+            let mut room = Box::pin(hold_for_gate_room(&slot, &mut db, &completion, &gate, None));
+            let polled = polls(&mut room).await;
+            assert!(polled < A_FEW, "polled {polled} times: it does not park");
+            gated.open.send_replace(true);
+            let told = async {
+                tokio::select! {
+                    _ = &mut room => panic!("there was no room"),
+                    opened = gate.wait(second) => opened.unwrap(),
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), told)
+                .await
+                .expect("the mailbox waited for room and captured nothing");
+            drop(full);
+            tokio::time::timeout(Duration::from_secs(5), room)
+                .await
+                .expect("not woken")
+                .unwrap();
+        })
+    })
+    .await;
+}
+
+/// A wait in the mailbox for a boundary that is not marked yet, with
+/// nothing on its way: it parks until the gate says something.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wait_in_the_mailbox_with_nothing_on_its_way_parks() {
+    let f = fixture().await;
+    on_gated(&f, "mailbox-parks", move |s, gate| {
+        Box::pin(async move {
+            gate.base_settled();
+            gate.touched();
+            let next = gate.position();
+            let slot = s.batched_replica().unwrap();
+            let mut wait = Box::pin(s.wait_at_gate(&gate, next));
+            let polled = polls(&mut wait).await;
+            assert!(polled < A_FEW, "polled {polled} times: it does not park");
+            slot.lock().await.settle_gate(None);
+            tokio::time::timeout(Duration::from_secs(5), wait)
+                .await
+                .expect("not woken")
+                .unwrap();
+        })
+    })
+    .await;
+}
+
+/// A clean stop that begins while the mailbox waits ends the wait at its
+/// deadline, as one that had begun before: at an event's end for the room
+/// at the gate and for the segment in flight, and outside an event for a
+/// boundary to be in the bucket. What the step before the drop then counts
+/// and gives up would otherwise wait behind it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clean_stop_that_begins_during_a_wait_ends_it() {
+    for name in ["room", "upload", "gate"] {
+        // Its own node: a stop is for good.
+        let f = fixture().await;
+        let gated = Arc::clone(&f.gated);
+        on_gated(&f, name, move |s, gate| {
+            Box::pin(async move {
+                let cluster = s.cluster.clone().unwrap();
+                assert!(cluster.stop_deadline().is_none());
+                let slot = s.batched_replica().unwrap();
+                let mut full = None;
+                let mut held = None;
+                if name == "room" {
+                    full = Some(gate.hold(crate::replica::ACTOR_BYTES));
+                } else {
+                    gated.open.send_replace(false);
+                    write_settled(s).await;
+                    capture(s).await;
+                    gated.upload_at_the_gate().await;
+                    held = Some(write_settled(s).await);
+                    tokio::time::sleep(s.limits.max_unsent_age).await;
+                }
+                let mut wait: futures_util::future::BoxFuture<'_, bool> = match (name, held) {
+                    ("gate", Some(held)) => {
+                        let gate = &gate;
+                        Box::pin(async move { s.wait_at_gate(gate, held).await.is_err() })
+                    }
+                    _ => Box::pin(async move {
+                        s.replicate_batched(slot).await;
+                        s.held.is_some()
+                    }),
+                };
+                assert!(
+                    waits(&mut wait).await,
+                    "{name}: there was nothing to wait for"
+                );
+                cluster.stop_by(tokio::time::Instant::now() + Duration::from_millis(200));
+                let ended = tokio::time::timeout(Duration::from_secs(5), wait)
+                    .await
+                    .unwrap_or_else(|_| panic!("{name}: the wait did not see the stop"));
+                assert!(ended, "{name}");
+                gated.open.send_replace(true);
+                drop(full);
+            })
+        })
+        .await;
+    }
+}
+
 /// A response whose body the test writes frame by frame.
 pub(super) fn answer_of_frames() -> (
     tokio::sync::mpsc::Sender<Result<Frame<Bytes>, wasmtime_wasi_http::Error>>,
@@ -542,9 +712,10 @@ async fn a_lost_hold_answers_unknown_once_and_breaks_a_body_off() {
             assert!(waits(&mut held).await && waits(&mut trapped).await);
             s.drop_hold(Dropped::Failure);
             for answer in [held, trapped] {
-                let Ok(Outcome::Served(response)) = answer.await else {
-                    panic!("not answered by the host")
+                let Ok(Outcome::Unknown) = answer.await else {
+                    panic!("not told as unknown")
                 };
+                let response = super::gated::unknown_answer();
                 assert_eq!(response.status(), hyper::StatusCode::SERVICE_UNAVAILABLE);
                 assert_eq!(response.headers()[crate::cluster::OUTCOME], "unknown");
             }
@@ -574,10 +745,11 @@ async fn the_hosts_error_for_an_event_that_ran_waits_for_its_writes() {
             assert!(carried.ended.send(Some(Ended::NoResponse)).is_ok());
             assert!(waits(&mut answer).await, "told before the event's write");
             gated.open.send_replace(true);
-            let Ok(Outcome::Refused(why)) = answer.await else {
-                panic!("not the host's refusal")
-            };
-            assert!(why.why.contains("set no response"), "{}", why.why);
+            // Not a refusal: a sender would take that for "not run".
+            assert!(matches!(
+                answer.await,
+                Ok(Outcome::Ended(Ended::NoResponse))
+            ));
             // What the host says before guest code ran goes at once.
             gated.open.send_replace(false);
             write_settled(s).await;

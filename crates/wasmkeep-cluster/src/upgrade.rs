@@ -929,7 +929,12 @@ pub enum Blocked {
         nodes: Vec<String>,
     },
     /// Live nodes of the app do not announce a word the format needs.
-    #[error("{format} needs `{word}` on every live node; without it: {}", nodes.join(", "))]
+    #[error(
+        "{format} needs `{word}` on every live node; without it: {}. Such a node is not ready \
+         yet, or runs without a setting or a key that this needs: wait until it is ready, restart \
+         it with what is missing, or stop it; then try again",
+        nodes.join(", ")
+    )]
     Nodes {
         /// The format.
         format: &'static str,
@@ -1014,6 +1019,48 @@ pub fn peer_held<'a>(
     }
     gate(row, floor, live)?;
     Ok(())
+}
+
+/// Why a version with a `gated` class may not be deployed in an app whose
+/// floor and nodes are ready for it ([`gated`], ADR 0067). Each names what
+/// to do.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GatedBlocked {
+    /// The app writes ownership records of version 1. A hold on such a
+    /// record cannot gate and runs `strict`, where the answer to a plain
+    /// write does not wait for the bucket.
+    #[error(
+        "a class with `writes = \"gated\"` needs the app to write ownership records with the \
+         recorded head, and it writes version 1: run `wasmkeep app format --enable`, then try again. \
+         A live switch needs the floor and every live node at {HISTORY_BY_RECORD_RELEASE} or \
+         later. Run no backup during the switch"
+    )]
+    Version1,
+    /// The app's ownership-format setting is unreadable.
+    #[error(
+        "a class with `writes = \"gated\"` needs the app's ownership-format setting, and it is \
+         unreadable ({len} bytes); refusing to write"
+    )]
+    FormatUnreadable {
+        /// The setting's length.
+        len: usize,
+    },
+}
+
+/// Whether the holds of a `gated` class can gate in an app with this
+/// ownership-format setting: they go by the recorded head (ADR 0067). Asked
+/// beside manifest 12's own [`gate`], and after it.
+///
+/// # Errors
+/// What blocks, and what to do.
+pub fn gated(
+    format: &Result<crate::app_format::AppFormat, crate::app_format::Unknown>,
+) -> Result<(), GatedBlocked> {
+    match format {
+        Ok(crate::app_format::AppFormat::RecordedHead) => Ok(()),
+        Ok(crate::app_format::AppFormat::Version1) => Err(GatedBlocked::Version1),
+        Err(e) => Err(GatedBlocked::FormatUnreadable { len: e.len }),
+    }
 }
 
 /// The ids of the nodes among `live` that do not announce every word of

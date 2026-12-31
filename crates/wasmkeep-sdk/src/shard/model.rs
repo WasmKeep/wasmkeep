@@ -1736,7 +1736,10 @@ fn bucket_ranges(s: &Snapshot) -> Vec<Range> {
                 Sv::Text(t) => State::parse(t).unwrap(),
                 _ => panic!("state"),
             },
-            version: 0,
+            version: match r[3] {
+                Sv::Integer(v) => u64::try_from(v).unwrap(),
+                _ => panic!("version"),
+            },
             held: matches!(r[4], Sv::Integer(1)),
         })
         .collect()

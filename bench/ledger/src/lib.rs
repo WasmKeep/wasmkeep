@@ -30,6 +30,11 @@ thread_local! {
 struct Ledger;
 
 impl Actor for Ledger {
+    #[cfg(feature = "gated")]
+    fn on_websocket_open(_conn: u64, _path: String) -> Result<(), String> {
+        Ok(())
+    }
+
     fn on_init() -> Result<(), String> {
         storage::exec(
             "CREATE TABLE IF NOT EXISTS ledger (token INTEGER NOT NULL)",
@@ -55,6 +60,20 @@ impl http::Guest for Ledger {
             .unwrap_or_default()
             .trim_end_matches('/');
         match request.method() {
+            #[cfg(feature = "gated")]
+            Method::Get if last_segment(path) == "page" => {
+                let after = query_param(&target, "after")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or_default();
+                send_rows(
+                    out,
+                    "",
+                    storage::query(
+                        "SELECT seq, id FROM ops WHERE seq > ?1 ORDER BY seq LIMIT 2000",
+                        &params![after],
+                    ),
+                );
+            }
             Method::Get if last_segment(path) == "export" => export(out, ""),
             Method::Get if last_segment(path) == "probe" => {
                 let warm = PROBED.with(|seen| seen.replace(true));
@@ -104,7 +123,19 @@ impl http::Guest for Ledger {
 
 /// `GET ACTOR/export`: every `seq id` pair in sequence order.
 fn export(out: ResponseOutparam, prefix: &str) {
-    match storage::query("SELECT seq, id FROM ops ORDER BY seq", &[]) {
+    send_rows(
+        out,
+        prefix,
+        storage::query("SELECT seq, id FROM ops ORDER BY seq", &[]),
+    );
+}
+
+fn send_rows(
+    out: ResponseOutparam,
+    prefix: &str,
+    result: Result<wasmkeep_sdk::Rows, storage::SqlError>,
+) {
+    match result {
         Ok(rows) => {
             let mut body = prefix.to_owned();
             for row in 0..rows.len() {
@@ -131,9 +162,59 @@ fn operation(target: &str, out: ResponseOutparam) {
         );
         return;
     };
+    #[cfg(feature = "gated")]
+    if let Some(way) = query_param(target, "tell") {
+        // A plain commit. No flush or other way out before the one under test.
+        match storage::exec(INSERT, &params![id]).and_then(|_| sequence(id)) {
+            Ok(seq) => {
+                tell(way, seq, id);
+                http::respond(out, 200, "text/plain", format!("{seq}\n").as_bytes());
+            }
+            Err(e) => http::respond(out, 500, "text/plain", e.to_string().as_bytes()),
+        }
+        return;
+    }
     match record_operation(id) {
         Ok(seq) => http::respond(out, 200, "text/plain", format!("{seq}\n").as_bytes()),
         Err(e) => http::respond(out, 500, "text/plain", format!("{e}\n").as_bytes()),
+    }
+}
+
+/// The observer's record counts even if this event never answers.
+#[cfg(feature = "gated")]
+fn tell(way: &str, seq: i64, id: &str) {
+    use wasmkeep_sdk::{Message, actors, env, websockets};
+    let pair = format!("{seq}:{id}");
+    match way {
+        "socket" => {
+            let message = Message::Text(pair);
+            for conn in websockets::connections() {
+                let _ = websockets::send(conn, &message);
+            }
+        }
+        "call" => {
+            let call = actors::Request {
+                method: "POST".into(),
+                path: format!("/op?id={pair}"),
+                headers: vec![],
+                body: vec![],
+            };
+            let _ = actors::call("ledger/receipts", &call);
+        }
+        "fetch" => {
+            if let Some(addr) = env::get("RECEIVER") {
+                let url = format!("http://{addr}/{pair}");
+                let _ = http::fetch(
+                    "GET",
+                    &url,
+                    &[],
+                    &[],
+                    std::time::Duration::from_secs(5),
+                    128,
+                );
+            }
+        }
+        _ => {}
     }
 }
 

@@ -311,7 +311,7 @@ that the bucket has a write, at a point inside the event, calls `storage.flush`.
 
 ### Which mode to take
 
-| Mode | An `exec-durable` answers after | A plain `exec` answers | What a caller was told can be lost | Take it when |
+| Mode | The answer of an event with `exec-durable` leaves after | With a plain `exec` | What a caller was told can be lost | Take it when |
 | --- | --- | --- | --- | --- |
 | `strict` (the default) | Its own upload; the actor waits | At once; its upload ends the event | After a plain `exec` only | Writes to one actor are few, or you have not measured |
 | `peer-held` | A second node holds it; the actor waits | At once | After a plain `exec`; a durable write only if both nodes are lost before its upload lands | The bucket is slow and the nodes are near each other |
@@ -325,11 +325,11 @@ one upload in both.
 
 ### What each call means in a gated class
 
-- `exec` and `exec-durable`: committed on this node and returned at once. Later events see the row.
+- `exec` and `exec-durable`: they return at once, when the write is committed on this node. Later events see the row.
   Nothing that this event or a later one sends leaves before the row is in the bucket. Neither call reports a
   failed upload any more, since it returned before it.
-- `storage.flush`: unchanged. It returns once the bucket has every write committed before the call, and no
-  other event of the actor runs while it waits.
+- `storage.flush`: unchanged, so it still waits. It returns once the bucket has every write committed before
+  the call, and no other event of the actor runs while it waits.
 - The answer, of a read too: held until the bucket has every write it can speak of. A read that follows a
   write waits for that write. Answers leave in the order in which the actor gave them.
 - Everything else that leaves (`actors.call`, an outbound request, `websockets.send`, files, the connectors):
@@ -358,8 +358,9 @@ The node holds back what it sees leave. These it cannot do for you:
    must make it [safe to run twice](#give-retries-an-identity).
 5. **An event that calls out each time gains nothing.** Each such call waits for the bucket as a `strict`
    event does. The mode pays for actors that mostly write and answer.
-6. **An answer set before `delete-self`** in the same event can leave before the delete is recorded. Set the
-   answer after it, or use `delete-self-durable`.
+6. **What leaves in the same event as `delete-self`** can leave before the delete is recorded, which comes after
+   the event: an answer set before it, and every call or message, also one made after it. An answer set after it
+   waits for the delete. Before a call or a message that says "deleted", use `delete-self-durable`.
 7. **Commit before you stream a large answer.** An answer's body has 1 MiB of room while it waits; past
    that your write waits, and with it your event, against its time limit. A body that reaches 1 MiB while its
    answer waits for a transaction that is still open cannot leave before the commit, which cannot come while
@@ -373,17 +374,20 @@ The node holds back what it sees leave. These it cannot do for you:
    yet in the bucket, and they lack it for that moment.
 
 A held answer waits without a clock of its own: it ends with its upload or the one after it. Behind a slow
-bucket the answers queue, up to 1,024 answers and 4 MiB for one actor and 64 MiB for the node; past that the
-actor's next event waits. `wasmkeep_gated_answers`, `wasmkeep_gated_answer_bytes`,
+bucket the answers queue. When an event ends with 1,024 answers or 4 MiB held for its actor, or 64 MiB for the
+node, the actor's next event waits. The bounds are looked at only then, so what is under way can pass them.
+`wasmkeep_gated_answers`, `wasmkeep_gated_answer_bytes`,
 `wasmkeep_gated_answer_wait_seconds` and `wasmkeep_gated_answers_unknown_total` show it
 ([metrics](reference/metrics.md#batched-writes)).
 
 A deploy of such a class is refused, saying what to do, until the
 [upgrade floor](cluster-upgrades.md#versions-the-upgrade-floor-and-finalize) is 0.31 and every live node
-announces the word `gated`. The app must write ownership records with the recorded head
-([below](#enabling-the-recorded-head-format)); an actor taken while it does not runs `strict`, which holds
-every answer behind its upload too, and the node's log says so. A component of WASI 0.3 is refused in such a
-class. Without a bucket the mode changes nothing.
+announces the word `gated`, and the app writes ownership records with the recorded head, as a new app does from
+its first deploy, that of this class included (for any other, see [below](#enabling-the-recorded-head-format)).
+Just after that format is enabled a live node may not go by those records yet. An actor taken in that moment runs
+`strict` until it is let go, and the node's log says so: `exec-durable` waits for its own upload there, and the
+answer to a plain `exec` does not wait for the bucket. A component of WASI 0.3 is refused in such a class.
+Without a bucket the mode changes nothing.
 
 ## Opt in to writes held by a peer
 

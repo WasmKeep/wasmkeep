@@ -268,6 +268,8 @@ pub async fn inspect(
     }
     let folder = root.whole(&wasmkeep_server::history_folder(root, class, name));
     let gate = standing::Gate::of(store, root).await;
+    // Whether the newest of the history is a delete, nothing stored after it.
+    let mut emptied = false;
     let looked = standing::look(store, &owner, &gate, || {
         history::list_objects(store, &folder)
     })
@@ -286,6 +288,9 @@ pub async fn inspect(
                 "{segments} segments, {snapshots} snapshots, {other} other. Includes abandoned branches."
             );
             let marker = history_details(store, root, actor, &look, &mut f).await;
+            emptied = marker
+                .as_ref()
+                .is_ok_and(|m| m.detail["at_head"] == json!(true));
             report.record("history", Ok(f), retry);
             report.record("delete_marker", marker, "Check actor history --deep.");
         }
@@ -301,7 +306,7 @@ pub async fn inspect(
     let ended = root.whole(&removal::ended_actor(root, class, &encode_segment(name)));
     report.record(
         "ended_index",
-        ended_index(store, &Key::from(ended), &owner).await,
+        ended_index(store, &Key::from(ended), &owner, emptied).await,
         retry,
     );
     for (kind, family, ttl) in [
@@ -365,7 +370,9 @@ pub async fn inspect(
 
 /// The entries of the actor's ends, and whether the last is still true. One stays for a
 /// while when the actor is used again; what its record at `owner` says is read after them.
-async fn ended_index(store: &Store, folder: &Key, owner: &Key) -> Result<Found> {
+/// A newer hold alone is no use: a node takes a deleted actor again to clear late files. So
+/// where the newest of the history is the delete (`emptied`), that is what is told.
+async fn ended_index(store: &Store, folder: &Key, owner: &Key, emptied: bool) -> Result<Found> {
     let mut last = None;
     let mut f = under(store, folder, |generation| {
         let entry = format!("-/{generation}");
@@ -397,6 +404,11 @@ async fn ended_index(store: &Store, folder: &Key, owner: &Key) -> Result<Found> 
         Some(false) => {
             "Deleted, or nothing was ever stored. By default a node removes what is left in the \
              live bucket a day after the last write."
+        }
+        Some(true) if emptied => {
+            "Deleted. A node has held the actor since, as it does to clear late files; when its \
+             history was read, nothing was stored after the delete. By default a node removes \
+             what is left in the live bucket a day after the last write."
         }
         Some(true) => {
             "An entry of an earlier end is still there: the actor has been used since. Look at \
@@ -547,6 +559,7 @@ async fn history_details(
         f.note = "Delete label in the retained snapshot.".into();
         if expiry::deleted_at_head(label.as_deref(), plan.head()) {
             f.note += " Reset at the listed head.";
+            f.detail = json!({"at_head":true});
         } else if let Some(m) = listing
             .segments
             .iter()

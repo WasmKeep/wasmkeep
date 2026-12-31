@@ -1346,6 +1346,19 @@ fn batched_keeping_an_entry_later_than_its_alarm_is_caught() {
     );
 }
 
+/// ADR 0009, amendment of 2026-12-31: a boundary inside an event (a flush,
+/// an `exec-durable`, an answer set early under `gated`) is a place where
+/// a segment ends, so the alarm committed there is named before the mark.
+/// Named at the event's end only, a state that can be restored holds an
+/// alarm that no entry lists.
+#[test]
+fn batched_marking_a_boundary_before_naming_its_alarm_is_caught() {
+    batched::caught(
+        batched::Switch::BoundaryUnnamed,
+        batched::Violation::EntryLate,
+    );
+}
+
 #[test]
 fn batched_removing_r3_is_caught() {
     batched::caught(batched::Switch::NoR3, batched::Violation::AlarmMissing);

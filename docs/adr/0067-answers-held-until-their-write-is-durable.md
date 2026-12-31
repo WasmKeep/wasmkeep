@@ -313,7 +313,13 @@ out, and gain nothing.
   line it does not know. So: a new manifest number, and a new word, `gated`, on the node's
   lease. A deploy is refused while a live node does not say it, as for `peer-held`.
 - **A node of 0.26 in front** of a gated actor forwards, and sees an answer that takes longer.
-- **Going back:** deploy the class as strict, then roll the nodes back.
+- **Going back:** an app rollback to a version without the class's `gated`, or a deploy that gives the class another
+  mode, both on nodes of 0.31. **Amended:** the nodes do not go back. The deploy of a gated class needs the app's floor
+  at 0.31, and no older node starts under that floor.
+- **Amended: the records must carry a head.** A hold gates only in an app that goes by its ownership records
+  ([as built](#as-built-the-mode-and-the-gate)). In an app that writes version 1 every hold would run strict,
+  where the answer to a plain write does not wait. So the deploy is refused there, and says to run
+  `wasmkeep app format --enable`, as for `peer-held`; a setting that cannot be read refuses too.
 - **Not in the first step:** a component of WASI 0.3. Its answer takes another path in the
   host. The deploy refuses it.
 
@@ -343,7 +349,7 @@ out, and gain nothing.
 | 6. Barriers | The same table. Each `Flushed` finds an empty gate, each `GaveUp` closes it. |
 | 7. Snapshots and resets | Not touched. The snapshot off the mailbox comes with it, where `strict` still waits for one in 64 writes. |
 | 8. "An answer already set cannot be recalled" | **No longer true,** and that is the point. The places that ask the failure flag today are the list of places that must flush. The file functions do not ask it, and must be added. |
-| 9. Alarms | Not touched. The entry is written before its segment. |
+| 9. Alarms | The entry is written before its segment. **Amended 2026-12-31:** the alarm is named before each boundary that the hold marks inside an event, as before a flush ([ADR 0009](0009-alarms-in-a-cluster.md), amendment of 2026-12-31). |
 | 10. The clean stop | The same deadline. A new count: answers that failed there. |
 | 12. What becomes observable | Of its eight points three stay: a stalled bucket fails many events at once, a write that failed may be kept all the same, and the history has fewer positions |
 
@@ -429,9 +435,10 @@ is refused in such a class by the deploy; given to a node itself (`serve --actor
 - *What was restored* (G8). **Amended:** a hold gates only if it found that its app goes by its ownership records
   ([ADR 0068](0068-which-history-is-an-actors.md), section 6). Then what it restored is settled, or the activation wrote
   the record once more before any guest code, and the gate opens to it at the first event. A hold that did not find so
-  cannot tell when a restored row may be told: it runs **strict** for as long as it lives, which holds every answer behind
-  its upload too, and says so in the log. An app at the floor of 0.28 or later goes by its records but for the moment after its
-  upgrade.
+  cannot tell when a restored row may be told: it runs **strict** for as long as it lives, and says so in the log.
+  `exec-durable` waits for its own upload there. The answer to a plain write does not wait, so the caller gets less than
+  the mode promises: a deploy is refused in an app whose records are of version 1. What is left is the moment after the
+  records' format was enabled, until every live node goes by them.
 - *When nothing more opens:* the hold ended (its gate shuts before the release is sent, G4), an upload failed, the
   capture started again before the boundary was acknowledged, or the lease ran out. A wait looks at the lease four times
   a second, since a hold that lapsed with nothing in flight has no upload left to fail. What the bucket has still goes.
@@ -451,7 +458,8 @@ once the gate is open to its position, in order (G9). The caller's sender is use
   the upload task left to the mailbox.
 
 **`exec-durable`** commits, marks a boundary and starts its upload. `flush` is not changed. **A change of mode** between
-`batched` and `gated` waits for a flushed barrier, as one to `strict` does.
+`batched` and `gated` waits for a flushed barrier, as one to `strict` does. A flush that does not end within one upload's
+time leaves the old mode for that event, and the next event tries again.
 
 **Measured,** on two nodes in one process with 100 ms added to each upload, eight writers (`exec-durable`) and four
 readers of one actor, each sending its next request when it has its answer, for four seconds
@@ -554,7 +562,8 @@ Four more were found by a strict reading of the built code, and are mended:
   context. The host had no gate then, and a call out went at once. A hold can have commits that are not uploaded at
   that moment, when the instance before trapped. Under a gated hold the database captures as the hold's does, and the
   gate is in place, before the instance is made: a start function's call out waits for the bucket, with what it wrote
-  itself.
+  itself. When one traps or is cut, its text can come from rows, so the caller is answered as for an event that ran: once
+  the bucket has what was committed, and with "unknown" if the hold was given up, never "not run".
 - **Amended: a body over its room.** See section 5.
 
 ## As built: how a hold ends
