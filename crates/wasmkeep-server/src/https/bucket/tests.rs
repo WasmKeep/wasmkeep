@@ -121,7 +121,7 @@ async fn what_is_stored_is_read_again() {
     );
     assert_eq!(ours.order_key(HOST, "a1").await.unwrap(), Some(private()));
     assert_eq!(
-        ours.add_certificate(&key, HOST, &certificate())
+        ours.add_certificate(&key, HOST, &certificate(), 0)
             .await
             .unwrap(),
         1
@@ -185,7 +185,7 @@ async fn the_key_is_in_no_object_nor_error_nor_debug() {
     ours.create_order_key(&key, HOST, "a1", &private())
         .await
         .unwrap();
-    ours.add_certificate(&key, HOST, &certificate())
+    ours.add_certificate(&key, HOST, &certificate(), 0)
         .await
         .unwrap();
     let all: Vec<_> = store.list(None).try_collect().await.unwrap();
@@ -229,7 +229,7 @@ async fn an_object_opens_at_its_own_place_alone() {
     ours.create_order_key(&key, HOST, "a1", &private())
         .await
         .unwrap();
-    ours.add_certificate(&key, HOST, &certificate())
+    ours.add_certificate(&key, HOST, &certificate(), 0)
         .await
         .unwrap();
     let of =
@@ -479,7 +479,7 @@ async fn a_certificate_takes_a_number_that_was_never_used() {
     let key = SecretsKey::generate().unwrap();
     let (store, ours) = bucket_of(std::slice::from_ref(&key));
     let certificate = certificate();
-    let add = || ours.add_certificate(&key, HOST, &certificate);
+    let add = || ours.add_certificate(&key, HOST, &certificate, 0);
     let given = tokio::join!(add(), add(), add());
     let mut given = [given.0.unwrap(), given.1.unwrap(), given.2.unwrap()];
     given.sort_unstable();
@@ -615,7 +615,7 @@ async fn a_write_that_was_sent_twice_is_known_as_ours() {
             .is_some()
     );
     assert_eq!(
-        ours.add_certificate(&key, HOST, &certificate())
+        ours.add_certificate(&key, HOST, &certificate(), 0)
             .await
             .unwrap(),
         1

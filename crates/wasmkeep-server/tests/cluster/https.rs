@@ -713,7 +713,7 @@ async fn plain_http_answers_the_authority_from_the_bucket() {
                 chain,
                 key: PrivateKey::new(zeroize::Zeroizing::new(der.unwrap())),
             };
-            let seq = store.add_certificate(&key, NAME, &certificate).await;
+            let seq = store.add_certificate(&key, NAME, &certificate, 0).await;
             let made = store.make_current(NAME, seq.unwrap(), None).await;
             assert!(made.unwrap().is_some());
         } else {

@@ -24,9 +24,13 @@ async fn two_hostnames_at_once_make_one_account() {
             () = seconds(HOUR) => {}
         }
         let done = first.is_finished();
-        assert_eq!(second.look().await.outcome, Outcome::Ordered(1), "{at}");
+        assert_eq!(
+            world.place_of(WWW, second.look().await.outcome).await,
+            1,
+            "{at}"
+        );
         gate.go.notify_one();
-        assert_eq!(first.await.unwrap().outcome, Outcome::Ordered(1), "{at}");
+        assert_eq!(world.place(first.await.unwrap().outcome).await, 1, "{at}");
         assert_eq!(world.at.accounts(), 1, "{at}");
         let issued = world.at.issued();
         let names: BTreeSet<_> = issued.iter().flat_map(|i| i.names.clone()).collect();

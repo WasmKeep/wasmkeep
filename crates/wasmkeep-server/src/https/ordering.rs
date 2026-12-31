@@ -1026,7 +1026,7 @@ impl Orders {
         // A node that is late stores the same certificate a second time, which is tidied.
         let stored = self
             .store
-            .add_certificate(&self.key, &self.host, &certificate);
+            .add_certificate(&self.key, &self.host, &certificate, now);
         let seq = stored.await?;
         let from = current.map(|c| c.version.clone());
         // On what was current before the attempt: another who was first had this same order.

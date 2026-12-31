@@ -47,7 +47,7 @@ fn certificate(n: u64) -> Certificate {
 async fn filled(all: &CertificateStore, with: &SecretsKey) {
     all.write_account(with, &account(), None).await.unwrap();
     for n in 1..=2 {
-        all.add_certificate(with, HOST, &certificate(n))
+        all.add_certificate(with, HOST, &certificate(n), 0)
             .await
             .unwrap();
     }
@@ -168,7 +168,7 @@ async fn what_a_node_writes_meanwhile_is_sealed_again_too() {
             let put = writes.write_account(&key, &theirs, Some(version)).await;
             assert!(put.unwrap().is_some());
             writes
-                .add_certificate(&key, HOST, &certificate(3))
+                .add_certificate(&key, HOST, &certificate(3), 0)
                 .await
                 .unwrap();
             Ok(())
@@ -190,7 +190,7 @@ async fn what_no_key_opens_is_left_and_named() {
     let both = of(&store, &[old.clone(), new.clone()]);
     filled(&both, &old).await;
     let third = SecretsKey::generate().unwrap();
-    both.add_certificate(&third, HOST, &certificate(3))
+    both.add_certificate(&third, HOST, &certificate(3), 0)
         .await
         .unwrap();
     // Not where this version keeps anything: it can be a later one's.

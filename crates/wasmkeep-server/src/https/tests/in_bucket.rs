@@ -43,7 +43,7 @@ impl App {
             chain: chain.clone(),
             key: PrivateKey::new(Zeroizing::new(key.secret_pkcs8_der().to_vec())),
         };
-        let added = self.ours.add_certificate(&self.key, host, &certificate);
+        let added = self.ours.add_certificate(&self.key, host, &certificate, 0);
         added.await.unwrap()
     }
 

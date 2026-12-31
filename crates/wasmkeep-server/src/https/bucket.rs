@@ -575,9 +575,11 @@ impl CertificateStore {
         })
     }
 
-    /// Stores a certificate of `host`, sealed with `key`, under the number after every one
-    /// that is there or current: one that a node left behind is skipped, never replaced. It
-    /// is served once it is current ([`Self::make_current`]).
+    /// Stores a certificate of `host`, sealed with `key`, under a number after every one
+    /// that is there or current: one that a node left behind is skipped, never replaced. And
+    /// after `now_ms`, by the bucket's clock: an app that is made again after its deletion
+    /// finds none of the numbers that were given before. It is served once it is current
+    /// ([`Self::make_current`]).
     ///
     /// # Errors
     /// The bucket's.
@@ -586,6 +588,7 @@ impl CertificateStore {
         key: &SecretsKey,
         host: &str,
         certificate: &Certificate,
+        now_ms: u64,
     ) -> Result<u64, TlsError> {
         let plain = joined([
             certificate.directory.as_bytes(),
@@ -603,7 +606,7 @@ impl CertificateStore {
                 .map_err(bucket)?;
             let numbers = there.iter().filter_map(|m| m.location.filename());
             let highest = numbers.filter_map(parse_object_name).max().unwrap_or(0);
-            let seq = highest.max(current) + 1;
+            let seq = highest.max(current).max(now_ms) + 1;
             let name = certificate_name(host, seq)?;
             if self.seal(&name, key, &plain, None).await?.is_some() {
                 return Ok(seq);
@@ -672,7 +675,7 @@ impl CertificateStore {
     ///
     /// - the key of an attempt that is not under way any more: each has an id of its own;
     /// - a certificate that is neither current nor one of the last [`KEPT`]: numbers only go
-    ///   up, and the highest stays;
+    ///   up, also those of an app that is made again;
     /// - an answer to a challenge that is [`ANSWER_FOR`] old. Not at once: an authority may
     ///   ask for the same token in the next attempt, while it holds the name unproven.
     ///
