@@ -3273,10 +3273,12 @@ mod tests {
         // every node says.
         assert_eq!(j["apps"][0]["manifest_format"], 3);
         assert_eq!(j["apps"][1]["manifest_format"], 1);
+        let this = wasmkeep_cluster::upgrade::this_minor().unwrap();
         let mut words = vec!["place", "witness"];
-        if wasmkeep_cluster::upgrade::this_minor().unwrap()
-            >= wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE
-        {
+        if this >= wasmkeep_cluster::upgrade::GATED_RELEASE {
+            words.push(wasmkeep_cluster::membership::GATED_WORD);
+        }
+        if this >= wasmkeep_cluster::upgrade::HISTORY_BY_RECORD_RELEASE {
             words.push(wasmkeep_cluster::ancestry::WORD);
         }
         assert_eq!(j["nodes"][0]["words"], serde_json::json!(words));
