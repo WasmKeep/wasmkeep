@@ -36,6 +36,10 @@ a cap per edge. [ADR 0040](adr/0040-directory-broadcast-groups-and-the-reconnect
 **front**: the stateless component of an app that answers every path outside `/actor/`, one
 instance per request, and calls actors. [The front](concepts.md#the-front).
 
+**gated writes**: a class mode (`writes = "gated"`, a preview) where `exec-durable` returns once the write
+is committed on the node, and the node holds back everything that leaves the actor until the bucket has
+the write. [What saved means](what-saved-means.md#opt-in-to-gated-writes).
+
 **generation**: the number an actor's ownership record carries for each hold; history written under
 a newer generation wins over an older one. [How it works](cluster.md#how-it-works).
 

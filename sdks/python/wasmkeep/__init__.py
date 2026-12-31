@@ -200,7 +200,10 @@ class _Storage:
         """Like `exec`, but returns only once the write is durable
         (replicated to the cluster's bucket, or fsynced on a single node).
         Inside a transaction it takes only `COMMIT` (or `END`), which makes
-        the whole transaction durable."""
+        the whole transaction durable.
+        In a class with gated writes it returns once the write is committed on
+        this node: the host holds back what leaves the actor until the bucket
+        has the write, and flush is the call that waits for the bucket."""
         return _sql(_storage.exec_durable, sql, [_to_value(p) for p in params])
 
     def query(self, sql: str, *params: SqlValue) -> List[Dict[str, SqlValue]]:

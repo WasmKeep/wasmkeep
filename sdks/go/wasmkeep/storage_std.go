@@ -30,6 +30,9 @@ func Exec(sql string, params ...any) (uint64, error) {
 // replicated to the bucket when the node has one, fsynced locally when it
 // does not. Inside a transaction it takes only COMMIT (or END), and makes
 // the whole transaction durable.
+// In a class with gated writes it returns once the write is committed on
+// this node: the host holds back what leaves the actor until the bucket has
+// the write, and flush is the call that waits for the bucket.
 func ExecDurable(sql string, params ...any) (uint64, error) {
 	p, err := toValues(params)
 	if err != nil {

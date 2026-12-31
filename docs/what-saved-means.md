@@ -3,15 +3,17 @@
 Decide what your caller may rely on before sending "saved". A successful
 SQL statement, a durable write and a response received by the client are
 different points. This guide describes today's behavior, including `flush` and batched plain writes, both under
-[ADR 0034](adr/0034-batched-plain-writes.md), and writes held by a peer
-([ADR 0046](adr/0046-a-write-acknowledged-once-another-node-holds-it.md)).
+[ADR 0034](adr/0034-batched-plain-writes.md), writes held by a peer
+([ADR 0046](adr/0046-a-write-acknowledged-once-another-node-holds-it.md)), and
+[gated writes](#opt-in-to-gated-writes), where `exec-durable` returns before the bucket has the write and
+the node holds back what leaves the actor instead.
 
 ## Choose the acknowledgement
 
 | Your task | Use today | What success means |
 | --- | --- | --- |
 | Keep replaceable state, such as a cursor or a regenerable draft | Plain `exec` | Committed locally; it may be lost on failure |
-| Tell a caller an order or edit is saved | `exec-durable` before the response | Durable in this actor's storage |
+| Tell a caller an order or edit is saved | `exec-durable` before the response | Durable in this actor's storage. In a [gated class](#opt-in-to-gated-writes): committed here, and the response is held until it is durable |
 | Save several related changes together | `exec("BEGIN")`, statements with `exec`, then `exec-durable("COMMIT")` | The whole transaction is durable |
 | Make earlier committed writes durable without another SQL statement | `storage.flush` | Every write this actor committed before the call is durable |
 
@@ -292,6 +294,90 @@ What each call means in a batched class:
 
 In a strict class, plain `exec` loses at most the one event uploading
 when the node dies, and `exec-durable` is as before.
+
+## Opt in to gated writes
+
+In a class with `writes = "gated"` (or `deploy --writes CLASS=gated`), **`exec-durable` returns before the
+bucket has the write.** It returns once the write is committed on the node, as plain `exec` does. The node
+instead holds back everything that leaves the actor until the bucket has the writes behind it: the answer to
+the caller, a call to another actor, a request to an outside service, a message on a socket, a file, a call on
+a connector. So nobody outside the actor learns of a write that can still be lost, and the actor does not stand
+still for each upload: it runs the next events meanwhile, and their commits share uploads. This is a preview,
+for clusters from 0.31 ([ADR 0067](adr/0067-answers-held-until-their-write-is-durable.md)).
+
+The same code runs in every mode, and a class needs no rebuild. What changes is the moment when the bucket has
+the write: in the other modes before `exec-durable` returns, here before anybody is told. Code that must know
+that the bucket has a write, at a point inside the event, calls `storage.flush`.
+
+### Which mode to take
+
+| Mode | An `exec-durable` answers after | A plain `exec` answers | What a caller was told can be lost | Take it when |
+| --- | --- | --- | --- | --- |
+| `strict` (the default) | Its own upload; the actor waits | At once; its upload ends the event | After a plain `exec` only | Writes to one actor are few, or you have not measured |
+| `peer-held` | A second node holds it; the actor waits | At once | After a plain `exec`; a durable write only if both nodes are lost before its upload lands | The bucket is slow and the nodes are near each other |
+| `batched` | Its own upload; the actor waits | At once; uploads follow behind the events | After a plain `exec`: several events' worth | Plain writes are most of the load and the app can repair their loss |
+| `gated` | An upload that it shares with the events around it; the actor goes on | After the same upload | Nothing | Many callers write to one actor, each must not be told "saved" too early, and the actor seldom calls out |
+
+With eight callers that wait for their answers and an upload of 100 ms, a `strict` actor took 11 durable
+writes a second and each waited about 800 ms; `gated`, 40 a second at about 200 ms (two nodes in one process,
+a debug build; a measurement of one case, not a promise). A caller alone gains nothing: its answer waits for
+one upload in both.
+
+### What each call means in a gated class
+
+- `exec` and `exec-durable`: committed on this node and returned at once. Later events see the row.
+  Nothing that this event or a later one sends leaves before the row is in the bucket. Neither call reports a
+  failed upload any more, since it returned before it.
+- `storage.flush`: unchanged. It returns once the bucket has every write committed before the call, and no
+  other event of the actor runs while it waits.
+- The answer, of a read too: held until the bucket has every write it can speak of. A read that follows a
+  write waits for that write. Answers leave in the order in which the actor gave them.
+- Everything else that leaves (`actors.call`, an outbound request, `websockets.send`, files, the connectors):
+  the event waits in the call until the bucket has the actor's writes, then the call goes on. It costs one
+  round trip to the bucket when something was written since the last one, and nothing otherwise.
+- `delete-self-durable`, a drain, a move, hibernation and a clean stop: as in a batched class. They wait for
+  the bucket first, and every held answer goes out.
+
+### What a user of the mode must know
+
+The node holds back what it sees leave. These it cannot do for you:
+
+1. **Do not read `ok` from `exec-durable` as "in the bucket".** It means: committed here, and told to nobody
+   before it is durable. If your code hands a row to somebody by a way that the node does not see, call
+   `storage.flush` first.
+2. **Commit before you call out.** A call, an outbound request, a socket message, a file or a connector call
+   inside an open transaction ends the event with an error, and nothing is sent: an open transaction cannot
+   be made durable. The same holds for a transaction that is left open while the body of an outbound request
+   of your own is still being written: finish the body first, or commit first. A class that ran `batched` or
+   `strict` meets this only when it runs, so look for calls between `BEGIN` and `COMMIT` before you switch.
+3. **A log line goes out at once.** What the guest prints, traces or counts can name a write that is then
+   lost.
+4. **A held answer that cannot be told is "unknown", not "not run".** When an upload fails or the node loses
+   the actor, the caller gets `503` with `x-wasmkeep-outcome: unknown` in place of your answer; an actor that
+   called reads it as an error of the call. The write may or may not be kept. A caller that sends it again
+   must make it [safe to run twice](#give-retries-an-identity).
+5. **An event that calls out each time gains nothing.** Each such call waits for the bucket as a `strict`
+   event does. The mode pays for actors that mostly write and answer.
+6. **An answer set before `delete-self`** in the same event can leave before the delete is recorded. Set the
+   answer after it, or use `delete-self-durable`.
+7. **Clocks and random numbers are not held.** Only what leaves is. Two answers of one actor leave in the
+   order of what they can speak of, which is not always the order in which their events ended.
+8. **An operator's look reads the bucket.** `inspect`, `actor sql`, `actor export`, the change feed and a
+   backup show the actor as the bucket has it. A write that a node has committed and not uploaded yet is not
+   yet in the bucket, and they lack it for that moment.
+
+A held answer waits without a clock of its own: it ends with its upload or the one after it. Behind a slow
+bucket the answers queue, up to 1,024 answers and 4 MiB for one actor and 64 MiB for the node; past that the
+actor's next event waits. `wasmkeep_gated_answers`, `wasmkeep_gated_answer_bytes`,
+`wasmkeep_gated_answer_wait_seconds` and `wasmkeep_gated_answers_unknown_total` show it
+([metrics](reference/metrics.md#batched-writes)).
+
+A deploy of such a class is refused, saying what to do, until the
+[upgrade floor](cluster-upgrades.md#versions-the-upgrade-floor-and-finalize) is 0.31 and every live node
+announces the word `gated`. The app must write ownership records with the recorded head
+([below](#enabling-the-recorded-head-format)); an actor taken while it does not runs `strict`, which holds
+every answer behind its upload too, and the node's log says so. A component of WASI 0.3 is refused in such a
+class. Without a bucket the mode changes nothing.
 
 ## Opt in to writes held by a peer
 

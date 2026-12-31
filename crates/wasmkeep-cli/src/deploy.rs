@@ -169,10 +169,11 @@ pub(super) struct DeployArgs {
     /// acknowledged once another node holds it, ADR 0046; needs the app's
     /// upgrade floor at 0.12, every live node announcing `witness` and the
     /// recorded-head format) or `gated` (a preview, ADR 0067: writes share
-    /// uploads and every answer of the actor waits until the bucket has
-    /// them; `exec-durable` returns once committed on the node; needs the
-    /// app's upgrade floor at 0.31, every live node announcing `gated` and
-    /// a component of WASI 0.2). Part of the version; classes not named
+    /// uploads, and everything that leaves the actor waits until the
+    /// bucket has them; `exec-durable` returns once committed on the node,
+    /// before the bucket has the write; needs the app's upgrade floor at
+    /// 0.31, every live node announcing `gated` and a component of WASI
+    /// 0.2). Part of the version; classes not named
     /// keep theirs. Repeatable.
     #[arg(long = "writes", value_name = "CLASS=MODE", value_parser = parse_writes)]
     pub(super) writes: Vec<(String, wasmkeep_server::apps::Writes)>,

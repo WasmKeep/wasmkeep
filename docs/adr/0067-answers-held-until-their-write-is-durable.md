@@ -4,7 +4,10 @@
   [section 4](#4-a-capture-does-not-wait-for-the-running-event), for `batched` classes, [as written below](#as-built).
   **Its second step is built as a preview** (2026-12-31), for 0.31: the mode `gated`, its gate and the held answers
   ([as built](#as-built-the-mode-and-the-gate)), the flush in front of [every other way out](#as-built-the-other-ways-out),
-  and [how a hold ends](#as-built-how-a-hold-ends). Its metrics and its pages in the guide are not written yet. There is
+  [what the host does by itself](#as-built-what-the-host-does-by-itself), [how a hold ends](#as-built-how-a-hold-ends),
+  its [metrics](../reference/metrics.md#batched-writes) and its
+  [page in the guide](../what-saved-means.md#opt-in-to-gated-writes). It stays a preview until it has run under kills on
+  a real cluster and a mixed-version run. Not built: a component of WASI 0.3 in such a class. There is
   a model of it, `sim/tests/madsim_gated.rs`, and it [changed the design](#what-the-model-changed).
 - Issue: [#816](https://github.com/WasmKeep/wasmkeep/issues/816)
 - Follows: [ADR 0007](0007-replication-protocol.md) (the acknowledgement rule),
@@ -493,32 +496,68 @@ found. Tests on two nodes show the three functions of WASI HTTP that the host li
   read.
 - **Beside the world.** The host links more of WASI than the world names (`wasi:filesystem` without a directory,
   `wasi:sockets` with every connection refused). Those are not in the table. The test goes by the world.
-- **Host jobs that answer from the local database:** none was found that gives rows to somebody outside the actor
-  without an event. Whether an actor exists is asked of the local file by the access rule `existing`; what follows is an
-  event, and its answer is held.
+- **Host jobs that answer from the local database:** [checked by name below](#as-built-what-the-host-does-by-itself).
+
+## As built: what the host does by itself
+
+Checked on 2026-12-31. The gate and the flush in front of a call hold what the *guest* sends. This is what the host says
+of an actor without the guest asking, and what it does for a gated class. The rule: an operator's own look may lack the
+last writes, and its page says so; what a caller or another actor sees waits.
+
+| What | Where it reads | For a gated class |
+| --- | --- | --- |
+| `inspect`, and its SQL page | The bucket: the CLI serves the page itself and exports from the history. A node serves no SQL page | Never ahead of the bucket. It can lack what a node still holds: the page and the guide say "not yet in the bucket" |
+| The change feed | The bucket's history | The same: a row reaches the feed once the bucket has it |
+| `actor sql`, `export`, `history`, `where`, `copies` | The bucket; `copies --data-dir` also the names and sizes of files on that machine, no rows | The same |
+| What the owner tells another node of an actor | A move flushes first, then releases; the answer to a take says held, holder or no such actor. Owner tails and the witness's log exist only for `peer-held` | Nothing of the database leaves for another node. A gated tenure names no witness |
+| The time of an alarm, handed to the node that holds the actor | The node's memory, for an actor it does not hold | The receiver restores from the bucket and fires only an alarm that is committed there. No row is told |
+| The scheduler's job state | The database of the platform's own class, through an event of it (`job_command`) | That class always runs `strict`, whatever the app's classes say |
+| A sharded map's keeper, answering for its members | Guest code of the SDK, through `actors.call`; `check` and `repair` asked through the bucket are events too | Each call is flushed in front, and each answer is held |
+| A broadcast that another event started | `websockets.send` of the guest is the only origin of data on a socket, also for a socket whose client is on another node; the relay copies bytes | Flushed in front, as every `send`. The host adds pings and closes with fixed words |
+| The outcome of an operator's restore or delete | After the hold flushed, or after the fence is written | Waits already |
+| Whether an actor exists (access rule `existing`) | The local file, or a hold | A "yes" leads to an event, whose answer is held. A "no" is the host's own |
+| Metrics, usage, the node's log | Counters, sizes, and what the guest prints | Go out at once (the word `log` of the table above) |
+
+Two things were found that told too early, and are mended:
+
+- **Amended: the close of the sockets at `delete-self`.** In a class that is not open, the host closes the actor's
+  sockets with "actor deleted". It did so when the event ended, before the reset was in the bucket: a delete that then
+  failed had been told. Under a gated hold the close is sent once the reset is recorded. `delete-self-durable` and an
+  operator's delete record first already.
+- **Amended: a failed `on-init`.** What `on-init` says of its failure can come from rows that it wrote, and an actor
+  that called reads those words. They went out before the answer's carrier existed. Under a gated hold they are held as
+  an error that the guest sets. A client outside reads only "actor error", and waits as well. A start that fails in
+  the host before guest code ran is told at once, as before. A socket whose open meets a failed `on-init` is refused
+  at once and without its words.
 
 ## As built: how a hold ends
 
 Built on 2026-12-31. Each line of the table under "What must hold" has a test on two nodes
-(`tests/cluster/gated_ends.rs`), but for the three that are named below.
+(`tests/cluster/gated_ends.rs`).
 
 | What happens | As built | Its test |
 | --- | --- | --- |
 | Sleep, drain, move | The barrier of a batched hold, not changed: all answers go out, then the hold is let go | One each |
-| A change of mode | The same barrier, then the hold runs the new mode without a gate | On one node's state (`gate_tests`): a gated class cannot be deployed in a test before the tree reports 0.31 |
-| A restore of one actor | The same barrier | None of its own |
+| A change of mode | The same barrier, then the hold runs the new mode without a gate | One: a version that makes the class strict is applied to a node with an answer held. And one on a node's state (`gate_tests`) |
+| A restore of one actor | The same barrier: every held answer goes out, then the state is replaced. What those answers said is then gone, as the operator asked | One |
 | A clean stop | All go out within the stop. Behind a bucket that is too slow, what is left fails as "unknown" | Two |
 | A cut event | Its commit stays and goes up; the host's answer for it waits for that | A trap after a write |
 | A failed upload | Every answer above it is "unknown" | `gated.rs` |
-| `delete-self` | **Amended:** what the event answers *after it asked for the delete* waits until the reset is in the bucket. An answer that was set before speaks of no delete, and may be gone. | One |
+| `delete-self` | **Amended:** what the event answers *after it asked for the delete* waits until the reset is in the bucket, and so does the close of its sockets. An answer that was set before speaks of no delete, and may be gone. | Two |
+| A failed `on-init` | **Amended:** its words wait for what it wrote | One |
 | `delete-self-durable` | A flush, then the reset, in the call | One |
-| The app is deleted | The holds end, and each gate shuts with its hold | That of a hold that ends (`gate_tests`); none with an app |
+| The app is deleted | The holds end, and each gate shuts with its hold: what is held is not told as the guest answered | One |
 | The caller leaves | Its answer is dropped, the write stays | One |
 | The process dies | No caller is told "saved" for a write that is lost | A node that is cut off and stopped with its upload lost on the way: a test cannot kill its own process |
 | The lease is lost | All that is held fails as "unknown" within the lease's time; the node that takes over never had it | One |
 
 A forward hands the owner's "unknown" on as it is. An actor that called reads the `503` and never "not run" (G7).
 `flush` waits for the bucket and no other event runs meanwhile; what was held before it is free when it returns.
+
+**What it shows.** `wasmkeep_gated_answers` and `wasmkeep_gated_answer_bytes` (held on the node now),
+`wasmkeep_gated_answer_wait_seconds` (how long an answer waited before it was told), and
+`wasmkeep_gated_answers_unknown_total` by `reason`: `hold_ended`, `upload_failed`, `lease_lost`, `capture_restarted`.
+A body that breaks off is counted with them.
 
 ## What a user of the mode must know
 
@@ -536,6 +575,8 @@ The code does not hold these for the app:
   calls out in each run gains nothing over `strict`.
 - **Time and order outside the actor.** What is read from a clock, or decided by a random number, is not held back:
   only what leaves is. Two answers of one actor leave in the order of their positions, not of their events' ends.
+- **An operator's look reads the bucket.** `inspect`, `actor sql`, the change feed and a backup show the actor as the
+  bucket has it, and lack for a moment what a node has committed and not uploaded yet.
 - **A component of WASI 0.3** is refused in such a class.
 
 ## The model, before the code

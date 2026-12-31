@@ -219,6 +219,9 @@ long exec(Args...)(const(char)[] sql, Args args) @trusted {
 /// `exec`, returning only once the write is durable: replicated to the
 /// bucket when the node has one, fsynced locally when it does not. Inside
 /// a transaction it takes only COMMIT (or END).
+/// In a class with gated writes it returns once the write is committed on this
+/// node: the host holds back what leaves the actor until the bucket has the
+/// write, and flush is the call that waits for the bucket.
 long execDurable(Args...)(const(char)[] sql, Args args) @trusted {
     if (outOfRange(args)) return -1;
     auto r = withParams!(storage.execDurable)(sql, args);

@@ -111,6 +111,9 @@ pub fn exec(sql: [*:0]const u8, params: anytype) Error!i64 {
 /// the cluster's bucket, or fsynced on a single node). Inside a transaction
 /// it takes only `COMMIT` (or `END`), which makes the whole transaction
 /// durable.
+/// In a class with gated writes it returns once the write is committed on this
+/// node: the host holds back what leaves the actor until the bucket has the
+/// write, and flush is the call that waits for the bucket.
 pub fn execDurable(sql: [*:0]const u8, params: anytype) Error!i64 {
     actorOnly();
     const values = toValues(params);

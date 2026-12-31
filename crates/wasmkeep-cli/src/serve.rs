@@ -482,8 +482,9 @@ pub(super) struct ServeArgs {
     /// default), `batched` (ADR 0034: plain writes are uploaded behind the
     /// events), `peer-held` (ADR 0046: a write is acknowledged once
     /// another node holds it, when the app's gate is open) or `gated` (a
-    /// preview, ADR 0067: every answer waits until the bucket has the
-    /// actor's writes, which share uploads). Not with --app:
+    /// preview, ADR 0067: everything that leaves the actor waits until the
+    /// bucket has its writes, which share uploads; `exec-durable` returns
+    /// before the bucket has the write). Not with --app:
     /// a deployed version names its classes' modes. Repeatable.
     #[arg(long = "writes", value_name = "CLASS=MODE", value_parser = parse_writes)]
     pub(super) writes: Vec<(String, wasmkeep_server::apps::Writes)>,
