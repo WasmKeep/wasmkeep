@@ -62,7 +62,7 @@ The sections had numbers, and code and tests name them by these:
 | 5, 6 | A change, step by step; the closed window | [A change](../protocols/sharded-maps.md#a-change-step-by-step) |
 | 7, 8 | Routes; the key-value store | [Reading and writing through a map](../protocols/sharded-maps.md#reading-and-writing-through-a-map) |
 | 9 | Hold, `check` and `repair` | [Holding, checking, repairing](../protocols/sharded-maps.md#holding-checking-repairing) |
-| <a id="10-the-api"></a>10 | The API | [Key-value and queues](../kv-and-queues.md#a-store-on-a-map-preview), [API reference](../reference/api.md) |
+| <a id="10-the-api"></a>10 | The API | [Key-value and queues](../build/sharded-maps.md), [API reference](../reference/api.md) |
 | 11 | The workload and its cells | Below |
 | 12 | No change of a format, an interface or a gate | True until 0.18, when the host began to say which incarnation calls |
 

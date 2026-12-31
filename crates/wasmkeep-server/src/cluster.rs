@@ -2034,7 +2034,7 @@ impl Cluster {
     /// client waiting meanwhile; a 503 if that heartbeat does not land
     /// within two periods, or if the second try fails. So a client whose
     /// upgrade the owner keeps refusing waits up to four periods for its
-    /// 503 (two when the heartbeat does not land): `docs/cluster.md` says
+    /// 503 (two when the heartbeat does not land): `docs/operate/cluster.md` says
     /// why that is accepted. After any other failure the upgrade is not
     /// sent again, and the 503 comes at once: no connection could be
     /// opened, or the connection failed after the upgrade was written,

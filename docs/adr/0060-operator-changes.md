@@ -1,7 +1,7 @@
 # 0060. Operator changes
 
 - Status: accepted for 0.25
-- See [Who changed an app?](../deploy/changes.md) and the
+- See [Who changed an app?](../operate/changes.md) and the
   [format rules](0043-rolling-upgrades.md)
 
 ## Context
@@ -93,10 +93,10 @@ error bucket
 
 The first eight fields of the intent are required. `app` can be `_cluster`.
 Only `node` repeats. A source can be any valid label. Today the writer
-uses `flag`, `environment` and `login`. Use the [operator name rules](../deploy/changes.md)
+uses `flag`, `environment` and `login`. Use the [operator name rules](../operate/changes.md)
 for labels. Write `unknown` for an invalid machine name or CLI version.
 
-The [command table](../deploy/changes.md#what-the-cli-records) gives
+The [command table](../operate/changes.md#what-the-cli-records) gives
 each operation word and its fields. Use one cluster record for a command
 over the prefix. Record `backup restore`, its resume and its abort in the
 target bucket. The undo copy belongs to the same request.

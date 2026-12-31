@@ -26,7 +26,7 @@
 ## Context
 
 A counter that many callers add to is one actor, and one actor runs one
-event at a time. [Designing for hot actors](../designing-for-hot-actors.md)
+event at a time. [Designing for hot actors](../build/hot-actors.md)
 says to split independent state, but a total is not independent state:
 every add wants the same row. The usual answer is a tree. Many leaves
 each take a share of the adds, keep a small sum, and pass it up now and
@@ -56,7 +56,7 @@ platform gives, and what this record must work within:
 - A front has no memory between requests, so it cannot keep a lookup
   (ADR 0040, open question 5).
 - A durable write on three VPS (one node per OVH VPS-2, 4 vCPU, 8 GB) takes 54 to 79 ms at p50 and
-  0.4 to 1 s at p99 ([benchmarks](../benchmarks.md#three-nodes-against-a-real-bucket)).
+  0.4 to 1 s at p99 ([benchmarks](../about/benchmarks.md#three-nodes-against-a-real-bucket)).
 
 ## Decision
 
@@ -683,9 +683,9 @@ versioned by the path prefix.
 ## Docs to change when accepted
 
 A page for the pattern (what a tree promises, the three routes, the
-loss), [Designing for hot actors](../designing-for-hot-actors.md) (the
-row "one counter every request adds to"), [languages](../languages.md),
-the API reference, [benchmarks](../benchmarks.md) once the cells are
+loss), [Designing for hot actors](../build/hot-actors.md) (the
+row "one counter every request adds to"), [languages](../build/languages.md),
+the API reference, [benchmarks](../about/benchmarks.md) once the cells are
 run, the ROADMAP item. ADR 0040's open question 5 gains a pointer to
 T4.
 

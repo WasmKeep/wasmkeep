@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The mixed-version check (a gate before tagging a release, docs/releasing.md):
+# The mixed-version check (a gate before tagging a release, docs/about/releasing.md):
 # three nodes on this machine, against moto as the tutorials and the S3
 # suites run it, start on a published release (OLD_VERSION, v0.31.0 by
 # default), then move one node at a time to the binary built from this

@@ -680,7 +680,7 @@ Each slice is one change and says what it proves.
   6 (the hop failed after the write, no answer in time, an answer from a
   node no longer trusted) answers `503` with `x-wasmkeep-outcome:
   unknown` and no `Retry-After`, as every host answer for a request that
-  may have run now does ([what "saved" means](../what-saved-means.md)).
+  may have run now does ([what "saved" means](../build/what-saved-means.md)).
   The event is still never run again here.
 - The cluster tests' nodes run with placement on, the default. The
   golden trace runs both ways (with it on, b has one resident slot like

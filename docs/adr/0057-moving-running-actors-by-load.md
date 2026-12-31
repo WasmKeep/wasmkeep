@@ -324,13 +324,13 @@ without an operator.
   acquisition and the restore: a flush, a release, an acquisition and
   the restore's reads, so about four to six waits on the bucket, 0.3 to
   0.5 s when each is at its p50 *(derived from the durable-write figures
-  of [benchmarks](../benchmarks.md#three-nodes-against-a-real-bucket),
+  of [benchmarks](../about/benchmarks.md#three-nodes-against-a-real-bucket),
   not measured)*. That is for a small database: the restore reads the
   actor's snapshot and its segments, so the wait grows with its size,
   and cell L1 measures it. It can be answered `503` with `Retry-After`, as during
   an operator's move, when the hand-over or the take does not finish.
   A forward whose answer is lost answers `x-wasmkeep-outcome: unknown`,
-  as any forward ([what "saved" means](../what-saved-means.md)).
+  as any forward ([what "saved" means](../build/what-saved-means.md)).
 - **An event that is running is never cut.** The pass skips an actor
   with an event running or waiting; one that arrives after the look runs
   first, since the move's job waits its turn in the mailbox. If it runs

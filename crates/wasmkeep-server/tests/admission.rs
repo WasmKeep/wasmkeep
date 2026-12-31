@@ -290,8 +290,8 @@ async fn a_due_alarm_is_delivered_while_new_names_keep_the_node_at_capacity() {
         .collect();
     // A due alarm waits for a slot like a request (250 ms), behind the
     // callers already waiting, then retries with a backoff whose ceiling
-    // starts at 100 ms and doubles to 5 s (docs/concepts.md,
-    // docs/monitoring.md). Its turn comes within a wait or two; on a slow
+    // starts at 100 ms and doubles to 5 s (docs/build/concepts.md,
+    // docs/operate/monitoring.md). Its turn comes within a wait or two; on a slow
     // runner the 250 ms may still run out, so the traffic runs until the
     // alarm has run (read in process, not by a request that would make the
     // actor resident), or for 20 s after it is due: nine tries even at the

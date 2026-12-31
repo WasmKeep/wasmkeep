@@ -1,4 +1,4 @@
-# docs/tutorials/going-to-production.md: the commands of the checklist that
+# docs/deploy/going-to-production.md: the commands of the checklist that
 # run against a cluster, on the page's practice cluster (three nodes against
 # moto): cluster diagnose, the TLS pins in cluster status, secrets set
 # (a class's and the front's) and list, a deploy with --requires and its
@@ -32,7 +32,7 @@ root=$PWD
 # The page changes directory (into .wasmkeep/prod), so name both pages by
 # their absolute paths.
 TUTORIAL=$root/$TUTORIAL
-previous=$root/docs/tutorials/one-node-to-three.md
+previous=$root/docs/deploy/one-node-to-three.md
 
 # Whatever the pages started, stopped by the pids they saved (never by
 # name: other clusters may run on this machine). moto gets SIGTERM, which

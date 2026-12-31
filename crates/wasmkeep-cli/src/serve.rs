@@ -203,7 +203,7 @@ pub(super) struct ServeArgs {
     /// at once: a GET or HEAD without a body, or a WebSocket upgrade,
     /// arriving from outside. By default what a takeover can take, from
     /// the lease timing (25 s); 0 answers at once, as before. A load
-    /// balancer's server timeout must be longer (see docs/cluster.md).
+    /// balancer's server timeout must be longer (see docs/operate/cluster.md).
     #[arg(long, value_name = "SECS")]
     pub(super) failover_wait_secs: Option<u64>,
 
@@ -242,7 +242,7 @@ pub(super) struct ServeArgs {
 
     /// Send an anonymous usage report (version, OS, cluster or not, and
     /// bucketed counts of classes and resident actors) a minute after start
-    /// and daily. Off by default; see docs/telemetry.md for every field.
+    /// and daily. Off by default; see docs/about/telemetry.md for every field.
     #[arg(long)]
     usage_ping: bool,
 
@@ -309,7 +309,7 @@ pub(super) struct ServeArgs {
     /// default) or `system` (whatever the kernel is set to). With the
     /// kernel's `always`, each resident actor's memory is backed by 2 MiB
     /// pages it mostly does not use: more than twice the memory per actor,
-    /// for no measured gain in CPU or latency (docs/benchmarks.md).
+    /// for no measured gain in CPU or latency (docs/about/benchmarks.md).
     #[arg(long, value_enum, value_name = "MODE", default_value = "off")]
     transparent_huge_pages: HugePages,
 
@@ -357,7 +357,7 @@ pub(super) struct ServeArgs {
     pub(super) max_channel_bytes_per_socket: Option<usize>,
 
     /// Configuration and secrets for a class, as CLASS=FILE: `NAME=value`
-    /// lines its actors read with `env.get` (see docs/concepts.md). Keep the
+    /// lines its actors read with `env.get` (see docs/build/concepts.md). Keep the
     /// file readable only by the server's user. Repeatable; later files win.
     #[arg(long = "env", value_name = "CLASS=FILE", value_parser = parse_actor)]
     pub(super) env: Vec<(String, PathBuf)>,
@@ -468,7 +468,7 @@ pub(super) struct ServeArgs {
     pub(super) no_witness: bool,
 
     /// Run actor classes built for WASI 0.3, an experimental world
-    /// (docs/wasi-0-3.md): for code you trust. Wasmtime calls its WASI 0.3
+    /// (docs/build/wasi-0-3.md): for code you trust. Wasmtime calls its WASI 0.3
     /// support experimental, unstable and incomplete, and its fixes may
     /// come only in a new Wasmtime major release. Without it a component
     /// that imports or exports any `wasi:*@0.3.*` interface is refused,
@@ -725,7 +725,7 @@ fn serve_on(
          --cluster-advertise (a port only the other nodes reach, e.g. --cluster-listen \
          0.0.0.0:7443 --cluster-advertise https://10.0.0.11:7443), or allow plain HTTP \
          between nodes with --cluster-plaintext accept (a private network only; \
-         see docs/cluster.md)"
+         see docs/operate/cluster.md)"
     );
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: args.max_instances,

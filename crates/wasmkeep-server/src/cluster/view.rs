@@ -2446,7 +2446,7 @@ pub(crate) fn older_nodes(me: &str, nodes: &[NodeInfo]) -> Vec<String> {
 pub fn older_nodes_advice(older: &[String]) -> String {
     format!(
         "a node of an earlier WasmKeep version is live on this bucket prefix ({}): stop \
-         every node and upgrade them together (docs/cluster.md, Upgrading WasmKeep)",
+         every node and upgrade them together (docs/operate/cluster.md, Upgrading WasmKeep)",
         older.join(", ")
     )
 }

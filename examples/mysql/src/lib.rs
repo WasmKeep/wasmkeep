@@ -1,5 +1,5 @@
 //! Orders kept in MySQL or MariaDB, reached through the app's binding `main`
-//! (ADR 0032, docs/connect-mysql.md). One actor per customer
+//! (ADR 0032, docs/connect/mysql.md). One actor per customer
 //! (`orders/<customer>`); the node holds the server's URL, the actor only
 //! names the binding.
 //!
@@ -8,7 +8,7 @@
 //!   time, `200 already placed <id>` for the same order, `409` for a conflict.
 //! - `GET /orders`: the customer's last ten orders, newest first.
 //!
-//! The table (docs/connect-mysql.md has it too):
+//! The table (docs/connect/mysql.md has it too):
 //!
 //! ```sql
 //! CREATE TABLE orders (

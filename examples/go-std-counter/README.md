@@ -7,7 +7,7 @@ picks componentize-go's bindings with a build constraint. It passes the
 same black-box test as the Rust counter
 (`crates/wasmkeep-server/tests/languages.rs`). The component is about
 2.75 MB, most of it Go's runtime
-([measured](../../docs/languages.md#component-sizes)).
+([measured](../../docs/build/languages.md#size-cpu-and-memory)).
 
 ```bash
 examples/go-std-counter/build.sh   # writes examples/go-std-counter/counter.wasm (see build.sh for the tools)
@@ -23,4 +23,4 @@ curl -X POST localhost:8080/actor/counter/a    # 1
 `build.sh` runs `componentize-go build` in `examples/go-counter`: the
 SDK's `componentize-go.toml` names the world and its WIT, so the command
 takes no other option. What works and what is missing:
-[standard Go](../../docs/languages.md#standard-go-through-componentize-go).
+[standard Go](../../docs/build/languages.md#standard-go).

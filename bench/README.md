@@ -1,6 +1,6 @@
 # Benchmarks: how to run them
 
-What was measured is in [docs/benchmarks.md](../docs/benchmarks.md); this page is
+What was measured is in [docs/about/benchmarks.md](../docs/about/benchmarks.md); this page is
 how to run it again. Results go to `bench/results/`, and a number in the docs comes
 from a file there.
 
@@ -8,7 +8,7 @@ from a file there.
 | --- | --- |
 | [`measure.py`](#release-comparison) | Four workloads for a tagged release |
 | `run.sh`, `bucket.sh`, `cluster.sh` ([below](#reproduce)) | The suites on one machine, and the comparisons with workerd and celld |
-| `soak.sh` | Three nodes on a real bucket, killed in turn ([what it does](../docs/benchmarks.md#three-nodes-against-a-real-bucket)) |
+| `soak.sh` | Three nodes on a real bucket, killed in turn ([what it does](../docs/about/benchmarks.md#three-nodes-against-a-real-bucket)) |
 | [`kill/`](kill/README.md), [`ledger/`](ledger/README.md) | The kill test, and writes that each carry an id |
 | `room.sh` ([below](#one-big-room)) | One room actor and its sockets |
 | `room-group.mjs` ([below](#reconnecting-room-harness)) | A room past one actor, through the SDK's client |
@@ -215,7 +215,7 @@ target/release/compare --quick wasmkeep-rust workerd   # just the comparison, sm
 bucket `WASMKEEP_COMPARE_BUCKET` names, each run under a prefix of its own,
 so every write is also replicated: its rows are `compare-bucket/...`. Its
 `startup_to_first_response` includes the 15 s a cluster node's first start
-waits before it listens ([cluster](../docs/cluster.md#flags)). For a local bucket,
+waits before it listens ([cluster](../docs/operate/cluster.md#flags)). For a local bucket,
 the MinIO image the [Compose example](../deploy/compose/compose.yaml) pins
 serves on loopback; give it a RAM-backed or a disk-backed data directory
 deliberately, as with `TMPDIR`, and record which. `wasmkeep-rust-durable`
@@ -288,7 +288,7 @@ where it starts, fails when a key is more than one read away from its share.
 
 `./bench/room.sh` writes `bench/results/<date>-<commit>-room-<label>.csv`, a row per
 measure, named `room/n<sockets>/<mode>/r<rate>/<measure>`. What the room does, and
-what was measured: [One big room](../docs/benchmarks.md#one-big-room).
+what was measured: [One big room](../docs/about/benchmarks.md#one-big-room).
 
 **The load** (`bench/roomload`): `roomload run` opens N sockets, at most
 `--ramp` new ones a second, over the `--source-ip` addresses; its first
@@ -299,7 +299,7 @@ cannot keep up shows as latency and unacknowledged messages, not as a lower
 offered rate. Every socket checks the numbers it receives for gaps,
 duplicates and order. `roomload sample` reads the node's CPU time, memory
 and descriptors from `/proc` and its open sockets and refusals from the
-[metrics page](../docs/monitoring.md#metrics). `roomload merge` takes, for each
+[metrics page](../docs/operate/monitoring.md#metrics). `roomload merge` takes, for each
 message, the last socket to receive it over every process, and prints:
 
 | Rows | Meaning |
@@ -311,7 +311,7 @@ message, the last socket to receive it over every process, and prints:
 | `late_messages`, `late_start` | Messages the last socket had more than a second after they were sent (the room fell behind, even if it caught up in the drain); processes that were still connecting at the start time |
 | `lost_deliveries`, `duplicates`, `reordered`, `incomplete_messages` | Per socket, numbers it should have had and did not; received twice; out of order; messages some open socket missed |
 | `lost_acked` | Acknowledged numbers past the highest the room stored, plus holes in what it stored |
-| `room_backpressure` | The room's sends dropped because a client fell 256 messages (or 4 MiB) behind ([WebSockets](../docs/concepts.md#websockets)) |
+| `room_backpressure` | The room's sends dropped because a client fell 256 messages (or 4 MiB) behind ([WebSockets](../docs/build/concepts.md#websockets)) |
 | `handshake_<status>`, `server_close_<code>`, `http_<status>` | Upgrades by answer (`101`, `503` past a limit), closes from the server (`1013`, `1011`), and `POST` answers with `ROOM_HTTP_SENDERS=1` (`429` when the actor's queue is full) |
 | `node_cpu_pct`, `node_rss_peak`, `node_fds_peak`, `node_websockets_open_peak`, `node_refused_*` | The node, from `/proc` and its metrics page |
 | `load_cpu_pct` | The load processes' own CPU: near a core per process, they measure themselves |
@@ -486,5 +486,5 @@ Output goes only to the explicitly supplied `--out`, written through a
 partial file on completion. Keep raw runs in scratch storage. Publish only
 reviewed, redacted evidence under `bench/results/`, named
 `<date>-<commit>-room-group-<label>.json`, following the publication-path rules
-[above](#reproduce). See the [three-node test on 0.10.0](../docs/benchmarks.md#a-big-room-on-three-nodes-0100)
+[above](#reproduce). See the [three-node test on 0.10.0](../docs/about/benchmarks.md#a-big-room-on-three-nodes-0100)
 from 2026-11-30.

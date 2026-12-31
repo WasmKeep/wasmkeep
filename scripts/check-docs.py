@@ -4,6 +4,10 @@ No site build or third-party dependencies. Remote links are not checked. Book
 pages and changed Markdown files are checked locally, anchors included: a link
 to `page.md#section` or `#section` must name a heading of that page (as mdBook
 makes its id) or an explicit `id`.
+
+The READMEs outside the book, and what writes the release notes, name pages by
+their address on GitHub or on the documentation's site. Those are checked too,
+against this checkout: a page that moved takes them along.
 """
 import pathlib
 import re
@@ -77,6 +81,27 @@ for path in sorted(pages):
                 errors.append(f'{path}:{n}: broken local link')
             elif anchor and page.suffix == '.md' and anchor not in anchors(page):
                 errors.append(f'{path}:{n}: no heading "#{anchor}" in {target or path.name}')
+# Not an older tag: that one keeps the pages it had.
+OURS = re.compile(
+    r'(?:WasmKeep/wasmkeep/blob/(?:main|@REF@)|\$\{base\})/(?P<page>[\w./-]+\.md)(?:#(?P<anchor>[\w-]+))?'
+    r'|docs\.wasmkeep\.dev/(?P<site>[\w./-]+)\.html(?:#(?P<part>[\w-]+))?'
+)
+outside = [root / 'README.md', root / 'scripts/release-notes.sh']
+for folder in ('deploy', 'examples', 'sdks'):
+    outside += [
+        p for p in (root / folder).rglob('README.md')
+        if not {'node_modules', 'target'} & set(p.relative_to(root).parts)
+    ]
+for source in sorted(p for p in outside if p.is_file()):
+    for n, line in enumerate(source.read_text().splitlines(), 1):
+        for link in OURS.finditer(line):
+            page = root / (link['page'] or f"docs/{link['site']}.md")
+            anchor = link['anchor'] or link['part']
+            name = page.relative_to(root)
+            if not page.is_file():
+                errors.append(f'{source.relative_to(root)}:{n}: no page {name}')
+            elif anchor and anchor not in anchors(page):
+                errors.append(f'{source.relative_to(root)}:{n}: no heading "#{anchor}" in {name}')
 for error in errors:
     print(error, file=sys.stderr)
 print(f'Light documentation checks: {len(pages)} pages, {len(errors)} problems.')

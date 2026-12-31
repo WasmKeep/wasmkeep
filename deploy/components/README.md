@@ -8,12 +8,12 @@ every platform that `wasmkeep` runs on.
 
 | File | What it is |
 | --- | --- |
-| `kv.wasm`, `queue.wasm` | [A key-value shard and a queue](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/kv-and-queues.md) |
-| `sharded-kv.wasm`, `directory.wasm`, `map-operator.wasm` | [A key-value store in shards](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/kv-and-queues.md#the-map-without-a-rust-toolchain): the shards, the published map, its operator |
-| `db.wasm` | [A database](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/database.md) |
-| `big-room.wasm`, with `directory.wasm` | [A room for many readers](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/designing-for-hot-actors.md) |
-| `tree.wasm`, with `directory.wasm` | [Counters that many write to](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/designing-for-hot-actors.md#add-into-an-aggregation-tree) |
-| `workflow.wasm` | [Workflows with named steps](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/named-steps.md) |
+| `kv.wasm`, `queue.wasm` | [A key-value shard and a queue](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/build/kv-and-queues.md) |
+| `sharded-kv.wasm`, `directory.wasm`, `map-operator.wasm` | [A key-value store in shards](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/build/sharded-maps.md#deploy-a-sharded-map): the shards, the published map, its operator |
+| `db.wasm` | [A database](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/connect/database.md) |
+| `big-room.wasm`, with `directory.wasm` | [A room for many readers](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/build/live-rooms.md) |
+| `tree.wasm`, with `directory.wasm` | [Counters that many write to](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/build/hot-actors.md#count-across-many-callers) |
+| `workflow.wasm` | [Workflows with named steps](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/build/named-steps.md) |
 
 ## To try
 
@@ -21,7 +21,7 @@ every platform that `wasmkeep` runs on.
 | --- | --- |
 | `counter.wasm` | A counter, in Rust |
 | `counter-typescript.wasm`, `counter-python.wasm`, `counter-go.wasm`, `counter-c.wasm`, `counter-zig.wasm` | The same counter in five other languages |
-| `workflows-orders.wasm`, `workflows-ledger.wasm` | [The example workflow](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/workflows.md), and the class its steps call |
+| `workflows-orders.wasm`, `workflows-ledger.wasm` | [The example workflow](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/build/workflows.md), and the class its steps call |
 
 ```bash
 wasmkeep serve --actor counter=counter.wasm

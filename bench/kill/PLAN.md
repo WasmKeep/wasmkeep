@@ -109,7 +109,7 @@ The short local trial has the same gates, with shorter waits.
   machine that dies. Require at least one, or the trial missed that case.
   While a is down, read ownership again and report how
   many of the five survivors took some and how many each took.
-  [Placement](../../docs/failover-and-scaling.md#how-it-scales) promises
+  [Placement](../../docs/operate/failover-and-scaling.md#how-it-scales) promises
   no minimum number of takers.
 - Require the three SIGKILL exits, the two on the same machine within
   one second, all three starts ready, no unasked exit and six clean final
@@ -126,7 +126,7 @@ The short local trial has the same gates, with shorter waits.
   loss of both copies before upload risks the outstanding tail (at most
   4 MiB and 2 s per actor, measured ahead of the bucket). We neither wipe
   a store nor accept loss, so excuse no missing id after recovery
-  ([promise](../../docs/what-saved-means.md), [wait](../../docs/cluster-operations.md#an-actor-that-waits-for-its-witness)).
+  ([promise](../../docs/build/what-saved-means.md), [wait](../../docs/operate/cluster-operations.md#an-actor-that-waits-for-its-witness)).
 - Require deep verification, both apps going by their ownership records on
   all six nodes and readable final metrics from each (`rule.py`).
 

@@ -1,4 +1,4 @@
-# The project file (docs/project-file.md): `wasmkeep dev` runs this app
+# The project file (docs/reference/project-file.md): `wasmkeep dev` runs this app
 # locally against a Redis or Valkey on this machine, `wasmkeep deploy`
 # deploys it.
 
@@ -13,7 +13,7 @@ build = "npm run build"
 access = "open"
 watch = ["src"]
 
-# The binding the actor names (docs/connect-redis.md). The file holds no
+# The binding the actor names (docs/connect/redis.md). The file holds no
 # host and no password: the URL is a secret (`wasmkeep secrets set
 # --connection cache` in a deploy, the [dev] connections file locally).
 [connections.cache]

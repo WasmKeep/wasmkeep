@@ -82,7 +82,7 @@ $ZIG build-exe -target wasm32-wasi -fno-entry -mexec-model=reactor -rdynamic -O 
   [chat room](https://github.com/WasmKeep/wasmkeep/tree/@REF@/examples/zig-chat-room),
   [jobs](https://github.com/WasmKeep/wasmkeep/tree/@REF@/examples/zig-jobs),
   [sharded key-value](https://github.com/WasmKeep/wasmkeep/tree/@REF@/examples/zig-sharded-kv).
-- [Languages](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/languages.md)
+- [Languages](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/build/languages.md)
 
 These links go to the files of `@REF@`, the commit this archive was built
 from: they describe this version.

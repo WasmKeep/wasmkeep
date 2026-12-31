@@ -284,7 +284,7 @@ Cancels the pending alarm, if any.
 
 ## Interface `actors`
 
-Calls between actors of the same tenant.
+Calls between actors of the same app.
 
 ### `request` (record)
 
@@ -1703,7 +1703,7 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 
 ### Key-value
 
-[The guide](../kv-and-queues.md).
+[The guide](../build/kv-and-queues.md).
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
@@ -1720,7 +1720,7 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 
 ### Key-value on a sharded map
 
-[The guide](../kv-and-queues.md).
+[The guide](../build/kv-and-queues.md).
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
@@ -1737,7 +1737,7 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 
 ### Queues
 
-[The guide](../kv-and-queues.md).
+[The guide](../build/kv-and-queues.md).
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
@@ -1758,7 +1758,7 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 
 ### Workflows
 
-[The guide](../workflows.md).
+[The guide](../build/workflows.md).
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
@@ -1781,7 +1781,7 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 
 ### Counting trees
 
-[The guide](../kv-and-queues.md).
+[The guide](../build/kv-and-queues.md).
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
@@ -1795,7 +1795,7 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 
 ### Sharded maps: the admin
 
-[The guide](../kv-and-queues.md).
+[The guide](../build/kv-and-queues.md).
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
@@ -1819,7 +1819,7 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 
 ### Sharded maps: the operator
 
-[The guide](../kv-and-queues.md).
+[The guide](../build/kv-and-queues.md).
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
@@ -1830,7 +1830,7 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 
 ### Big rooms
 
-[The guide](../designing-for-hot-actors.md).
+[The guide](../build/hot-actors.md).
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
@@ -1844,7 +1844,7 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 
 ### Requests out
 
-[The guide](../languages.md).
+[The guide](../build/languages.md).
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
@@ -1853,7 +1853,7 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 
 ### Who called
 
-[The guide](../concepts.md#calls-between-actors).
+[The guide](../build/concepts.md#calls-between-actors).
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
@@ -1864,7 +1864,7 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 
 ### A database kept by one actor
 
-[The guide](../database.md).
+[The guide](../connect/database.md).
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
@@ -1878,7 +1878,7 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 
 ### Fronts
 
-[The guide](../concepts.md#the-front).
+[The guide](../build/concepts.md#the-front).
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
@@ -1906,7 +1906,7 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 
 ### Named steps
 
-[The guide](../named-steps.md).
+[The guide](../build/named-steps.md).
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
@@ -1921,7 +1921,7 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 
 ### Replay workflows
 
-[The guide](../workflows.md#writing-a-workflow).
+[The guide](../build/workflows.md#write-a-workflow).
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
@@ -1934,7 +1934,7 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 
 ### Typed clients
 
-[The guide](../typed-clients.md).
+[The guide](../build/typed-clients.md).
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
@@ -1946,7 +1946,7 @@ What the SDKs make of `actors.call`: the same call by the same name, as each lan
 
 ### The classes that serve the patterns
 
-[The guide](../kv-and-queues.md).
+[The guide](../build/kv-and-queues.md).
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
@@ -2022,7 +2022,7 @@ as 500 is a response. The error keeps its text and adds two fields.
 
 `sent` is `no` only when no byte of this request left the host. Otherwise
 it is `maybe`. Rust uses `Sent::No` and `Sent::Maybe`. A timeout can give
-either. [Retry an uncertain write](../apis-outside.md#when-the-outcome-is-unknown)
+either. [Retry an uncertain write](../build/apis-outside.md#when-the-outcome-is-unknown)
 only with the same key and a provider that honours it.
 
 | Kind | Rust | Meaning |

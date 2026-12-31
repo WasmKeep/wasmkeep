@@ -1,7 +1,7 @@
 # A database kept by one actor, in TypeScript
 
 The [db example](../db) with its app in TypeScript, over
-[`@wasmkeep/sdk`](../../sdks/typescript)'s `db.Client` ([guide](../../docs/database.md)). The
+[`@wasmkeep/sdk`](../../sdks/typescript)'s `db.Client` ([guide](../../docs/connect/database.md)). The
 database's class is a ready component that a release carries, and
 [`src/app.ts`](src/app.ts) brings its schema. The routes and answers are the Rust app's.
 

@@ -17,7 +17,7 @@
   in peers that keep writing ([ADR 0020](0020-one-lease-per-node.md),
   amendment of the same day). See "Amendment of 2026-11-20" at the end.
 - Date: 2026-11-05
-- Milestone: [M3](../../ROADMAP.md#m3-first-public-release)
+- Milestone: [M3](../../ROADMAP.md)
 
 ## Context
 
@@ -239,7 +239,7 @@ change who is trusted get an adversarial review.
    listeners whose plain addresses lead nowhere; results in
    `bench/results/2026-11-05-d8e9ab7.csv` (and an earlier run,
    `2026-11-05-b07a9d7.csv`) and
-   [benchmarks](../benchmarks.md#between-nodes-plain-http-against-mutual-tls).
+   [benchmarks](../about/benchmarks.md#between-nodes-plain-http-against-mutual-tls).
    On a pooled connection, TLS adds 9 to 12 µs to a forwarded request
    (106.3 to 115.1 µs in the later run; 63.2 µs sent to the owner
    directly) and 15 to 21 µs to an `actors.call` between nodes (133.7 to

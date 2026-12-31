@@ -2,7 +2,7 @@
 
 The [jobs app](../jobs/app) in TypeScript, with the
 [`@wasmkeep/sdk`](../../sdks/typescript) `kv` and `queue` clients
-([guide](../../docs/kv-and-queues.md#typescript)). Only the app is
+([guide](../../docs/build/kv-and-queues.md#typescript)). Only the app is
 TypeScript: the shard and queue classes are the Rust components from
 [`examples/jobs`](../jobs) (`kv` and `queue`), which the TypeScript SDK
 calls over `actors.call` with the same protocol as the Rust clients.

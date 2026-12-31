@@ -27,7 +27,7 @@
   ],
   "title": "WasmKeep",
   "uid": "wasmkeep-overview",
-  "description": "WasmKeep nodes: readiness, events, actors, the bucket, failovers, failover waits and refused admissions. Built on the metrics in docs/monitoring.md.",
+  "description": "WasmKeep nodes: readiness, events, actors, the bucket, failovers, failover waits and refused admissions. Built on the metrics in docs/reference/metrics.md.",
   "tags": [
     "wasmkeep"
   ],

@@ -1,42 +1,37 @@
 # Deploy from GitHub Actions
 
-Build the app in one job and deploy its files in another.
-Only the deploy step gets the bucket credentials. A deploy makes a version
-current in the bucket. Each node picks it up on its own.
+Build your app in one job and deploy it in another. Only the deploy job gets the
+bucket's credentials.
 
 ## Before the first run
 
-This example updates an existing app. Start with the Rust counter from
-`wasmkeep new shop --lang rust --app acme/shop`, with the contents of
-`shop` at the root of the repository. Commit `counter/Cargo.lock` after
-building once. Make the [first deploy](../cluster-deploying.md#deploying)
-yourself. That lets you check the bucket, establish the app's upgrade
-floor and, if you use encryption, keep the secrets key off the runner.
-After that first encrypted deploy, leave `encrypt = true` out of the
-artifact. Encryption stays on and the deploy needs no access to data keys.
+1. **Deploy once yourself** ([how](deploying.md)). If the app is to be
+   [encrypted](encrypting-an-app.md), this keeps the secrets key off GitHub.
+   Then leave `encrypt = true` out of the file that you publish: encryption
+   stays on.
+2. **Protect the branch `main`.**
+3. **Create the GitHub environment `production`.** Allow only `main`, and
+   require an approval.
+4. In that environment, set the variable `AWS_REGION` and the secrets
+   `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. If your provider needs
+   [an endpoint](buckets.md#connection-settings-by-provider), also pass
+   `AWS_ENDPOINT` in the `env` of the deploy step.
+5. Commit your `Cargo.lock`.
 
-Protect `main` and the GitHub environment `production`. Allow only that
-branch and require approval. Review the commit, workflow and app before
-approving. The app you publish runs with the app's rights on the nodes.
-A check of where the files came from cannot tell you what the code does.
+Short-lived credentials are better, if your provider accepts GitHub OIDC. Limit
+the trust to this repository and environment, give `id-token: write` to the
+deploy job only, and pass `AWS_SESSION_TOKEN` too.
 
-Set the environment variable `AWS_REGION` and the environment secrets
-`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` in GitHub. For another
-[endpoint](three-nodes.md#connection-settings-by-provider), also pass
-`AWS_ENDPOINT` in the deploy step's `env`. For temporary credentials
-pass `AWS_SESSION_TOKEN` there too. Prefer short-lived credentials through
-GitHub OIDC where the provider supports it. Restrict the trust to this
-repository and environment and grant `id-token: write` only to the deploy
-job for that exchange.
+**Read the commit before you approve.** What you publish runs with the app's
+rights on your nodes.
 
 ## The workflow
 
-Save this as `.github/workflows/deploy.yml`. Replace `FULL_COMMIT` with
-the full 40-character commit of the WasmKeep release you reviewed. The
-action runs [the installer](../../scripts/install.sh) from that same
-commit. The separate `version` input picks the CLI release. The pinned
-cosign installer supplies cosign 3. Without it the signature check stops
-the job before a deploy.
+This is for an app made with `wasmkeep new shop --lang rust --app acme/shop`, at
+the root of the repository. Save it as `.github/workflows/deploy.yml`.
+
+Replace `FULL_COMMIT` with the 40-character commit of the WasmKeep release.
+`version` is the WasmKeep version that your nodes run.
 
 ```yaml
 name: Deploy shop
@@ -87,102 +82,75 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
         with:
-          version: '0.28.0'
+          version: '0.31.0'
           app: acme/shop
           bucket: s3://example/prod
           project: app/wasmkeep.toml
 ```
 
-Use the same concurrency group for every workflow in this repository that
-deploys to this bucket, prefix and app. A new run must not cancel a switch.
-The download takes its artifact from this run and attempt alone, so the
-deploy job cannot be run again without the build. The deploy job checks
-out no code and runs no build.
+- **Copy every file that `wasmkeep.toml` names** into the artifact, with the
+  same paths: components, configuration, assets. Add no secrets.
+- If the app has static assets, add `yes: 'true'` under `with`, to accept a
+  changed deploy.
+- Use the same `concurrency` group in every workflow that deploys this app.
+- The action checks the signature of the `wasmkeep` that it installs. Without
+  cosign 3 it stops.
+- **"Re-run all jobs" on an old run deploys the old commit again.**
+- The deploy job takes only the files built in the same run.
 
-**"Re-run all jobs" on an old run builds its old commit and, once
-approved, puts that version back.** Look at the commit before you approve.
+The action refuses pull requests and forks. **It cannot see that another
+workflow built the code of a pull request**, for example one started by a
+comment. Do not use it there.
 
-The action refuses events of pull requests, runs that one started, and
-forks. It cannot see that another workflow, started by a comment or by
-hand, built the code of a pull request. Do not use it in such a workflow.
-The environment's branch rule and approval are the protection there.
-
-Copy every component, plain configuration file and asset the
-[project file](../project-file.md) names, keeping the same paths. Include
-no local values or secrets. The action passes `--no-build --confined`.
-On Unix, `--confined` requires a project file, refuses absolute paths
-and `..` in it, and follows no symbolic link, even to the project itself.
-Only the rules of a scheduled job's time zone come from the runner's
-`/usr/share/zoneinfo`.
-If the file has build commands, pass `--no-build` when using the flag by
-hand too. The action checks that `app` matches the file. To approve a
-changed deploy with assets, add `yes: 'true'` under `with`. It defaults
-to false. Removing assets needs no prompt.
-
-## The bucket key
-
-For the counter above, scope the grants to `prod/` in `example`.
-The following paths are relative to that prefix. The app already has a
-current floor and uses ordinary strict writes.
-
-A deploy looks for objects that are normally absent, and a permission
-error there stops it before it writes anything. AWS S3 reports an absent
-object as missing only to a key with `s3:ListBucket` on the bucket without
-a condition on the prefix. Such a key can list the name of every object in
-the bucket, so give the cluster a bucket of its own there. Try the key with
-a deploy that changes nothing.
-
-- Read `control/changed` for the connection check and
-  `formats/acme/shop/floor` for the upgrade check. List and read
-  `nodes/` for the live nodes. Allow create and read under `probe/clock/`
-  for the clock check. Delete there is only for cleaning up the probes.
-- Under `apps/acme/shop/`, read `deleted`, `restoring`, `recreated` and
-  `current`. Read, list and create files in the version directories
-  (16 hex digits). Allow conditional writes of `current` and writes of
-  `changed`.
-- Only for static assets, under `apps/acme/shop/_assets/`, list
-  `collecting/` and `content/`. Read and create under `content/` and
-  `index/`. Deleting there is needed only to repair a corrupt object.
-  Read and write the job's markers under `deploying/` and delete them
-  for cleanup.
-- Allow [create only](buckets.md#change-history) under
-  `changes/acme/shop/` for the intent and outcome. Both use
-  `s3:PutObject` with `If-None-Match: *`. History reads and pruning
-  are separate. Collection of old versions is best effort. Without the
-  extra listing, marker and delete rights, arrange it separately.
-
-Give this job no rights to actor state, app secrets, data keys or other
-apps. In particular, keep `state/` and `apps/acme/shop/secrets/` out
-of the grant. Give it no cluster keys, no right to change the nodes or
-the floor and no secrets key file. It never finalizes a cluster.
+It runs `wasmkeep deploy --no-build --confined`. `--confined` refuses absolute
+paths, `..` and symbolic links in the project.
 
 ## Read the result
 
-`wasmkeep deploy --json` prints one object on stdout. The plan and
-warnings go to stderr. The object gives `app` and the four action
-outputs, for example `steps.publish.outputs.result`. The output
-`version` is the app version, `seq` its deploy sequence and `request_id`
-the id in [app changes](changes.md). Missing identifiers are null in
-JSON and empty in the action. On failure the version and sequence can
-be a proposal. A step that GitHub cancels or times out can leave no
-`result` at all: treat that as uncertain.
+The step has the outputs `version`, `seq`, `request_id` and `result`, for
+example `steps.publish.outputs.result`. `wasmkeep deploy --json` prints the
+same.
 
-| Result | Meaning |
+| `result` | Meaning |
 | --- | --- |
-| `deployed` | The bucket switched. Check the nodes separately. |
-| `unchanged` | The same version and sequence were kept. Missing files may have been repaired. |
-| `refused` | No version switched. The step failed. |
-| `uncertain` | The switch may have landed, a later check failed, the outcome could not be saved after switching, or the deploy ended without a result. The step failed. |
+| `deployed` | The version is current in the bucket. Check the nodes separately |
+| `unchanged` | It was current already |
+| `refused` | Nothing changed. The step failed |
+| `uncertain`, or no result | It may have changed. The step failed, was cancelled or timed out |
 
-**Do not retry an uncertain deploy blindly.** With an operator's read
-access, run these in order.
+**Do not simply retry an uncertain deploy.** Look first:
 
 ```sh
 wasmkeep app changes --bucket s3://example/prod --app acme/shop
 wasmkeep cluster status --bucket s3://example/prod
 ```
 
-Find the request id and operator `gh-<run id>`. Compare the proposed
-version and sequence with the current ones. An intent alone proves
-nothing. Check readiness on the nodes, then decide whether any work
-remains. The action never retries or rolls back.
+Find the request id and the operator `gh-<run id>`. Compare the version and
+`seq` with the current ones. A failed run can show a version that never became
+current. The action never retries or rolls back.
+
+## Limit the credentials
+
+Give this job only what a deploy needs. **Never give it `state/`,
+`apps/acme/shop/secrets/`, the rights of other apps, or the secrets key.** Paths
+are below your prefix, `prod/` here:
+
+| Path | Rights |
+| --- | --- |
+| `control/changed`, `formats/acme/shop/floor` | Read |
+| `nodes/` | List, read |
+| `probe/clock/` | Create, read. Delete is only for cleaning |
+| `apps/acme/shop/deleted`, `restoring`, `recreated` | Read |
+| `apps/acme/shop/current` | Read, conditional write |
+| `apps/acme/shop/changed` | Write |
+| `apps/acme/shop/<16 hex digits>/` | List, read, create |
+| `changes/acme/shop/` | [Create only](buckets.md#rights-for-the-record-of-changes) |
+| `apps/acme/shop/_assets/`, only for static assets | List `collecting/` and `content/`. Read and create `content/` and `index/`. Read, write and delete `deploying/`. Deleting in `content/` and `index/` is only for repairs |
+
+- **On AWS S3, the key also needs `s3:ListBucket` on the bucket, without a
+  condition on the prefix.** Otherwise S3 answers "denied" for an object that
+  does not exist, and the deploy stops. The key can then list every name in the
+  bucket, so give the cluster a bucket of its own.
+- Without rights to delete, old versions stay. Remove them
+  [separately](deploying.md#deploying-static-assets).
+- To test the key, run a deploy that changes nothing.

@@ -2,7 +2,7 @@
 
 The [jobs app](../jobs/app) in MoonBit, with the
 [MoonBit SDK](../../sdks/moonbit)'s key-value, queue and workflow clients
-([guide](../../docs/kv-and-queues.md#moonbit)). Only the app is MoonBit:
+([guide](../../docs/build/kv-and-queues.md#moonbit)). Only the app is MoonBit:
 the shard and queue classes are the Rust components from
 [`examples/jobs`](../jobs) (`kv` and `queue`), which the MoonBit SDK calls
 over `actors.call` with the same protocol as the Rust clients.
@@ -39,7 +39,7 @@ curl -X POST "$A/inbox/ack?id=1&attempt=1"
 
 It also has the order routes of the [workflows app](../workflows/app),
 over the MoonBit SDK's workflow client
-([guide](../../docs/workflows.md#moonbit)): they start, query, approve and
+([guide](../../docs/build/workflows.md#moonbit)): they start, query, approve and
 cancel orders of the Rust `orders` workflow class. To try them, serve
 [`examples/workflows`](../workflows)' `orders` and `ledger` classes too:
 

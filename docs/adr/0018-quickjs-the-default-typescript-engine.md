@@ -2,7 +2,7 @@
 
 - Status: accepted and implemented (2026-11-06)
 - Date: 2026-11-06
-- Milestone: [M3](../../ROADMAP.md#m3-first-public-release) (languages), before the first public release
+- Milestone: [M3](../../ROADMAP.md) (languages), before the first public release
 
 ## Context
 
@@ -15,7 +15,7 @@ kept as the default "until the numbers decide".
 
 The numbers are in (the run that decided, with transparent huge pages on:
 [`2026-11-06-dec1a82.csv`](../../bench/results/2026-11-06-dec1a82.csv);
-[benchmarks](../benchmarks.md#typescript-on-quickjs-against-starlingmonkey) shows the current run):
+[benchmarks](../about/benchmarks.md#typescript-on-quickjs-against-starlingmonkey) shows the current run):
 on the counter, QuickJS takes about 3.5× less memory per resident actor
 (1.06 MB against 3.7 MB; with transparent huge pages off, which
 `wasmkeep serve` now does by default, 741 KB against 3.4 MB, [`2026-11-06-351ea57.csv`](../../bench/results/2026-11-06-351ea57.csv)), less CPU per request (231 µs against 367 µs),
@@ -61,7 +61,7 @@ pick a fallback, and a stub that throws would break them.
   flag.
 - **Licensing**: QuickJS-ng is MIT and componentize-qjs Apache-2.0;
   SpiderMonkey's MPL-2.0 requires making its source available when a
-  component is distributed ([legal](../legal.md)).
+  component is distributed ([legal](../about/legal.md)).
 - **It was decided before the first public release**, so no one
   depended on the old default.
 
@@ -75,4 +75,4 @@ pick a fallback, and a stub that throws would break them.
   `wasmkeep-ts-starlingmonkey` is StarlingMonkey. Before, `wasmkeep-ts` was
   StarlingMonkey and `wasmkeep-ts-quickjs` QuickJS.
 - Guest output (stdout, stderr, `console`) reaches the node's log for
-  every language since 2026-11-06 ([monitoring](../monitoring.md#what-actors-print)).
+  every language since 2026-11-06 ([monitoring](../operate/monitoring.md#what-actors-print)).

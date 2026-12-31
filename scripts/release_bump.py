@@ -199,7 +199,7 @@ def bump_cargo_toml(text, old, new):
     return text[:section.start(1)] + body + text[section.end(1):]
 
 
-# The changelog (docs/releasing.md, "The changelog"): CHANGELOG.md is an index,
+# The changelog (docs/about/releasing.md, "The changelog"): CHANGELOG.md is an index,
 # a few points and a link for each version, newest first; docs/changelog/ has
 # the full notes, unreleased.md while they are written, then X.Y.Z.md.
 NOTES = 'docs/changelog/'

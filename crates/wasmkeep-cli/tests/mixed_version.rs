@@ -22,7 +22,7 @@
 //!   --run-ignored only --no-capture
 //! ```
 //!
-//! A gate before tagging a release (docs/releasing.md), run on a
+//! A gate before tagging a release (docs/about/releasing.md), run on a
 //! workstation alone; never part of CI.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code

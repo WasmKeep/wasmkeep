@@ -25,7 +25,7 @@ pub enum Error {
     #[error(
         "the component needs WASI 0.3 (it imports or exports `{name}`), which this node runs \
          only with `{flag}`: an experimental world, for code the operator trusts \
-         (docs/wasi-0-3.md)",
+         (docs/build/wasi-0-3.md)",
         flag = crate::p3::WASI_0_3_FLAG
     )]
     Wasi03NotEnabled {
@@ -44,7 +44,7 @@ pub enum Error {
          component it nests) but imports and exports no `wasi:*@0.3.*` interface: WasmKeep \
          runs a component as WASI 0.3 only when its own imports or exports name a 0.3 \
          interface, and does not run asynchronous code as WASI 0.2; build it for the WASI 0.3 \
-         world (docs/wasi-0-3.md)"
+         world (docs/build/wasi-0-3.md)"
     )]
     AsyncWithoutWasi03 {
         /// What uses it first ([`crate::async_abi`]).

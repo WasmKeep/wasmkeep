@@ -2,13 +2,13 @@
 
 The [redis example](../redis) in TypeScript, over
 [`@wasmkeep/sdk/redis`](../../sdks/typescript/README.md#redis-and-valkey)
-([guide](../../docs/connect-redis.md)): [`src/index.ts`](src/index.ts)
+([guide](../../docs/connect/redis.md)): [`src/index.ts`](src/index.ts)
 has the Rust example's routes and the same answers, and the same keyed
 write, safe to run again after an unknown outcome.
 
 From this directory, with a Redis or Valkey on this machine and a user
 that cannot run `MIGRATE` or `CLUSTER MEET`, which scripts need
-([why](../../docs/connect-redis.md#scripts-need-a-narrowed-redis-user)):
+([why](../../docs/connect/redis.md#scripts)):
 
 ```bash
 redis-cli ACL SETUSER visits on '>visits-pw' '~*' '&*' '+@all' -migrate '-cluster|meet'

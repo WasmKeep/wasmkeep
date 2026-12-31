@@ -12,7 +12,7 @@
   [ADR 0035](0035-a-recorded-head-on-hand-over.md) (the recorded head),
   [ADR 0043](0043-rolling-upgrades.md) (gates),
   [ADR 0044](0044-traces.md) (the spans measured here), and
-  [What saved means](../what-saved-means.md)
+  [What saved means](../build/what-saved-means.md)
 
 ## Context
 

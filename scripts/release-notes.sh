@@ -34,7 +34,7 @@ notes=$(awk '
 [ -n "$notes" ] || exit 0
 cat <<EOF
 WasmKeep runs stateful actors on your own servers: small programs, each with a name and a SQLite database of its own.
-**[Install or try it](${base}/README.md#start-here)** · [upgrade a cluster](${base}/docs/cluster-upgrades.md) · [documentation](https://docs.wasmkeep.dev)
+**[Install or try it](${base}/README.md#install)** · [upgrade a cluster](${base}/docs/operate/upgrading.md) · [documentation](https://docs.wasmkeep.dev)
 
 EOF
 printf '%s\n' "$notes"

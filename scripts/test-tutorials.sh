@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Run the tutorials in docs/tutorials/ end to end, with the commands as the
+# Run the tutorials of the docs end to end, with the commands as the
 # pages write them, and check what they say you should see. Each tutorial
 # with commands to run has a test, scripts/tutorials/<name>.sh, beside its
-# page docs/tutorials/<name>.md, or one of docs/build/ and docs/deploy/ (scripts/tutorials/lib.sh says how they
+# page in docs/start/, docs/build/ or docs/deploy/ (scripts/tutorials/lib.sh says how they
 # work). To add one: mark the page's blocks with `<!-- test: ID -->` and
 # write its test.
 #
@@ -39,11 +39,11 @@ fi
 passed=(); skipped=(); failed=()
 for name in "${names[@]}"; do
   test=scripts/tutorials/$name.sh
-  page=docs/tutorials/$name.md
+  page=docs/start/$name.md
   [ -f "$page" ] || page=docs/build/$name.md
   [ -f "$page" ] || page=docs/deploy/$name.md
   [ -f "$test" ] || { echo "no test $test" >&2; exit 2; }
-  [ -f "$page" ] || { echo "no page $name.md in docs/tutorials, docs/build or docs/deploy for $test" >&2; exit 2; }
+  [ -f "$page" ] || { echo "no page $name.md in docs/start, docs/build or docs/deploy for $test" >&2; exit 2; }
   printf '\n== tutorial %s\n' "$name"
   set +e
   TUTORIAL=$page timeout --signal=TERM --kill-after=30 "${TUTORIAL_TIMEOUT:-900}" \

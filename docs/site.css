@@ -1,0 +1,4 @@
+/* A group in the table of contents that has no page of its own is not disabled. */
+#mdbook-sidebar .chapter li .chapter-link-wrapper > span,
+#sidebar .chapter li > span,
+.chapter li.chapter-item > div:not(:has(a[href])) { color: var(--sidebar-fg); }

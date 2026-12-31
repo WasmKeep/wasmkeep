@@ -1,5 +1,5 @@
 //! The counter actor built for WASI 0.3, an experimental world
-//! (docs/wasi-0-3.md). Each actor name is its own counter:
+//! (docs/build/wasi-0-3.md). Each actor name is its own counter:
 //!
 //! - `GET`  returns the current value
 //! - `POST` increments it and returns the new value

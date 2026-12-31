@@ -9,7 +9,7 @@ checks and error answers follow the same rules; see
 It builds with TinyGo (`build.sh`, 0.45 or later) and with standard Go
 (`build-std.sh`, 1.27.1 or later, with
 [componentize-go](https://github.com/bytecodealliance/componentize-go) 0.5.4).
-With the [project file](wasmkeep.toml) ([reference](../../docs/project-file.md)),
+With the [project file](wasmkeep.toml) ([reference](../../docs/reference/project-file.md)),
 from this directory:
 
 ```bash

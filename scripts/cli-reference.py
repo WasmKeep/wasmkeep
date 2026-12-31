@@ -24,10 +24,10 @@ meaning is the first sentence of the flag's help; `wasmkeep <command> --help` pr
 text. This page is generated from the built binary, and `./scripts/cli-reference.sh --check` fails
 when it is stale.
 
-For how the flags fit together, see [Running a cluster](../cluster.md),
+For how the flags fit together, see [Running a cluster](../operate/cluster.md),
 [the node file](node-file.md), [Socket admission options](socket-limits.md) and
-[Going to production](../tutorials/going-to-production.md). For what to do when a node refuses to
-start, see [Troubleshooting](../troubleshooting.md).
+[Going to production](../deploy/going-to-production.md). For what to do when a node refuses to
+start, see [Troubleshooting](../operate/troubleshooting.md).
 
 """
 

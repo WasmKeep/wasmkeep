@@ -22,7 +22,7 @@
   and every minute, not every period. See "Amendment of 2026-12-18" at
   the end.
 - Date: 2026-11-14
-- Release: [0.4.2](../../ROADMAP.md#m4-operating-a-cluster)
+- Release: [0.4.2](../../ROADMAP.md)
 - Amends: [ADR 0002](0002-wasmkeep-actor-wit-v0.1.md) (one function added
   to `storage`, `delete-self-durable`, under `wasmkeep:actor@0.2.0`),
   [ADR 0014](0014-draining-a-node-and-moving-an-actor.md) and
@@ -132,7 +132,7 @@ delete-self-durable: func() -> result<_, sql-error>;
 ```
 
 The package stays `wasmkeep:actor@0.2.0`: an addition keeps the version
-([languages](../languages.md#versions)), and a component built before
+([languages](../build/languages.md#upgrading-an-sdk)), and a component built before
 links as it did. A component that imports it needs a host of this
 release.
 
@@ -557,7 +557,7 @@ wasmkeep app delete --app acme/legacy --bucket s3://b/p
   it: a large actor is downloaded once to be deleted.
 - An operator delete or a durable delete that reports done is in the
   bucket; neither can be undone except from a bucket that keeps old
-  versions ([backup and restore](../deploy/backup-and-restore.md)).
+  versions ([backup and restore](../operate/backup-and-restore.md)).
 - `existing` still finds a deleted actor in a cluster (ADR 0010).
 
 ## Tests
@@ -662,7 +662,7 @@ expire after the request TTL. After expiry an ID is unknown and nothing is
 filed. App delete resumes match the existing tombstone ID. A 0.5.0 CLI reports
 a superseded delete as dropped (fails closed); a 0.5.0 node neither recognises
 nor expires `.superseded`. Bindings and durable receipts move to 0.6.0.
-See [operation recovery](../operations.md).
+See [operation recovery](../operate/cluster-operations.md#resuming-an-interrupted-delete-or-restore).
 
 ## Amendment of 2026-12-12: what stays, and for how long
 

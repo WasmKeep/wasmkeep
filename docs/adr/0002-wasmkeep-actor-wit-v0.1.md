@@ -8,7 +8,7 @@
   then the host discarded them).
 - Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15, accepted and shipped in 0.5.0): one function added, `storage.flush`, under `wasmkeep:actor@0.2.0`.
 - Date: 2026-11-02
-- Milestone: [M1](../../ROADMAP.md#m1-actors-on-one-node)
+- Milestone: [M1](../../ROADMAP.md)
 - Source: [`crates/wasmkeep-wit/wit/actor.wit`](../../crates/wasmkeep-wit/wit/actor.wit)
 
 ## Context

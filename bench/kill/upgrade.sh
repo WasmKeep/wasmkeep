@@ -2,7 +2,7 @@
 # The upgrade in the middle of many deaths (run.sh, KILL_UPGRADE): the nodes began with
 # an earlier version and each comes back as VERSION after its first death. Once all three
 # run it, both apps are finalized, the load going on, and an app whose records carry no
-# head is switched (docs/cluster-upgrades.md). Its last line is `upgraded` then.
+# head is switched (docs/operate/upgrading.md). Its last line is `upgraded` then.
 #
 #   upgrade.sh VERSION SECONDS     from the environment, as run.sh
 set -uo pipefail

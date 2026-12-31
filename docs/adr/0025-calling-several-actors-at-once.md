@@ -2,7 +2,7 @@
 
 - Status: accepted (2026-11-14), built in 0.4.0
 - Date: 2026-11-14
-- Release: [0.4.0](../../ROADMAP.md#m4-operating-a-cluster)
+- Release: [0.4.0](../../ROADMAP.md)
 - Follows: [ADR 0023](0023-the-front.md) ("Not decided here": concurrent
   calls).
 - Amends: [ADR 0023](0023-the-front.md) ("one call at a time per front

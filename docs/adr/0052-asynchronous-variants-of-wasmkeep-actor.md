@@ -4,7 +4,7 @@
   the check of imports in [section 9](#9-what-is-built-already), and one call at a time on
   an open PostgreSQL transaction. The full design, with its failure cases and tests, is in
   Git, in this file at the tag `v0.19.0`. Read it before you build.
-- Milestone: none. See "After that" in the [roadmap](../../ROADMAP.md#after-that).
+- Milestone: none. See "After that" in the [roadmap](../../ROADMAP.md).
 - Follows: [ADR 0025](0025-calling-several-actors-at-once.md) (`call-many`),
   [ADR 0032](0032-external-databases-and-brokers.md) (connectors),
   [ADR 0043](0043-rolling-upgrades.md) (gates),

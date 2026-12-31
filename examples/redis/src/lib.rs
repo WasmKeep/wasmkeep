@@ -1,5 +1,5 @@
 //! Visits counted in Redis or Valkey, reached through the app's binding
-//! `cache` (ADR 0032, docs/connect-redis.md). One actor per page
+//! `cache` (ADR 0032, docs/connect/redis.md). One actor per page
 //! (`visits/<page>`); the node holds the server's URL, the actor only
 //! names the binding.
 //!

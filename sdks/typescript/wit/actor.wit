@@ -158,7 +158,7 @@ interface alarms {
     clear-alarm: func();
 }
 
-/// Calls between actors of the same tenant.
+/// Calls between actors of the same app.
 interface actors {
     /// A fully buffered request, delivered to the callee's
     /// `wasi:http/incoming-handler` like any other request.

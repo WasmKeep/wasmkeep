@@ -11,7 +11,7 @@
 #
 # The API table names a gap as `gap:<name>` in the place of a function, and
 # has a row for every public module of an SDK. D, MoonBit, Blood and Goose are
-# experiments and are not held to this: docs/languages.md says what they have. Zig
+# experiments and are not held to this: docs/build/languages.md says what they have. Zig
 # wraps the C SDK, whose tests read the vectors for both. A line whose gap is
 # closed fails too: take it away with the change that closes it.
 

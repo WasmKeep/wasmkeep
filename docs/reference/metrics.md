@@ -1,327 +1,630 @@
 # Metrics reference
 
-Every series a node serves on its metrics page, with its type, labels and meaning. For what to
-alert on and how to read the page, see [Monitoring](../monitoring.md); this page is the
-catalogue behind it. For what to do when a status code or a readiness reason shows up, see
-[Troubleshooting](../troubleshooting.md).
-
-The list follows `crates/wasmkeep-server/src/metrics.rs` and `metrics/render.rs`. A script,
-`scripts/check-metrics-reference.py`, fails when a metric name is in the code and not on this page,
-or the other way round. It checks names only; types, labels and meanings are kept by hand.
+Every number on a node's metrics page, with its labels and what it tells you.
+Search this page for a name. To switch the page on, and for the few numbers to
+watch, read [Monitoring](../operate/monitoring.md).
 
 ## Reading the tables
 
-- **Type** is the Prometheus type. A histogram `x` is served as `x_bucket`, `x_sum` and `x_count`.
-- **app** in the Labels column stands for the two labels `tenant` and `app` of the app the series
-  is about. A node that serves several apps ([ADR 0038](../adr/0038-several-apps-per-process.md))
-  has one series per app.
-- A family whose label values are a fixed set is on the page at 0 from the first scrape, so
-  `increase()` sees the first event. Families keyed by class or app appear at their first event.
-- Counters count from the start of the process; use `rate()` or `increase()`.
+- **app** in the Labels column stands for two labels, `tenant` and `app`. A
+  node that serves several apps has one series for each. Classes given on the
+  command line belong to `default/default`.
+- A histogram `x` is served as `x_bucket`, `x_sum` and `x_count`.
+- Counters start at zero with the process. Read them with `rate()` or
+  `increase()`.
+- A counter whose label values are fixed is there from the start, at 0. So you
+  can test a query before anything has happened. Series with a `class` label
+  appear at the first event of the class.
+- Labels never hold an actor's name.
+- `wasmkeep_info` adds the app and version to a series that has neither:
 
-## Live app usage
-
-These counters start at zero for each configured app. A process restart resets them.
-See [Monitoring](../monitoring.md#live-app-usage) for the counting points and exclusions.
-
-| Metric | Type | Labels | Meaning |
-|---|---|---|---|
-| `wasmkeep_app_requests_total` | counter | app | Outside HTTP requests and upgrade attempts at the node that accepted the client connection. A forward adds nothing at the owner. |
-| `wasmkeep_app_guest_seconds_total` | counter | app, `kind` (`actor`, `front`) | Seconds charged for completed guest segments, including instantiation. Host calls and waits are excluded. Short stretches use elapsed time. Longer work switches to thread CPU time on Linux and macOS. |
-| `wasmkeep_app_sql_seconds_total` | counter | app | Guest SQLite statement time, including failed statements. Thread CPU seconds on Linux and macOS. Elapsed seconds elsewhere. |
-| `wasmkeep_app_requests_per_second` | gauge | app | Request tokens that the operator's limit gives the app each second on this node. Absent without a limit. |
-| `wasmkeep_app_request_burst` | gauge | app | The most request tokens it can save up. |
-| `wasmkeep_app_limit_refusals_total` | counter | app, `reason` (`request_rate`) | Requests, upgrades and subscriptions that the limit refused. |
-| `wasmkeep_app_actor_cpu_budget_seconds` | gauge | app | Guest CPU for each actor event. |
-| `wasmkeep_app_sql_cpu_budget_seconds` | gauge | app | SQLite CPU for each actor event. |
-| `wasmkeep_app_sql_slots` | gauge | app | The most guest SQLite calls at once. Absent without a limit, as are the next four. |
-| `wasmkeep_app_sql_slots_in_use` | gauge | app | Slots held now, including work that waits for a worker or the replica lock. |
-| `wasmkeep_app_sql_waits_total` | counter | app | Calls that had to wait for a slot. |
-| `wasmkeep_app_sql_wait_seconds_total` | counter | app | Time waited, counted when each wait ends, a cancelled one too. |
-| `wasmkeep_app_sql_wait_timeouts_total` | counter | app | Waits that reached the event's deadline. |
-| `wasmkeep_app_resident_actor_seconds_total` | counter | app | Seconds with a registered mailbox, summed over actors. Includes actors still resident at scrape time. |
-| `wasmkeep_app_bucket_requests_total` | counter | app, `operation` (`get`, `head`, `put`, `delete`, `list`, `copy`, `rename`, `multipart`) | Store calls by key. Each deleted key counts once. Keys outside the app roots use `tenant=""`, `app="unattributed"`. |
-| `wasmkeep_app_bytes_total` | counter | app, `peer` (`client`, `service`, `connector`, `bucket`), `direction` (`sent`, `received`) | Bytes from the node's point of view. Counts HTTP bodies, WebSocket message payloads, connector socket bytes and bucket object data. Bucket bytes use the same ownership rule as bucket calls. |
+```promql
+wasmkeep_actors_resident * on (instance) group_left (tenant, app, version) wasmkeep_info
+```
 
 ## Node
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `wasmkeep_info` | gauge | `version`, app, `node` (in a cluster) | Always 1: the running version and the node's identity, for joining with other series. |
-| `wasmkeep_app_up` | gauge | app | 1 for each app of the process that runs, 0 for one that does not: its start failed or is under way, or the app was deleted. Every app of the node file is there from the first scrape. The log says why. |
-| `wasmkeep_app_start_failures_total` | counter | app | Starts of the app that failed. Each is tried again, 1 s later at first, then at most a minute apart. |
-| `wasmkeep_ready` | gauge | none | 1 when `/_wasmkeep/ready` answers 200. In a process of several apps, 1 unless an app that runs is not ready: see `wasmkeep_app_up` for one that does not run. |
-| `wasmkeep_not_ready` | gauge | `reason` | One series per reason a node can be not ready: 1 for the reason it is not ready, 0 for the others. See [Troubleshooting](../troubleshooting.md#node-not-ready). |
-| `wasmkeep_actors_resident` | gauge | none | Actors resident in memory. |
-| `wasmkeep_restored_actors_waiting` | gauge | none | Actors restored by `wasmkeep actor restore` that answer 503 on this node, for about 31 s, until no call they sent before can still start. |
+| `wasmkeep_info` | gauge | `version`, app, `node` | Always 1: the version that runs and the app. `node` is the node id, in a cluster only. |
+| `wasmkeep_ready` | gauge | none | 1 when `/_wasmkeep/ready` answers 200. With several apps: 0 when an app that runs is not ready. An app that does not run shows in `wasmkeep_app_up`. |
+| `wasmkeep_not_ready` | gauge | `reason` | 1 for the reason why the node is not ready, 0 for all others. [What each reason means](../operate/troubleshooting.md#node-not-ready). |
+| `wasmkeep_app_up` | gauge | app | 1 for an app that runs. 0 when its start failed or is under way, or when it was deleted. The log says why. |
+| `wasmkeep_app_start_failures_total` | counter | app | Failed starts of the app. The node tries again after 1 s, then at most a minute apart. |
 | `wasmkeep_classes` | gauge | none | Actor classes served. |
-| `wasmkeep_websockets_open` | gauge | none | Open WebSockets. |
-| `wasmkeep_runtime_schedule_lag_seconds` | histogram | none | How much later than asked a task sleeping 100 ms woke: the async runtime's scheduling delay. |
-| `wasmkeep_allocator_trims_total` | counter | `released` | Actual `malloc_trim` calls, by whether they released memory. |
-| `wasmkeep_allocator_trim_seconds` | histogram | none | Time inside `malloc_trim`. |
-| `wasmkeep_cpu_budget_exceeded_total` | counter | none | Guest calls stopped for using their CPU budget. |
-| `wasmkeep_log_lines_dropped_total` | counter | none | Lines that did not fit in the server's log queue or could not be written to stderr. |
-| `wasmkeep_guest_log_lines_total` | counter | none | Lines guests printed that reached the node's log. |
-| `wasmkeep_guest_log_dropped_total` | counter | none | Lines guests printed that were dropped over the line rate. |
+| `wasmkeep_actors_resident` | gauge | none | Actors in memory now. |
+| `wasmkeep_restored_actors_waiting` | gauge | none | Actors brought back by `wasmkeep actor restore` that still answer 503 here. Each waits about 31 s. |
+| `wasmkeep_cpu_budget_exceeded_total` | counter | none | Guest calls stopped because they used up their CPU budget. |
+| `wasmkeep_runtime_schedule_lag_seconds` | histogram | none | How late the node runs work that is ready. Near zero is healthy. High means the node is short of CPU. |
+| `wasmkeep_allocator_trims_total` | counter | `released` (`true`, `false`) | Times the node asked glibc to give memory back, by whether glibc released any. |
+| `wasmkeep_allocator_trim_seconds` | histogram | none | Time of each of those calls. |
+| `wasmkeep_log_lines_dropped_total` | counter | none | Lines of the node's log that were lost: its queue was full, or stderr refused them. |
+| `wasmkeep_guest_log_lines_total` | counter | none | Lines printed by actors that reached the log. |
+| `wasmkeep_guest_log_dropped_total` | counter | none | Lines printed by actors that were dropped over the [line rate](../operate/monitoring.md#what-actors-print). |
+| `wasmkeep_trace_spans_dropped_total` | counter | none | Trace spans dropped because the export queue was full. |
+| `wasmkeep_trace_exports_total` | counter | `outcome` (`ok`, `error`) | Batches of spans sent to the collector. A timeout is an `error`. |
 
-## Traces
+## Live app usage
+
+Use these to compare apps, or to share out costs. They are there from the first
+scrape for each configured app. A restart resets them;
+[`wasmkeep app usage`](../operate/monitoring.md#saved-app-usage) keeps totals.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `wasmkeep_trace_spans_dropped_total` | counter | none | Completed spans dropped when the bounded export queue cannot accept them. |
-| `wasmkeep_trace_exports_total` | counter | `outcome` (`ok`, `error`) | Export batches that succeeded or failed, including timeouts. |
+| `wasmkeep_app_requests_total` | counter | app | Requests from outside, upgrade attempts, static assets and file links included. Counted once, on the node that the client reached. |
+| `wasmkeep_app_guest_seconds_total` | counter | app, `kind` (`actor`, `front`) | Time spent running guest code. Waiting for the host is not in it. |
+| `wasmkeep_app_sql_seconds_total` | counter | app | Time spent in the guest's SQLite statements, failed ones included. |
+| `wasmkeep_app_resident_actor_seconds_total` | counter | app | Time in memory, summed over actors. Two actors for one second add two seconds. |
+| `wasmkeep_app_bucket_requests_total` | counter | app, `operation` | Bucket calls for the app's keys. |
+| `wasmkeep_app_bytes_total` | counter | app, `peer`, `direction` (`sent`, `received`) | Bytes, seen from the node. |
 
-## Sockets and admission
+The average number of actors in memory over five minutes, by app:
+
+```promql
+sum by (tenant, app) (rate(wasmkeep_app_resident_actor_seconds_total[5m]))
+```
+
+What is counted:
+
+- **Requests:** refusals count too, once the request has reached an app that
+  runs. With an app request limit, each channel subscription counts as one.
+  Health checks, calls between actors, calls of the front and alarms do not
+  count.
+- **Guest and SQLite time:** CPU time on Linux and macOS, elapsed time
+  elsewhere. Very short runs of guest code use elapsed time everywhere, so a
+  busy machine can raise the figure a little.
+- **Bytes by `peer`:** `client` is HTTP bodies and WebSocket messages, without
+  headers, framing or TLS. `service` is HTTP bodies of the guest's outbound
+  requests. `connector` is everything on a database or broker connection, TLS
+  included. `bucket` is object contents.
+- **Bucket work of no app**, such as node leases, has `tenant=""` and
+  `app="unattributed"`. Hidden from the node: retries and extra listing pages
+  inside the S3 library, and downloads by signed link.
+- With `--cluster-plaintext accept`, a client can fake the headers of a forward
+  and so escape the count.
+
+## App limits
+
+For apps with [limits in the node file](node-file.md#request-and-actor-limits).
+Look at each node on its own: a node with tokens left cannot help one that has
+none.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `wasmkeep_socket_sessions` | gauge | none | Process socket sessions, including relays and upgrades still opening. |
-| `wasmkeep_socket_limit_requested` | gauge | none | Requested process socket sessions. |
-| `wasmkeep_socket_limit_effective` | gauge | none | Process socket sessions after descriptor budgeting. |
-| `wasmkeep_socket_actor_limit_requested` | gauge | none | Requested sockets per actor. |
-| `wasmkeep_socket_actor_limit_effective` | gauge | none | Sockets per actor, bounded by the app and process ceilings. |
-| `wasmkeep_socket_queued_bytes` | gauge | none | Bytes the process's sockets hold queued toward their clients. |
-| `wasmkeep_socket_queued_bytes_limit` | gauge | none | The process's ceiling on those bytes (`--max-queued-bytes-per-node`). |
-| `wasmkeep_socket_queue_refused_total` | counter | `scope` (`socket`, `client`, `app`, `process`, `channel`) | Messages an actor's `send` was refused with backpressure because a queued-byte ceiling was reached (`client`: one client address's share; `channel`: a channel socket's allowance). |
-| `wasmkeep_channel_sockets` | gauge | none | Channel sockets open now (ADR 0050). |
-| `wasmkeep_channels` | gauge | `leg` (`local`, `relayed`) | Channels open now: to an actor on this node, or relayed to its owner. |
-| `wasmkeep_channel_handshakes_total` | counter | `outcome` (`accepted`, `refused`, `off`, `draining`) | Handshakes offering channels: accepted by the front, refused by it, offered to a node with channels off, refused by a draining node. |
-| `wasmkeep_channel_subscribes_total` | counter | `outcome` (`open`, `refused`, `path`, `duplicate`, `rate`, `capacity`, `unavailable`, `cancelled`) | Channel subscribes, by how they ended. |
-| `wasmkeep_channel_closes_total` | counter | `reason` (`client`, `actor`, `moved`, `stalled`, `credit`, `slow`, `budget`, `socket`) | Open channels closed (`budget`: a relayed channel's buffer met a shared queued-byte ceiling). |
-| `wasmkeep_channel_socket_closes_total` | counter | `reason` (`protocol`, `control`, `idle`, `going`, `transport`) | Channel sockets closed. |
-| `wasmkeep_admission_refused_total` | counter | `reason` (`access`, `capacity`, `overloaded`, `unavailable`, `wrong_app`, `moving`) | Requests, WebSocket upgrades and actor calls refused before their event ran; under `unavailable`, also the actor calls whose callee's event ran and ended with no answer (see `wasmkeep_admission_unavailable_total`). |
-| `wasmkeep_admission_unavailable_total` | counter | `cause` (`unconfigured`, `existence`, `ownership`, `refused`, `deploy`, `activation`, `restored`, `late`, `cut`, `trapped`, `no_response`, `panicked`, `stopping`, `interrupted`, `init`) | Requests and actor calls this node could not run now ("this node cannot run the actor now", 503), by why: a required value not set, an existence check without an answer, ownership not settled now (the bucket, this node's lease, a record being removed, a cooldown), the app's actors refused on this node (its secrets, a deleted app, an ownership format), a newer deploy than the node's, an activation cut, an actor restored a moment ago that waits before it runs again (`restored`), another node's call that was sent more than 30 s ago, or a call by an actor this node lost meanwhile (`late`). Actor calls also count here when the callee's event ran and ended with no answer: `cut` (its wall clock, a lease lapse, a failed batched upload or a stop's deadline cut it), `trapped` (the guest trapped, or the host failed the event), `no_response` (the guest returned without setting a response), `panicked` (the event panicked) and `interrupted` (the event was dropped with its actor while the node stopped). These events may have partly run. The caller then gets `callee unavailable: ` followed by why. They also count when the call did not run: `stopping` (the node is stopping) or `init` (the callee's state could not be created). Each is also counted in `wasmkeep_admission_refused_total{reason="unavailable"}`, and logged at WARN with the actor and why, the first of each cause in a minute. |
-| `wasmkeep_rate_limit_requests_total` | counter | `outcome` (`admitted`, `quota`, `capacity`, `invalid_key`) | Ingress admission decisions. |
-| `wasmkeep_rate_limit_active_keys` | gauge | none | Ingress client buckets retained on this process. |
+| `wasmkeep_app_requests_per_second` | gauge | app | Requests that the app earns per second on this node. Only for apps with a rate limit, as are the next two. |
+| `wasmkeep_app_request_burst` | gauge | app | The most it can save up, and what it starts with. |
+| `wasmkeep_app_limit_refusals_total` | counter | app, `reason` (`request_rate`) | Requests, upgrades and subscriptions refused by that limit. |
+| `wasmkeep_app_actor_cpu_budget_seconds` | gauge | app | Guest CPU allowed for each actor event. |
+| `wasmkeep_app_sql_cpu_budget_seconds` | gauge | app | SQLite CPU allowed for each actor event. |
+| `wasmkeep_app_sql_slots` | gauge | app | SQLite calls allowed at once. Only for apps with `max-sql-in-flight`, as are the next four. |
+| `wasmkeep_app_sql_slots_in_use` | gauge | app | Slots taken now, work that waits for a thread included. |
+| `wasmkeep_app_sql_waits_total` | counter | app | Calls that had to wait for a slot. |
+| `wasmkeep_app_sql_wait_seconds_total` | counter | app | Time they waited, cancelled waits included. |
+| `wasmkeep_app_sql_wait_timeouts_total` | counter | app | Waits that lasted until the event's deadline. The event is then cut. |
+
+## Refused requests
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `wasmkeep_admission_refused_total` | counter | `reason` | Requests, WebSocket upgrades and actor calls refused before their event ran. Counted once, by the node that answered. Alarms are not in it. |
+| `wasmkeep_admission_unavailable_total` | counter | `cause` | Why a request or call got `unavailable`. |
+| `wasmkeep_rate_limit_requests_total` | counter | `outcome` | Decisions of a project's [ingress limits](project-file.md#limitsname): `admitted`; `quota` (429, limit reached); `capacity` (429, no room to remember one more client); `invalid_key` (400). |
+| `wasmkeep_rate_limit_active_keys` | gauge | none | Clients remembered for those limits: at most 4,096 for each app and 65,536 for the process. |
+| `wasmkeep_requests_abandoned_total` | counter | none | Requests and calls not run because the caller had left while they waited. Large or streamed requests are not checked. |
+| `wasmkeep_slow_routes_cut_total` | counter | none | Requests, calls, sockets and alarms that gave up after 250 ms on finding out who holds their actor, because 512 on the node, or 64 for the actor, already waited longer. They still run, more slowly. Rising: a slow bucket under load. |
+
+**Reasons of `wasmkeep_admission_refused_total`:**
+
+| `reason` | Status | Why |
+|---|---|---|
+| `access` | 403, or 404 for an `existing` class | The class's access rule. Rising: a client or a link aims at an actor that it may not reach. |
+| `capacity` | 503 | No room for one more actor in memory, or a socket limit. See [Is the node full?](../operate/monitoring.md#is-the-node-full) |
+| `overloaded` | 429, or 503 for a WebSocket | The actor's queue is full. |
+| `unavailable` | 503 | The node cannot run the actor now. The next table says why. |
+| `wrong_app` | 503 | Another node sent a request for another app. Two apps share a cluster port, or a front door mixes them up. |
+| `moving` | 503 | A WebSocket for an actor that is moving away. Normal during a drain or a rolling restart. |
+
+A 503 while an actor changes nodes is not a refusal, and is not counted.
+
+**Causes of `wasmkeep_admission_unavailable_total`.** The first of each cause in
+a minute is logged at WARN with the actor and the reason.
+
+| `cause` | Why |
+|---|---|
+| `unconfigured` | A required value is not set. |
+| `existence` | The node could not check whether an actor of an `existing` class is there. |
+| `ownership` | Who holds the actor cannot be settled now: the bucket, this node's lease, or a delete that is still being finished. |
+| `refused` | This node refuses the app's actors: its secrets, a deleted app, or a storage format that other nodes lack. |
+| `deploy` | The actor already ran a newer deploy than this node has. |
+| `activation` | The actor's start was cut. |
+| `restored` | The actor was [restored a moment ago](../operate/actor-data-access.md#while-a-restored-actor-waits). |
+| `late` | A call that was sent more than 30 s ago, or by an actor that this node lost meanwhile. Not run. |
+| `stopping`, `init` | The node is stopping, or the actor's state could not be created. Not run. |
+| `cut`, `trapped`, `no_response`, `panicked`, `interrupted` | Actor calls only. The event ran and gave no answer: stopped by the host, trapped, returned nothing, panicked, or the node stopped. **It may have run in part.** |
+
+## Sockets and channels
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `wasmkeep_websockets_open` | gauge | none | WebSockets of actors on this node, closing ones included. |
+| `wasmkeep_socket_sessions` | gauge | none | All socket sessions of the process: also relays to other nodes, and upgrades still opening. |
+| `wasmkeep_socket_limit_requested` | gauge | none | Sessions you asked for. |
+| `wasmkeep_socket_limit_effective` | gauge | none | Sessions that the open-files limit allows. |
+| `wasmkeep_socket_actor_limit_requested` | gauge | none | Sockets for each actor, as asked for. |
+| `wasmkeep_socket_actor_limit_effective` | gauge | none | Sockets for each actor, within the app and process limits. |
+| `wasmkeep_socket_queued_bytes` | gauge | none | Bytes waiting for slow clients. |
+| `wasmkeep_socket_queued_bytes_limit` | gauge | none | The most that may wait (`--max-queued-bytes-per-node`). |
+| `wasmkeep_socket_queue_refused_total` | counter | `scope` | Messages refused with backpressure, by the [ceiling](socket-limits.md#queued-bytes) that was reached: `socket`, `client` (one address), `app`, `process`, `channel`. |
+| `wasmkeep_websocket_owner_closes_total` | counter | `reason` | WebSockets closed with 1012 because the actor left this node; clients reconnect. `lease_lapse`, `drain`, `move`: as named. `event`, `sweep`: the node found another owner. These two stay near zero. |
+| `wasmkeep_websocket_sweep_reads_total` | counter | none | Bucket reads that check who owns the rooms with sockets here, once a minute. |
+| `wasmkeep_websocket_sweep_unreadable_total` | counter | `read` (`owner`, `parked`) | Records that this check could not read. Above 0: a record in the bucket is damaged. |
+| `wasmkeep_parked_records` | gauge | none | Rooms that sleep here with their WebSockets open. They wake on this node. |
+| `wasmkeep_parked_wakes_total` | counter | none | Wakes of such rooms. |
+| `wasmkeep_parked_releases_total` | counter | `reason` (`last_socket`, `drain`, `move`, `lapse`, `stop`) | Such rooms given up: the last socket closed, a drain, a move, a lost lease or a clean stop. |
+| `wasmkeep_write_idle_cuts_total` | counter | none | Connections closed because the client stopped reading its answer for the [write-idle limit](security.md#limits-at-a-glance). |
+
+Channels are several actors over one WebSocket
+([ADR 0050](../adr/0050-channels-several-actors-over-one-websocket.md)):
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `wasmkeep_channel_sockets` | gauge | none | WebSockets that carry channels. |
+| `wasmkeep_channels` | gauge | `leg` (`local`, `relayed`) | Channels open now, to an actor here or on another node. |
+| `wasmkeep_channel_handshakes_total` | counter | `outcome` (`accepted`, `refused`, `off`, `draining`) | Clients that offered channels. `off`: channels are turned off on this node. |
+| `wasmkeep_channel_subscribes_total` | counter | `outcome` | How a subscribe ended: `open`; `refused` by the front or the actor; `path` not allowed; `duplicate`; `rate` limit; `capacity`; `unavailable` actor or node; `cancelled` by the client. |
+| `wasmkeep_channel_closes_total` | counter | `reason` | Why a channel ended: `client`; `actor`; `moved` (1012); `stalled` (no credit for 60 s) or `slow`, a client that stopped reading; `credit`, a client that sent too much; `budget`, the node short of room; `socket` closed. |
+| `wasmkeep_channel_socket_closes_total` | counter | `reason` | Why the socket ended: `protocol` (bad frame), `control` (too many control frames), `idle`, `going` (drain, stop or new front), `transport`. |
 
 ## Events and actors
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `wasmkeep_events_total` | counter | app, `class`, `kind`, `outcome` | Events run. |
-| `wasmkeep_event_duration_seconds` | histogram | app, `class`, `kind` (`fetch`, `alarm`, `websocket`, `other`) | How long guest events ran. |
-| `wasmkeep_event_fuel` | histogram | app, `class`, `kind` (`fetch`, `alarm`, `websocket`, `other`) | Wasmtime fuel units consumed per guest event; excludes host work. |
-| `wasmkeep_event_cuts_total` | counter | `reason` (`wall`, `lease`, `replica`, `stop`) | Events stopped by the host. |
-| `wasmkeep_instantiate_seconds` | histogram | none | Instantiating an actor's component. |
-| `wasmkeep_wakes_total` | counter | none | Actors brought into memory (created or woken). |
-| `wasmkeep_hibernations_total` | counter | none | Actors that left memory (idle, evicted, deleted or shut down). |
-| `wasmkeep_requests_abandoned_total` | counter | none | Requests and actor calls not run because their sender had gone while they waited in the actor's queue. |
-| `wasmkeep_mailbox_wait_seconds` | histogram | app, `class` | Time from an accepted enqueue to the start of the mailbox job. |
-| `wasmkeep_mailbox_host_work_seconds` | histogram | app, `class`, `work` | Exclusive mailbox host work time. |
-| `wasmkeep_durable_write_seconds` | histogram | none | `exec-durable`, from the call until it returns: the write is durable then. In a `gated` class that is the commit on this node; the wait for the bucket is in `wasmkeep_gated_answer_wait_seconds`. |
-| `wasmkeep_alarm_deliveries_total` | counter | app, `class`, `outcome` (`ran`, `stale`, `duplicate`, `deferred`) | Alarm deliveries run in actor mailboxes. |
-| `wasmkeep_alarm_stale_hints_total` | counter | app, `class` | Stale alarm hint clear attempts. |
-| `wasmkeep_alarm_admission_retries_total` | counter | none | Alarm deliveries rescheduled after a mailbox admission refusal. |
-| `wasmkeep_alarm_dropped_deliveries_total` | counter | none | Alarm deliveries the mailbox dropped before they answered, rescheduled with backoff. |
-| `wasmkeep_actor_deletes_total` | counter | `how` (`self`, `self_durable`, `operator`, `expired`) | Actor deletes recorded. |
-| `wasmkeep_actor_delete_failures_total` | counter | `how` (same values) | Actor deletes that failed to be recorded (the data stays). |
-| `wasmkeep_expiry_passes_total` | counter | none | Idle-expiry passes this node ran as the collecting node. |
-| `wasmkeep_expiry_candidates_total` | counter | none | Idle actors the expiry passes found and acted on. |
-| `wasmkeep_expiry_due` | gauge | none | Ownership records past their class's idle limit, with no alarm entry in the part of the index read and none armed on this node, in the windows the last idle-expiry pass of this node listed (at most ten pages of each class, from where the pass before stopped); 0 while the node does not collect. |
-| `wasmkeep_expiry_kept_total` | counter | `reason` (`changed`, `alarm`, `sharded_map`, `aggregation_tree`, `large_room`, `directory`, `socket`, `active`, `limit`, `deleted`, `failed`) | Idle-expiry candidates kept. |
-| `wasmkeep_records_removed_total` | counter | `by` (`pass`, `expiry`, `finisher`) | Ownership records of ended actors removed with their last history (ADR 0054). |
-| `wasmkeep_local_reclaimed_total` | counter | `reason` | Copies reclaimed for a removed actor (`removed`) or after the keep time (`unused`). |
-| `wasmkeep_local_reclaimed_bytes_total` | counter | `reason` | Bytes reclaimed for the same two reasons. |
-| `wasmkeep_local_copies` | gauge | app | Older databases of the app's actors that restores set aside on this node's disk, counted at the start and every hour (ADR 0054, amendment 33). |
-| `wasmkeep_local_copies_bytes` | gauge | app | Bytes those copies take. |
-| `wasmkeep_local_copies_not_in_use` | gauge | app | [Local copies not in use](../monitoring.md#local-copies-not-in-use) on this node at the last complete walk. Absent until a first walk has ended. |
-| `wasmkeep_local_copies_not_in_use_bytes` | gauge | app | Bytes of those copies. |
-| `wasmkeep_local_copies_not_in_use_oldest_seconds` | gauge | app | Seconds since the oldest database among them was last modified, at the end of that walk; 0 with none. |
-| `wasmkeep_local_copy_scan_timestamp_seconds` | gauge | app | Unix time when the last complete walk ended. |
-| `wasmkeep_local_copy_scan_entries_total` | counter | app | Directory entries visited, repeat visits included. |
-| `wasmkeep_local_copy_scan_stats_total` | counter | app | File metadata lookups, those of absent files included. |
-| `wasmkeep_local_copy_scan_errors_total` | counter | app | Walks given up because a directory or a file's metadata could not be read. |
+| `wasmkeep_events_total` | counter | app, `class`, `kind` (`request`, `alarm`, `websocket`, `init`), `outcome` (`ok`, `failed`) | Events run. `failed`: trapped, stopped by the host, or the handler returned an error. No metric splits traps by reason; the log does. |
+| `wasmkeep_event_duration_seconds` | histogram | app, `class`, `kind` (`fetch`, `alarm`, `websocket`, `other`) | How long the handler ran, waiting for the host included. `fetch` is HTTP and actor calls. |
+| `wasmkeep_event_fuel` | histogram | app, `class`, `kind` (same) | Guest work in Wasmtime [fuel](#fuel), whatever the speed of the machine. |
+| `wasmkeep_event_cuts_total` | counter | `reason` | Events stopped by the host: `wall` (too long), `lease` (the node lost the actor), `replica` (its writes could not be saved), `stop`. |
+| `wasmkeep_mailbox_wait_seconds` | histogram | app, `class` | How long an accepted event waited for its turn. |
+| `wasmkeep_mailbox_host_work_seconds` | histogram | app, `class`, `work` | Time the host kept an actor busy outside its handler. [The kinds of work](#work-of-the-host). |
+| `wasmkeep_instantiate_seconds` | histogram | none | Time to create an actor's instance: the cost of a wake. |
+| `wasmkeep_wakes_total` | counter | none | Actors brought into memory. |
+| `wasmkeep_hibernations_total` | counter | none | Actors that left memory. Both high: the idle timeout may be too short. |
+| `wasmkeep_durable_write_seconds` | histogram | none | How long `exec-durable` took. In a `gated` class it returns at the local commit: read `wasmkeep_gated_answer_wait_seconds` instead. |
+| `wasmkeep_actor_deletes_total` | counter | `how` (`self`, `self_durable`, `operator`, `expired`) | Actors deleted: by themselves, by `wasmkeep actor delete`, or by [idle expiry](../operate/cluster-operations.md#idle-expiry). |
+| `wasmkeep_actor_delete_failures_total` | counter | `how` (same) | Deletes that failed. The data stays. Rising: the bucket refuses writes. |
 
-## Cluster, leases and failover
+### Alarm deliveries
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `wasmkeep_forwards_total` | counter | `kind` (`request`, `websocket`, `call`) | Requests and calls sent to the node that owns the actor. |
-| `wasmkeep_failover_waits_total` | counter | `kind` (`request`, `websocket`), `outcome` | Requests kept for an actor whose node was dead or stopping, instead of a 503 at once, by how the wait ended. |
-| `wasmkeep_slow_routes_cut_total` | counter | none | Requests, calls, sockets and alarms that no longer waited for a slow read of an ownership record because 512 on the node, or 64 for the same actor, already did. |
-| `wasmkeep_failovers_total` | counter | none | Actor leases taken from another node whose lease expired without being released. |
-| `wasmkeep_node_lease_writes_total` | counter | none | Node lease (heartbeat) writes that reached the bucket. |
-| `wasmkeep_node_lease_failures_total` | counter | none | Node lease writes that failed or timed out. |
-| `wasmkeep_node_lease_conflicts_total` | counter | `found` (`landed`, `unchanged`, `older`) | Node lease writes the bucket refused although the lease is still this process's, by what a read then found. |
-| `wasmkeep_lease_reads_behind_total` | counter | none | Older or superseded node lease bodies read again. Excludes live reads crossing a fence of the same instance and date. |
-| `wasmkeep_node_lease_removals_total` | counter | `outcome` (`removed`, `fenced`, `ended`, `changed`, `unfinished`, `named`, `failed`) | What this node, as its app's remover, did with released, fenced and stale node leases and marks a removal left behind, by outcome. |
-| `wasmkeep_lease_reads_stale_total` | counter | none | Ownership judgements refused because every lease read was behind and at least one was older or superseded. Fence crossings alone do not count. |
-| `wasmkeep_lease_reads_unpinned_total` | counter | none | Newest node lease bodies replaced by the newest older one read since, after older bodies were read for ttl plus grace with none confirming them. |
-| `wasmkeep_node_lease_write_milliseconds` | histogram | none | One node lease write, from its send to its answer. |
-| `wasmkeep_node_fences_total` | counter | none | Fences this node wrote over a node that stopped renewing its lease. |
-| `wasmkeep_node_hellos_total` | counter | none | Signed hellos from peers that just started, each asking for a listing of the nodes. |
-| `wasmkeep_releases_after_lapse_total` | counter | none | Actors this node released after its lease ran out, before it saw the lapse. |
-| `wasmkeep_listing_seconds` | histogram | none | One round of reads (or a first listing) of the cluster's heartbeats, once a period for the process, with the view and pins it refreshes. |
-| `wasmkeep_heartbeat_read_milliseconds` | histogram | none | One read of a peer's heartbeat; timed-out ones at the read attempt. |
-| `wasmkeep_heartbeat_age_milliseconds` | histogram | none | How old each peer's heartbeat was when this process applied it, by its clock; once per read, the process's own node ids left out. |
-| `wasmkeep_heartbeat_read_failures_total` | counter | none | Reads of a peer's heartbeat that failed or timed out. |
-| `wasmkeep_heartbeat_early_reads_total` | counter | none | Peers' heartbeats read before the next round because the trust in them would have ended before it. |
-| `wasmkeep_signatures_refused_full_total` | counter | `record` (`calls`, `control`, `ingress`) | Node calls refused because the record of used signatures was full. |
-| `wasmkeep_signatures_public_dropped_total` | counter | none | Signed calls on the public port, refused anyway, not recorded because their record was full. |
-| `wasmkeep_signatures_before_start_total` | counter | none | Node calls refused because they were signed before this node started. |
-| `wasmkeep_unverified_markers_refused_total` | counter | none | Actor requests and WebSocket upgrades refused with 503 by the take or alarm hand-off marker check, including on standalone nodes. Earlier signature refusals do not reach this check. |
-| `wasmkeep_signatures_bad_total` | counter | none | Node calls refused because their signature did not hold (bad, expired or misaddressed). |
-| `wasmkeep_websocket_owner_closes_total` | counter | `reason` (`event`, `sweep`, `lease_lapse`, `drain`, `move`) | WebSockets closed with 1012 because this node no longer owned their actor. |
-| `wasmkeep_websocket_sweep_reads_total` | counter | none | Ownership records the WebSocket owner sweep read. |
-| `wasmkeep_websocket_sweep_unreadable_total` | counter | `read` (`owner`, `parked`) | Ownership records the sweep could not decode and passed over. |
-| `wasmkeep_https_connections_total` | counter | `outcome` (`ok`, `failed`, `timed_out`, `address_full`) | Connections to the HTTPS port, by how their handshake ended. |
-| `wasmkeep_https_certificate_end_seconds` | gauge | `name` | When a certificate of the HTTPS port ends, in seconds since 1970, by the first name it is for. |
-| `wasmkeep_https_certificate_refused` | gauge | `name` | 1 while the files of a certificate of the HTTPS port hold another that is not taken, or while the bucket has one that is not good. |
-| `wasmkeep_certificate_orders_total` | counter | `name`, `outcome` (`ordered`, `failed`) | Certificates that this node ordered for the hostname, and attempts that failed. |
-| `wasmkeep_certificate_order_failures` | gauge | `name` | Attempts to order the certificate of the hostname that failed in a row, on whatever node; at least 1 while none can be made. 0: all is well. |
-| `wasmkeep_write_idle_cuts_total` | counter | none | Connections closed because the client took nothing of a waiting answer for the write-idle limit. |
-| `wasmkeep_parked_records` | gauge | none | Ownership records kept for actors that hibernated with sockets open on this node. |
-| `wasmkeep_parked_wakes_total` | counter | none | Wakes of an actor whose record was parked on this node. |
-| `wasmkeep_parked_releases_total` | counter | `reason` (`last_socket`, `drain`, `move`, `lapse`, `stop`) | Parked ownership records released. |
+| `wasmkeep_alarm_deliveries_total` | counter | app, `class`, `outcome` | How a delivery ended. `ran`: the alarm ran. `stale`: the alarm had moved or was cleared. `duplicate`: already run here. `deferred`: not now, for example another node owns the actor or the bucket does not answer. |
+| `wasmkeep_alarm_stale_hints_total` | counter | app, `class` | Cleanups after a stale delivery, failed ones included. |
+| `wasmkeep_alarm_admission_retries_total` | counter | none | Deliveries put off because the node or the actor's queue was full. |
+| `wasmkeep_alarm_dropped_deliveries_total` | counter | none | Deliveries lost when the actor failed to start or its event stopped. Tried again up to six times, then at the next event or sweep. |
+
+Each `stale` delivery costs bucket requests. This ratio should be near zero:
+
+```promql
+sum by (tenant, app, class) (rate(wasmkeep_alarm_deliveries_total{outcome="stale"}[5m]))
+/
+sum by (tenant, app, class) (rate(wasmkeep_alarm_deliveries_total{outcome="ran"}[5m]))
+```
+
+### Work of the host
+
+Values of `work` in `wasmkeep_mailbox_host_work_seconds`:
+
+| `work` | What the host did |
+|---|---|
+| `restore` | Took the actor over, read it from the bucket and prepared it. |
+| `stale_alarm_hint` | Cleaned up after a stale alarm. |
+| `complete_uploads` | Finished uploads in the background. |
+| `snapshot_copy` | Copied the database of a batched actor for a snapshot. Grows with its size. |
+| `flush_to_barrier` | Flushed writes to the bucket. |
+| `hibernate` | Put the actor to sleep. |
+| `other` | The rest: strict writes to the bucket, batched work between events, alarm records, moves, deletes. |
+
+### Fuel
+
+Fuel counts guest instructions, mostly one unit each. It does not depend on the
+machine's speed or load. More fuel means that the guest did more; the same fuel
+over a longer time means a slower host or machine.
+
+Compare only the same component on the same Wasmtime version. A failed event can
+be undercounted. Do not bill by fuel. Mean fuel of an event:
+
+```promql
+sum by (tenant, app, class, kind) (rate(wasmkeep_event_fuel_sum[5m]))
+/
+sum by (tenant, app, class, kind) (rate(wasmkeep_event_fuel_count[5m]))
+```
+
+## Node leases and heartbeats
+
+A node writes its lease, also called its heartbeat, to the bucket every few
+seconds. Other nodes read it. [How it works](../operate/cluster.md).
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `wasmkeep_node_lease_writes_total` | counter | none | Lease writes that reached the bucket. |
+| `wasmkeep_node_lease_failures_total` | counter | none | Lease writes that failed or timed out. After two in a row the lease can run out: the node is then not ready and gives its actors up. Alert on the first. |
+| `wasmkeep_node_lease_write_milliseconds` | histogram | none | Time of one lease write. A timeout counts as the time allowed, 2 s by default. |
+| `wasmkeep_node_lease_conflicts_total` | counter | `found` (`landed`, `unchanged`, `older`) | Lease writes refused by the bucket though the lease is still ours. One alone is harmless. `older` again and again: look at the clock. |
+| `wasmkeep_heartbeat_age_milliseconds` | histogram | none | Age of the other nodes' heartbeats when read. A node is trusted up to 10 s by default. A 99th percentile near that: the bucket is too slow. |
+| `wasmkeep_heartbeat_read_milliseconds` | histogram | none | Time of one read of another node's heartbeat. |
+| `wasmkeep_heartbeat_read_failures_total` | counter | none | Such reads that failed. |
+| `wasmkeep_heartbeat_early_reads_total` | counter | none | Heartbeats read early because trust in them was about to end. Zero on a healthy bucket. |
+| `wasmkeep_listing_seconds` | histogram | none | One round of reads of all heartbeats. Near 10 s, nodes begin to refuse each other. |
+| `wasmkeep_clock_offset_milliseconds` | gauge | `to` (`bucket`, `nodes`) | How far this node's clock is ahead of the bucket's and of the other nodes', to about half a second. Behind is negative. `nodes` beyond 1,500: fix the machine's time service. Only `bucket` far off: the bucket's clock is wrong. Absent while not known. |
+| `wasmkeep_node_fences_total` | counter | none | Dead or cut-off nodes that this node shut out. |
+| `wasmkeep_node_hellos_total` | counter | none | Nodes that announced their start to this one. |
+| `wasmkeep_node_lease_removals_total` | counter | `outcome` | Cleanup of old leases, by one node of the app. `removed`, `fenced`, `ended`: done. `changed`: a node started under that id. `unfinished`, `failed`: tried again. `named`: kept, since an actor's record still names that node. |
+| `wasmkeep_lease_reads_behind_total` | counter | none | Old lease contents that the bucket returned, read again. |
+| `wasmkeep_lease_reads_stale_total` | counter | none | Decisions on ownership refused because three reads were all behind. |
+| `wasmkeep_lease_reads_unpinned_total` | counter | none | Times the node fell back to an older lease because no read confirmed the newer one: a clock ran ahead or stepped back. |
+
+## Failovers
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `wasmkeep_failovers_total` | counter | none | Actors taken from a node that died, was cut off, or stopped without letting them go. Counted on the node that took them. A normal hand-over is not in it. Near zero outside incidents. |
+| `wasmkeep_failover_waits_total` | counter | `kind` (`request`, `websocket`), `outcome` | Requests kept until an actor could be taken over, in place of a 503 at once. Outcomes below. |
+| `wasmkeep_takeover_seconds` | histogram | `step` (`fenced`, `taken`) | Time from the moment that a dead node's actors were free (15 s after its last lease write) until this node fenced it, and took each actor. A long `taken` can just be an actor that nobody called. |
+| `wasmkeep_releases_after_lapse_total` | counter | none | Actors that this node released after its own lease ran out. They move without a fence or a failover count. A lower bound. |
+| `wasmkeep_forwards_total` | counter | `kind` (`request`, `websocket`, `call`) | Requests, sockets and calls sent to the node that holds the actor. |
+| `wasmkeep_early_objects_total` | counter | `outcome` (`read`, `used`, `dropped`) | Actor data read while its node was only suspected dead, and whether it was of use. Many `dropped`: wasted requests. |
+
+**Outcomes of `wasmkeep_failover_waits_total`:**
+
+| `outcome` | What the caller got |
+|---|---|
+| `served` | An answer from this node, which took the actor. |
+| `forwarded` | An answer from another node, which took it first. |
+| `owner_alive` | An answer from the owner, which came back. |
+| `expired` | 503: the wait ran out. It is shorter than the takeover (`--failover-wait-secs`), or no node could fence the dead one. |
+| `over_cap` | 503 at once: this node already kept a quarter of its connection limit, or 64 requests for that actor. |
+| `shutdown`, `lease_lost` | 503: this node began to stop, or lost its lease. |
+| `left` | Nothing: the client left, and the request never ran. |
+| `answered_other` | Another answer: the node was full, the takeover failed, or an access rule refused it. |
+
+## Calls between nodes
+
+[What a refused signature means](../operate/troubleshooting.md#signature-refusals).
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `wasmkeep_signatures_bad_total` | counter | none | Calls that claim to come from a node, with a signature that does not hold. Should stay at 0. Rising: a clock off by over a minute, two clusters that share addresses, or somebody probing. |
+| `wasmkeep_signatures_before_start_total` | counter | none | Calls signed before this node started; the sender signs again. A few after a start are normal. A steady rise: a node's clock is behind, or replays. |
+| `wasmkeep_signatures_refused_full_total` | counter | `record` (`calls`, `control`, `ingress`) | Calls refused because the record of used signatures was full (500,000, 50,000 and 4,096). |
+| `wasmkeep_signatures_public_dropped_total` | counter | none | Signed calls on the public port, refused anyway, that could not be recorded. Rising: somebody holds the cluster secret, or a node calls the wrong port. |
+| `wasmkeep_unverified_markers_refused_total` | counter | none | Requests refused with 503 because they carry a node's marker for a take or an alarm hand-off without proof. |
+
+## HTTPS and certificates
+
+For the [HTTPS port](../deploy/https.md).
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `wasmkeep_https_connections_total` | counter | `outcome` (`ok`, `failed`, `timed_out`, `address_full`) | Connections, by how the handshake ended. `timed_out`: 10 s. `address_full`: the client's address holds too many (`--max-connections-per-address`). |
+| `wasmkeep_https_certificate_end_seconds` | gauge | `name` | When the certificate ends, as Unix time. Alert at 14 days. |
+| `wasmkeep_https_certificate_refused` | gauge | `name` | 1 while the node refuses a new certificate from its files or the bucket. It serves the one before. The log says why. |
+| `wasmkeep_certificate_orders_total` | counter | `name`, `outcome` (`ordered`, `failed`) | Certificates that this node ordered. One node does it for all. |
+| `wasmkeep_certificate_order_failures` | gauge | `name` | Failed orders in a row, on any node. `wasmkeep cluster status` says why. |
 
 ## Placement
 
+A node that wakes an actor can send it to a lighter node
+([how it scales](../operate/failover-and-scaling.md)).
+
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `wasmkeep_placements_total` | counter | app, `kind`, `outcome` | Wake-ups this node sent to another node ([ADR 0041](../adr/0041-placement-at-wake-up.md)). |
-| `wasmkeep_placements_received_total` | counter | app, `outcome` | Placed wake-ups received. |
-| `wasmkeep_placement_kept_total` | counter | app, `reason` | Placeable wake-ups kept on this node. |
-| `wasmkeep_placement_apart_total` | counter | app, `outcome` | Wake-ups of an actor whose companion this node held (apart). |
-| `wasmkeep_reseal_actors` | gauge | app, `state` (`waiting`, `collecting`, `stuck`) | Actors whose old history this node is not done with, while an app's old history is sealed again ([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)): `waiting` is tried again soon; `collecting` was written, and its old objects wait for the retention window; `stuck` is what the pass cannot do (the log names three). Of the actors that nobody holds, on the app's collecting node only. |
-| `wasmkeep_resealed_actors_total` | counter | app, `outcome` (`written`, `collecting`, `clean`, `removed`, `elsewhere`, `busy`, `stuck`, `failed`) | Actors looked at for that, by what came of it. |
-| `wasmkeep_ownership_anchors_total` | counter | app, `outcome` (`written`, `failed`) | Ownership records written once more before the actor ran: a hold before this one was lost, and an upload of it may still land ([ADR 0068](../adr/0068-which-history-is-an-actors.md)). After `failed` the event is not run, and the actor is given up. |
-| `wasmkeep_unproven_actors` | gauge | app, `state` (`waiting`, `witness`, `stuck`) | Sleeping actors whose ownership record does not say yet what their history is, so that a backup marks them as provisional ([ADR 0068](../adr/0068-which-history-is-an-actors.md)). The app's collecting node goes over them every half hour and has the record say it: `waiting` is still to be looked at or done; `witness` needs writes that a witness has, which the actor's next wake fetches; `stuck` was taken and its restore failed (the log says why), and is tried again a day later. Not counted: an actor with a name so long that its key has only a hash, one without an ownership record, and one whose last holder's lease may still run, which a later round takes. 0 on the other nodes. |
-| `wasmkeep_proved_actors_total` | counter | app, `outcome` (`stamped`, `elsewhere`, `later`, `stuck`, `failed`) | Actors taken for that, by what came of it. |
-| `wasmkeep_restore_late_objects_total` | counter | app | Uploads that landed after their hold had ended and are not of the history that the actor's ownership record names, left out of its restores, once per restore ([ADR 0068](../adr/0068-which-history-is-an-actors.md)). No acknowledged write is in them. |
-| `wasmkeep_restore_left_out_objects_total` | counter | app | Objects that an encrypted app takes no more (in the clear, or under a retired data key), left out of its actors' restores since no acknowledged write can be in them ([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)). |
-| `wasmkeep_resealing` | gauge | app | 1 while this node seals an app's old history again; 0 on a node with `--no-resealing`, or once it is over. |
-| `wasmkeep_sealed_writes_refused_total` | counter | app | Writes not sent because this node refuses the app for its encryption ([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)). |
-| `wasmkeep_state_keys_denied` | gauge | app | 1 while this node may not read how the app is encrypted in the bucket ([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)). |
-| `wasmkeep_placement_spread_total` | counter | app, `outcome` | Wake-ups of a big room's edge spread over the live nodes (spread). |
-| `wasmkeep_placement_fill` | gauge | app, `kind` (`residents`, `sockets`) | This node id's fill, in thousandths. |
-| `wasmkeep_rebalance_misplaced` | gauge | app | Spread actors held here whose home is another node ([ADR 0040, section 14](../adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#14-edges-spread-over-the-nodes-amended-2026-11-22)). |
-| `wasmkeep_rebalance_moves_total` | counter | app, `outcome` (`moved`, `taken_elsewhere`, `busy`, `failed`) | Moves of a spread actor to its home. |
-| `wasmkeep_rebalance_sockets_closed_total` | counter | app | Sockets those moves closed with 1012. |
-| `wasmkeep_rebalance_paused` | gauge | app, `reason` | 1 for the reason the rebalance is paused. |
-| `wasmkeep_load_moves_started_total` | counter | app | Moves of running actors by load started ([ADR 0057](../adr/0057-moving-running-actors-by-load.md)). |
+| `wasmkeep_placement_fill` | gauge | app, `kind` (`residents`, `sockets`) | How full this node is, in thousandths. |
+| `wasmkeep_placements_total` | counter | app, `kind` (`request`, `call`), `outcome` | Wake-ups sent to a lighter node. `placed`: it answered. `refused`, `unsent`: run here instead. `failed`: it may have run there, and the caller got an error. |
+| `wasmkeep_placements_received_total` | counter | app, `outcome` | Wake-ups received. `acquired`: run here. `fuller`, `returned`, `apart`, `refused`: sent back, since this node was not the lighter one, had just sent one there, holds the actor's companion, or could not. |
+| `wasmkeep_placement_kept_total` | counter | app, `reason` | Wake-ups kept here. `floor`: the node is nearly empty. `band`: not 25% fuller than the other. `budget`: enough sent for now. `no_candidate`: no node takes them. `unsigned`: no proof could be sent. |
+| `wasmkeep_placement_apart_total` | counter | app, `outcome` (`sent`, `alone`) | Actors kept apart from a companion, such as a room and its pusher. `alone`: no other node could take it. |
+| `wasmkeep_placement_spread_total` | counter | app, `outcome` | Parts of a big room spread over the nodes. `sent` to its home; `here`; `home`: a socket relayed to its home; `home_failed`: woken here instead. |
+
+How to read them:
+
+- Only `floor` and `band`: the nodes are level. All is well.
+- `acquired` rising on a new node: it is filling up.
+- `refused` or `fuller` rising steadily: heartbeats are late. Look at
+  `wasmkeep_listing_seconds`.
+- `failed`: callers got a 503. The chosen node died meanwhile.
+- `no_candidate` with uneven fills: the others run with `--no-placement`, or
+  their heartbeats are old.
+
+### Moves of running actors
+
+Parts of a big room go back to their home node after a restart
+(`wasmkeep_rebalance_*`). With `--rebalance-by-load`, off by default, running
+actors leave a node that stays too full (`wasmkeep_load_moves_*`,
+[ADR 0057](../adr/0057-moving-running-actors-by-load.md)).
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `wasmkeep_rebalance_misplaced` | gauge | app | Parts of big rooms here whose home is another node. 0 once a restart has settled. |
+| `wasmkeep_rebalance_moves_total` | counter | app, `outcome` | Moves home. `moved`; `taken_elsewhere`: another node was first; `busy`: tried again later; `failed`: the home refused or did not answer. |
+| `wasmkeep_rebalance_sockets_closed_total` | counter | app | Sockets closed with 1012 by these moves. Clients reconnect. About 500 at most in each period, shared with moves by load. |
+| `wasmkeep_rebalance_paused` | gauge | app, `reason` | 1 for the reason why moves are paused: `off`, `draining`, `not_serving`, `versions` (two versions run), `lease`. |
+| `wasmkeep_load_moves_above_seconds` | gauge | app | How long this node has been too full. Moves start after 300 s. |
+| `wasmkeep_load_moves_started_total` | counter | app | Moves by load started. |
 | `wasmkeep_load_moves_total` | counter | app, `outcome` (`moved`, `taken_elsewhere`, `busy`, `failed`) | Moves by load that ended. |
-| `wasmkeep_load_moves_kept_total` | counter | app, `reason` (`rate`, `in_flight`, `sockets`, `no_target`, `share`, `rest`, `young`, `event`, `held`, `pool`) | Passes above in which an actor or the node was held back, each reason once per pass. |
-| `wasmkeep_load_moves_paused` | gauge | app, `reason` | 1 for the reason moves by load are paused. |
-| `wasmkeep_load_moves_above_seconds` | gauge | app | For how long this node has been above its app's fill. |
-| `wasmkeep_load_moves_sockets_closed_total` | counter | app | Sockets moves by load closed with 1012. |
+| `wasmkeep_load_moves_kept_total` | counter | app, `reason` | Why a move was held back. `no_target` or `share` rising: there is no node to send to. The rest pass by themselves: `rate`, `in_flight`, `sockets`, `rest` (moved in the last 600 s), `young` (here under 300 s), `event`, `held`, `pool`. |
+| `wasmkeep_load_moves_paused` | gauge | app, `reason` | 1 for the reason why moves by load are paused: the five above, `unknown` (a node's load is not known), `homing` (moves home go first). |
+| `wasmkeep_load_moves_sockets_closed_total` | counter | app | Sockets closed with 1012 by moves by load. |
 
-## Bucket, restore and history
+## Bucket requests
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `wasmkeep_bucket_requests_total` | counter | `operation` (`get`, `head`, `put`, `delete`, `list`, `copy`, `rename`, `multipart`), `status` (`ok`, `not_found`, `precondition`, `error`), `family` (`nodes`, `control`, `formats`, `usage`, `apps`, `assets`, `wal`, `snapshot`, `history`, `owners`, `leases`, `alarms`, `moves`, `deletes`, `restores`, `ended`, `blobs`, `other`) | Requests to the bucket, by what the key holds. |
-| `wasmkeep_bucket_request_seconds` | histogram | `operation`, `status` | How long a bucket request took; a listing counts to its end or drop. |
-| `wasmkeep_bucket_connections` | gauge | none | HTTP/1 connections believed open across bucket lanes and overflow. |
-| `wasmkeep_bucket_slow_connections_closed_total` | counter | none | Idle connections closed for slow answers. |
-| `wasmkeep_bucket_first_byte_seconds` | histogram | none | Time from sending an HTTP attempt to receiving its headers. |
-| `wasmkeep_restore_read_seconds` | histogram | none | One object a restore read from the bucket, resends included. |
-| `wasmkeep_clock_offset_milliseconds` | gauge | `to` (`bucket`, `nodes`) | How far this node's clock is ahead of the bucket's, and of the middle of all nodes'; behind is negative. Absent while not known. |
-| `wasmkeep_restore_part_seconds` | histogram | `part` (`tail`, `list`, `read`, `whole`) | The parts of a restore: the tail its witness had, each listing of the history, its objects read and applied, and all of it. |
-| `wasmkeep_takeover_seconds` | histogram | `step` (`fenced`, `taken`) | How long after a dead node's actors were free this node had fenced it, and took each of them. |
-| `wasmkeep_early_objects_total` | counter | `outcome` (`read`, `used`, `dropped`) | Objects of an actor's history read while its node was suspected dead: each one read, then used by the restore on this node or dropped. |
-| `wasmkeep_restore_failures_total` | counter | none | Restores that failed or ran out of time; the next event restores again. |
-| `wasmkeep_snapshot_upload_failures_total` | counter | none | Snapshot uploads not acknowledged; a periodic one is tried again. |
-| `wasmkeep_idle_snapshots_total` | counter | `outcome` (`created`, `existed`, `failed`, `refused`, `busy`) | Snapshots at the head taken when an actor hibernates. |
-| `wasmkeep_idle_compactions_total` | counter | `outcome` (`done`, `continued`, `stopped`, `changed`, `nothing`, `refused`, `busy`) | Idle passes a retention window after an actor's release, and continuations after a deadline or bucket failure under the hold, by outcome. |
-| `wasmkeep_idle_sweep_total` | counter | `outcome` (`queued`, `held`, `compact`, `young`, `skipped`, `full`, `failed`) | Ownership records considered by the idle sweep: `queued` adds a first pass; `held` names any holder; `compact` has no keys the unchanged rule can collect (also a read-only wake with no matching snapshot); `young` waits for the age window; `skipped` is excluded, cached by key/ETag, or already queued/armed; `full` stops the round on a full queue; `failed` is a failed or timed-out LIST/GET (including its body), or an unreadable record. Held, compact and unreadable records are cached by key/ETag, up to 200,000 entries; unchanged cached records need no more GET or actor LIST. Pairs no longer listed are evicted, and a wrapping cursor lets uncached records make progress. One app's elected node lists owners every 30 minutes, ±10% jitter, first after 30 minutes. |
-| `wasmkeep_idle_passes_dropped_total` | counter | none | Idle passes not remembered because the node's queue was full. |
-| `wasmkeep_history_collected_total` | counter | none | Objects of actors' history deleted from the bucket by garbage collection. |
-| `wasmkeep_history_collect_failures_total` | counter | none | Garbage-collection passes that failed; the next snapshot tries again. |
+| `wasmkeep_bucket_requests_total` | counter | `operation`, `status`, `family` | Requests to the bucket. |
+| `wasmkeep_bucket_request_seconds` | histogram | `operation`, `status` | Time of each request, body included. |
+| `wasmkeep_bucket_first_byte_seconds` | histogram | none | Time from sending an attempt to the headers of its answer. |
+| `wasmkeep_bucket_connections` | gauge | none | HTTP/1 connections to the bucket believed open. 0 with HTTP/2 or with the [preference for fast connections](../deploy/buckets.md#slow-connections-to-the-bucket) off. |
+| `wasmkeep_bucket_slow_connections_closed_total` | counter | none | Idle connections closed because they answered slowly. |
+
+- `operation`: `get`, `head`, `put`, `delete`, `list`, `copy`, `rename`,
+  `multipart`.
+- `status`: `ok`; `not_found` and `precondition`, which are part of normal work;
+  `error`, which is not: no answer, refused credentials, throttling or a server
+  error. **Watch `error`.**
+- `family` is what the key holds: `nodes` (leases), `control` (drains),
+  `formats`, `usage`, `apps` (deploys and secrets), `assets`, `wal`,
+  `snapshot`, `history`, `owners` (who holds an actor), `leases`, `alarms`,
+  `moves`, `deletes`, `restores`, `ended`, `blobs` (files), `other`.
+  `sum by (family)` of a rate shows what each part costs.
+
+A listing usually counts once, however many pages it took. S3 and R2 bill each
+page of 1,000 keys. So your bill can show more listings than this page.
+
+## Restores, snapshots and history
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `wasmkeep_restore_failures_total` | counter | none | Restores of an actor that did not finish. The caller got a 503 and the next request tries again. Rising with a healthy bucket: a damaged history, or an actor too slow to restore. The log line `restore failed` names it. |
+| `wasmkeep_restore_part_seconds` | histogram | `part` (`tail`, `list`, `read`, `whole`) | Where a restore spends its time: fetching writes from a witness, listing, reading and applying, and all of it. `list` grows with the writes kept, not with the database. |
+| `wasmkeep_restore_read_seconds` | histogram | none | One object read by a restore, retries included. |
+| `wasmkeep_restore_late_objects_total` | counter | app | Uploads that arrived after their node had lost the actor, left out of a restore. No confirmed write is in them. Nothing to do. |
+| `wasmkeep_restore_left_out_objects_total` | counter | app | Objects that an encrypted app no longer accepts, left out of a restore. Any rise: the log names the object, and `wasmkeep cluster verify` finds them all. |
+| `wasmkeep_snapshot_upload_failures_total` | counter | none | Snapshots that the bucket did not confirm. A periodic one loses nothing and is tried again, but restores are slower until one succeeds. Rising: the bucket refuses or stalls large uploads. |
+| `wasmkeep_history_collected_total` | counter | none | Old history objects deleted from the bucket. |
+| `wasmkeep_history_collect_failures_total` | counter | none | Cleanups that failed. Rising: the bucket refuses deletes, and grows. |
+| `wasmkeep_ownership_anchors_total` | counter | app, `outcome` (`written`, `failed`) | Ownership records written once more, for safety, before an actor ran. After `failed` the caller got a 503. Rising: the bucket refuses writes. |
+| `wasmkeep_unproven_actors` | gauge | app, `state` | Sleeping actors that a backup marks as provisional. One node goes over them every half hour. `waiting`: still to do. `witness`: settled at the actor's next wake. `stuck`: its restore failed, the log says why, tried again a day later. |
+| `wasmkeep_proved_actors_total` | counter | app, `outcome` (`stamped`, `elsewhere`, `later`, `stuck`, `failed`) | Actors taken for that work. |
+
+`wasmkeep_unproven_actors` at 0 does not prove that no actor is provisional. It
+leaves out actors with a very long name, those without an ownership record, and
+those whose last node may still hold its lease. `backup create` counts them all.
+The node that does this work keeps a local copy of each actor, and pauses while
+its disk has less than 5 GiB or 10% free, whichever is more.
+
+### Idle actors
+
+When an actor goes to sleep, the node tidies its history in the bucket
+([ADR 0042](../adr/0042-compacting-an-idle-actors-history.md)). You rarely need
+these.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `wasmkeep_idle_snapshots_total` | counter | `outcome` | Snapshots taken as an actor goes to sleep: `created`, `existed`, `failed`, `busy` (8 already under way). `refused` is a bug: report it. |
+| `wasmkeep_idle_compactions_total` | counter | `outcome` | Tidying passes. `done`; `continued`: another pass follows; `stopped`: the rest waits for the actor's next write; `changed`, `nothing`, `refused`, `busy`: no work done. |
+| `wasmkeep_idle_sweep_total` | counter | `outcome` | Search for passes that were lost: `queued`, `held`, `compact` (nothing to do), `young`, `skipped`, `full` (queue full), `failed` (bucket errors). |
+| `wasmkeep_idle_passes_dropped_total` | counter | none | Passes forgotten because more than 100,000 actors of an app waited. They keep some old history. |
+| `wasmkeep_expiry_passes_total` | counter | none | Passes of [idle expiry](../operate/cluster-operations.md#idle-expiry). Only one node of the app runs them. |
+| `wasmkeep_expiry_due` | gauge | none | Actors past their limit that the last pass saw. Above 1,000 for long: expiry does not keep up. |
+| `wasmkeep_expiry_candidates_total` | counter | none | Idle actors that the passes acted on. |
+| `wasmkeep_expiry_kept_total` | counter | `reason` | Idle actors not deleted. `changed`, `active`, `socket`, `alarm`: in use. `sharded_map`, `aggregation_tree`, `large_room`, `directory`: the limit does not apply. `limit`: a deploy changed it. `deleted`: already gone. `failed`: tried again. |
+| `wasmkeep_records_removed_total` | counter | `by` (`pass`, `expiry`, `finisher`) | Records of deleted actors removed from the bucket, a day after they ended by default. |
+
+### Encryption
+
+For an app that is [encrypted in the bucket](../deploy/encrypting-an-app.md).
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `wasmkeep_state_keys_denied` | gauge | app | 1 while this node may not read whether the app is encrypted. Give its credentials GET and LIST on `formats/TENANT/APP/state-keys/`. An encrypted app is refused until then. |
+| `wasmkeep_sealed_writes_refused_total` | counter | app | Writes not sent because this node may not write the encrypted app. **A batched class loses writes that were not confirmed.** Any rise: run `wasmkeep cluster status`, which names the missing key. |
+| `wasmkeep_resealing` | gauge | app | 1 while this node encrypts the app's old history. |
+| `wasmkeep_reseal_actors` | gauge | app, `state` (`waiting`, `collecting`, `stuck`) | Actors still to do. `collecting`: their old objects wait for the retention window. `stuck`: the log says why. |
+| `wasmkeep_resealed_actors_total` | counter | app, `outcome` (`written`, `collecting`, `clean`, `removed`, `elsewhere`, `busy`, `stuck`, `failed`) | Actors looked at for this. |
+
+## Copies on the local disk
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `wasmkeep_local_reclaimed_total` | counter | `reason` (`removed`, `unused`) | Databases that the node deleted from its own disk: the actor is gone, or [nobody used the copy](../operate/cluster.md#unused-local-copies) and the bucket has the same data. |
+| `wasmkeep_local_reclaimed_bytes_total` | counter | `reason` (same) | Bytes freed that way. |
+| `wasmkeep_local_copies` | gauge | app | Older databases that a restore [set aside](../operate/cluster.md#copies-a-restore-set-aside), counted every hour. They stay until the actor is deleted. |
+| `wasmkeep_local_copies_bytes` | gauge | app | Bytes they take. |
+
+### Local copies not in use
+
+An actor that moves away or sleeps can leave its database on this disk. The
+node counts such files by walking its data directory, slowly: about an hour for
+100,000 actors.
+
+**Do not use these numbers to decide which files to delete.** The node does not
+check here whether the bucket has the same data. It
+[removes copies by itself](../operate/cluster.md#unused-local-copies) when it can
+prove that. So a value well above zero can be normal.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `wasmkeep_local_copies_not_in_use` | gauge | app | Copies found by the last complete walk. Absent before the first. |
+| `wasmkeep_local_copies_not_in_use_bytes` | gauge | app | Bytes they take. |
+| `wasmkeep_local_copies_not_in_use_oldest_seconds` | gauge | app | Time since the oldest was last changed. |
+| `wasmkeep_local_copy_scan_timestamp_seconds` | gauge | app | When the last complete walk ended, as Unix time. |
+| `wasmkeep_local_copy_scan_entries_total` | counter | app | Directory entries visited. |
+| `wasmkeep_local_copy_scan_stats_total` | counter | app | File lookups made. |
+| `wasmkeep_local_copy_scan_errors_total` | counter | app | Walks given up on a read error. The last good result stays. |
 
 ## Batched writes
 
+These cover classes with `batched` writes, and their uploads in all modes.
+[What each mode means](../build/what-saved-means.md).
+
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `wasmkeep_batched_waits_total` | counter | `reason` (`age`, `bytes`, `budget`) | Times a batched actor's next event waited at the end of the one before. |
-| `wasmkeep_event_start_rule_wait_seconds` | histogram | app, `class` | Batched boundary time gating the next event (capture, budget and upload wait). |
-| `wasmkeep_unsent_age_seconds` | histogram | none | The oldest uncaptured commit's age at each batched capture. |
-| `wasmkeep_segment_events` | histogram | none | Events per batched segment. |
-| `wasmkeep_segment_bytes` | histogram | none | Encoded bytes per batched segment. |
-| `wasmkeep_segment_upload_seconds` | histogram | none | A segment's upload, from its first PUT to the acknowledgement; failed uploads are not observed. |
-| `wasmkeep_segment_upload_retries_total` | counter | none | PUTs of a segment sent again after an error, a stall or a race. |
-| `wasmkeep_segment_upload_failures_total` | counter | none | Segment uploads given up without an acknowledgement. |
-| `wasmkeep_flush_seconds` | histogram | none | How long a batched flush took. |
-| `wasmkeep_gated_answers` | gauge | none | Answers of gated actors held on this node now, until the bucket has the writes they can speak of. |
-| `wasmkeep_gated_answer_bytes` | gauge | none | Bytes of those held answers: heads and the parts of bodies read so far. The bounds are 64 MiB for the node, and 4 MiB and 1,024 answers for one actor. They are looked at when an event ends: past one, the actor's next event waits. What is under way can pass them. |
-| `wasmkeep_gated_answer_wait_seconds` | histogram | none | How long an answer of a gated actor waited for the bucket before it was told. Answers that became "unknown" and callers that left are not observed. |
-| `wasmkeep_gated_answers_unknown_total` | counter | `reason` (`hold_ended`, `upload_failed`, `lease_lost`, `capture_restarted`) | Answers of gated actors told "unknown" (503 with `x-wasmkeep-outcome: unknown`) in place of what the guest answered, and bodies that broke off, because the bucket did not confirm their writes. |
-| `wasmkeep_witness_bytes` | gauge | none | Bytes held for other nodes on this process's witness disks, including orphaned apps. |
-| `wasmkeep_witness_orphan_bytes` | gauge | none | Held bytes belonging to apps no longer served here. Counted only; no sweep. |
-| `wasmkeep_witness_no_room_total` | counter | none | Appends refused for capacity (the node, the app's share, the tenure or the replay record) or while the witness drains. |
-| `wasmkeep_witness_errors_total` | counter | none | Witness store operations that failed, including a wrong store id or a sealed generation. |
-| `wasmkeep_witness_backlog_bytes` | gauge | none | The largest backlog of one actor of this node (acknowledged on a witness, not in the bucket yet). |
-| `wasmkeep_witness_backlog_age_seconds` | gauge | none | The age of the oldest segment among this node's actors' backlogs. |
-| `wasmkeep_witness_backlog_waits_total` | counter | none | Writes a witness held that waited for the bucket at the backlog's bounds. |
-| `wasmkeep_witness_rewrites_total` | counter | `why` (`tail`, `unnamed`, `gone`, `leaving`, `silent`), `to` (`witness`, `none`), `outcome` (`written`, `conflict`, `unresolved`) | Second writes of an ownership record by its holder, at its generation, to name another witness or none. |
-| `wasmkeep_witness_resumes_total` | counter | none | Levels that came back on the witness their record names, with no record write. |
-| `wasmkeep_witness_acquired_not_set_below_total` | counter | none | Acquisitions whose ownership record was not set below its generation, which none should write; each with a `WARN` line. |
-| `wasmkeep_witness_takeover_waits_total` | counter | `reason` (`no_answer`, `other_store`, `refused`, `bucket`, `not_a_chain`) | Takeovers that waited for the store of the tail their record carries. |
-| `wasmkeep_witness_tails_total` | counter | `outcome` (`covered`, `uploaded`, `kept`) | Tails resolved before a restore. |
-| `wasmkeep_witness_tail_segments_total` | counter | none | Segments a takeover uploaded from a witness's store, or from what this node had kept. |
-| `wasmkeep_owner_tails_total` | counter | `outcome` (`kept`, `no_room`, `expired`) | Actors given up here with acknowledged writes that only their witness was known to have, by whether this node kept a copy in memory, and copies dropped after an hour. |
-| `wasmkeep_owner_tails_bytes` | gauge | none | Bytes of such copies in memory. |
-| `wasmkeep_witness_tails_started_total` | counter | none | Takeovers that sealed a tail's store and start uploading what it returned, each with a log line. |
-| `wasmkeep_witness_sweeps_total` | counter | `outcome` (`dropped`, `over`, `loss_accepted`, `removed`, `not_in_bucket`, `unnamed`, `failed`) | Tenures held on this node's witness store, quiet for an hour, that its sweep judged: dropped because the bucket returned its segments held (`dropped`), the actor's ownership record shows it over (`over`, or `loss_accepted` after an accepted loss) or was removed (`removed`); kept otherwise. |
-| `wasmkeep_witness_owed_total` | counter | `outcome` (`home`, `failed`) | Tries to bring writes into the bucket that only this node's witness store held, their owner gone and nobody calling the actor: the actor was taken over, or not this time. |
-| `wasmkeep_witness_owed_oldest_seconds` | gauge | none | How long the oldest such writes are owed since a first try to bring them home failed; 0 without any. |
-| `wasmkeep_witness_reserve_missing` | gauge | none | Witness stores without the room that they keep for landings and takeovers on a full disk; they hold no new writes until they have it. |
-| `wasmkeep_witness_older_stores` | gauge | none | Witness stores that this node found to be older copies of its disk and set aside, while their folders are in its data directory. Above 0: see [what to do](../cluster-operations.md#a-witness-with-an-older-disk). |
-| `wasmkeep_witness_swept_bytes_total` | counter | none | Bytes the witness store's sweep dropped. |
-| `wasmkeep_witness_name_list_pages_total` | counter | none | List requests (1,000 keys each) of ownership records by the witness store's sweep, for the actors it holds by a digest of their name. |
-| `wasmkeep_witness_tenures` | gauge | app, `class`, `level` (`peer`, `strict`), `reason` on strict (`unnamed`, `tail`, `refused`, `ended`, `spent`) | Resident tenures of `peer-held` classes held here, at the level or strict. Strict classes are not counted. |
-| `wasmkeep_witness_calls_total` | counter | `call` (`append`, `landed`, `seal`), `answer` (`held`, `ok`, `no_room`, `behind`, `failed`, `refused`) | Witness calls this node's store answered. |
-| `wasmkeep_witness_call_seconds` | histogram | `call` | The round trip of a witness call this node made; calls not answered are not observed. Buckets of 0.5 ms to 5 s, fine around 32 ms. |
-| `wasmkeep_witness_fsync_seconds` | histogram | none | The time the witness store spent in fsyncs for one call that wrote anything. |
-| `wasmkeep_upload_budget_bytes_in_use` | gauge | none | Bytes of the node's budget of segments in flight, in use now. |
-| `wasmkeep_budget_share_part` | gauge | `budget` (`uploads`, `witness`, `restore_reads`, `restore_megabytes`), app | Each app's equal part of a shared budget; half of it is a floor never lent. |
-| `wasmkeep_budget_share_in_use` | gauge | `budget`, app | What each app holds now of a shared budget. |
-| `wasmkeep_plain_events_dropped_total` | counter | `reason` (`stop`, `failure`, `lapse`, `lost_lease`, `panic`, `app_deleted`, `unbarriered`) | Events whose writes were committed but not acknowledged when a batched hold ended without a flush. |
+| `wasmkeep_unsent_age_seconds` | histogram | none | Age of the oldest unsent write at each capture. `--max-unsent-age` bounds it. |
+| `wasmkeep_batched_waits_total` | counter | `reason` | Times the next event had to wait: `age` (a write waited too long), `bytes` (the segment was full), `budget` (the node had too much in flight). |
+| `wasmkeep_event_start_rule_wait_seconds` | histogram | app, `class` | How long the next event was held back. |
+| `wasmkeep_flush_seconds` | histogram | none | How long a flush took. |
+| `wasmkeep_plain_events_dropped_total` | counter | `reason` | **Events whose writes the bucket had not confirmed when the node gave the actor up: they can be lost.** `stop`: a stop ran out of time. `failure`: an upload failed. `lapse`, `lost_lease`: the node lost its lease. `panic`, `app_deleted`. `unbarriered` is a bug: report it. |
+| `wasmkeep_segment_upload_seconds` | histogram | none | One upload of writes, retries included, for strict classes too. Slow uploads: the bucket. Fast uploads but long waits: the node. |
+| `wasmkeep_segment_upload_retries_total` | counter | none | Uploads sent again. Rising: the bucket or the link is unreliable. |
+| `wasmkeep_segment_upload_failures_total` | counter | none | Uploads given up. The event fails, or the actor is given up. |
+| `wasmkeep_segment_events` | histogram | none | Events in each batched segment. |
+| `wasmkeep_segment_bytes` | histogram | none | Size of each batched segment. |
+| `wasmkeep_upload_budget_bytes_in_use` | gauge | none | Bytes in flight, of 256 MiB for the node. |
+| `wasmkeep_budget_share_part` | gauge | `budget` (`uploads`, `witness`, `restore_reads`, `restore_megabytes`), app | Each app's equal part of a budget that the apps share. Half of it is never lent to another app. |
+| `wasmkeep_budget_share_in_use` | gauge | `budget`, app | What the app uses of it now. |
+
+### Gated writes
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `wasmkeep_gated_answers` | gauge | none | Answers held until the bucket has their writes. Only growing: the bucket is slower than the callers. |
+| `wasmkeep_gated_answer_bytes` | gauge | none | Bytes of those answers. Past 64 MiB for the node, or 4 MiB or 1,024 answers for an actor, its next event waits. |
+| `wasmkeep_gated_answer_wait_seconds` | histogram | none | How long an answer was held: about one upload, or two. |
+| `wasmkeep_gated_answers_unknown_total` | counter | `reason` (`hold_ended`, `upload_failed`, `lease_lost`, `capture_restarted`) | Answers replaced by "unknown" (503 with `x-wasmkeep-outcome: unknown`). **The write may or may not be kept.** The caller decides whether to send it again. |
+
+## Witnesses
+
+For `peer-held` classes: a second node, the witness, holds a write until the
+bucket has it ([how it works](../protocols/witnesses.md)).
+
+**On the node that runs the actor:**
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `wasmkeep_witness_tenures` | gauge | app, `class`, `level`, `reason` | Actors in memory, by `level`: `peer` (confirmed by a witness) or `strict` (confirmed by the bucket). `reason`, for strict: `unnamed` (no witness yet), `tail` (just taken over), `refused`, `ended` (the witness failed), `spent` (no more change until its next start). |
+| `wasmkeep_witness_call_seconds` | histogram | `call` (`append`, `landed`, `seal`) | Round trip of a call to a witness. Calls without an answer are not in it. |
+| `wasmkeep_witness_backlog_bytes` | gauge | none | The largest amount that one actor has on a witness and not yet in the bucket. At most 4 MiB. |
+| `wasmkeep_witness_backlog_age_seconds` | gauge | none | Age of the oldest such write. At most 2 s, then writes wait for the bucket. |
+| `wasmkeep_witness_backlog_waits_total` | counter | none | Writes that waited for the bucket at those limits: a busy actor or a slow bucket. |
+| `wasmkeep_witness_resumes_total` | counter | none | Witnesses that came back and were used again. |
+| `wasmkeep_witness_rewrites_total` | counter | `why`, `to` (`witness`, `none`), `outcome` (`written`, `conflict`, `unresolved`) | Changes of an actor's witness. `why`: `tail`, `unnamed`, `gone` (its disk was replaced), `leaving` (it drains), `silent` (no answer for two minutes). |
+| `wasmkeep_witness_acquired_not_set_below_total` | counter | none | Should stay at 0. Above: report a bug. |
+| `wasmkeep_owner_tails_total` | counter | `outcome` (`kept`, `no_room`, `expired`) | Copies kept in memory of confirmed writes that only the witness had, when this node gave the actor up. `kept` rising: uploads to the bucket fail. |
+| `wasmkeep_owner_tails_bytes` | gauge | none | Bytes of those copies. At most 64 MiB. |
+
+A few minutes after a rolling restart, this share should be near 0:
+
+```promql
+sum(wasmkeep_witness_tenures{level="strict"}) / sum(wasmkeep_witness_tenures)
+```
+
+**On a node that takes an actor over:**
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `wasmkeep_witness_takeover_waits_total` | counter | `reason` | Takeovers that wait for writes on the witness: `no_answer`, `other_store` (its disk was replaced), `refused`, `bucket`, `not_a_chain`. The actor answers 503 meanwhile. [What to do](../operate/cluster-operations.md#an-actor-that-waits-for-its-witness). |
+| `wasmkeep_witness_tails_total` | counter | `outcome` (`uploaded`, `covered`, `kept`) | Takeovers that got those writes: from the witness, already in the bucket, or from this node's own copy. |
+| `wasmkeep_witness_tails_started_total` | counter | none | Such fetches begun. One without an `uploaded` after it was cut. |
+| `wasmkeep_witness_tail_segments_total` | counter | none | Segments uploaded that way. |
+
+**On the witness:**
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `wasmkeep_witness_owed_oldest_seconds` | gauge | none | How long the oldest confirmed writes, held here alone, have failed to reach the bucket. **Above 600: keep this node's data directory**, and read its log. |
+| `wasmkeep_witness_owed_total` | counter | `outcome` (`home`, `failed`) | Tries to bring such writes to the bucket after their owner is gone. Some `failed` before `home` are normal. |
+| `wasmkeep_witness_older_stores` | gauge | none | Above 0: the node was started from an older copy of its disk. [What to do](../operate/cluster-operations.md#a-witness-with-an-older-disk). |
+| `wasmkeep_witness_reserve_missing` | gauge | none | 1 while the disk is too full to hold new writes for others. After an hour: make room, and **delete no actor or witness files**. |
+| `wasmkeep_witness_bytes` | gauge | none | Bytes held for other nodes. |
+| `wasmkeep_witness_orphan_bytes` | gauge | none | Those of apps no longer served here. Nothing removes them. |
+| `wasmkeep_witness_calls_total` | counter | `call`, `answer` (`held`, `ok`, `no_room`, `behind`, `failed`, `refused`) | Calls answered. `failed`: the disk. `refused`: an old or invalid call, or this node drains. |
+| `wasmkeep_witness_no_room_total` | counter | none | Writes not taken for lack of room, or while the process stops. |
+| `wasmkeep_witness_errors_total` | counter | none | Failed operations of the store. |
+| `wasmkeep_witness_fsync_seconds` | histogram | none | Time spent in fsync for one call: the disk's part of the round trip. |
+| `wasmkeep_witness_sweeps_total` | counter | `outcome` | Cleanup of writes nobody asked about for an hour. Dropped: `dropped`, `over`, `loss_accepted`, `removed`. Kept: `not_in_bucket`, `unnamed`, `failed`. |
+| `wasmkeep_witness_swept_bytes_total` | counter | none | Bytes dropped by it. |
+| `wasmkeep_witness_name_list_pages_total` | counter | none | Bucket listings made by it. |
+
+Steady `not_in_bucket` while `wasmkeep_witness_bytes` does not fall: this disk
+may hold the only copy of confirmed writes. A takeover of the actor saves them.
+`wasmkeep actor accept-loss` gives them up for good.
 
 ## Front and static assets
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `wasmkeep_front_requests_total` | counter | app, `outcome` (`ok`, `handoff`, `busy`, `unconfigured`, `cpu_budget`, `wall`, `trap`, `no_response`, `client_gone`) | Front requests. |
-| `wasmkeep_front_request_seconds` | histogram | app | How long front requests took, to the response's last byte. |
-| `wasmkeep_front_cpu_seconds` | histogram | app | Guest CPU time each front request was charged against its budget. |
-| `wasmkeep_front_fuel` | histogram | app | Wasmtime fuel units each front request consumed; excludes host work. |
-| `wasmkeep_front_slots_in_use` | gauge | none | Front requests running now. |
-| `wasmkeep_front_calls_total` | counter | app, `outcome` (`ok`, `busy`, `timeout`, `failed`) | `actors.call` from the front. |
-| `wasmkeep_connect_calls_total` | counter | app, `binding`, `kind`, `outcome` (`ok`, `error`, `not_allowed`, `unavailable`, `timeout`, `unknown_outcome`, `too_large`) | Connector calls. |
-| `wasmkeep_connect_call_seconds` | histogram | app, `binding`, `kind` | How long connector calls took. |
-| `wasmkeep_connect_pool_connections` | gauge | app, `binding`, `state` (`idle`, `in_use`, `closing`) | A binding's pool connections. |
-| `wasmkeep_connect_pool_wait_seconds` | histogram | app, `binding` | Waits for a connection. |
-| `wasmkeep_connect_connects_total` | counter | app, `binding`, `outcome` (`ok`, `refused`, `tls`, `auth`, `failed`) | Connections opened or not. |
-| `wasmkeep_connect_errors_total` | counter | app, `binding`, `kind`, `error` (`not_allowed`, `unavailable`, `timeout`, `unknown_outcome`, `too_large`, `sql`, `server`, `no_responders`, `jetstream`, `bucket`, `conflict`) | Connector calls that failed, by the failure's kind. |
-| `wasmkeep_connect_failovers_total` | counter | app, `binding`, `change` (`primary`, `server`, `topology`, `moved`) | Changes of server a binding followed. |
-| `wasmkeep_connect_breaker_state` | gauge | app, `binding` | The binding's breaker on this node: 0 closed, 1 open, 2 half-open. |
-| `wasmkeep_connect_breaker_trips_total` | counter | app, `binding` | Times the binding's breaker opened. |
-| `wasmkeep_connect_lent_connections` | gauge | app, `binding` | PostgreSQL connections lent to open transactions. |
-| `wasmkeep_connect_begin_wait_seconds` | histogram | app, `binding` | How long a transaction's `begin` waited for its connection. |
-| `wasmkeep_connect_rollback_seconds` | histogram | app, `binding` | How long a transaction's rollback took, until its connection was given back or closed. |
-| `wasmkeep_connect_rollbacks_total` | counter | app, `binding`, `reason` (`rollback`, `timeout`, `event_end`, `dropped`, `commit_refused`, `broken`, `closed`) | Transactions across calls rolled back. |
-| `wasmkeep_connect_pool_total` | gauge | app, `binding` | A binding's `pool-total` in the version this node runs (ADR 0055). |
-| `wasmkeep_connect_pool_claim` | gauge | app, `binding`, `state` (`confirmed`, `asked`, `part`) | This node's claim for a binding with a total: its bound, what its lease shows, and what the split gives it. |
-| `wasmkeep_connect_pool_claims_sum` | gauge | app, `binding` | The sum of the claims that count, as of this node's last raise check. |
-| `wasmkeep_connect_pool_raises_total` | counter | app, `binding`, `outcome` (`confirmed`, `refused`, `unknown`) | Raises of this node's claim. |
-| `wasmkeep_connect_no_share_total` | counter | app, `binding` | Calls answered `unavailable("no pool share")`. |
-| `wasmkeep_asset_requests_total` | counter | app, `outcome` | Static asset requests. |
-| `wasmkeep_asset_fetches_total` | counter | app, `outcome` | Asset fetches from the bucket. |
-| `wasmkeep_asset_bytes_total` | counter | app, `encoding` | Asset bytes served. |
-| `wasmkeep_asset_cache_bytes` | gauge | app | Bytes of the asset cache. |
+| `wasmkeep_front_requests_total` | counter | app, `outcome` | Requests to the front, counted when they end. Outcomes below. |
+| `wasmkeep_front_request_seconds` | histogram | app | Time to the last byte of the answer. |
+| `wasmkeep_front_cpu_seconds` | histogram | app | Guest CPU of each request, against `--front-cpu-budget-ms`. |
+| `wasmkeep_front_fuel` | histogram | app | Guest work of each request, in [fuel](#fuel). |
+| `wasmkeep_front_slots_in_use` | gauge | none | Front requests running now, of `--max-front-requests`. |
+| `wasmkeep_front_calls_total` | counter | app, `outcome` | Calls from the front to actors. `ok`: the actor answered. `busy`: a quarter of the slots already wait for that actor. `timeout`. `failed`: any other error. |
+| `wasmkeep_asset_requests_total` | counter | app, `outcome` (`ok`, `not_modified`, `partial`, `redirect`, `spa`, `not_found`, `to_front`, `unavailable`) | Requests for static files. |
+| `wasmkeep_asset_bytes_total` | counter | app, `encoding` (`identity`, `br`, `gzip`) | Bytes of static files served. |
+| `wasmkeep_asset_fetches_total` | counter | app, `outcome` (`ok`, `digest_mismatch`, `unavailable`) | Static files read from the bucket. `digest_mismatch`: the file in the bucket is damaged. Deploy again. |
+| `wasmkeep_asset_cache_bytes` | gauge | app | Static files kept on disk. All apps share `--assets-cache-bytes`. |
+
+**Outcomes of `wasmkeep_front_requests_total`:**
+
+| `outcome` | Meaning |
+|---|---|
+| `ok` | The front answered. |
+| `handoff` | It handed a WebSocket to an actor. |
+| `busy` | 503: no free slot. Raise `--max-front-requests`, or find what the front waits for. |
+| `unconfigured` | 503: a required value is missing, or the secrets cannot be opened. The log has the names. |
+| `cpu_budget`, `wall`, `trap`, `no_response` | 500: too much CPU, over 30 s, a crash, or no valid answer. If the answer had begun, the client already got its status. |
+| `client_gone` | The client left first. |
+
+Failures are also logged, up to 10 lines for each reason in a minute.
+
+## Connections to databases and brokers
+
+`binding` is the name of the [connection](../connect/connections.md) in your
+project, or `_undeclared`.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `wasmkeep_connect_calls_total` | counter | app, `binding`, `kind`, `outcome` | Calls. `ok`; `error`: the server said no; `not_allowed`; `unavailable`: nothing was sent; `timeout`; `too_large`; `unknown_outcome`: **it may have run**. |
+| `wasmkeep_connect_call_seconds` | histogram | app, `binding`, `kind` | Time of a call, waiting for a connection included. |
+| `wasmkeep_connect_errors_total` | counter | app, `binding`, `kind`, `error` (`not_allowed`, `unavailable`, `timeout`, `unknown_outcome`, `too_large`, `sql`, `server`, `no_responders`, `jetstream`, `bucket`, `conflict`) | Calls that failed, by kind of error. |
+| `wasmkeep_connect_pool_connections` | gauge | app, `binding`, `state` (`idle`, `in_use`, `closing`) | Connections on this node. At most `pool`, or twice that while a URL changes. |
+| `wasmkeep_connect_pool_wait_seconds` | histogram | app, `binding` | Time spent waiting for a connection. |
+| `wasmkeep_connect_connects_total` | counter | app, `binding`, `outcome` (`ok`, `refused`, `tls`, `auth`, `failed`) | Connections opened or not. `refused`: the address is not in `--allow-connection`. |
+| `wasmkeep_connect_failovers_total` | counter | app, `binding`, `change` | Changes of server: `primary`, `server`, `topology` (Redis cluster), `moved` (a Redis slot). Rising outside planned work: the database is not stable. |
+| `wasmkeep_connect_breaker_state` | gauge | app, `binding` | 0 closed. 1 open: calls fail at once, for 1 to 5 s, after 5 failures in a row to reach the server. 2: one call is let through. |
+| `wasmkeep_connect_breaker_trips_total` | counter | app, `binding` | Times it opened. Rising: the server does not answer this node. |
+
+Transactions that last across calls:
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `wasmkeep_connect_lent_connections` | gauge | app, `binding` | Connections held by open PostgreSQL transactions: at most `pool - 1`, or the only one of a pool of 1. |
+| `wasmkeep_connect_begin_wait_seconds` | histogram | app, `binding` | How long `begin` waited for its connection. |
+| `wasmkeep_connect_rollbacks_total` | counter | app, `binding`, `reason` | Rollbacks. `rollback`: your code asked. `timeout`, `event_end`, `dropped`: your code left it open. `commit_refused`: the server said no. `broken`: a call failed. `closed`: the connections were closed. |
+| `wasmkeep_connect_rollback_seconds` | histogram | app, `binding` | How long a rollback took. Near 1 s: too slow, so the connection was closed. |
+
+A limit for the whole cluster
+([`pool-total`](../connect/connections.md#a-limit-for-the-whole-cluster-pool-total)):
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `wasmkeep_connect_pool_total` | gauge | app, `binding` | The limit in the version that this node runs. |
+| `wasmkeep_connect_pool_claim` | gauge | app, `binding`, `state` (`confirmed`, `asked`, `part`) | This node's share: what it may open, what it asks for, and an equal split. `part` above `confirmed` for over half a minute: its raise is refused. |
+| `wasmkeep_connect_pool_claims_sum` | gauge | app, `binding` | The sum of all nodes' shares. Compare it with the limit. |
+| `wasmkeep_connect_pool_raises_total` | counter | app, `binding`, `outcome` (`confirmed`, `refused`, `unknown`) | Tries to raise the share. `unknown`: a live node shows no share. |
+| `wasmkeep_connect_no_share_total` | counter | app, `binding` | Calls that got `unavailable("no pool share")`. Steady on one node: the limit is too low for the number of nodes. |
 
 ## Files
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `wasmkeep_blob_ops_total` | counter | app, `op`, `outcome` | File calls. |
-| `wasmkeep_blob_unanswered_total` | counter | app, `op` (`delete`, `write`) | Deletes and large writes of files with an attempt that got no answer: it may still land. |
-| `wasmkeep_blob_bytes_total` | counter | app, `direction` (`in`, `out`) | Bytes of files through the host, node links included. |
-| `wasmkeep_blob_links_total` | counter | app, `kind` (`download`, `upload`) | Links to files made. |
-| `wasmkeep_blob_links_mode` | gauge | none | 1 when this process presigns downloads, 0 for node links only. |
-| `wasmkeep_blob_downloads_open` | gauge | none | Downloads through node links open now on this process. |
-| `wasmkeep_blob_node_link_requests_total` | counter | app, `outcome` (`ok`, `expired`, `bad_token`, `wrong_app`, `exists`, `wrong_size`, `busy`, `slow`, `full`) | Node-link requests answered. |
-| `wasmkeep_blob_sweeps_total` | counter | app, `outcome` (`swept`, `not_deleted`, `final`, `aged_out`, `failed`, `old_epoch`) | Sweep records of deleted actors' files this node acted on. |
-| `wasmkeep_blob_sealed_again_total` | counter | app, `outcome` (`sealed`, `changed`, `stuck`, `failed`) | Files in the clear that this node came to write back encrypted, by tenant, app and outcome. |
-| `wasmkeep_blob_stored_bytes` | gauge | app | Bytes of an app's files at its last hourly count. |
-| `wasmkeep_blob_stored_files` | gauge | app | Files of an app at its last hourly count. |
+| `wasmkeep_blob_ops_total` | counter | app, `op` (`head`, `get`, `put`, `read`, `write`, `delete`, `list`), `outcome` (`ok`, `not_found`, `conflict`, `too_large`, `quota`, `not_allowed`, `unavailable`) | File calls. |
+| `wasmkeep_blob_unanswered_total` | counter | app, `op` (`delete`, `write`) | Requests that got no answer. **They may still take effect, even after a later write** ([files](../build/files.md#writing-over-a-file)). |
+| `wasmkeep_blob_bytes_total` | counter | app, `direction` (`in`, `out`) | Bytes written and read through the node. |
+| `wasmkeep_blob_stored_bytes` | gauge | app | Bytes stored, counted every hour. Over `--max-app-blob-bytes`, writes are refused. |
+| `wasmkeep_blob_stored_files` | gauge | app | Files stored, counted every hour. |
+| `wasmkeep_blob_links_total` | counter | app, `kind` (`download`, `upload`) | Links made. |
+| `wasmkeep_blob_links_mode` | gauge | none | 1 when downloads go straight to the bucket, 0 when they go through a node. |
+| `wasmkeep_blob_downloads_open` | gauge | none | Downloads through this node now. At `--max-open-downloads`, the next gets a 503. |
+| `wasmkeep_blob_node_link_requests_total` | counter | app, `outcome` | Requests to such links. `ok`, `expired`, `bad_token`, `wrong_app`; `exists`: a file is there; `wrong_size`: another size or type; `busy`: the upload is already running; `slow`; `full`: too many downloads. |
+| `wasmkeep_blob_sweeps_total` | counter | app, `outcome` | Cleanup of deleted actors' files. `swept`, `final`, `old_epoch`: done. `not_deleted`: the actor exists, so its files stay. `aged_out`, `failed`: kept and tried again. |
+| `wasmkeep_blob_sealed_again_total` | counter | app, `outcome` (`sealed`, `changed`, `stuck`, `failed`) | Plain files encrypted later. Only `stuck` needs you: the log says why. |

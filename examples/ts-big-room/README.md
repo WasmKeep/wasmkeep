@@ -43,7 +43,7 @@ by CI and `scripts/languages.sh` through their `examples/ts-*/` loop. The browse
 bundle and HTML are embedded in the front; `src/assets.ts` is generated.
 
 `/rooms/lobby/join`, `/rooms/lobby/history` and `/rooms/lobby/publish` are the room's routes, for the name in the cookie or
-in `?name=`; another room is refused ([the front's half](../../docs/designing-for-hot-actors.md#the-fronts-half)). `/stats`
+in `?name=`; another room is refused ([the front's half](../../docs/build/live-rooms.md#write-the-front)). `/stats`
 answers the head and how many edges and relays there are.
 
 Capacity is 150 per edge, with the SDK's normal minute hysteresis. A room grows
@@ -70,4 +70,4 @@ time cargo nextest run --build-jobs 4 --test-threads 4 -p wasmkeep-server \
 The fixture uses one-second scaling hysteresis to keep the test bounded; it
 checks every retained number and 4801/4802 recovery. This is a correctness test,
 not a throughput benchmark: rooms of 3,000 to 6,000 clients on a real bucket
-are [measured apart](../../docs/benchmarks.md#a-big-room-on-three-nodes-0100).
+are [measured apart](../../docs/about/benchmarks.md#a-big-room-on-three-nodes-0100).

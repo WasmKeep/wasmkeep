@@ -1,4 +1,4 @@
-//! Front-door limits from the security review (docs/security.md#audits):
+//! Front-door limits from the security review (docs/reference/security.md#audits):
 //! slow or idle clients are cut off, bodies are capped, connections are
 //! capped.
 

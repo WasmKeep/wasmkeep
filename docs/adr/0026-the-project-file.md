@@ -2,7 +2,7 @@
 
 - Status: accepted (2026-11-14), built in 0.4.0
 - Date: 2026-11-14
-- Release: [0.4.0](../../ROADMAP.md#m4-operating-a-cluster)
+- Release: [0.4.0](../../ROADMAP.md)
 - Follows: [ADR 0021](0021-the-app-model.md) ("Who may reach a class":
   with a project file a class is `internal` unless it says otherwise) and
   [ADR 0023](0023-the-front.md) ("Not decided here": the project file,

@@ -6,8 +6,8 @@ Write [WasmKeep](../../README.md) actors in Go, built with TinyGo's
 `wasmkeep` package wraps the whole host API (storage,
 alarms, calls between actors, WebSockets, configuration, outbound HTTP);
 the `kv`, `queue` and `workflow` packages are the clients of WasmKeep's
-[key-value and queues](../../docs/kv-and-queues.md#go) and
-[durable workflows](../../docs/workflows.md#go).
+[key-value and queues](../../docs/build/kv-and-queues.md#go) and
+[durable workflows](../../docs/build/workflows.md#go).
 
 ```go
 package main
@@ -103,7 +103,7 @@ actor world: componentize-go asks for a patched Go only for worlds with
 component-model async (WASI 0.3). This path is Supported, by exception
 until 2027-03-10, when its nightly CI reaches the 90 days the policy asks
 for. The component is about 2.7 MB, most of it Go's runtime
-([standard Go](../../docs/languages.md#standard-go-through-componentize-go)).
+([standard Go](../../docs/build/languages.md#standard-go)).
 
 ## Install
 
@@ -150,11 +150,11 @@ line at the release's version; it fails while the line still names
 | `FetchAll([]FetchRequest{{URL: url, Options: FetchOptions{...}}, ...})` | Several outbound requests at once, waited for together: one `FetchResult` (`Fetched`, `Err`) per request, in input order ([below](#several-outbound-requests-at-once)) |
 | `Env(name)` | The class's configuration value or secret (`deploy --config`, `secrets set`, `serve --env`; last wins), and whether it is set |
 | `SelfAddress()` | This actor's `Address` (`Tenant`, `Class`, `Name`) |
-| `blobs` (package `sdks/go/blobs`) | [Files](../../docs/files.md): `Put` (`ContentType`, `IfAbsent`, `IfMatch`), `Get`, `Head`, `Delete`, `List`, `ListAll`, `OpenRead`, `OpenWrite`, `LinkDownload`, `LinkUpload`; a `*blobs.Error`, or `errors.Is(err, blobs.ErrConflict)` |
-| `pg` (package `sdks/go/pg`) | [PostgreSQL](../../docs/connect-postgres.md) through a connection of the app: `Query`, `Exec`, `Batch`, `Begin` (a `*Transaction`), each with a `...With(Options)`; a `*pg.Error` with `SQLState`, `UnknownOutcome` and `SafeToRetry()` |
-| `mysql` (package `sdks/go/mysql`) | [MySQL and MariaDB](../../docs/connect-mysql.md), the same way: `Query`, `Exec` (a `Changed`, with the `AUTO_INCREMENT` value), `Batch`; a `*mysql.Error` with `Code` |
-| `redis` (package `sdks/go/redis`) | [Redis and Valkey](../../docs/connect-redis.md), the same way: `Command`, `Pipeline`, `Atomic`, `Text`; a `*redis.Error` |
-| `nats` (package `sdks/go/nats`) | [NATS](../../docs/connect-nats.md), the same way: `Publish`, `PublishToStream`, `Request`; a `*nats.Error` |
+| `blobs` (package `sdks/go/blobs`) | [Files](../../docs/build/files.md): `Put` (`ContentType`, `IfAbsent`, `IfMatch`), `Get`, `Head`, `Delete`, `List`, `ListAll`, `OpenRead`, `OpenWrite`, `LinkDownload`, `LinkUpload`; a `*blobs.Error`, or `errors.Is(err, blobs.ErrConflict)` |
+| `pg` (package `sdks/go/pg`) | [PostgreSQL](../../docs/connect/postgres.md) through a connection of the app: `Query`, `Exec`, `Batch`, `Begin` (a `*Transaction`), each with a `...With(Options)`; a `*pg.Error` with `SQLState`, `UnknownOutcome` and `SafeToRetry()` |
+| `mysql` (package `sdks/go/mysql`) | [MySQL and MariaDB](../../docs/connect/mysql.md), the same way: `Query`, `Exec` (a `Changed`, with the `AUTO_INCREMENT` value), `Batch`; a `*mysql.Error` with `Code` |
+| `redis` (package `sdks/go/redis`) | [Redis and Valkey](../../docs/connect/redis.md), the same way: `Command`, `Pipeline`, `Atomic`, `Text`; a `*redis.Error` |
+| `nats` (package `sdks/go/nats`) | [NATS](../../docs/connect/nats.md), the same way: `Publish`, `PublishToStream`, `Request`; a `*nats.Error` |
 | `Flush()` | Returns once everything committed so far is durable, or a `*SQLError` |
 | `DeleteSelf()`, `DeleteSelfDurable()` | Deletes this actor when the event ends, or now, returning once the delete is durable (a `*SQLError` if not) |
 | `NowMs()` | |
@@ -208,7 +208,7 @@ wasmkeep serve front.wasm --actor todos=todos.wasm --front-env front.env
 | `req.IsWebSocket()`, `HandOff(class, name, path)` | A client's WebSocket upgrade, and the answer that opens it on an actor. Check the client and the name first: an `internal` class trusts the path |
 | `req.IsChannelHandshake()`, `AcceptChannels(req, paths, keep)` | A channel socket, which carries several actors, and the answer that accepts it |
 | `req.IsChannel()` | One channel of it, to `HandOff` or refuse. `IsWebSocket` is false for it |
-| `room.Serve(req, room.Rooms{...})` | Answers a page's three requests to a room (`@wasmkeep/sdk/browser`): you say who may do what ([guide](../../docs/designing-for-hot-actors.md#the-fronts-half)) |
+| `room.Serve(req, room.Rooms{...})` | Answers a page's three requests to a room (`@wasmkeep/sdk/browser`): you say who may do what ([guide](../../docs/build/live-rooms.md#write-the-front)) |
 | `room.Client.Join(directory, client, after)` | The `Edge` of a big room that has a client, for `HandOff` |
 
 A front has every client of the module, `Fetch`, `Env` and what reads a request. Each
@@ -246,7 +246,7 @@ start as earlier ones finish.
 
 ## Key-value, queues and workflows
 
-For [named steps](../../docs/named-steps.md), use `workflow.InitHandler`
+For [named steps](../../docs/build/named-steps.md), use `workflow.InitHandler`
 and `workflow.Handle`. Both compilers use the [same example](../../examples/go-order-steps).
 
 | Package | |
@@ -254,7 +254,7 @@ and `workflow.Handle`. Both compilers use the [same example](../../examples/go-o
 | `call` | `call.Caller`, the function the clients send requests through, and `call.Failure`, which words a failed call as the other SDKs do |
 | `kv` | `kv.New(class, shards, caller)`: `Get`, `GetFresh`, `Put`, `PutWith`, `CompareAndSet`, `Delete`, `DeleteIf`, `List`, `ListAfter`, `WithReadCache`; `ShardFor`, `ShardName` |
 | `queue` | `queue.New(address, caller)`: `Send`, `SendDelayed`, `SendBatch`, `Lease`, `Ack`, `Retry`, `RetryAfter`, `Settle`, `Stats`, `DeadLetters`, `DeadLettersAfter`, `DeleteDeadLetters`; `IsDelivery`, `CallerFrom`, `HandleDelivery` for push consumers |
-| `db` | `db.New(address, caller)`, the client of a [database kept by one actor](../../docs/database.md): `Query`, `Exec`, `Batch`, `Read`; `QueryStmt`, `ExecStmt`; `Migrations`, `Migrate` |
+| `db` | `db.New(address, caller)`, the client of a [database kept by one actor](../../docs/connect/database.md): `Query`, `Exec`, `Batch`, `Read`; `QueryStmt`, `ExecStmt`; `Migrations`, `Migrate` |
 | `workflow` | `workflow.New(class, caller)`: `Start`, `Status`, `SendEvent`, `Cancel`; `workflow.Status`, `workflow.State` |
 
 They speak `/wasmkeep-kv/v1`, `/wasmkeep-queue/v1` and
@@ -286,7 +286,7 @@ and their tests read the shared vectors in
 | `aggregate` | `aggregate.New(tree, headerCaller)`: `Add`, `AddDurable`, `Read`, `List`, `Setup`, `Stats`; routes `Leaves(n)`, `Snapshot(map)`, `Directory()`. An add the leaf never ran (its queue full, `429`, or `503` without `x-wasmkeep-outcome: unknown`) goes to the next leaf once; nothing else is resent |
 | `kv` | `kv.NewMap(class, map, wasmkeep.Actors)`: `Get`, `Put`, `PutWith`, `CompareAndSet`, `Delete`, `DeleteIf`, `List`, `ListAfter`; `Route`, `RetryFor`. A shard's refusal is followed (the hint once, then the map) for `RetryFor`, then `kv.ErrClosed`; a failed call is never resent |
 | `shard` | `shard.NewAdmin(class, map, caller)`: `Setup`, `Split`, `Merge`, `MoveBoundary`, `Summary`, `Source`, `Sizes`, `Status`, `Cancel`; `shard.NewOperator(class, map, caller)`: `Check`, `Repair`, `ClearAside`; routes `Shape(n)`, `Snapshot(map)`, `Directory()` |
-| `room` | `room.New(address, caller)`: `Publish`, `History`, `HistoryJSON`: the client of a [big room](../../docs/designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream) |
+| `room` | `room.New(address, caller)`: `Publish`, `History`, `HistoryJSON`: the client of a [big room](../../docs/build/live-rooms.md) |
 
 See [examples/go-page-views](../../examples/go-page-views).
 
@@ -295,7 +295,7 @@ See [examples/go-page-views](../../examples/go-page-views).
 The package `testkit` runs your project on a real node, in `go test`, and kills the node before
 or after a save of an actor that you name: `Start`, `NodeDies`, `SendUntilAnswered`, and
 `EveryDeath`, which tries each. It is for your machine, not for a component. See
-[test what a death leaves](https://github.com/WasmKeep/wasmkeep/blob/main/docs/build/testing.md).
+[test what a death leaves](https://docs.wasmkeep.dev/build/testing.html).
 
 ## Examples and tests
 

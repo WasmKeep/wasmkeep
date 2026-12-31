@@ -347,7 +347,7 @@ struct DevArgs {
     /// default) or `system` (whatever the kernel is set to). With the
     /// kernel's `always`, each resident actor's memory is backed by 2 MiB
     /// pages it mostly does not use: more than twice the memory per actor,
-    /// for no measured gain in CPU or latency (docs/benchmarks.md).
+    /// for no measured gain in CPU or latency (docs/about/benchmarks.md).
     #[arg(long, value_enum, value_name = "MODE", default_value = "off")]
     transparent_huge_pages: HugePages,
 
@@ -358,7 +358,7 @@ struct DevArgs {
     outbound_ca: Vec<PathBuf>,
 
     /// Configuration and secrets for a class, as CLASS=FILE: `NAME=value`
-    /// lines its actors read with `env.get` (see docs/concepts.md). Keep the
+    /// lines its actors read with `env.get` (see docs/build/concepts.md). Keep the
     /// file readable only by the server's user. Repeatable; later files win.
     #[arg(long = "env", value_name = "CLASS=FILE", value_parser = parse_actor)]
     env: Vec<(String, PathBuf)>,
@@ -373,7 +373,7 @@ struct DevArgs {
     access: Vec<(String, String)>,
 
     /// Run actor classes built for WASI 0.3, an experimental world, as
-    /// `serve --experimental-wasi-0-3` does (docs/wasi-0-3.md): for code
+    /// `serve --experimental-wasi-0-3` does (docs/build/wasi-0-3.md): for code
     /// you trust. Without it a component that imports or exports any
     /// `wasi:*@0.3.*` interface is refused, naming the import and this
     /// flag. With a project file too.
@@ -1088,7 +1088,7 @@ fn require_rooted(
          was not migrated yet, stop every node, migrate it with the 0.8.1 binary \
          (`wasmkeep cluster migrate --bucket {bucket}`, then --apply; this version has no \
          `cluster migrate`, removed in 0.9.0), bring the cluster to 0.8.1, then \
-         upgrade one minor version at a time (docs/cluster-upgrades.md); if it \
+         upgrade one minor version at a time (docs/operate/upgrading.md); if it \
          was, deploy {tenant}/{name} once with this version. Then start this node"
     );
     Ok(())

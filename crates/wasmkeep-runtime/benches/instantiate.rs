@@ -1,5 +1,5 @@
 //! Instantiation cost of a cached component through the pooling allocator.
-//! Target: p50 under 50 µs (measured: docs/benchmarks.md, "WasmKeep on its own").
+//! Target: p50 under 50 µs (measured: docs/about/benchmarks.md, "WasmKeep on its own").
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 

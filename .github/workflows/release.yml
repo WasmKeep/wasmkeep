@@ -108,7 +108,7 @@ jobs:
       # A run by hand signs files and pushes images (`dev`) with this
       # workflow's identity, whatever ref it is started on: a copy of this
       # file on a branch would do the same. Refuse every ref but a release
-      # tag and main; the tag ruleset and main's protection (docs/releasing.md)
+      # tag and main; the tag ruleset and main's protection (docs/about/releasing.md)
       # are what keep those two from being created or changed freely.
       - name: A run by hand is on a release tag or on main
         env:
@@ -125,7 +125,7 @@ jobs:
           echo "::error::run by hand on $REF: start this workflow on a release tag (vX.Y.Z) or on main"
           exit 1
       # A release tag is an annotated tag on this commit whose signature
-      # GitHub verifies (a key of the account that made it, docs/releasing.md).
+      # GitHub verifies (a key of the account that made it, docs/about/releasing.md).
       # A lightweight or unsigned tag stops the release here. The tag
       # ruleset decides who may push one.
       - name: The tag is signed
@@ -168,7 +168,7 @@ jobs:
           [[ $TAG =~ ^v([0-9]+\.[0-9]+)\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::$TAG is not vX.Y.Z"; exit 1; }
           line=${BASH_REMATCH[1]}
           # The rule, the same in publish.yml and scripts/release.sh
-          # (scripts/ci-gate.sh, docs/releasing.md): among the CI runs for
+          # (scripts/ci-gate.sh, docs/about/releasing.md): among the CI runs for
           # this commit on main or on the release branch of the tag's minor
           # version (release/X.Y or release/X.Y.Z), of any event, one whose
           # job "full suite" concluded success (its latest attempt); or, for
@@ -269,14 +269,14 @@ jobs:
             echo "::endgroup::"
           done <<<"$components"
           # They link the Rust SDK's dependencies: one file with those
-          # crates' notices travels with them (docs/legal.md).
+          # crates' notices travels with them (docs/about/legal.md).
           mapfile -t dirs < <(awk 'NF { print "examples/" $2 }' <<<"$components")
           ./scripts/notices.sh --components dist/THIRD_PARTY_NOTICES-components.txt "${dirs[@]}"
       - name: The counter in the other languages, validated, named
         run: |
           # The file in the release, then the example's directory: each
           # build writes counter.wasm there. TypeScript: the default engine
-          # (QuickJS-ng) only, not StarlingMonkey (MPL-2.0, docs/legal.md).
+          # (QuickJS-ng) only, not StarlingMonkey (MPL-2.0, docs/about/legal.md).
           counters='
             counter-typescript.wasm  ts-counter
             counter-python.wasm      py-counter

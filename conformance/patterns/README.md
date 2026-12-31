@@ -70,7 +70,7 @@ A caller (a client of either pattern, in any language) needs the
 `wire-vectors.txt` and `client-vectors.txt` of its pattern, the shape
 vectors of its routes, the directory's point vectors and the client
 errors. The node classes
-are written in Rust ([languages](../../docs/languages.md)); the
+are written in Rust ([languages](../../docs/build/languages.md)); the
 files marked "nodes only" are theirs.
 
 ## The key-value store, the queue and workflows

@@ -15,7 +15,7 @@
 - Amended by: [ADR 0027](0027-sockets-through-the-front.md) (sockets the
   front hands over are inside).
 - Date: 2026-11-04
-- Milestone: [M3](../../ROADMAP.md#m3-first-public-release)
+- Milestone: [M3](../../ROADMAP.md)
 
 ## Context
 

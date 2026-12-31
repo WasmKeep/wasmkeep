@@ -2,7 +2,7 @@
 
 An actor per customer (`orders/<customer>`) that keeps its orders in a
 PostgreSQL database, through the app's connection binding `main`
-([guide](../../docs/connect-postgres.md),
+([guide](../../docs/connect/postgres.md),
 [ADR 0032](../../docs/adr/0032-external-databases-and-brokers.md)). The
 node holds the database's URL and password; the actor only names the
 binding, with [`wasmkeep_sdk::pg`](../../crates/wasmkeep-sdk/README.md#postgresql).

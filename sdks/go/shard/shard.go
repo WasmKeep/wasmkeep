@@ -11,7 +11,7 @@
 //	admin := shard.NewAdmin("kv", "users", wasmkeep.Caller)
 //	count, err := admin.Setup(4)
 //
-// [languages]: https://github.com/WasmKeep/wasmkeep/blob/main/docs/languages.md
+// [languages]: https://docs.wasmkeep.dev/build/languages.html
 // [kv.NewMap]: https://pkg.go.dev/github.com/wasmkeep/wasmkeep/sdks/go/kv#NewMap
 package shard
 

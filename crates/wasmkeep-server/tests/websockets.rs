@@ -1,4 +1,4 @@
-//! WebSocket limits from the security review (docs/security.md#audits).
+//! WebSocket limits from the security review (docs/reference/security.md#audits).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 

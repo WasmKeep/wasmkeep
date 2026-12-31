@@ -2,7 +2,7 @@
 
 The [sharded key-value store](../sharded-kv) with its app in Python: the
 [Python SDK](../../sdks/python)'s mapped `kv.MapClient` and `shard.Admin`
-([guide](../../docs/kv-and-queues.md#python)). Only the app is Python: the
+([guide](../../docs/build/kv-and-queues.md#python)). Only the app is Python: the
 shard, directory and operator classes are the Rust components of
 [`examples/sharded-kv`](../sharded-kv) (`kv`, `directory` and `operator`), which the
 Python SDK calls over their `wasmkeep-shard/v1/` wire. Deploy the app as

@@ -697,7 +697,7 @@ const SDK_NAMES: &[(&str, [&str; 6])] = &[
 /// the SDKs make them of `actors.call`.
 #[rustfmt::skip]
 const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
-    ("Key-value", "kv-and-queues.md", &[
+    ("Key-value", "build/kv-and-queues.md", &[
         ["kv::Client::new", "new kv.Client", "kv.Client", "kv.New", "wk_kv_client", "wk.kv.Client.init"],
         ["kv::Client::get", "kv.Client.get", "kv.Client.get", "kv.Client.Get", "wk_kv_get", "wk.kv.Client.get"],
         ["kv::Client::get_fresh", "kv.Client.getFresh", "kv.Client.get_fresh", "kv.Client.GetFresh", "wk_kv_get_fresh", "wk.kv.Client.getFresh"],
@@ -709,7 +709,7 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
         ["kv::Client::list", "kv.Client.list", "kv.Client.list", "kv.Client.List", "wk_kv_list", "wk.kv.Client.list"],
         ["kv::Client::with_read_cache", "kv.Client.withReadCache", "kv.Client.with_read_cache", "kv.Client.WithReadCache", "wk_kv_with_read_cache", "wk.kv.Client.withReadCache"],
     ]),
-    ("Key-value on a sharded map", "kv-and-queues.md", &[
+    ("Key-value on a sharded map", "build/kv-and-queues.md", &[
         ["kv::MapClient::new", "new kv.MapClient", "kv.MapClient", "kv.NewMap", "wk_kv_map_client", "wk.kv.MapClient.init"],
         ["kv::MapClient::get", "kv.MapClient.get", "kv.MapClient.get", "kv.MapClient.Get", "wk_kv_map_get", "wk.kv.MapClient.get"],
         ["kv::MapClient::put", "kv.MapClient.put", "kv.MapClient.put", "kv.MapClient.Put", "wk_kv_map_put", "wk.kv.MapClient.put"],
@@ -721,7 +721,7 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
         ["kv::MapClient::last_answered", "kv.MapClient.lastAnswered", "kv.MapClient.last_answered", "kv.MapClient.LastAnswered", "wk_kv_map_last_answered", "wk.kv.MapClient.lastAnswered"],
         ["kv::MapClient::directory_class", "kv.MapClient.directoryClass", "kv.MapClient (directory_class=)", "kv.MapClient.DirectoryClass", "wk_kv_map (names.directory_class)", "wk.kv.MapClient.directoryClass"],
     ]),
-    ("Queues", "kv-and-queues.md", &[
+    ("Queues", "build/kv-and-queues.md", &[
         ["queue::Client::new", "new queue.Client", "queue.Client", "queue.New", "wk_queue_client", "wk.queue.Client.init"],
         ["queue::Client::send", "queue.Client.send", "queue.Client.send", "queue.Client.Send", "wk_queue_send", "wk.queue.Client.send"],
         ["queue::Client::send_delayed", "queue.Client.sendDelayed", "queue.Client.send_delayed", "queue.Client.SendDelayed", "wk_queue_send_delayed", "wk.queue.Client.sendDelayed"],
@@ -737,7 +737,7 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
         ["queue::is_delivery", "queue.isDelivery", "queue.is_delivery", "queue.IsDelivery", "wk_queue_is_delivery", "wk.queue.isDelivery"],
         ["queue::handle_delivery", "queue.handleDelivery", "queue.handle_delivery", "queue.HandleDelivery", "wk_queue_handle_delivery", "wk.queue.handleDelivery"],
     ]),
-    ("Workflows", "workflows.md", &[
+    ("Workflows", "build/workflows.md", &[
         ["workflow::Client::new", "new workflow.Client", "workflow.Client", "workflow.New", "wk_workflow_client", "wk.workflow.Client.init"],
         ["workflow::Client::start", "workflow.Client.start", "workflow.Client.start", "workflow.Client.Start", "wk_workflow_start", "wk.workflow.Client.start"],
         ["workflow::Client::status", "workflow.Client.status", "workflow.Client.status", "workflow.Client.Status", "wk_workflow_get_status", "wk.workflow.Client.status"],
@@ -750,7 +750,7 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
         ["directory::Client::entries", "directory.Client.entries", "directory.Client.entries", "directory.Client.Entries", "wk_directory_entries", "wk.directory.Client.entries"],
         ["directory::point", "directory.point", "directory.point", "directory.Point", "wk_directory_point", "wk.directory.point"],
     ]),
-    ("Counting trees", "kv-and-queues.md", &[
+    ("Counting trees", "build/kv-and-queues.md", &[
         ["aggregate::Client::new", "new aggregate.Client", "aggregate.Client", "aggregate.New", "wk_aggregate_client", "wk.aggregate.Client.init"],
         ["aggregate::Client::add", "aggregate.Client.add", "aggregate.Client.add", "aggregate.Client.Add", "wk_aggregate_add", "wk.aggregate.Client.add"],
         ["aggregate::Client::add_durable", "aggregate.Client.addDurable", "aggregate.Client.add_durable", "aggregate.Client.AddDurable", "wk_aggregate_add_durable", "wk.aggregate.Client.addDurable"],
@@ -759,7 +759,7 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
         ["aggregate::Client::setup", "aggregate.Client.setup", "aggregate.Client.setup", "aggregate.Client.Setup", "wk_aggregate_setup", "wk.aggregate.Client.setup"],
         ["aggregate::Client::stats", "aggregate.Client.stats", "aggregate.Client.stats", "aggregate.Client.Stats", "wk_aggregate_get_stats", "wk.aggregate.Client.stats"],
     ]),
-    ("Sharded maps: the admin", "kv-and-queues.md", &[
+    ("Sharded maps: the admin", "build/kv-and-queues.md", &[
         ["shard::Admin::new", "new shard.Admin", "shard.Admin", "shard.NewAdmin", "wk_shard_admin_of", "wk.shard.Admin.init"],
         ["shard::Admin::setup", "shard.Admin.setup", "shard.Admin.setup", "shard.Admin.Setup", "wk_shard_admin_setup", "wk.shard.Admin.setup"],
         ["shard::Admin::split", "shard.Admin.split", "shard.Admin.split", "shard.Admin.Split", "wk_shard_admin_split", "wk.shard.Admin.split"],
@@ -778,13 +778,13 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
         ["shard::Admin::advice", "gap:map-repair", "gap:map-repair", "gap:map-repair", "gap:map-repair", "gap:map-repair"],
         ["shard::Admin::clear_aside", "gap:map-repair", "gap:map-repair", "gap:map-repair", "gap:map-repair", "gap:map-repair"],
     ]),
-    ("Sharded maps: the operator", "kv-and-queues.md", &[
+    ("Sharded maps: the operator", "build/kv-and-queues.md", &[
         ["shard::operator::Operator::new", "new shard.Operator", "shard.Operator", "shard.NewOperator", "wk_map_operator_of", "wk.shard.Operator.init"],
         ["shard::operator::Operator::check", "shard.Operator.check", "shard.Operator.check", "shard.Operator.Check", "wk_map_operator_check", "wk.shard.Operator.check"],
         ["shard::operator::Operator::repair", "shard.Operator.repair", "shard.Operator.repair", "shard.Operator.Repair", "wk_map_operator_repair", "wk.shard.Operator.repair"],
         ["shard::operator::Operator::clear_aside", "shard.Operator.clearAside", "shard.Operator.clear_aside", "shard.Operator.ClearAside", "wk_map_operator_clear_aside", "wk.shard.Operator.clearAside"],
     ]),
-    ("Big rooms", "designing-for-hot-actors.md", &[
+    ("Big rooms", "build/hot-actors.md", &[
         ["room::Client::new", "new room.Client", "room.Client", "room.New", "wk_room_client", "wk.room.Client.init"],
         ["room::Client::publish", "room.Client.publish", "room.Client.publish", "room.Client.Publish", "wk_room_publish", "wk.room.Client.publish"],
         ["room::Client::disconnect", "room.Client.disconnect", "room.Client.disconnect", "room.Client.Disconnect", "wk_room_disconnect", "wk.room.Client.disconnect"],
@@ -793,17 +793,17 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
         ["room::Rooms::disconnect", "room.disconnect", "room.disconnect", "room.Disconnect", "wk_rooms_disconnect", "wk.room.disconnect"],
         ["room::Client::history_json", "room.Client.historyJSON", "room.Client.history_json", "room.Client.HistoryJSON", "wk_room_history_json", "wk.room.Client.historyJson"],
     ]),
-    ("Requests out", "languages.md", &[
+    ("Requests out", "build/languages.md", &[
         ["http::fetch", "http.fetch", "http.fetch", "wasmkeep.Fetch", "wk_http_fetch", "wk.fetch"],
         ["http::fetch_all", "http.fetchAll", "http.fetch_all", "wasmkeep.FetchAll", "wk_http_fetch_all", "wk.fetchAll"],
     ]),
-    ("Who called", "concepts.md#calls-between-actors", &[
+    ("Who called", "build/concepts.md#calls-between-actors", &[
         ["front::caller", "caller", "wasmkeep.caller", "wasmkeep.Request.Caller", "wk_get_caller", "wk.Request.caller"],
         ["front::host", "host", "wasmkeep.host", "wasmkeep.Request.Host", "wk_host", "wk.Request.host"],
         ["front::scheme", "scheme", "wasmkeep.scheme", "wasmkeep.Request.Scheme", "wk_scheme", "wk.Request.scheme"],
         ["front::unavailable", "unavailable", "wasmkeep.unavailable", "wasmkeep.Unavailable", "wk_unavailable", "wk.unavailable"],
     ]),
-    ("A database kept by one actor", "database.md", &[
+    ("A database kept by one actor", "connect/database.md", &[
         ["db::Client::new", "new db.Client", "db.Client", "db.New", "wk_db_client", "wk.db.Client.init"],
         ["db::Client::migrations", "new db.Client", "db.Client", "db.Client.Migrations", "wk_db", "wk.db.Client.migrations"],
         ["db::Client::migrate", "db.Client.migrate", "db.Client.migrate", "db.Client.Migrate", "wk_db_migrate", "wk.db.Client.migrate"],
@@ -812,7 +812,7 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
         ["db::Client::batch", "db.Client.batch", "db.Client.batch", "db.Client.Batch", "wk_db_batch", "wk.db.Client.batch"],
         ["db::Client::read", "db.Client.read", "db.Client.read", "db.Client.Read", "wk_db_read", "wk.db.Client.read"],
     ]),
-    ("Fronts", "concepts.md#the-front", &[
+    ("Fronts", "build/concepts.md#the-front", &[
         ["export_front!", "defineFront", "wasmkeep.Front", "wasmkeep.ServeFront", "wk_fetch", "wk.front"],
         ["front::is_websocket", "isWebSocket", "wasmkeep.is_websocket", "wasmkeep.Request.IsWebSocket", "wk_is_websocket", "wk.Request.isWebSocket"],
         ["front::hand_off", "handOff", "wasmkeep.hand_off", "wasmkeep.HandOff", "wk_hand_off", "wk.handOff"],
@@ -830,7 +830,7 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
         ["test_kit::TestApp::deaths", "TestApp.deaths", "test_kit.TestApp.deaths", "testkit.App.Deaths", "wk_test_deaths", "test_kit.App.deaths"],
         ["test_kit::every_death", "everyDeath", "test_kit.every_death", "testkit.EveryDeath", "wk_every_death", "test_kit.everyDeath"],
     ]),
-    ("Named steps", "named-steps.md", &[
+    ("Named steps", "build/named-steps.md", &[
         ["workflow::steps::init_handler", "gap:named-steps", "steps.init_handler", "workflow.InitHandler", "wk_step_init_handler", "wk.workflow.initHandler"],
         ["workflow::steps::handle", "gap:named-steps", "steps.handle", "workflow.Handle", "wk_step_handle", "wk.workflow.handle"],
         ["workflow::steps::Move::next", "gap:named-steps", "steps.next", "workflow.Next", "wk_step_next", "wk.workflow.Step.next"],
@@ -840,7 +840,7 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
         ["workflow::steps::Move::retry", "gap:named-steps", "steps.retry", "workflow.Retry", "wk_step_retry", "wk.workflow.Step.retry"],
         ["workflow::steps::Move::Fail", "gap:named-steps", "steps.fail", "workflow.Fail", "wk_step_fail", "wk.workflow.Step.fail"],
     ]),
-    ("Replay workflows", "workflows.md#writing-a-workflow", &[
+    ("Replay workflows", "build/workflows.md#write-a-workflow", &[
         ["workflow::Run", "workflow.define", "gap:workflow-replay", "gap:workflow-replay", "gap:workflow-replay", "gap:workflow-replay"],
         ["workflow::Run::step", "workflow.Run.step", "gap:workflow-replay", "gap:workflow-replay", "gap:workflow-replay", "gap:workflow-replay"],
         ["workflow::Run::try_step", "workflow.Run.tryStep", "gap:workflow-replay", "gap:workflow-replay", "gap:workflow-replay", "gap:workflow-replay"],
@@ -848,14 +848,14 @@ const CLIENTS: &[(&str, &str, &[[&str; 6]])] = &[
         ["workflow::Run::sleep_until", "workflow.Run.sleepUntil", "gap:workflow-replay", "gap:workflow-replay", "gap:workflow-replay", "gap:workflow-replay"],
         ["workflow::Run::wait_for_event", "workflow.Run.waitForEvent", "gap:workflow-replay", "gap:workflow-replay", "gap:workflow-replay", "gap:workflow-replay"],
     ]),
-    ("Typed clients", "typed-clients.md", &[
+    ("Typed clients", "build/typed-clients.md", &[
         ["contract!", "defineContract", "gap:typed-clients", "gap:typed-clients", "gap:typed-clients-c", "gap:typed-clients-c"],
         ["client::actor_client", "actorClient", "gap:typed-clients", "gap:typed-clients", "gap:typed-clients-c", "gap:typed-clients-c"],
         ["client::Client::call", "Client.call", "gap:typed-clients", "gap:typed-clients", "gap:typed-clients-c", "gap:typed-clients-c"],
         ["client::Client::batch", "Client.batch", "gap:typed-clients", "gap:typed-clients", "gap:typed-clients-c", "gap:typed-clients-c"],
         ["problem::response", "problemResponse", "gap:typed-clients", "gap:typed-clients", "gap:typed-clients-c", "gap:typed-clients-c"],
     ]),
-    ("The classes that serve the patterns", "kv-and-queues.md", &[
+    ("The classes that serve the patterns", "build/kv-and-queues.md", &[
         ["kv::MappedShard", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes"],
         ["directory::Directory", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes"],
         ["aggregate::Node", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes", "gap:pattern-classes"],
@@ -1307,7 +1307,7 @@ as 500 is a response. The error keeps its text and adds two fields.
 
 `sent` is `no` only when no byte of this request left the host. Otherwise
 it is `maybe`. Rust uses `Sent::No` and `Sent::Maybe`. A timeout can give
-either. [Retry an uncertain write](../apis-outside.md#when-the-outcome-is-unknown)
+either. [Retry an uncertain write](../build/apis-outside.md#when-the-outcome-is-unknown)
 only with the same key and a provider that honours it.
 
 | Kind | Rust | Meaning |
@@ -1823,7 +1823,7 @@ fn the_narrow_worlds_lack_only_files_connectors_webhook_and_http_stream() {
 #[test]
 fn named_step_samples_match_the_examples() {
     let root = repository();
-    let guide = std::fs::read_to_string(root.join("docs/named-steps.md")).unwrap();
+    let guide = std::fs::read_to_string(root.join("docs/build/named-steps.md")).unwrap();
     for (language, file) in [
         ("rust", "order-steps/src/lib.rs"),
         ("python", "py-order-steps/app.py"),

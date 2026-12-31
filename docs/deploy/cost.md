@@ -1,79 +1,62 @@
-# What it costs to run
+# What it costs
 
-WasmKeep has no fee. You pay for your servers, and, if you use a bucket, for its
-storage and its requests.
+WasmKeep is free. You pay for your servers and, if you use a bucket, for its
+storage and its requests. **One server [without a bucket](single-node.md) costs
+only the server.**
 
-**One server without a bucket** ([how](single-node.md)) costs the server, and
-nothing else.
+## The bucket's bill
 
-**With a bucket, requests are the part to look at.** Storage is small: each
-actor's database and its last hour of changes. Requests come in two kinds, and
-many providers charge the first about ten times more than the second:
+For one app and 30 days, in US dollars:
 
-- **writes**: PUT, and LIST at most providers;
-- **reads**: GET.
-
-## What asks for requests
-
-| What | Requests |
-| --- | --- |
-| A durable write | 1 PUT (1.03 with the resends, [measured](../designing-for-hot-actors.md)) |
-| An event that writes with plain `exec` | 1 PUT when the event ends. In a [batched class](../what-saved-means.md#opt-in-to-batched-plain-writes), one PUT can carry several events |
-| A request that only reads, to an actor in memory | None |
-| An actor that wakes, then goes back to sleep | At least 2 PUTs and 1 GET, for its ownership |
-| A node with nothing to do | 1 PUT every 2 s to say that it is alive, and reads of the other nodes and of the app |
-
-Several writes in one transaction, or in one event, are one PUT.
-
-## A cluster with nothing to do
-
-The nodes ask the bucket all the time, used or not. This is the floor of the
-bill, for one app and a month of 30 days:
-
-| | Writes (PUT and LIST) | Reads (GET) | At Amazon S3's prices | At Cloudflare R2's |
+| | Writes | Reads | Amazon S3 | Cloudflare R2 |
 | --- | --- | --- | --- | --- |
-| One node | 1.8 million | 3.0 million | about $10 | about $4 |
-| Three nodes | 5.0 million | 14.6 million | about $31 | about $20 |
+| One node, nothing to do | 1.8 million | 3.0 million | about $10 | about $4 |
+| Three nodes, nothing to do | 5.0 million | 14.6 million | about $31 | about $20 |
+| Each durable write per second, day and night | 2.7 million | | $13 more | $12 more |
 
-Each app more in the same processes adds a little more than the first one did.
+Nodes ask the bucket all the time, even when nobody uses the app. These numbers
+come from
+[our model of an idle cluster](../operate/cluster.md#what-an-idle-cluster-asks-of-the-bucket),
+without actors. Alarms, open sockets and actors that wake add to it. Each app
+more adds a little more than the first one.
 
-The counts come from [the model of an idle
-cluster](../cluster.md#what-an-idle-cluster-asks-of-the-bucket), for a
-finalized app with no actors ([measurements](../benchmarks.md#bucket-requests-at-rest)).
-Active alarms, open sockets and actors that wake add to it.
+Storage is small: each actor's database and its last hour of changes.
 
-## A cluster at work
+## Prices of requests
 
-Count the durable writes. At one a second, day and night, a month is 2.6 million
-writes, so about 2.7 million PUTs: $13 more at Amazon S3's prices, $12 at
-Cloudflare R2's.
-
-To pay less:
-
-- **choose a provider that does not charge requests**, near your servers;
-- put the changes of one event in one transaction;
-- use a [batched class](../what-saved-means.md#opt-in-to-batched-plain-writes)
-  for many small writes that you can afford to lose;
-- use one node, or no bucket, for what does not need more.
-
-## Who charges for requests
-
-Read on the providers' pages on 2026-12-24, in US dollars. Prices change: check
-yours.
+Providers count two kinds. **Writes** are PUT, and LIST at most providers.
+**Reads** are GET. We read these prices on 2026-12-24. Check yours, they change.
 
 | Provider | Writes, per million | Reads, per million |
 | --- | --- | --- |
-| Amazon S3 Standard, us-east-1 ([prices](https://aws.amazon.com/s3/pricing/)) | $5.00 (PUT, LIST) | $0.40 |
-| Cloudflare R2 ([prices](https://developers.cloudflare.com/r2/pricing/)) | $4.50 (PUT, LIST), after 1 million free | $0.36, after 10 million free |
+| Amazon S3 Standard, us-east-1 ([prices](https://aws.amazon.com/s3/pricing/)) | $5.00 | $0.40 |
+| Cloudflare R2 ([prices](https://developers.cloudflare.com/r2/pricing/)) | $4.50, after 1 million free | $0.36, after 10 million free |
 | OVHcloud Object Storage ([page](https://www.ovhcloud.com/en/public-cloud/object-storage/)) | Free | Free |
 | Hetzner Object Storage ([page](https://docs.hetzner.com/storage/object-storage/overview/)) | Free | Free |
 
-Amazon's price for writes comes from other sites that quote it: its own page did
-not show us that table. A provider in this list is not one we have tested: see
-[what WasmKeep needs from a bucket](buckets.md). Traffic out of the provider's
-network may cost too, so keep the bucket and the nodes in one region.
+- Amazon's price for writes comes from other sites that quote it. We could not
+  see it on Amazon's own page.
+- We have not tested every provider here: [check your bucket](buckets.md).
+- Traffic out of the provider's network can cost too. Keep the bucket and the
+  nodes in one region.
 
-## See your own
+## Pay less
 
-`wasmkeep_bucket_requests_total` counts every request of a node by operation
-([monitoring](../monitoring.md)). Watch it for a day and multiply.
+- Choose a provider that does not charge for requests.
+- Put the changes of one event in one transaction: they are one PUT.
+- Use a [batched class](../build/what-saved-means.md#batched-writes) for many
+  small writes that you can afford to lose.
+- Use one node, or no bucket, if you do not need more.
+
+## What makes requests
+
+| What | Requests |
+| --- | --- |
+| A durable write | 1 PUT (1.03 with retries, [measured](../build/hot-actors.md)) |
+| An event with plain writes | 1 PUT at its end. In a batched class, one PUT can carry several events |
+| A read from an actor in memory | None |
+| An actor that wakes, then sleeps again | At least 2 PUTs and 1 GET |
+| A node with nothing to do | 1 PUT every 2 seconds, and reads of the other nodes and the app |
+
+To see your own, watch `wasmkeep_bucket_requests_total` for a day and multiply
+([monitoring](../operate/monitoring.md#numbers-to-watch)).

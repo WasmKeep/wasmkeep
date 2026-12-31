@@ -8,7 +8,7 @@ Write [WasmKeep](https://github.com/WasmKeep/wasmkeep/blob/main/README.md) actor
 component.
 
 Blood is **experimental** here
-([languages](https://github.com/WasmKeep/wasmkeep/blob/main/docs/languages.md#blood)), and its authors call it
+([languages](https://docs.wasmkeep.dev/build/languages.html#blood)), and its authors call it
 early pre-alpha: every release may break your code, and its ownership checker has
 [known gaps](https://github.com/anomalyco/blood/blob/v0.0.22/.github/SECURITY.md). This SDK works with Blood **0.0.22**, and
 `build.sh` refuses any other version. A bug in Blood can damage the data of the actor it runs in, not
@@ -80,7 +80,7 @@ fail in Blood, and `try` turns the failure into a value that `finish` and `answe
 | `@export("actor_init")`, `@export("actor_alarm")` | End them with `finish(try f())`. A failure fails the event, which is tried again |
 | `@export("actor_fetch")` | `answer(try handle(request()))`. A failure is logged and answers 500 `actor error`, without its text |
 | `exec(sql, params)` | Rows changed; fails with `Error` (`kind`, `message`) |
-| `exec_durable(sql, params)` | `exec`, returning only once the write is durable: replicated to the cluster's bucket, or fsynced on a single node. Use it for the writes your answer promises: after a plain `exec`, the last ones can be lost with the node. Inside a transaction it takes only `COMMIT`. In a class with `gated` writes it returns once committed on this node, and what leaves the actor waits for the bucket ([what saved means](../../docs/what-saved-means.md#opt-in-to-gated-writes)) |
+| `exec_durable(sql, params)` | `exec`, returning only once the write is durable: replicated to the cluster's bucket, or fsynced on a single node. Use it for the writes your answer promises: after a plain `exec`, the last ones can be lost with the node. Inside a transaction it takes only `COMMIT`. In a class with `gated` writes it returns once committed on this node, and what leaves the actor waits for the bucket ([what saved means](../../docs/build/what-saved-means.md#gated-writes)) |
 | `flush()` | Returns once everything committed so far is durable; fails with `Error` |
 | `delete_self_durable()` | Deletes this actor now, returning once the delete is durable; fails with `Error` |
 | `query(sql, params)` | `Rows`: `len()`, `columns()`, `is_null`, `int`, `real`, `text`, `blob`, each `(row, column)`. Valid until the event ends |

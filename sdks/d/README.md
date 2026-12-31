@@ -6,7 +6,7 @@ garbage collector, no D runtime. The SDK is a module,
 and the key-value, queue and workflow clients in
 [`wasmkeep_clients.d`](https://github.com/WasmKeep/wasmkeep/blob/main/sdks/d/wasmkeep_clients.d) (over
 [`wasmkeep_wire.d`](https://github.com/WasmKeep/wasmkeep/blob/main/sdks/d/wasmkeep_wire.d), their framing).
-D is **experimental** ([languages](https://github.com/WasmKeep/wasmkeep/blob/main/docs/languages.md#d)),
+D is **experimental** ([languages](https://docs.wasmkeep.dev/build/languages.html#d)),
 and Linux only for now.
 
 The SDK is not published on its own: use it from the source of the
@@ -78,7 +78,7 @@ CI builds with LDC 1.43.0, clang and wasi-libc from Ubuntu 24.04, and
 
 ## API
 
-What it lacks: [the experimental SDKs](https://github.com/WasmKeep/wasmkeep/blob/main/docs/languages.md#what-the-experimental-sdks-lack).
+What it lacks: [the experimental SDKs](https://docs.wasmkeep.dev/build/languages.html#what-the-experimental-sdks-lack).
 
 | | |
 | --- | --- |
@@ -91,7 +91,7 @@ What it lacks: [the experimental SDKs](https://github.com/WasmKeep/wasmkeep/blob
 | `setAlarm(ms)`, `getAlarm(out ms)`, `clearAlarm()` | The actor's single alarm, ms since the Unix epoch |
 | `call(address, method, path, body, headers)` | Calls another actor (`class/name`): a `CallResponse` (`ok`, `status`, `body`, `headers`) |
 | `fetchUrl(url, FetchOptions)` | An outbound HTTP request (`http://` or `https://`; options `method`, `headers`, `body`, `timeoutMs` (10 s), `limit` (16 MiB kept)): a `Fetched` (`ok`, `status`, `headers`, `body`, `header(name)`); on failure `lastError()`, kind `fetch`. A body cut short is a failure (`<url>: incomplete body: ...`) |
-| `kvClient(class, shards)`, `queueClient(address)`, `workflowClient(class)` | The [key-value, queue](https://github.com/WasmKeep/wasmkeep/blob/main/docs/kv-and-queues.md#d) and [workflow](https://github.com/WasmKeep/wasmkeep/blob/main/docs/workflows.md#d) clients, in `wasmkeep_clients` |
+| `kvClient(class, shards)`, `queueClient(address)`, `workflowClient(class)` | The [key-value, queue](https://docs.wasmkeep.dev/build/kv-and-queues.html#d) and [workflow](https://docs.wasmkeep.dev/build/workflows.html#d) clients, in `wasmkeep_clients` |
 | `send`, `sendBinary`, `broadcast(text, except)`, `close`, `connections` | WebSockets; a send that returns false has its reason in `lastErrorKind()`: `unknown-connection` (gone) or `backpressure` (the client reads too slowly) |
 | `Request` | `method`, `path` (with the query), `headers`; `header(name)`, `readBody(out bytes)` (false on failure; `lastError()`, kind `body`), `body()`, `text()` |
 | `reply(status, fmt, ...)`, `replyText(status, text, type)`, `withHeader(r, name, value)` | Responses (`Response`: `status`, `contentType`, `body`, `headers`) |
@@ -115,7 +115,7 @@ reported as failed. `body()` and `text()` trap on failure;
 use `readBody(out bytes)` to handle it explicitly.
 
 `fetchUrl` sends one request and waits for it; there is no helper for
-[several at once](https://github.com/WasmKeep/wasmkeep/blob/main/docs/languages.md#several-outbound-requests-at-once)
+[several at once](https://docs.wasmkeep.dev/build/languages.html#several-outbound-requests-at-once)
 yet (`wasi:http/outgoing-handler` is usable through the generated bindings
 directly).
 

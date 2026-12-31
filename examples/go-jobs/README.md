@@ -2,14 +2,14 @@
 
 The [jobs app](../jobs/app) in Go (TinyGo), with the
 [Go SDK](../../sdks/go)'s `kv` and `queue` clients
-([guide](../../docs/kv-and-queues.md#go)): the same routes and response
+([guide](../../docs/build/kv-and-queues.md#go)): the same routes and response
 bodies as [`examples/ts-jobs`](../ts-jobs). Only the app is Go: the shard
 and queue classes are the Rust components from [`examples/jobs`](../jobs)
 (`kv` and `queue`), which the Go clients call over `actors.call` with the
 same protocol as the Rust clients. Its `/orders` routes start, approve,
 query and cancel orders of the Rust `orders` workflow class from
 [`examples/workflows`](../workflows) with the SDK's `workflow` client
-([guide](../../docs/workflows.md#go)), as the Rust app there does.
+([guide](../../docs/build/workflows.md#go)), as the Rust app there does.
 
 Deploy it as class `app`: the `queue/jobs` queue pushes to `app/worker`,
 which answers with `queue.HandleDelivery`. The routes are listed at the top

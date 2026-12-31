@@ -2,7 +2,7 @@
 
 The [sharded key-value store](../sharded-kv) and an aggregation tree, with
 the app in C: the [C SDK](../../sdks/c)'s `wk_kv_map`, `wk_shard_admin` and `wk_aggregate`
-([guide](../../docs/kv-and-queues.md#c)). Only the app is C: the
+([guide](../../docs/build/kv-and-queues.md#c)). Only the app is C: the
 shard, directory and operator classes are the Rust components of
 [`examples/sharded-kv`](../sharded-kv) (`kv`, `directory` and `operator`), and the tree's
 `leaf` and `sum` classes those of the Rust SDK's aggregation guest, which

@@ -11,7 +11,7 @@
   ([ADR 0026](0026-the-project-file.md)).
   Later: several apps on the same nodes.
 - Date: 2026-11-12
-- Release: 0.3.0 and [0.4.0](../../ROADMAP.md#m4-operating-a-cluster)
+- Release: 0.3.0 and [0.4.0](../../ROADMAP.md)
 
 ## Context
 
@@ -98,7 +98,7 @@ Until then a node serves one app; a machine can run several nodes.
 Shared nodes come later, for one owner's apps and for tenants the
 operator trusts. Their per-app limits protect against a noisy neighbour;
 they are not isolation from a hostile one
-([security](../security.md)).
+([security](../reference/security.md)).
 
 ## Consequences
 
@@ -109,7 +109,7 @@ they are not isolation from a hostile one
   finds the actors an abandoned app left.
 - A tenant is blocked on a prefix by an app nobody runs any more, until
   someone deletes its keys under `apps/<tenant>/<app>/`. There is no
-  `app delete`; the error and [the deploy docs](../cluster.md#deploying)
+  `app delete`; the error and [the deploy docs](../deploy/deploying.md)
   say which keys to delete. The abandoned app's actors stay under the
   tenant, and the next app finds those whose class name it shares.
 - Two concurrent first deploys of two apps of one tenant can both pass

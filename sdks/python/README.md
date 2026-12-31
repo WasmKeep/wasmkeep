@@ -118,15 +118,15 @@ plain values.
 | | |
 | --- | --- |
 | `storage.exec(sql, *params)` | Runs a statement; returns the rows changed |
-| `storage.exec_durable(sql, *params)` | The same, returning once the write is durable (inside a transaction, only `COMMIT`). In a class with `gated` writes it returns once committed on this node, and what leaves the actor waits for the bucket ([what saved means](../../docs/what-saved-means.md#opt-in-to-gated-writes)) |
+| `storage.exec_durable(sql, *params)` | The same, returning once the write is durable (inside a transaction, only `COMMIT`). In a class with `gated` writes it returns once committed on this node, and what leaves the actor waits for the bucket ([what saved means](../../docs/build/what-saved-means.md#gated-writes)) |
 | `storage.query(sql, *params)` | Rows as dicts, by column name |
 | `storage.delete_self()` | Deletes this actor when the event ends |
 | `storage.delete_self_durable()` | Deletes this actor now; returns once the delete is durable (raises `SqlError`) |
-| `wasmkeep.blobs` (imported by name) | [Files](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/files.md): `put` (`content_type=`, `if_absent=`, `if_match=`), `get`, `head`, `delete`, `list`, `list_all`, `open_read`, `open_write`, `link_download`, `link_upload`; they raise `BlobError` (`kind`, `detail`) |
-| `wasmkeep.pg`, `wasmkeep.pg_transactions` (imported by name) | [PostgreSQL](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/connect-postgres.md) through a connection of the app: `query`, `exec`, `batch`; `begin` (a `Transaction`, also a `with` block). They raise `PgError` (`kind`, `sqlstate`, `unknown_outcome`, `safe_to_retry`) |
-| `wasmkeep.mysql` (imported by name) | [MySQL and MariaDB](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/connect-mysql.md), the same way: `query`, `exec` (a `Changed`, with the `AUTO_INCREMENT` value), `batch`; `MysqlError` has `code` |
-| `wasmkeep.redis` (imported by name) | [Redis and Valkey](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/connect-redis.md), the same way: `command`, `pipeline`, `atomic`, `text`; they raise `RedisError` |
-| `wasmkeep.nats` (imported by name) | [NATS](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/connect-nats.md), the same way: `publish`, `publish_to_stream`, `request`; they raise `NatsError` |
+| `wasmkeep.blobs` (imported by name) | [Files](https://docs.wasmkeep.dev/build/files.html): `put` (`content_type=`, `if_absent=`, `if_match=`), `get`, `head`, `delete`, `list`, `list_all`, `open_read`, `open_write`, `link_download`, `link_upload`; they raise `BlobError` (`kind`, `detail`) |
+| `wasmkeep.pg`, `wasmkeep.pg_transactions` (imported by name) | [PostgreSQL](https://docs.wasmkeep.dev/connect/postgres.html) through a connection of the app: `query`, `exec`, `batch`; `begin` (a `Transaction`, also a `with` block). They raise `PgError` (`kind`, `sqlstate`, `unknown_outcome`, `safe_to_retry`) |
+| `wasmkeep.mysql` (imported by name) | [MySQL and MariaDB](https://docs.wasmkeep.dev/connect/mysql.html), the same way: `query`, `exec` (a `Changed`, with the `AUTO_INCREMENT` value), `batch`; `MysqlError` has `code` |
+| `wasmkeep.redis` (imported by name) | [Redis and Valkey](https://docs.wasmkeep.dev/connect/redis.html), the same way: `command`, `pipeline`, `atomic`, `text`; they raise `RedisError` |
+| `wasmkeep.nats` (imported by name) | [NATS](https://docs.wasmkeep.dev/connect/nats.html), the same way: `publish`, `publish_to_stream`, `request`; they raise `NatsError` |
 | `storage.flush()` | Returns once everything committed so far is durable (raises `SqlError`) |
 | `alarms.set(at_ms)`, `alarms.get()`, `alarms.clear()` | The actor's single alarm, in ms since the Unix epoch |
 | `env.get(name, default=None)` | The class's configuration value or secret (`deploy --config`, `secrets set`, `serve --env`; last wins; see [`env`](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/reference/api.md#interface-env)), or `default` |
@@ -259,14 +259,14 @@ WitWorld, IncomingHandler = App.exports()
 Failures raise `kv.KvError` (`.kind`: conflict, key-too-long, storage, call,
 refused with `.status`) and `queue.QueueError` (storage, call, refused);
 numbers outside Rust's `u32`/`u64` raise `ValueError`. The
-[guide](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/kv-and-queues.md#python) covers the semantics and
+[guide](https://docs.wasmkeep.dev/build/kv-and-queues.html#python) covers the semantics and
 limits; [`examples/py-jobs`](https://github.com/WasmKeep/wasmkeep/tree/v0.31.0/examples/py-jobs) is a working app.
 
 ## A database kept by one actor
 
 `wasmkeep.db` sends SQL to an actor that keeps an app's shared tables. That
 class is `db.wasm` of a release, or one written in Rust or TypeScript
-([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/database.md)); only the client is in Python.
+([guide](https://docs.wasmkeep.dev/connect/database.html)); only the client is in Python.
 
 ```python
 from wasmkeep import db
@@ -287,7 +287,7 @@ The callers of the scaling patterns (ADR 0047, ADR 0049). The
 classes are a release's components or Rust (maps), Rust or TypeScript (trees); these speak their frozen `v1` wire,
 and their tests read the shared vectors in
 [`conformance/patterns`](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/conformance/patterns/README.md)
-([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/kv-and-queues.md#python)).
+([guide](https://docs.wasmkeep.dev/build/kv-and-queues.html#python)).
 
 | Module | |
 | --- | --- |
@@ -295,13 +295,13 @@ and their tests read the shared vectors in
 | `aggregate` | `Client(tree, route=)`: `add`, `add_durable`, `read`, `list`, `setup`, `stats`; routes `Leaves(n)`, `Snapshot(map)`, `Directory()`. An add the leaf never ran (its queue full, `429`, or `503` without `x-wasmkeep-outcome: unknown`) goes to the next leaf once; nothing else is resent |
 | `kv` | `MapClient(class, map, route=, retry_for_ms=)`: `get`, `put`, `put_with`, `compare_and_set`, `delete`, `delete_if`, `list`. A shard's refusal is followed (the hint once, then the map) for `retry_for_ms`, then `KvError` "closed"; a failed call is never resent |
 | `shard` | `Admin(class, map)`: `setup`, `split`, `merge`, `move_boundary`, `summary`, `source`, `sizes`, `status`, `cancel`; `Operator(class, map)`: `check`, `repair`, `clear_aside`; routes `Shape(n)`, `Snapshot(map)`, `Directory()` |
-| `room` | `Client(address)`: `publish`, `history`, `history_json`: the client of a [big room](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream) |
+| `room` | `Client(address)`: `publish`, `history`, `history_json`: the client of a [big room](https://docs.wasmkeep.dev/build/live-rooms.html) |
 
 See [`examples/py-sharded-kv`](https://github.com/WasmKeep/wasmkeep/tree/v0.31.0/examples/py-sharded-kv).
 
 ## Workflows
 
-Use `wasmkeep.steps` to write [named steps](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/named-steps.md).
+Use `wasmkeep.steps` to write [named steps](https://docs.wasmkeep.dev/build/named-steps.html).
 Call `steps.init_handler()` in `init` and `steps.handle` in `fetch`.
 
 `wasmkeep.workflow` starts and follows durable workflows
@@ -331,7 +331,7 @@ orders.cancel("order-42")
 | `Status` | `state` (`"running"`, `"waiting"`, `"completed"`, `"failed"`, `"cancelled"`), `wake_at`, `waiting_for`, `output`, `error`, `positions`, `is_finished` |
 
 Failures raise `workflow.WorkflowError` (`.kind`: unknown, finished, call,
-refused with `.status`). The [guide](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/workflows.md#python) covers
+refused with `.status`). The [guide](https://docs.wasmkeep.dev/build/workflows.html#python) covers
 the semantics.
 
 ## Writing a front
@@ -370,14 +370,14 @@ wasmkeep serve front.wasm --actor todos=todos.wasm --front-env front.env
 | `is_websocket(req)`, `hand_off(class_name, name, path)` | A client's WebSocket upgrade, and the answer that opens it on an actor. Check the client and the name first: an `internal` class trusts the path |
 | `is_channel_handshake(req)`, `accept_channels(req, paths, keep)` | A channel socket, which carries several actors, and the answer that accepts it |
 | `is_channel(req)` | One channel of it, to `hand_off` or refuse. `is_websocket` is False for it |
-| `room.serve(req, path, who, message, origins)` | Answers a page's three requests to a room (`@wasmkeep/sdk/browser`): you say who may do what ([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/designing-for-hot-actors.md#the-fronts-half)) |
+| `room.serve(req, path, who, message, origins)` | Answers a page's three requests to a room (`@wasmkeep/sdk/browser`): you say who may do what ([guide](https://docs.wasmkeep.dev/build/live-rooms.html#write-the-front)) |
 | `room.Client(address).join(directory, client, after)` | The answer that hands a client to the edge of a big room that has it |
 
 A front also has `env`, `http`, `caller`, `host`, `scheme`, and the clients: `kv`,
 `queue`, `workflow`, `room`, `aggregate`, `directory`, and the database and broker
 modules. Each request gets a new instance, so it has no `storage`, `alarms` or
 `sockets`: using one raises an error that says so. CPython starts for each request
-too: [which language to take for a front](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/languages.md#which-language-for-a-front).
+too: [which language to take for a front](https://docs.wasmkeep.dev/build/languages.html#which-language-for-a-front).
 [`examples/py-todo-front`](https://github.com/WasmKeep/wasmkeep/tree/v0.31.0/examples/py-todo-front)
 is a whole one.
 
@@ -404,7 +404,7 @@ sdks/python/test/run.sh          # python3 -m unittest discover -s test
 ```
 
 Python components are large (about 19 MB, CPython included) and slower than
-Rust: see [languages](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/languages.md).
+Rust: see [languages](https://docs.wasmkeep.dev/build/languages.html).
 
 ## License
 

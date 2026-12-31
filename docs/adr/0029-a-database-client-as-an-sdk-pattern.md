@@ -7,10 +7,10 @@
   [`examples/ts-db`](../../examples/ts-db), and every client tested against
   every handler (`crates/wasmkeep-server/tests/db_langs.rs`). Python, Go, C
   and Zig have the client since 0.21
-  ([languages](../languages.md#a-database-kept-by-one-actor)).
+  ([languages](../connect/database.md)).
   Built in `0.4.2`.
 - Date: 2026-11-14
-- Milestone: [M4](../../ROADMAP.md#m4-operating-a-cluster), released in 0.4.2
+- Milestone: [M4](../../ROADMAP.md), released in 0.4.2
 
 ## Context
 

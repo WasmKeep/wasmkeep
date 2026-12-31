@@ -13,7 +13,7 @@
   ["Built: the removals, and the mark of `cluster forget`"](#built-the-removals-and-the-mark-of-cluster-forget).
   Section 8 is still to build. The offline finalize (section 4, step 3)
   was decided and built on 2026-11-27.
-- Milestone: `0.9.0` (see [Now](../../ROADMAP.md#now) in ROADMAP.md)
+- Milestone: `0.9.0` (see [Now](../../ROADMAP.md) in ROADMAP.md)
 - Follows: ADR 0008 (deploys roll; this record is about the binary), ADR
   0011 (the cluster port), ADR 0020 (node leases, the heartbeat, and the
   [upgrade floor record](0020-one-lease-per-node.md#the-upgrade-floor-record)
@@ -56,7 +56,7 @@ The pieces of a rolling upgrade exist, built one feature at a time:
 - **A mixed-version check.** `scripts/mixed-version.sh` moves three nodes
   from the previous release to the checkout one at a time and one back.
   Since `0.8.1` it is a gate before a patch tag
-  ([releasing](../releasing.md#the-mixed-version-check)). It does not
+  ([releasing](../about/releasing.md#the-mixed-version-check)). It does not
   yet prove anything a release may promise about a minor upgrade.
 - **A floor record that `0.8.1` reads.** A node of `0.8.1` reads
   `formats/<tenant>/<app>/floor` at start and stops if it names a later
@@ -1067,7 +1067,7 @@ asset, its SHA-256 pinned). Every phase counts in the exit status.
    the other side misreads.
 
 **As built** (2026-11-25, `scripts/mixed-version.sh`,
-[releasing](../releasing.md#the-mixed-version-check)). The script covers
+[releasing](../about/releasing.md#the-mixed-version-check)). The script covers
 phases 1 to 4, 7 and 8. Two things are not as the list above words them,
 and neither lets an old node serve or a gated format be written early:
 
@@ -1135,7 +1135,7 @@ is not built. Never on a pull request.
 
 The second half of the proof is a three-node cluster on a real bucket:
 `0.8.1` to `0.9.0` one node at a time under a held room load (the load
-of [the 0.8.0 measurement](../benchmarks.md#a-big-room-on-three-nodes-080),
+of [the 0.8.0 measurement](../about/benchmarks.md#a-big-room-on-three-nodes-080),
 with default placement), with no gap and no repeat for any client and
 each node serving within 60 s of its stop; the window after the last
 node within the same limits as before the first (the window the `0.8.1`

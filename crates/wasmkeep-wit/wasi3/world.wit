@@ -1,5 +1,5 @@
 // The actor world on WASI 0.3, experimental (docs/adr/0048-wasi-0-3-beside-0-2.md,
-// docs/wasi-0-3.md): WasmKeep's own interfaces, the same `wasmkeep:actor@0.2.0`
+// docs/build/wasi-0-3.md): WasmKeep's own interfaces, the same `wasmkeep:actor@0.2.0`
 // package as the 0.2 world, with the WASI side on 0.3. A node links it only
 // when its operator opts in (`serve --experimental-wasi-0-3`).
 //

@@ -1,12 +1,19 @@
-# Test what a death leaves
+# Testing
 
-A node can die at any moment: a machine fails, a process is killed. Your app is right if a
-client that gets no answer can send the same again. The test kit runs your app on a real
-node and kills it at a write, in your own test runner, without Docker and without a bucket.
+Check that your app survives a crash. The test kit runs your app on a real node,
+kills the node at the moment of a write, and starts another one. You write the
+test in your own test runner. It needs no Docker and no bucket.
 
-It needs the `wasmkeep` command of the SDK's version, on `PATH` or named by `WASMKEEP_BIN`.
-Your app is the [`wasmkeep.toml`](../project-file.md) that you have, in any language: the
-test speaks HTTP to it.
+The idea is simple: a client that gets no answer sends the same request again,
+and the order must be there once.
+
+You need the `wasmkeep` command of the SDK's version, on `PATH` or in
+`WASMKEEP_BIN`. Your app can be in any language: the test speaks HTTP to the app
+of your [`wasmkeep.toml`](../reference/project-file.md).
+
+## Write a test
+
+**Rust:**
 
 ```toml
 [dev-dependencies]
@@ -27,7 +34,7 @@ fn an_order_sent_again_is_kept_once() {
 }
 ```
 
-In TypeScript, with Node's test runner or another:
+**TypeScript**, with any test runner:
 
 ```ts
 import { TestApp, everyDeath } from "@wasmkeep/sdk/test-kit";
@@ -43,7 +50,7 @@ test("an order sent again is kept once", async () => {
 });
 ```
 
-In Python, with unittest, pytest or another:
+**Python**, with any test runner:
 
 ```python
 from wasmkeep.test_kit import NoAnswer, TestApp
@@ -58,7 +65,7 @@ def test_an_order_sent_again_is_kept_once():
         assert app.get("/orders").text() == "tea\n"
 ```
 
-In Go, with `go test`:
+**Go**, with `go test`:
 
 ```go
 import "github.com/wasmkeep/wasmkeep/sdks/go/testkit"
@@ -78,8 +85,7 @@ func TestAnOrderSentAgainIsKeptOnce(t *testing.T) {
 }
 ```
 
-In Zig, with `zig test` (`--dep test_kit -Mtest_kit=PATH/test_kit.zig`; it needs no other file
-of the SDK):
+**Zig**, with `zig test` and `--dep test_kit -Mtest_kit=PATH/test_kit.zig`:
 
 ```zig
 const kit = @import("test_kit");
@@ -99,9 +105,8 @@ test "an order sent again is kept once" {
 }
 ```
 
-In C, on Linux and macOS, with any test runner or none: compile `wasmkeep_test_kit.c` with your
-test. A failed `assert` ends the process, so a test is a function that returns 0 when all is
-well, and something else when not.
+**C**, on Linux and macOS: compile `wasmkeep_test_kit.c` with your test. A test
+returns 0 when all is well.
 
 ```c
 #include "wasmkeep_test_kit.h"
@@ -126,30 +131,65 @@ int main(void) {
 }
 ```
 
-The test need not be in your app's language: an app in C, or in D or MoonBit, which have no kit
-of their own, is tested from any of these.
+For D and MoonBit, use any of these.
 
-The names in the rest of this page are Rust's; [the API reference](../reference/api.md) has
-each beside those of the other languages.
+## Choose the moment
 
-`Before::Save` (`before: "save"`) kills the node before the write is in the bucket: nothing is left of it.
-`After::Save` (`after: "save"`) kills it once the write is there. The client gets no answer in either, and
-cannot tell them apart. That is what your app has to bear.
+| Rust | TypeScript, Python | The node dies |
+| --- | --- | --- |
+| `Before::Save` | `before: "save"` | before the write is in the bucket. The write is lost |
+| `After::Save` | `after: "save"` | when the write is in the bucket. The answer is lost |
 
-A death that never comes fails the test: the actor's name was wrong, say, and nothing was
-tested. A request ends after a minute at most, with or without a node; one that is sent until it
-is answered counts an answer that was cut as none.
+The client sees the same thing in both: no answer. The [API
+reference](../reference/api.md#tests-in-which-a-node-dies) has the names in
+every language.
 
-**An answer can come before the save.** A plain write is saved after the event, so a client
-can be told `201` for what is lost with the node
-([what saved means](../what-saved-means.md)). That is what `Before::Save` finds in such an
-app: what is answered must be there. A durable write (`exec_durable`) is in the bucket before
-its answer.
+- **If the node never dies, the test fails.** The actor's name is probably
+  wrong.
+- **`Before::Save` finds answers that come too early.** With a plain write, a
+  client can hear `201` for something that is then lost. Use a [durable
+  write](what-saved-means.md) there.
+- A request ends after one minute at most.
 
-## Values, and an app with a front
+## Test every death
 
-What the project [`requires`](../project-file.md) needs a value. `.env.local` reaches the
-front and every class, as with `wasmkeep dev`. A test can give its own, over those:
+`every_death` finds all the writes of your test. Then it runs the test again for
+each write, once with a death before it and once after:
+
+```rust
+every_death("wasmkeep.toml", |app| {
+    let order = app.post("/orders").header("idempotency-key", "k1").body("tea");
+    assert_eq!(order.send_until_answered().status(), 200); // as a client does
+    assert_eq!(app.get("/orders").send_until_answered().text(), "tea\n");
+});
+```
+
+```ts
+await everyDeath("wasmkeep.toml", async (app) => {
+  const order = { method: "POST", headers: { "idempotency-key": "k1" }, body: "tea" };
+  assert.equal((await app.fetchUntilAnswered("/orders", order)).status, 200); // as a client does
+  assert.equal(await (await app.fetchUntilAnswered("/orders")).text(), "tea\n");
+});
+```
+
+A failure says where:
+`the node died after save 1 of 1 was in the bucket, one of orders/main`. Each
+run takes about 3 seconds, so a test with ten writes takes a minute.
+
+**The test must save the same things each time.** Do not use random numbers of
+requests, or an alarm that may or may not come. Otherwise it fails and says so.
+
+For a class with [`writes = "batched"`](what-saved-means.md#batched-writes), use
+`TestApp` and one death at a time. A `peer-held` class behaves as `strict` here,
+because there is no second node.
+
+[`examples/orders`](../../examples/orders) has both kinds of test, and one that
+shows what goes wrong without the ID.
+
+## An app with a front, or with secrets
+
+Requests go to the front, as a client's do. Name the actor as the front calls
+it, such as `todos/alice`. Values come from `.env.local`, or from the test:
 
 ```rust
 let shop = Project::at("..").value("TOKENS", "alice:0123456789abcdef0123456789abcdef");
@@ -168,68 +208,28 @@ TestApp("..", values={"TOKENS": "alice:0123456789abcdef0123456789abcdef"})
 app := testkit.Start(t, "..", testkit.Value("TOKENS", "alice:0123456789abcdef0123456789abcdef"))
 ```
 
-A request goes to the front, as a client's does. The actor whose write counts is named as the
-front calls it, `todos/alice`. An app of several crates has its tests in one more:
-[`examples/todo-front/deaths`](../../examples/todo-front/deaths). For a WebSocket, open one of
-your own at `app.url()`: it closes with the node.
+If your app has several crates, put the tests in one more, as in
+[`examples/todo-front/deaths`](../../examples/todo-front/deaths). For a
+WebSocket, open your own at `app.url()`. It closes when the node dies.
 
-## Every death
+## What it does not test
 
-You need not know where a death hurts. `every_death` runs a test and notes what the app
-saves, runs it once more to see that it saves the same, and then once for each write and each
-of the two moments, with the app as it was deployed:
-
-```rust
-every_death("wasmkeep.toml", |app| {
-    let order = app.post("/orders").header("idempotency-key", "k1").body("tea");
-    assert_eq!(order.send_until_answered().status(), 200); // as a client does
-    assert_eq!(app.get("/orders").send_until_answered().text(), "tea\n");
-});
-```
-
-```ts
-await everyDeath("wasmkeep.toml", async (app) => {
-  const order = { method: "POST", headers: { "idempotency-key": "k1" }, body: "tea" };
-  assert.equal((await app.fetchUntilAnswered("/orders", order)).status, 200); // as a client does
-  assert.equal(await (await app.fetchUntilAnswered("/orders")).text(), "tea\n");
-});
-```
-
-One that fails says where: `the node died after save 1 of 1 was in the bucket, one of
-orders/main`. Allow some 3 s for each: an app that saves ten times in a test takes a minute.
-
-**A test has to save the same each time.** If it does not, it fails and says so, since a death
-that never came has tested nothing: no random number of requests, no alarm that may come or not.
-Each actor has to save as often as before; in which order two actors save that work at once does
-not matter. A class with `writes = "batched"` answers before it saves, and saves several answers
-at once: its saves are not where its answers are. Test such a class with `TestApp`, one death at
-a time. A class with `writes = "peer-held"` saves as a strict one does here: there is no second
-node to hold its writes.
-
-[`examples/orders`](../../examples/orders) has both, and a third test that shows what the
-key is for: without it, one of the deaths leaves two orders.
-
-## What it does not promise
-
-- **Not every order of things.** One death at a time, at a write. It proves nothing about
-  what lies between two writes, such as a call to a payment service: the nearest moment is
-  after the write before it.
-- **The times are not those of production.** A client that tries again within seconds finds
-  the actor about 1.3 s after a death here; in production that takes 15 s or more. An
-  overdue alarm rings within half a second here, and within 10 s there.
-- **No clock can be moved.** An alarm in an hour is not tested in a second.
-- **It encrypts nothing.** [An app's state can be encrypted in your bucket](../deploy/encrypted-state.md), if you turn it
-  on there. The kit has a bucket of its own, in memory, and the state is in the clear there, also if you
-  give its node a secrets key. An app does not see the difference; a key that is missing in production shows only there.
-- **What your app calls outside is the real thing,** or a fake of yours. For one on this
-  machine: `Project::at(path).serve(&["--allow-outbound", "127.0.0.1"])`, or
+- **Deaths between two writes,** such as during a call to a payment service. One
+  node dies at a time, at a write.
+- **Real waiting times.** A new node takes over in about 1.3 seconds here, and
+  in 15 seconds or more in production. An overdue alarm fires within half a
+  second here, and within 10 seconds there.
+- **Alarms far in the future.** You cannot move the clock.
+- **[Encryption](../deploy/encrypting-an-app.md).** Data is never encrypted
+  here, even with a secrets key. A missing key in production does not show.
+- **Outside services.** Calls are real, or go to a fake of yours. To allow one
+  on this machine:
+  `Project::at(path).serve(&["--allow-outbound", "127.0.0.1"])`, or
   `TestApp.start(path, { serve: ["--allow-outbound", "127.0.0.1"] })`.
-- **A machine that stands still, or is too busy,** for most of a second makes a node give up its
-  actors, as a long pause does in production. The kit notices and runs that case again, says
-  so, and after three tries says that rather than that your app is wrong. On CI runners with
-  four cores it was not once needed in twelve rounds of the tests of two examples, nor with
-  eight busy loops beside them.
 
-Its files are in `.wasmkeep/test-kit` beside your `wasmkeep.toml`: compiled components, and for
-each running test the disk of its node and the values that you gave it. Tests of one project
-build one after another and then run side by side.
+On a very busy machine, a node can lose its actors on its own. The kit notices,
+and tries that case up to three times. Then it says that the machine is too
+slow, not that your app is wrong.
+
+The kit keeps its files in `.wasmkeep/test-kit`, beside your `wasmkeep.toml`.
+They include the values that you gave it.

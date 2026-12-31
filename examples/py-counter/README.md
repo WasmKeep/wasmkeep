@@ -5,7 +5,7 @@ The [Rust counter](../counter) in Python, with the
 [componentize-py](https://github.com/bytecodealliance/componentize-py).
 It passes the same black-box test (`crates/wasmkeep-server/tests/languages.rs`). The component
 embeds CPython (about 19 MB,
-[measured](../../docs/languages.md#component-sizes)).
+[measured](../../docs/build/languages.md#size-cpu-and-memory)).
 
 ```bash
 pip install componentize-py==0.25.1

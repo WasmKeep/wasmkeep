@@ -12,7 +12,7 @@
   channel is opened as a hand-off is, the channel in place of the
   client's connection.
 - Date: 2026-11-14
-- Release: [0.4.1](../../ROADMAP.md#m4-operating-a-cluster)
+- Release: [0.4.1](../../ROADMAP.md)
 - Follows: [ADR 0023](0023-the-front.md) ("The WebSocket hand-off: not
   now": the reserved range and the plain GET),
   [ADR 0024](0024-socket-home.md) (where a room with sockets wakes) and

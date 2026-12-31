@@ -10,7 +10,7 @@
 //	d := directory.New("directory/shard:users", wasmkeep.Caller)
 //	entry, version, err := d.Lookup(directory.Point("user:42"))
 //
-// [languages]: https://github.com/WasmKeep/wasmkeep/blob/main/docs/languages.md
+// [languages]: https://docs.wasmkeep.dev/build/languages.html
 package directory
 
 import (

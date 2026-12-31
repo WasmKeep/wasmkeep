@@ -8,7 +8,7 @@ checks and error answers follow the same rules; see
 
 [`build.sh`](build.sh) needs Zig 0.17, `wit-bindgen` and `wasm-tools`, as
 [the Zig counter](../zig-counter) does.
-With the [project file](wasmkeep.toml) ([reference](../../docs/project-file.md)),
+With the [project file](wasmkeep.toml) ([reference](../../docs/reference/project-file.md)),
 from this directory:
 
 ```bash

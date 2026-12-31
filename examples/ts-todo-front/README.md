@@ -6,7 +6,7 @@ front (`@wasmkeep/sdk/front`, built with `--world front`), over the same
 Sign-in, name checks and error answers follow the same rules; see
 [what to copy](../todo-front/README.md#what-to-copy-and-what-not).
 
-With the [project file](wasmkeep.toml) ([reference](../../docs/project-file.md)),
+With the [project file](wasmkeep.toml) ([reference](../../docs/reference/project-file.md)),
 from this directory (after `npm ci` in `sdks/typescript`):
 
 ```bash

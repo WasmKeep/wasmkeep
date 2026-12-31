@@ -1,7 +1,7 @@
 //! `wasmkeep serve` turns transparent huge pages off for its own process
 //! (Linux), unless told to keep the system's setting: with the kernel's
 //! `always`, they more than double the memory per resident actor
-//! (docs/benchmarks.md). The kernel reports it per process in
+//! (docs/about/benchmarks.md). The kernel reports it per process in
 //! `/proc/<pid>/status` (`THP_enabled`).
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code

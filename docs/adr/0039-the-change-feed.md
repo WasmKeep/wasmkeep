@@ -2,12 +2,12 @@
 
 - Status: accepted, as built (2026-11-17), slices F1 to F5 and F7:
   `wasmkeep feed` and `wasmkeep feed compact`
-  ([the change feed](../change-feed.md)), with two departures recorded
+  ([the change feed](../operate/change-feed.md)), with two departures recorded
   in "Amendment: no `--every`, and a PostgreSQL target (2026-12-09)":
   `--every` is not built, and a PostgreSQL target was added. Slice F6, the listing measured
   at 100,000 actors, ran on 2026-11-18: 51.4 s a poll at rest with 2
   history objects per actor
-  ([benchmarks](../benchmarks.md#the-change-feed-at-100000-actors)); a
+  ([benchmarks](../about/benchmarks.md#the-change-feed-at-100000-actors)); a
   large history lists for minutes, and parallel listing is the follow-up.
 - Date: 2026-11-17
 - Milestone: [Next](../../ROADMAP.md#next), `0.6.0`, fourth item
@@ -455,7 +455,7 @@ warehouse read; no smaller maintained writer exists*.
 - **Minimal features**: `default-features = false`, the column writer
   without the `arrow` feature (no Arrow array crates), and at most one
   compression codec. The exact feature list is fixed in slice F1 and
-  written in [docs/legal.md](../legal.md).
+  written in [docs/legal.md](../about/legal.md).
 - **The licence check is the gate, not this text**: `cargo deny check`
   against `deny.toml`'s list, `scripts/licenses.sh`,
   `scripts/notices.sh` and the SBOM must pass with the tree the chosen
@@ -843,7 +843,7 @@ What was built differs from the Decision in two ways.
   session advisory lock excludes overlapping polls of one schema; the
   history listing is sequential (`--list-concurrency` applies to
   Parquet only); and the connection has no built-in TLS. The operator
-  guide is [the change feed](../change-feed.md#postgresql-target).
+  guide is [the change feed](../operate/change-feed.md#postgresql-target).
   DuckDB stays a later target.
 
 ## Amendment of 2026-12-12: an actor removed

@@ -130,7 +130,7 @@ class Versions(unittest.TestCase):
         self.fails('README.md:1: stale', '1.1.0')
 
     def test_exception_covers_only_the_measurement(self):
-        name = 'docs/compared-with-workers.md'
+        name = 'docs/about/compared-with-workers.md'
         self.page(name, 'We measured WasmKeep 0.2.0 code.\nSince 0.19, use this.\n')
         result = self.check()
         self.assertIn(name + ':2: stale', result.stderr)
@@ -138,7 +138,7 @@ class Versions(unittest.TestCase):
 
     def test_release_history_and_unrelated_numbers(self):
         for name in ('CHANGELOG.md', 'docs/adr/a.md', 'docs/changelog/a.md',
-                     'docs/benchmarks.md', 'bench/README.md',
+                     'docs/about/benchmarks.md', 'bench/README.md',
                      'docs/reference/cli.md', 'other/README.md'):
             self.page(name, 'Before 1.0.0.\n')
         self.page('README.md', 'WASI 0.2 and 0.3. In 0.2, from 0.3.\n'

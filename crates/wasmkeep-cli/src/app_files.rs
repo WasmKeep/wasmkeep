@@ -502,7 +502,7 @@ impl Inventory {
             "  the last request of a write in parts takes a condition: {}",
             match condition {
                 Some(true) => "yes",
-                Some(false) => "no (docs/files.md, \"Writing over a file\")",
+                Some(false) => "no (docs/build/files.md, \"Writing over a file\")",
                 None => "not asked (--probe)",
             }
         );

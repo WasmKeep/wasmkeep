@@ -1212,7 +1212,7 @@ pub(crate) async fn check(asked: &Asked<'_>, member: &Member) -> anyhow::Result<
          4. {after}\n\
          5. Lift the hold only once check is clean. If it does not get clean, stay held, \
          and see the guide.\n\
-         The guide: docs/deploy/backup-and-restore.md, \"A sharded key-value store\". To restore \
+         The guide: docs/operate/backup-and-restore.md, \"A sharded key-value store\". To restore \
          without all this, and lose what it can lose: --accept-lost-writes{also}.{no_rules}",
         no_rules = no_rules
             .as_ref()
@@ -1273,7 +1273,7 @@ pub(crate) fn unread_member(actor: &str, why: &str, accepted: bool) -> anyhow::R
 /// both losses are accepted. Any other is let through, with a warning: the restore may
 /// be the way to mend it.
 pub(crate) fn unknown(actor: &str, name: &str, why: &str, accepted: bool) -> anyhow::Result<()> {
-    let guide = "docs/deploy/backup-and-restore.md, \"A sharded key-value store\"";
+    let guide = "docs/operate/backup-and-restore.md, \"A sharded key-value store\"";
     let named = shard_name(name).is_some() || name.starts_with("shard:");
     if named && !accepted {
         bail!(

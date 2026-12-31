@@ -146,7 +146,7 @@ fn difference(want: &Row, got: &Row) -> Option<String> {
     ))
 }
 
-/// What a node at rest sends (docs/cluster.md, "What an idle cluster asks
+/// What a node at rest sends (docs/operate/cluster.md, "What an idle cluster asks
 /// of the bucket"): the only requests that may go by beside an operation.
 /// How many depends on the time the test takes; how many a node sends at
 /// rest is measured by `bench/idle-requests.py`.

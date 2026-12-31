@@ -2,7 +2,7 @@
 
 - Status: partially implemented (2026-11-15): actor export and read-only
   actor SQL and history listing are built. Online backup create/list/verify
-  have an initial implementation; the [backup guide](../deploy/backup-and-restore.md)
+  have an initial implementation; the [backup guide](../operate/backup-and-restore.md)
   records its cache and concurrency limits. Step 8 (`backup prune`) is implemented
   with the retention and coordination refinement below. Whole-app
   backup restore (plan step 6) is implemented; the guide records its recovery
@@ -10,7 +10,7 @@
   phase-specific abort/undo recovery. Single-actor
   live restore (plan step 7) has an initial implementation: staged requests,
   owner-fenced replacement, replay markers, alarm ordering and batched flush
-  barriers. See the [operator guide](../actor-data-access.md#restore-one-actor-while-its-cluster-runs). The [first-slice guide](../actor-data-access.md) records its
+  barriers. See the [operator guide](../operate/actor-data-access.md#restore-one-actor-while-its-cluster-runs). The [first-slice guide](../operate/actor-data-access.md) records its
   positional app syntax, limits and deferred options. Revised after an
   adversarial review (a destination keyed by content, since generations restart after an
   app is recreated; prune excluded from a running backup; restore
@@ -56,10 +56,10 @@
   one retention window after it hibernates (section 1, amended in place
   2026-12-09).
 - Date: 2026-11-14
-- Milestone: [Now](../../ROADMAP.md#now), `0.5.0`: actor export,
+- Milestone: [Now](../../ROADMAP.md), `0.5.0`: actor export,
   read-only SQL, verified online backup and single-actor point-in-time
   restore, in that order. Whole-app point-in-time restore is
-  [later, on demand](../../ROADMAP.md#later-on-demand).
+  [later, on demand](../../ROADMAP.md).
 - Follows: [ADR 0005](0005-replication-format-ltx-v3.md) (segments are
   LTX files), [ADR 0007](0007-replication-protocol.md) (the restore
   plan), [ADR 0012](0012-bucket-garbage-collection.md) (what collection
@@ -74,7 +74,7 @@
   beside moves and deletes; one more host meta key carried over by every
   delete), [ADR 0009](0009-alarms-in-a-cluster.md) (an index entry
   written by a job and by a restore command) and the
-  [backup guide](../deploy/backup-and-restore.md) (the rule that a copy
+  [backup guide](../operate/backup-and-restore.md) (the rule that a copy
   is restorable only with the cluster stopped). ADR 0012's rule is not
   changed: nothing here holds or slows collection.
 
@@ -84,7 +84,7 @@ A team evaluating WasmKeep asks two things: can I see and query my data,
 and can I back it up and restore it while it runs? Today the answers are
 no and no:
 
-- [Back up and restore](../deploy/backup-and-restore.md) says a bucket
+- [Back up and restore](../operate/backup-and-restore.md) says a bucket
   copy is restorable only with the cluster stopped; with the cluster
   running it is "not established", and the reasons are in the code: a
   collection pass can delete a snapshot between a copy's listing and its
@@ -149,7 +149,7 @@ What the code gives us to build on:
 - **The alarm index is derivable.** Each database records the exact
   entry it is indexed under (`alarm_indexed` in `_wasmkeep_meta`,
   ADR 0009), and its alarm in `_wasmkeep_alarm`.
-- **Requests at rest cost money** ([benchmarks](../benchmarks.md#bucket-requests-at-rest),
+- **Requests at rest cost money** ([benchmarks](../about/benchmarks.md#bucket-requests-at-rest),
   measured on 0.4.1, before ADR 0014's amendment of 2026-11-14 cut the
   intents' listings; not measured since): on R2 and S3 a LIST is billed
   like a PUT, and listings page by 1,000 keys. Whatever a tool lists per actor, per run, multiplies by the
@@ -425,7 +425,7 @@ Read-only SQL on one replayed snapshot, run on the operator's machine:
   non-zero on any SQL error, with SQLite's message. (Amended
   2026-12-09: a `--max-rows` flag, "default 10,000 on a terminal,
   unlimited otherwise", was planned here and not built; the limits are
-  in the [operator guide](../actor-data-access.md). Larger exports are
+  in the [operator guide](../operate/actor-data-access.md). Larger exports are
   `actor export`'s, or the change feed's.)
 
 Queries across actors are the change feed's (section 7), not this
@@ -721,7 +721,7 @@ process leaves the lock held: stop it, wait 40 seconds for pending requests,
 clear only `prune-lock`, and retry. This follows whole-app restore's recovery
 convention and fails closed rather than expiring a live lock. Ordinary returned
 errors attempt to unlock. Markers and pins must not be removed as routine cleanup.
-The [operator guide](../deploy/backup-and-restore.md#prune-an-online-archive)
+The [operator guide](../operate/backup-and-restore.md#keep-and-remove-old-backups)
 records these recovery and upgrade requirements.
 
 Pruning is how a delete reaches the backups: deleted actors' data remains in
@@ -1249,7 +1249,7 @@ between actors of one class, and how many actors one feed follows.
 
 ### 8. Cost in bucket requests
 
-The [automated fixture drill](../deploy/backup-and-restore.md#automated-fixture-drill)
+The [automated fixture drill](../operate/backup-and-restore.md#the-drill-that-tests-wasmkeep)
 now records timings and the restored node's ObjectStore operation counters
 in `bench/results/*-restore-drill-*.csv`. These counters exclude backup CLI
 requests, S3 pagination/retries and cleanup; the table below remains derived,
@@ -1266,7 +1266,7 @@ app's actors and `K` its history objects. A listing is one LIST per
 more for oversized records). These are derived from the code, not measured. The
 measured floor they add to is three idle nodes of 0.4.1 making 8.6
 million LISTs and 13 million GETs a month
-([at rest](../benchmarks.md#bucket-requests-at-rest)). 0.4.2 lists the
+([at rest](../about/benchmarks.md#bucket-requests-at-rest)). 0.4.2 lists the
 intents far less (ADR 0014, amendment of 2026-11-14) and has not been
 measured at rest, so the shares of that floor given below are lower
 bounds: against 0.4.2's floor these tools weigh more.
@@ -1561,7 +1561,7 @@ Whole-app restore matches an active journal's nonce and follows its existing
 exclusive-lock recovery rules. With no journal, it answers done only if
 `apps/<tenant>/<app>/restored` holds that nonce. There are no durable completion
 receipts in this release; those move to 0.6.0.
-See [operation recovery](../operations.md).
+See [operation recovery](../operate/cluster-operations.md#resuming-an-interrupted-delete-or-restore).
 
 ## Amendment of 2026-12-24: the order in which a backup reads the app's markers
 

@@ -38,7 +38,7 @@
   before its result was in hand was lost, and a later `flush` answered `ok`
   over it; see "Amendment of 2026-12-25" at the end.
 - Date: 2026-11-15
-- Milestone: [Now](../../ROADMAP.md#now), `0.5.0`: opt-in batched
+- Milestone: [Now](../../ROADMAP.md), `0.5.0`: opt-in batched
   plain writes, with strict behavior the default.
 - Amends, if accepted: [ADR 0007](0007-replication-protocol.md) (a
   segment carries the commits of several events; snapshots and resets
@@ -76,7 +76,7 @@ answers its caller before the upload, but the actor itself waits, so:
 - **A busy actor makes about 17 writing events a second against a real
   bucket** (derived: one event per round trip; the durable write's
   measured p50 next to the bucket is 47 to 62 ms in the
-  [soaks](../benchmarks.md#three-nodes-against-a-real-bucket), 57 ms in
+  [soaks](../about/benchmarks.md#three-nodes-against-a-real-bucket), 57 ms in
   the 12-hour node-lease run, which gives about 17). Its
   plain writes go no faster than its durable ones.
 - **One PUT per writing event** (measured: 1.03 PUTs per durable write
@@ -172,7 +172,7 @@ these:
    that imports `storage.delete-self-durable` while a live node of the
    app lacks the word `ends`.** 0.4.2 accepts that deploy and documents
    that such a node stays not ready on the version
-   ([cluster](../cluster.md), `docs/cluster.md:1344-1349`). This is a
+   ([cluster](../operate/cluster.md), `docs/cluster.md:1344-1349`). This is a
    change for strict classes, made on purpose.
 3. **None from section 9's bound on `put_new_alarm_entry`.** That bound
    (the upload's budget) applies to the entry PUT on a batched upload
@@ -927,8 +927,8 @@ so it does not try: the flush's own deadline is the answer.
 
 The docs say today that a plain write can be lost if its node dies
 between its commit and the end of its event
-([cluster](../cluster.md#replication),
-[failover](../failover-and-scaling.md)). In a batched class:
+([cluster](../operate/cluster.md#replication),
+[failover](../operate/failover-and-scaling.md)). In a batched class:
 
 - **Later events see unacknowledged writes.** Their answers, their calls
   to other actors and their socket messages can rest on state the next
@@ -1003,7 +1003,7 @@ class a segment holds several events, so:
 
 `storage.flush` is an addition: the package stays
 `wasmkeep:actor@0.2.0`, and a component built before links as it did
-([languages](../languages.md#versions), ADR 0002's "small now, additive
+([languages](../build/languages.md#upgrading-an-sdk), ADR 0002's "small now, additive
 later"). No error kind is added (section 4).
 
 TypeScript and Python components import the whole `storage` interface,
@@ -1342,14 +1342,14 @@ section 16 sampled at each kill.
 
 ## Docs to change when accepted
 
-Not changed while this is proposed: [concepts](../concepts.md#storage)
+Not changed while this is proposed: [concepts](../build/concepts.md#storage)
 (the `exec`, `exec-durable` and new `flush` bullets; class modes),
-[cluster](../cluster.md#replication) (the bullet on `storage.exec`'s
+[cluster](../operate/cluster.md#replication) (the bullet on `storage.exec`'s
 upload; the rolling-upgrade notes of section 15, and the deploy's new
-`ends` check), [failover](../failover-and-scaling.md) (what a plain
-`exec` can lose), [the project file](../project-file.md) (`writes`),
-[monitoring](../monitoring.md) (section 16),
-[languages](../languages.md#versions) (the addition and the deploy check),
+`ends` check), [failover](../operate/failover-and-scaling.md) (what a plain
+`exec` can lose), [the project file](../reference/project-file.md) (`writes`),
+[monitoring](../operate/monitoring.md) (section 16),
+[languages](../build/languages.md#upgrading-an-sdk) (the addition and the deploy check),
 the API reference, and the WIT's own comments on `exec` and
 `exec-durable` (the two meanings of `internal`).
 

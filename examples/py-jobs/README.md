@@ -1,7 +1,7 @@
 # Jobs, in Python
 
 The [jobs app](../jobs/app) in Python, with the [Python SDK](../../sdks/python)'s
-`kv` and `queue` clients ([guide](../../docs/kv-and-queues.md#python)). Only
+`kv` and `queue` clients ([guide](../../docs/build/kv-and-queues.md#python)). Only
 the app is Python: the shard and queue classes are the Rust components from
 [`examples/jobs`](../jobs) (`kv` and `queue`), which the Python SDK calls
 over `actors.call` with the same protocol as the Rust clients. The component
@@ -39,7 +39,7 @@ curl -X POST "$A/inbox/ack?id=1&attempt=1"
 
 It also starts and follows orders of the Rust `orders` workflow class
 ([`examples/workflows`](../workflows)) with the SDK's `workflow` client
-([guide](../../docs/workflows.md#python)), with the routes of
+([guide](../../docs/build/workflows.md#python)), with the routes of
 [the Rust app](../workflows/app): `POST /orders/<id>` (the body is the
 input), `GET /orders/<id>`, `POST /orders/<id>/approve` and
 `POST /orders/<id>/cancel`, answering the status as `key: value` lines.

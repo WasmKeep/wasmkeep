@@ -1,4 +1,4 @@
-# The project file (docs/project-file.md): `wasmkeep dev` runs this app with the values of
+# The project file (docs/reference/project-file.md): `wasmkeep dev` runs this app with the values of
 # .env.local, MODEL_URL and MODEL at least (README.md).
 [app]
 tenant = "acme"

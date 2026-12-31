@@ -20,7 +20,7 @@ for it by running releases against each other: components of 0.25.0 and of 0.26 
 **What we found.**
 
 1. *Tables.* 0.26 adds the first column to a form. 0.25.0 opens it and works (see the
-   [rule](../languages.md#the-sdks-own-tables)). Nothing is lost.
+   [rule](../build/languages.md#the-sdks-own-tables)). Nothing is lost.
 2. *Workflow values.* Rust and TypeScript write the same three tables, and different bytes in them. A class that moves from one to the other
    reads the results of the steps that are done as its own. If they happen to decode, the workflow goes on with wrong values.
 3. *Wires.* The bytes of the key-value store, the queue and workflows have not changed since 0.15. Every mix of releases works. But
@@ -35,7 +35,7 @@ for it by running releases against each other: components of 0.25.0 and of 0.26 
 
 ### 1. Tables
 
-The rule is in [languages.md](../languages.md#the-sdks-own-tables): a column more with a default keeps the version, all else raises it. Two tests hold
+The rule is in [languages.md](../build/languages.md#the-sdks-own-tables): a column more with a default keeps the version, all else raises it. Two tests hold
 each release to it: `conformance/schema/tables-0.25.0.json` has the statements of 0.25.0 for every form, and a form of the same version
 must have all of its columns, and no other one that an `INSERT` of 0.25.0 cannot leave out. It reads the `CREATE` statements. A
 column added by `ALTER TABLE` needs a test that runs the older statements on the new table, as the queue has: SQLite takes one without a default while the table is empty. Each release that changes a form adds such a file.

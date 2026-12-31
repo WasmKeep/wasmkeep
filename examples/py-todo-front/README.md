@@ -6,7 +6,7 @@ built from [`examples/todo-front/todos`](../todo-front/todos). Sign-in, name
 checks and error answers follow the same rules; see
 [what to copy](../todo-front/README.md#what-to-copy-and-what-not).
 
-With the [project file](wasmkeep.toml) ([reference](../../docs/project-file.md)),
+With the [project file](wasmkeep.toml) ([reference](../../docs/reference/project-file.md)),
 from this directory:
 
 ```bash
@@ -27,4 +27,4 @@ websocat -H "Authorization: Bearer $token" ws://localhost:8080/api/live         
 ```
 
 A front starts anew for every request, and of the languages Python takes the most
-CPU for it: [which one to take](../../docs/languages.md#which-language-for-a-front).
+CPU for it: [which one to take](../../docs/build/languages.md#which-language-for-a-front).

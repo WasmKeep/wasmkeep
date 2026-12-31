@@ -20,7 +20,7 @@ Requests per second per process, averaged over the three. The
 [0.18.0 measurements](../2026-12-23-d542bfc6-idle-bucket-requests-loopback-3nodes-2min.csv)
 and both new wire columns include the collector. Both model columns here
 exclude collector and usage work, as in the
-[cluster guide](../../../docs/cluster.md#what-an-idle-cluster-asks-of-the-bucket).
+[cluster guide](../../../docs/operate/cluster.md#what-an-idle-cluster-asks-of-the-bucket).
 
 | Apps | 0.18.0 wire | Prior model | Before wire | New model | After wire | Change |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -118,7 +118,7 @@ cargo nextest run --offline --locked --build-jobs 8 -p wasmkeep-server \
 | Sleep after writing / clean / parked | 3 / 1 / 2 | none |
 | Wake released here / elsewhere / parked | 4 / 5 / 3 | none |
 
-The [0.18 measurements](../../../docs/benchmarks.md#single-operations-behind-a-delay)
+The [0.18 measurements](../../../docs/about/benchmarks.md#single-operations-behind-a-delay)
 still describe the seven-turn create and both released wakes. The first
 create now waits for 16 turns. Its two format checks start together
 (`cluster/lease_hold.rs:854`). The seventeenth turn in the trace is after

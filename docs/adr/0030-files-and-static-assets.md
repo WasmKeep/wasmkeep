@@ -243,7 +243,7 @@ restore").
 A new interface in package `wasmkeep:actor@0.2.0`, imported by
 `actor-core` and `front-core`. The package version stays: an interface
 is added and nothing existing changes, so a component built before links
-as it did ([languages](../languages.md#versions)), as `storage.flush`
+as it did ([languages](../build/languages.md#upgrading-an-sdk)), as `storage.flush`
 was added (ADR 0034, section 15). All five WIT copies carry it:
 `crates/wasmkeep-wit/wit/actor.wit`, `crates/wasmkeep-sdk/wit/`, and the
 TypeScript, Go and Python SDKs' copies. `actor-core` and `front-core`
@@ -883,7 +883,7 @@ before leaves nothing behind.
 (decision 1). `app delete` does not wait for either listing: it ends
 when the data is removed, as before this record, and prints, with its
 `Operation ID: <id>` (the tombstone's id,
-[operations](../operations.md)), the two times and the command that
+[operations](../operate/cluster-operations.md#resuming-an-interrupted-delete-or-restore)), the two times and the command that
 runs a listing once due: `wasmkeep app delete --app T/A --bucket ...
 --resume <id>`. A resume judges "due" by the tombstone's last-modified
 time on the bucket's clock; nothing is written into the tombstone,
@@ -2213,7 +2213,7 @@ All three go away if no name is ever written twice. Sketch, for a format of its 
   `cluster diagnose`. Nodes of a version before cannot read it, so it takes a capability word and
   the app's upgrade floor.
 
-An app can have the same today by never writing a key twice, and [the guide](../files.md) says how.
+An app can have the same today by never writing a key twice, and [the guide](../build/files.md) says how.
 
 ## Amendment of 2026-12-26: a delete and a large write whose event was cut
 

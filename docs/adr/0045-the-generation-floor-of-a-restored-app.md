@@ -3,7 +3,7 @@
 - Status: accepted (2026-11-27), built: see
   ["Built"](#built); section 6 built for 0.11, see
   ["As built in 0.11"](#as-built-in-011-2026-11-30).
-- Milestone: `0.10.0` (see [Now](../../ROADMAP.md#now) in ROADMAP.md)
+- Milestone: `0.10.0` (see [Now](../../ROADMAP.md) in ROADMAP.md)
 - Follows: [ADR 0020](0020-one-lease-per-node.md) (ownership records
   under a node lease; section 6, the per-actor lease marker),
   [ADR 0028](0028-actors-that-end.md) (a deleted actor keeps its

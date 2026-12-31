@@ -1,6 +1,6 @@
 # A database kept by one actor
 
-The SDK's database pattern ([guide](../../docs/database.md),
+The SDK's database pattern ([guide](../../docs/connect/database.md),
 [ADR 0029](../../docs/adr/0029-a-database-client-as-an-sdk-pattern.md)):
 one actor owns an app's tables, and the app's other actors send it SQL
 over `actors.call`.

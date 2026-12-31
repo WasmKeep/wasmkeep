@@ -86,7 +86,7 @@ curl -fsS --retry 40 --retry-delay 1 http://127.0.0.1:8081/actor/counter/alice  
 ```
 
 Another node can take the actor about 15 to 16 seconds after the
-[last heartbeat](../../docs/failover-and-scaling.md#a-node-that-dies) (10 s lease,
+[last heartbeat](../../docs/operate/failover-and-scaling.md#a-node-that-dies) (10 s lease,
 5 s grace and up to a second to spread the checks). It then restores from
 the bucket, with the value the last `POST` answered. Until then a request
 waits or gets a `503`; `--retry` asks again. Do it within 30 s of the

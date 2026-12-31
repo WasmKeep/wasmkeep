@@ -1,11 +1,13 @@
 # Several apps on one node
 
-Use one process for apps whose owners trust each other. Give each app
-a hostname and a request budget. A busy shop can then use up its own
-burst without spending the blog's tokens.
+Run several apps in one process, each with its own hostname and limits. **Do
+this only for apps that trust each other**: they share the CPU and the memory,
+and a crash stops all of them. Run code that you do not trust in separate
+processes, with separate credentials
+([security](../reference/security.md#several-apps-in-one-process)).
 
-Save this as `node.toml` on the first node. Replace the addresses and
-hostnames with yours. Both apps here run without secrets.
+**1. Write `node.toml` on the first node.** Use your own addresses and
+hostnames. These two apps have no secrets.
 
 ```toml
 [process]
@@ -44,23 +46,22 @@ actor-cpu-budget-ms = 10
 max-sockets = 3000
 ```
 
-Start the node against the bucket where you deployed both apps.
+[The node file](../reference/node-file.md) explains each key.
+
+**2. [Deploy](deploying.md) both apps to the bucket, then start the node:**
 
 ```sh
 wasmkeep serve --bucket s3://live/prod --node-file node.toml
 ```
 
-Before moving to the next node, check **each app**. Run this on the
-node and look for `1` on every line, including one `wasmkeep_app_up`
-line for each app. A process can be ready while an app fails to start.
+**3. Check each app.** The process can be ready while one app failed to start.
+Look for `1` on every line, with one `wasmkeep_app_up` line for each app:
 
 ```sh
 curl -s http://127.0.0.1:9100/metrics | grep -E '^wasmkeep_(app_up|ready)[{ ]'
 ```
 
-Without metrics, check for HTTP 200 on each hostname. If an app fails,
-check the node's log for `the app's runtime did not start`. The node
-retries at most a minute apart.
+Without metrics, look for a 200 on each hostname:
 
 ```sh
 for host in shop.example.com blog.example.com; do
@@ -69,23 +70,23 @@ for host in shop.example.com blog.example.com; do
 done
 ```
 
-On the next two nodes, change the process id, both node ids and the
-advertised addresses. Keep the same limits. With traffic spread evenly,
-the shop gets 300 requests per second and up to 60 extra requests from
-full buckets. The blog gets 120 per second and up to 30 extra. A node
-cannot borrow unused tokens from a neighbour. A shop actor still gets
-25 ms per event wherever it runs.
+If an app fails, look for `the app's runtime did not start` in the node's log.
+The node tries again at least once a minute.
 
-In [five local rounds](../../bench/results/2026-12-28-sql-pair.csv),
-the shop's 40 ms SQL budget stopped every long sort and cut the blog's
-median p99 from 9.18 to 6.85 ms. Two slots per node lowered it to 5.78 ms.
+**4. Do the same on the other nodes.** Change the process id, both node ids and
+the advertised addresses. Keep the limits.
 
-The [node file](../reference/node-file.md#request-and-actor-limits)
-sets the limits. Watch [refusals](../monitoring.md#app-limits) on each
-node. Keep each app's [socket cap](../reference/socket-limits.md) below
-the node cap. Protect the public listener at the edge.
+## Choose the limits
 
-These settings bound incoming work and guest CPU per event. They leave
-total CPU and process memory shared. A crash can stop every app. Run
-hostile or mutually untrusted code in separate processes with separate
-credentials and OS resource limits. See the [security model](../security.md#several-apps-in-one-process).
+- **Limits count on each node.** On three nodes with even traffic, the shop gets
+  300 requests per second. A node cannot use what another did not.
+- Keep the `max-sockets` of each app below `max-sockets-per-node`
+  ([socket limits](../reference/socket-limits.md)).
+- `sql-cpu-budget-ms` and `max-sql-in-flight` stop one app's slow queries from
+  slowing the others. In
+  [our test](../../bench/results/2026-12-28-sql-pair.csv), they cut the blog's
+  p99 from 9.18 to 5.78 ms.
+- Watch [refused requests](../operate/monitoring.md#requests-are-refused) on
+  each node.
+- These limits do not protect the public port. Use a
+  [load balancer](front-door.md).

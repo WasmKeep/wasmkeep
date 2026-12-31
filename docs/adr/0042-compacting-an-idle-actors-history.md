@@ -19,7 +19,7 @@
   two largest actors losing one batch each and stopping. Unreleased: a
   chain survives a pass's release retried in the background ("As built:
   a release retried in the background").
-- Milestone: `0.8.0` (see [Built](../../ROADMAP.md#built) in ROADMAP.md)
+- Milestone: `0.8.0` (see [Built](../../ROADMAP.md) in ROADMAP.md)
 - Follows: ADR 0007 (chained segments), ADR 0012 (collection), ADR 0020 (holds and generations), ADR 0028 (idle expiry's acquisition), ADR 0033 (offline readers, the retention window), ADR 0034 (barriers, snapshots only at the acknowledged head), ADR 0035 (recorded head), ADR 0039 (the change feed)
 - Amends: ADR 0012, decision 3 on idle actors ("acceptable for now"), and ADR 0033, section 1 (which past positions remain); both carry a dated amendment (2026-12-09)
 

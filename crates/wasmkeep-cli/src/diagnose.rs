@@ -1705,7 +1705,7 @@ async fn file_checks(url: &str, prefix: &str) -> [Check; 2] {
         } else {
             let value = format!(
                 "{what} for another version is not refused: one that arrives late can undo a \
-                 later write of the file, after its actor moved (docs/files.md)"
+                 later write of the file, after its actor moved (docs/build/files.md)"
             );
             check(name, Status::Warn, value)
         }

@@ -1,5 +1,5 @@
 //! Actor classes built for WASI 0.3, an experimental world (ADR 0048 and
-//! its amendment of 2026-12-05; docs/wasi-0-3.md).
+//! its amendment of 2026-12-05; docs/build/wasi-0-3.md).
 //!
 //! A class targets WASI 0.3 when its component imports or exports any
 //! `wasi:*@0.3.*` interface; it is then linked with [`linker`], which only
@@ -92,7 +92,7 @@ pub(super) fn refused(runtime: &Runtime, component: &Component) -> Option<String
     unprovided(engine, component).map(|name| {
         format!(
             "the component imports `{name}`, which WasmKeep does not provide to WASI 0.3 \
-             components (docs/wasi-0-3.md: no wasi:sockets nor wasi:filesystem at 0.3)"
+             components (docs/build/wasi-0-3.md: no wasi:sockets nor wasi:filesystem at 0.3)"
         )
     })
 }

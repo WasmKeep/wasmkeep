@@ -1,11 +1,11 @@
 # Scheduled report, in Rust
 
-This [scheduled job](../../docs/scheduled-jobs.md) runs in a versioned app.
+This [scheduled job](../../docs/build/scheduled-jobs.md) runs in a versioned app.
 Finish any cluster upgrade before deploying it. Every live node must support jobs.
 `wasmkeep dev` does not run schedules. For queue and key-value clients,
 see the separate [jobs example](../jobs).
 
-Build from this directory using the repository's [language toolchains](../../docs/languages.md):
+Build from this directory using the repository's [language toolchains](../../docs/build/languages.md):
 
 ```sh
 cargo build --release --locked --target wasm32-wasip2

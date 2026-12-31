@@ -395,7 +395,7 @@ pub(super) const READ_PAUSE: std::time::Duration = std::time::Duration::from_mil
 ///   of a caller whose wait is bounded at all (`wall_per_event`,
 ///   `FORWARD_TIMEOUT`). Restores of up to 63 segments took 1 to 6 s next
 ///   to a real bucket, and 17.5 s at worst with 19 of them sharing the
-///   node (`docs/benchmarks.md`);
+///   node (`docs/about/benchmarks.md`);
 /// - [`RESTORE_PER_MIB`] per started megabyte of the objects' listed
 ///   sizes, the rate below which a single read is given up as too slow
 ///   when nothing is read alongside it: a database of 1 GiB has 17

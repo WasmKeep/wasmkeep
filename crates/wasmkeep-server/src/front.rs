@@ -740,7 +740,7 @@ impl FrontVersion {
         {
             return Err(Error::NotAFront(format!(
                 "it imports or exports {name}: a front built for WASI 0.3 is not supported yet \
-                 (only actor classes, docs/wasi-0-3.md); build the front for WASI 0.2"
+                 (only actor classes, docs/build/wasi-0-3.md); build the front for WASI 0.2"
             )));
         }
         let mut linker = Linker::<FrontHost>::new(runtime.engine());

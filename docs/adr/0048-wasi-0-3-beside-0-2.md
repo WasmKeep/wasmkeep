@@ -376,7 +376,7 @@ not mean the language's SDK has a 0.3 world: each SDK still needs its
 
 Rust is first. The other SDKs follow one by one, each when its tool
 builds a 0.3 component, and the table is read again then
-([tiers](../languages.md)). No language loses its 0.2 SDK.
+([tiers](../build/languages.md)). No language loses its 0.2 SDK.
 
 ## Consequences
 

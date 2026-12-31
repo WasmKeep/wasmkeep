@@ -2,7 +2,7 @@
 
 - Status: accepted (2026-11-14), built in 0.4.0
 - Date: 2026-11-14
-- Release: [0.4.0](../../ROADMAP.md#m4-operating-a-cluster)
+- Release: [0.4.0](../../ROADMAP.md)
 - Follows: [ADR 0021](0021-the-app-model.md) ("Front") and
   [ADR 0022](0022-app-owned-state-and-the-one-time-migration.md) (the app
   between nodes).

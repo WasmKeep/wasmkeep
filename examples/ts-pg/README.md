@@ -2,7 +2,7 @@
 
 The [pg example](../pg) in TypeScript, over
 [`@wasmkeep/sdk/pg`](../../sdks/typescript/README.md#postgresql)
-([guide](../../docs/connect-postgres.md)): [`src/index.ts`](src/index.ts)
+([guide](../../docs/connect/postgres.md)): [`src/index.ts`](src/index.ts)
 has the Rust example's routes and the same answers, and the same keyed
 write, safe to run again after an unknown outcome.
 

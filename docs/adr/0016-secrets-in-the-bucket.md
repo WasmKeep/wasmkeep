@@ -12,7 +12,7 @@
   - recovery from a lost key.
 - Amended by [ADR 0022](0022-app-owned-state-and-the-one-time-migration.md) (planned, 0.4.0): an app's actor state is a second prefix, `state/<tenant>/<app>/`; secrets do not move.
 - Date: 2026-11-05
-- Milestone: [M4](../../ROADMAP.md#m4-operating-a-cluster)
+- Milestone: [M4](../../ROADMAP.md)
 
 ## Context
 
@@ -44,7 +44,7 @@ What the code does today, and what this ADR builds on:
   [ADR 0011](0011-node-to-node-mtls.md)) provides ChaCha20-Poly1305, HKDF
   and a system RNG.
 - **Trust.** Whoever can write the bucket can do everything
-  ([security](../security.md#who-can-do-what)), including deploying code
+  ([security](../reference/security.md#who-can-do-what)), including deploying code
   that reads `env.get` and sends the values out. A bucket *reader*, or a
   backup of the bucket, sees actor data and configuration. It also sees
   `cluster/secret` in the clear, which lets it sign node calls in ADR

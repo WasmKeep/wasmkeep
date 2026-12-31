@@ -8,7 +8,7 @@ It depends on third-party software under their own licenses, all permissive
 similar); SQLite, bundled through rusqlite, is in the public domain.
 scripts/licenses.sh lists every dependency with its license. Binary
 distributions must also carry each dependency's copyright and license
-notices; see docs/legal.md.
+notices; see docs/about/legal.md.
 
 The WASI interface files in crates/wasmkeep-wit/wit/deps/ (copied to
 sdks/typescript/wit/deps/, crates/wasmkeep-sdk/wit/deps/,

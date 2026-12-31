@@ -1,6 +1,6 @@
 # Sharded key-value, in TypeScript
 
-A [key-value store on a map](../../docs/kv-and-queues.md#a-store-on-a-map-preview)
+A [key-value store on a map](../../docs/build/sharded-maps.md)
 whose app is written in TypeScript, with
 [`@wasmkeep/sdk`](../../sdks/typescript)'s `kv.Client.onMap` and `shard.Admin`. The map's shards, their keeper
 and its directory are ready components that a release carries: you need no Rust

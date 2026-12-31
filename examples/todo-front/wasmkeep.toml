@@ -1,4 +1,4 @@
-# The project file (docs/project-file.md, ADR 0026): `wasmkeep dev` runs
+# The project file (docs/reference/project-file.md, ADR 0026): `wasmkeep dev` runs
 # this app locally, `wasmkeep deploy --bucket ...` deploys exactly it.
 
 [app]

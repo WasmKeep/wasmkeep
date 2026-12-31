@@ -4,7 +4,7 @@ Write [WasmKeep](https://github.com/WasmKeep/wasmkeep/blob/main/README.md) actor
 package, [`wasmkeep`](https://github.com/WasmKeep/wasmkeep/blob/main/sdks/moonbit/wasmkeep/wasmkeep.mbt), over the bindings
 `wit-bindgen moonbit` generates, and [`build.sh`](https://github.com/WasmKeep/wasmkeep/blob/main/sdks/moonbit/build.sh) turns an app
 package into a component. MoonBit is **experimental**
-([languages](https://github.com/WasmKeep/wasmkeep/blob/main/docs/languages.md#moonbit)): the language is pre-1.0,
+([languages](https://docs.wasmkeep.dev/build/languages.html#moonbit)): the language is pre-1.0,
 and its tool versions must be pinned together. Linux only for now.
 
 The SDK is a package with no third-party dependencies (only MoonBit's
@@ -70,7 +70,7 @@ official installer does this, some distribution packages do not.
 
 ## API
 
-What it lacks: [the experimental SDKs](https://github.com/WasmKeep/wasmkeep/blob/main/docs/languages.md#what-the-experimental-sdks-lack).
+What it lacks: [the experimental SDKs](https://docs.wasmkeep.dev/build/languages.html#what-the-experimental-sdks-lack).
 
 | | |
 | --- | --- |
@@ -87,7 +87,7 @@ What it lacks: [the experimental SDKs](https://github.com/WasmKeep/wasmkeep/blob
 | `env(name)` | The class's configuration value or secret, if set |
 | `self_address()` | This actor's `Address` (`tenant`, `class`, `name`) |
 | `fetch_url(url, verb~, headers~, body~, timeout_ms~, limit~)` | An outbound HTTP request (`http://` or `https://`; 10 s timeout and 16 MiB kept unless given): a `Fetched` (`status`, `headers`, `body`, `header(name)`); a failure raises `Failure` with its description. A body cut short is a failure (`<url>: incomplete body: ...`) |
-| `KvClient::new(class, shards)`, `QueueClient::new(address)`, `WorkflowClient::new(class)` | The [key-value, queue](https://github.com/WasmKeep/wasmkeep/blob/main/docs/kv-and-queues.md#moonbit) and [workflow](https://github.com/WasmKeep/wasmkeep/blob/main/docs/workflows.md#moonbit) clients; they raise `ClientError` (`Conflict`, `KeyTooLong`, `Unknown`, `Finished`, `CallFailed`, `Refused`) |
+| `KvClient::new(class, shards)`, `QueueClient::new(address)`, `WorkflowClient::new(class)` | The [key-value, queue](https://docs.wasmkeep.dev/build/kv-and-queues.html#moonbit) and [workflow](https://docs.wasmkeep.dev/build/workflows.html#moonbit) clients; they raise `ClientError` (`Conflict`, `KeyTooLong`, `Unknown`, `Finished`, `CallFailed`, `Refused`) |
 | `flush()` | Returns once everything committed so far is durable |
 | `delete_self_durable()` | Deletes this actor now, returning once the delete is durable |
 | `delete_self()`, `now_ms()` | |
@@ -97,7 +97,7 @@ a failed stream's partial bytes. An uncaught `fetch` error is logged to
 stderr and returns HTTP 500 with the public body `actor error\n`.
 
 `fetch_url` sends one request and waits for it; there is no helper for
-[several at once](https://github.com/WasmKeep/wasmkeep/blob/main/docs/languages.md#several-outbound-requests-at-once)
+[several at once](https://docs.wasmkeep.dev/build/languages.html#several-outbound-requests-at-once)
 yet.
 
 ## Examples

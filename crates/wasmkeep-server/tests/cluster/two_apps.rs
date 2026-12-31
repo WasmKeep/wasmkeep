@@ -981,7 +981,7 @@ async fn a_fenced_node_id_stops_its_runtime_alone_and_it_restarts_in_place() {
 /// that app's runtime from starting (503 with Retry-After) and leaves the
 /// other app serving. Readiness says so to who asks it with that app's
 /// hostname only: with the other's it is 200, as the process's health is, so
-/// a rollout must ask for each app (docs/cluster-upgrades.md). Any
+/// a rollout must ask for each app (docs/operate/upgrading.md). Any
 /// failed start is the same, a connection file refused for its mode too.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_apps_broken_deploy_leaves_the_other_serving() {

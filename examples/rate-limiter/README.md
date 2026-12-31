@@ -15,5 +15,5 @@ Behind a proxy, the peer is the proxy; forwarded IP headers do not change
 it. Header keys require an edge that overwrites client input and prevents
 clients reaching the node directly if the key is meant to be trusted.
 
-See [project-file policies](../../docs/project-file.md#ingress-limits) for
+See [project-file policies](../../docs/reference/project-file.md#limitsname) for
 matching, overlapping rules, capacity bounds and deployment compatibility.

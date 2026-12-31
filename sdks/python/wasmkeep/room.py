@@ -1,6 +1,6 @@
 """The client of a big room (ADR 0040): one ordered stream for more sockets than
 one actor holds. The room, its pusher, edges, relays and directory are classes in
-Rust or TypeScript (docs/designing-for-hot-actors.md); this module publishes into
+Rust or TypeScript (docs/build/hot-actors.md); this module publishes into
 a room and reads its history over `actors.call`.
 
 ```python

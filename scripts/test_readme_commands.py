@@ -1,6 +1,6 @@
 """The commands a newcomer meets are the same ones everywhere, and the tested ones.
 
-README.md repeats blocks of docs/tutorials/first-actor.md, which
+README.md repeats blocks of docs/start/first-actor.md, which
 scripts/tutorials/first-actor.sh runs every night. A block marked
 `<!-- test: ID -->` in the README must be that page's, to the letter.
 """
@@ -18,7 +18,7 @@ def blocks(path):
 
 class ReadmeCommands(unittest.TestCase):
     def test_the_readme_repeats_the_tested_page(self):
-        page = blocks('docs/tutorials/first-actor.md')
+        page = blocks('docs/start/first-actor.md')
         readme = blocks('README.md')
         self.assertLessEqual({'download', 'install', 'new-rust', 'dev', 'try'}, set(readme))
         for name, text in readme.items():
@@ -35,7 +35,7 @@ class ReadmeCommands(unittest.TestCase):
         script = (ROOT / 'scripts/tutorials/first-actor.sh').read_text()
         # The languages' blocks and the store's are chosen by a variable.
         by_variable = {'new-rust', 'new-typescript', 'change-rust', 'change-typescript', 'moto-uvx', 'moto-pip', 'dev'}
-        for name in set(blocks('docs/tutorials/first-actor.md')) - by_variable:
+        for name in set(blocks('docs/start/first-actor.md')) - by_variable:
             self.assertRegex(script, rf'\brun {name}\b')
 
 

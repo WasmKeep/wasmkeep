@@ -1,4 +1,4 @@
-# Prometheus alert rules for WasmKeep nodes: the alerts docs/monitoring.md
+# Prometheus alert rules for WasmKeep nodes: the alerts docs/operate/monitoring.md
 # lists under "Alerts worth having", and one for a node Prometheus cannot
 # scrape.
 #
@@ -192,7 +192,7 @@ groups:
             data directory and answers nothing. Actors whose last writes only
             the right disk has answer 503 until it is back, or until you accept
             the loss: wasmkeep cluster verify names them. See "A witness with
-            an older disk" in docs/cluster-operations.md. The alert ends once
+            an older disk" in docs/operate/cluster-operations.md. The alert ends once
             the folder witness-older-... is removed.
 
       - alert: WasmKeepWitnessOwed

@@ -364,7 +364,7 @@ class PublicationPaths(unittest.TestCase):
         self.assertEqual(self.check().returncode, 1)
 
     def test_all_documentation_and_benchmark_artifacts_are_covered(self):
-        for name in ("docs/benchmarks.md", "docs/notes.md", "docs/nested/report.md", "bench/output.log"):
+        for name in ("docs/about/benchmarks.md", "docs/notes.md", "docs/nested/report.md", "bench/output.log"):
             with self.subTest(name=name):
                 self.stage(name, "/mnt/private/data\n")
                 result = self.check()
@@ -389,11 +389,11 @@ class PublicationPaths(unittest.TestCase):
         self.assertEqual(self.check().returncode, 1)
 
     def test_reviewed_http_routes_do_not_exempt_a_whole_line_or_file(self):
-        self.stage("docs/concepts.md", "GET /actor/chat/lobby/history?limit=20\n")
+        self.stage("docs/build/concepts.md", "GET /actor/chat/lobby/history?limit=20\n")
         self.assertEqual(self.check().returncode, 0)
-        self.stage("docs/concepts.md", "GET /actor/chat/lobby/history?limit=20 /mnt/private\n")
+        self.stage("docs/build/concepts.md", "GET /actor/chat/lobby/history?limit=20 /mnt/private\n")
         self.assertEqual(self.check().returncode, 1)
-        self.stage("docs/concepts.md", "/actors/private/customer/data\n")
+        self.stage("docs/build/concepts.md", "/actors/private/customer/data\n")
         self.assertEqual(self.check().returncode, 1)
 
     def test_scheduler_protocol_route_is_scoped_to_its_adr(self):

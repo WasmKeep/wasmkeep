@@ -2,7 +2,7 @@
 that pass their sums up to a root.
 
 The node classes (leaf, sum, directory) are Rust or TypeScript
-(docs/languages.md); this client speaks their `wasmkeep-aggregate/v1/` wire,
+(docs/build/languages.md); this client speaks their `wasmkeep-aggregate/v1/` wire,
 which every SDK writes the same, over `actors.call`.
 
 ```python

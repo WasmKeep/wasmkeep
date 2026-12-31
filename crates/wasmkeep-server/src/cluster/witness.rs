@@ -507,7 +507,7 @@ impl NodeStore {
             disk_beat = %older.disk.map_or_else(|| "none".to_owned(), |mark| mark.to_string()),
             bytes = held,
             set_aside = %aside.display(),
-            "this node's witness store is an older copy of its disk: its lease says a change that the disk does not have. Nothing of it is used: it is set aside, and an empty store is in its place. Actors whose last writes only the right disk has answer 503: put that data directory back, or see docs/cluster-operations.md, \"A witness with an older disk\""
+            "this node's witness store is an older copy of its disk: its lease says a change that the disk does not have. Nothing of it is used: it is set aside, and an empty store is in its place. Actors whose last writes only the right disk has answer 503: put that data directory back, or see docs/operate/cluster-operations.md, \"A witness with an older disk\""
         );
         Ok(())
     }

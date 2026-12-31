@@ -2,7 +2,7 @@
 
 An actor per page (`visits/<page>`) that counts its visits in a Redis or
 Valkey server, through the app's connection binding `cache`
-([guide](../../docs/connect-redis.md),
+([guide](../../docs/connect/redis.md),
 [ADR 0032](../../docs/adr/0032-external-databases-and-brokers.md)). The
 node holds the server's URL and password; the actor only names the
 binding, with [`wasmkeep_sdk::redis`](../../crates/wasmkeep-sdk/src/redis.rs).
@@ -22,7 +22,7 @@ You need a Redis or Valkey on this machine (`wasmkeep dev` opens the
 loopback to connections; any other private address needs
 `--allow-connection` on a node). The example counts with a script, and
 scripts run only for a Redis user that cannot run `MIGRATE` or `CLUSTER
-MEET` ([why](../../docs/connect-redis.md#scripts-need-a-narrowed-redis-user)),
+MEET` ([why](../../docs/connect/redis.md#scripts)),
 so give it one. From this directory:
 
 ```bash

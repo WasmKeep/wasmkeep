@@ -12,7 +12,7 @@
   review of the first draft; the decisions on its open questions are at
   the end.
 - Date: 2026-11-06
-- Milestone: [M4](../../ROADMAP.md#m4-operating-a-cluster), alongside ADR 0015
+- Milestone: [M4](../../ROADMAP.md), alongside ADR 0015
 
 ## Context
 
@@ -222,7 +222,7 @@ helper in its SDK (over `wasi:http/outgoing-handler`, as the Rust SDK's
   clock. Replay costs a lookup and a decode per recorded position, in
   every event: O(n) per event, O(n²) over a workflow's life. Before paging,
   a Rust guest took about 1.5 µs per recorded step, 7.7 ms for 5,000
-  ([benchmarks](../benchmarks.md#workflow-replay-against-recorded-steps)).
+  ([benchmarks](../about/benchmarks.md#workflow-replay-against-recorded-steps)).
   TypeScript is not measured yet, and decoding is about 1.6× slower on
   QuickJS. A workflow expected to run tens of thousands of steps should
   end and start a new instance with its state ("continue as new", left
@@ -236,7 +236,7 @@ helper in its SDK (over `wasi:http/outgoing-handler`, as the Rust SDK's
 - **Failover**: an instance is unavailable from its node's last write
   until 15 to about 16 s later (ADR 0020), then the restore, and its
   alarm fires up to about 25 s late, as for any actor
-  ([concepts](../concepts.md)).
+  ([concepts](../build/concepts.md)).
 - **Results live in the instance's database**: large outputs belong in the
   application's storage, with a reference in the step.
 

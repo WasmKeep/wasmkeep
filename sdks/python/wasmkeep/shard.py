@@ -4,7 +4,7 @@ that set a map up, split and merge it, move a boundary, report its status and
 check it after a restore.
 
 The shard, keeper and directory classes are Rust or TypeScript
-(docs/languages.md); the key-value API on a map is `kv.MapClient`, which
+(docs/build/languages.md); the key-value API on a map is `kv.MapClient`, which
 routes with this module. Both speak the `wasmkeep-shard/v1/` wire over
 `actors.call`.
 

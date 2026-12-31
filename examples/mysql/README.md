@@ -2,7 +2,7 @@
 
 An actor per customer (`orders/<customer>`) that keeps its orders in a
 MySQL or MariaDB, through the app's connection binding `main`
-([guide](../../docs/connect-mysql.md),
+([guide](../../docs/connect/mysql.md),
 [ADR 0032](../../docs/adr/0032-external-databases-and-brokers.md)). The
 node holds the server's URL and password; the actor only names the
 binding, with [`wasmkeep_sdk::mysql`](../../crates/wasmkeep-sdk/src/mysql.rs).
@@ -46,7 +46,7 @@ cargo run --manifest-path ../../Cargo.toml -p wasmkeep-cli -- dev
 Over plain TCP a MySQL 8 user (`caching_sha2_password`) logs in only once
 the server's cache holds it: log in once over TLS after the server starts
 (`mysql --ssl-mode=REQUIRED -u shop -p`), or use TLS
-([the guide](../../docs/connect-mysql.md#where-a-connection-may-go) says
+([the guide](../../docs/connect/mysql.md#tls-and-login) says
 why).
 
 In another terminal:

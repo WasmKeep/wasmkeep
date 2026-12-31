@@ -385,10 +385,10 @@ fn the_info_series_names_the_version_tenant_app_and_node() {
     assert_eq!(page.matches("\nwasmkeep_info{").count(), 1, "{page}");
 }
 
-/// `docs/monitoring.md` lists every metric on the page.
+/// `docs/reference/metrics.md` lists every metric on the page.
 #[test]
-fn the_monitoring_docs_list_every_metric() {
-    let docs = include_str!("../../../../docs/monitoring.md");
+fn the_metrics_reference_lists_every_metric() {
+    let docs = include_str!("../../../../docs/reference/metrics.md");
     let page = render(Gauges::default());
     let names: Vec<&str> = page
         .lines()
@@ -398,7 +398,7 @@ fn the_monitoring_docs_list_every_metric() {
     for name in names {
         assert!(
             docs.contains(&format!("`{name}`")) || docs.contains(&format!("`{name}{{")),
-            "docs/monitoring.md does not list {name}"
+            "docs/reference/metrics.md does not list {name}"
         );
     }
 }

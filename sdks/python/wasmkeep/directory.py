@@ -3,7 +3,7 @@
 A directory actor holds a map of the 64-bit points, `[lo, hi)` ranges each
 naming a target actor. The aggregation tree and the sharded map route by it:
 a key's `point` falls in one entry, and the entry names the actor that takes
-the key. The directory class itself is Rust or TypeScript (docs/languages.md);
+the key. The directory class itself is Rust or TypeScript (docs/build/languages.md);
 this module reads its map over `actors.call`.
 
 ```python

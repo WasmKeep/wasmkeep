@@ -1,7 +1,7 @@
 # 0061. Prefer fast bucket connections
 
 - Status: accepted for 0.26
-- [Bucket settings](../deploy/buckets.md#connection-choice)
+- [Bucket settings](../deploy/buckets.md#slow-connections-to-the-bucket)
 - [Issue 1153](https://github.com/WasmKeep/wasmkeep/issues/1153)
 
 ## Context
@@ -129,7 +129,7 @@ requests can use overflow throughout. Only a request opens a socket.
 
 A quiet client can keep one slow connection. Under sustained load
 most requests can use overflow. The preference cannot avoid a slow
-socket there. The [connection gauge](../monitoring.md#bucket-requests)
+socket there. The [connection gauge](../reference/metrics.md#bucket-requests)
 counts both lanes and overflow from their first response headers.
 A silent close can count until idle expiry.
 
