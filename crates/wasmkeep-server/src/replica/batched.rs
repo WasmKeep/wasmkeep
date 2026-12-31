@@ -942,11 +942,20 @@ impl Replica {
     /// (an event's end, a flush, a barrier) awaits before it looks again,
     /// since a turn changes what is captured and in flight without leaving
     /// an outcome to apply.
+    ///
+    /// Ready at once while a sidecar is due or being written: a turn that
+    /// ended before this call left it, and the caller's next apply writes
+    /// it and wakes what it acknowledges. That apply ends with nothing due
+    /// or with replication stopped, so a caller that loops does not spin.
     pub(crate) fn moved(&self) -> impl Future<Output = ()> + Send + use<> {
         let mut slot = self.batched.shared.slot.subscribe();
         let mut turns = self.batched.shared.turns.subscribe();
         turns.mark_unchanged();
+        let due = self.batched.sidecar_due.is_some() || self.batched.sidecar_write.is_some();
         async move {
+            if due {
+                return;
+            }
             tokio::select! {
                 _ = slot.wait_for(|s| !s.under_way()) => {}
                 _ = turns.changed() => {}

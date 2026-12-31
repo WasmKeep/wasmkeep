@@ -1982,3 +1982,50 @@ async fn a_hold_over_before_the_upload_tasks_capture_consumes_nothing() {
     db.forget_hold_unrun();
     drop(db);
 }
+
+/// A wait of the mailbox that starts after the upload task's turn ended is
+/// ready at once while the sidecar of that turn is due: the mailbox's
+/// apply found the segment claimed and did nothing, the task applied it in
+/// memory and handed the next one off, and only then the mailbox looks. It
+/// has a sidecar to write, and with it the waiters to wake, and must not
+/// wait for the next segment first.
+#[tokio::test]
+async fn a_wait_that_starts_after_a_turn_sees_the_sidecar_due() {
+    let dir = tempfile::tempdir().unwrap();
+    let Actor {
+        mut r,
+        store,
+        mut db,
+        hold,
+    } = followed(dir.path()).await;
+    let budget = UploadBudget::node();
+    let first = noted(&mut r, &mut db, "one");
+    let id = start(&mut r, &mut db, &budget).await;
+    noted(&mut r, &mut db, "two");
+    let mut landing = r.landing();
+    landing.landed().await;
+    let mut claim = landing.claim().unwrap();
+    assert_eq!(r.apply().await.unwrap(), Applied::Nothing);
+    store.gate_next.store(1, SeqCst);
+    let next = r.capture_next(&mut claim, room_now(&budget)).unwrap();
+    next.ticket.hand_off_by(&next.reader).unwrap().unwrap();
+    drop(claim);
+    assert_eq!(r.head(), id);
+    assert!(!r.acknowledged_covers(first), "its sidecar is due");
+    let mut moved = Box::pin(r.moved());
+    assert!(
+        !pending(&mut moved).await,
+        "the wait is for the next segment"
+    );
+    // The mailbox's step: the sidecar, the waiters; then the wait is for
+    // the segment in flight, as it should be.
+    assert_eq!(r.apply().await.unwrap(), Applied::Nothing);
+    assert!(r.acknowledged_covers(first));
+    assert_eq!(sidecar_of(&r), names_head(&r));
+    let mut moved = Box::pin(r.moved());
+    assert!(pending(&mut moved).await, "nothing is due any more");
+    store.open_gate();
+    land(&mut r).await.unwrap();
+    drop(hold);
+    drop(db);
+}

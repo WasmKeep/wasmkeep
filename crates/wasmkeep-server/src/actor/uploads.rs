@@ -702,6 +702,14 @@ pub(super) async fn flush_through(
     let marked = mark(slot, db).await.map_err(FlushError::Stopped)?;
     let target = slot.lock().await.flush_target(marked);
     let Some(target) = target else {
+        // Nothing to wait for, but the upload task may have applied the
+        // last segment in memory and left its sidecar due: acknowledged
+        // says that the sidecar names it (ADR 0034, section 5).
+        slot.lock()
+            .await
+            .apply()
+            .await
+            .map_err(|e| FlushError::Stopped(e.to_string()))?;
         return nothing_lost(slot, db).await.map_err(FlushError::Stopped);
     };
     loop {
@@ -711,6 +719,8 @@ pub(super) async fn flush_through(
         if !started {
             return Err(FlushError::StillUploading);
         }
+        #[cfg(test)]
+        paused_after_pump().await;
         let landed = {
             let r = slot.lock().await;
             if r.acknowledged_covers(target) {
@@ -722,6 +732,38 @@ pub(super) async fn flush_through(
             () = landed => {}
             () = tokio::time::sleep_until(deadline) => return Err(FlushError::StillUploading),
         }
+    }
+}
+
+/// Tests: the next flush stops between its apply and its look at the
+/// replica, where a turn of the upload task can end. The first half says
+/// that it is there, the second lets it go on. (A test runs in a process
+/// of its own.)
+#[cfg(test)]
+type Pause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+#[cfg(test)]
+static AFTER_PUMP: std::sync::Mutex<Option<Pause>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(super) fn pause_after_pump() -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (reached, there) = tokio::sync::oneshot::channel();
+    let (go, gone) = tokio::sync::oneshot::channel();
+    *AFTER_PUMP.lock().unwrap() = Some((reached, gone));
+    (there, go)
+}
+
+#[cfg(test)]
+async fn paused_after_pump() {
+    let armed = AFTER_PUMP.lock().unwrap().take();
+    if let Some((reached, go)) = armed {
+        let _ = reached.send(());
+        let _ = go.await;
     }
 }
 

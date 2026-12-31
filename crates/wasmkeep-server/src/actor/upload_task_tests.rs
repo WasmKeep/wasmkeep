@@ -18,11 +18,14 @@ use super::batched_state_tests::{node, restored, state};
 use super::uploads::{DbAt, flush_through, pump};
 use super::*;
 
-/// A bucket whose segment uploads wait while the gate is shut.
+/// A bucket whose segment uploads wait while the gate is shut, but for the
+/// ones let through one by one.
 #[derive(Debug)]
 struct Gated {
     inner: object_store::memory::InMemory,
     open: tokio::sync::watch::Sender<bool>,
+    /// Uploads that may pass a shut gate.
+    passes: tokio::sync::watch::Sender<usize>,
 }
 
 impl std::fmt::Display for Gated {
@@ -41,7 +44,21 @@ impl ObjectStore for Gated {
     ) -> object_store::Result<object_store::PutResult> {
         if location.as_ref().contains("/wal/") {
             let mut open = self.open.subscribe();
-            let _ = open.wait_for(|open| *open).await;
+            let mut passes = self.passes.subscribe();
+            loop {
+                let took = self.passes.send_if_modified(|n| {
+                    let some = *n > 0;
+                    *n -= usize::from(some);
+                    some
+                });
+                if took || *open.borrow_and_update() {
+                    break;
+                }
+                tokio::select! {
+                    _ = open.changed() => {}
+                    _ = passes.changed() => {}
+                }
+            }
         }
         self.inner.put_opts(location, payload, opts).await
     }
@@ -104,6 +121,7 @@ async fn fixture() -> Fixture {
     let gated = Arc::new(Gated {
         inner: object_store::memory::InMemory::new(),
         open: tokio::sync::watch::Sender::new(true),
+        passes: tokio::sync::watch::Sender::new(0),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gated) as Arc<dyn ObjectStore>;
     let cluster = node(&store).await;
@@ -333,6 +351,112 @@ async fn a_flush_beside_the_upload_task_waits_for_every_commit_before_it() {
                         "round {round}"
                     );
                 }
+            })
+        })
+        .await
+        .unwrap();
+    f.mailboxes.hibernate(&address);
+}
+
+/// A flush that waits for the segment in flight answers once the mailbox
+/// wrote the sidecar, though the upload task applied that segment in
+/// memory between the flush's own apply and its look at the replica: the
+/// turn is over when the flush starts its wait, and the wait must not be
+/// for it. (A flush's boundary is the last one marked, so no segment
+/// follows the one that holds it: the wait is ready because nothing is in
+/// flight, and because a sidecar is due.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flush_does_not_miss_the_turn_that_put_its_boundary_in_the_bucket() {
+    let f = fixture().await;
+    let address = ActorAddress::new("t", "c", "missed").unwrap();
+    let gated = Arc::clone(&f.gated);
+    f.mailboxes
+        .submit(&address, move |s: &mut ActorState| {
+            Box::pin(async move {
+                restored(s).await;
+                gated.open.send_replace(false);
+                let first = write(s).await;
+                capture(s).await;
+                gated.upload_at_the_gate().await;
+                let (reached, go) = super::uploads::pause_after_pump();
+                let (slot, completion) = (s.batched_replica().unwrap(), s.completion());
+                let before = slot.lock().await.head().txid;
+                let mut db = DbAt::Resident(s.db.as_mut().unwrap());
+                // Nothing new to mark: the flush waits for the segment in flight.
+                let flush = flush_through(
+                    &slot,
+                    &mut db,
+                    Some(&completion),
+                    tokio::time::Instant::now() + Duration::from_secs(3),
+                );
+                let turn = async {
+                    reached.await.unwrap();
+                    // The segment lands, and the task applies it in memory.
+                    gated.passes.send_replace(1);
+                    let started = std::time::Instant::now();
+                    while slot.lock().await.head().txid == before {
+                        assert!(started.elapsed() < Duration::from_secs(10));
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    assert!(!slot.lock().await.acknowledged_covers(first));
+                    go.send(()).unwrap();
+                };
+                let (flushed, ()) = tokio::join!(flush, turn);
+                assert_eq!(flushed, Ok(()));
+                let head = {
+                    let r = slot.lock().await;
+                    assert!(r.acknowledged_covers(first));
+                    r.head().txid
+                };
+                assert_eq!(sidecar(s).1, head);
+                gated.open.send_replace(true);
+                assert_eq!(s.flush_to_barrier(None).await, Some(Barrier::Flushed));
+            })
+        })
+        .await
+        .unwrap();
+    f.mailboxes.hibernate(&address);
+}
+
+/// A flush with nothing new to wait for still leaves the sidecar at the
+/// acknowledged head: the upload task applied the last segment in memory
+/// and found nothing marked, so nothing is in flight and the sidecar is
+/// due. "Acknowledged" says that the sidecar names it (ADR 0034, section 5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flush_with_nothing_new_writes_a_sidecar_that_is_due() {
+    let f = fixture().await;
+    let address = ActorAddress::new("t", "c", "due").unwrap();
+    let gated = Arc::clone(&f.gated);
+    f.mailboxes
+        .submit(&address, move |s: &mut ActorState| {
+            Box::pin(async move {
+                restored(s).await;
+                let before = sidecar(s);
+                let first = write(s).await;
+                capture(s).await;
+                let slot = s.batched_replica().unwrap();
+                // The task's turn: the head moved, nothing more to take.
+                let started = std::time::Instant::now();
+                while slot.lock().await.head().txid == before.1 {
+                    assert!(started.elapsed() < Duration::from_secs(10));
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert_eq!(sidecar(s), before, "the sidecar is due");
+                assert_eq!(gated.segments("due").await.len(), 1);
+                let completion = s.completion();
+                let db = s.db.as_mut().unwrap();
+                flush_through(
+                    &slot,
+                    &mut DbAt::Resident(db),
+                    Some(&completion),
+                    tokio::time::Instant::now() + Duration::from_secs(3),
+                )
+                .await
+                .unwrap();
+                let r = slot.lock().await;
+                assert!(r.acknowledged_covers(first));
+                assert_eq!(sidecar(s).1, r.head().txid);
             })
         })
         .await

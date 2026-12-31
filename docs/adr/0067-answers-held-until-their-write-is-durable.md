@@ -189,7 +189,8 @@ interface. `strict` and `peer-held` classes never reach this code.
   under the replica's lock, and nothing in it waits. Then, with no lock of the replica, on a blocking
   thread, it reads the frames, encodes, seals and starts the upload.
 - **It acknowledges nothing.** The sidecar and the waiters of a flush stay with the mailbox, which finds
-  the sidecar due at its next step, as after an apply that was cut. So a barrier waits as before, and a
+  the sidecar due at its next step, as after an apply that was cut. A wait of the mailbox is ready at once while a
+  sidecar is due, and a flush with nothing to wait for writes it before it answers. So a barrier waits as before, and a
   hold that ended can leave a PUT under way, as before, but nobody who records it.
 - **What it cannot take at once, it leaves to the mailbox,** which captures as before: no room in the
   budget now, a periodic snapshot due (it starts at an idle uploader), the connection at work on the
