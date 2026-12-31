@@ -31,7 +31,7 @@ function make(req: ActorRequest) {
   if (typeof slug !== "string" || !SLUG.test(slug) || RESERVED.includes(slug)) {
     return json({ error: "a short name is 3 to 32 of a-z, 0-9 and -" }, 400);
   }
-  const answer = actors.call(`link/${slug}`, { method: "PUT", path: "/", body: JSON.stringify({ url: input.url, seconds: input.seconds }) });
+  const answer = actors.call(`link/${slug}`, { method: "PUT", path: "/", body: JSON.stringify({ url: input?.url, seconds: input?.seconds }) });
   const said = JSON.parse(answer.text());
   return answer.status === 200 ? json({ short: `${scheme(req)}://${host(req)}/${slug}`, slug, ...said }, 201) : json(said, answer.status);
 }
