@@ -216,10 +216,18 @@ impl ActorState {
         {
             return Reclaimed::Kept("app");
         }
+        let scanned = self.storage.clone();
         // An accepted job stays in the mailbox through the blocking
         // delete, even if the pass stops waiting.
         let removed = tokio::task::spawn_blocking(move || {
+            // Held until the files are gone. While the start's scan for alarms has the
+            // database open, it stays until a later pass.
+            let mut alone = None;
             let still_idle = || {
+                alone = scanned.alone(&path);
+                if alone.is_none() {
+                    return false;
+                }
                 if !stamp.old(cutoff) || Stamp::of(&path) != Some(stamp) {
                     return false;
                 }
@@ -243,7 +251,9 @@ impl ActorState {
                     })
                     && idle()
             };
-            remove_checked(&path, pass.bounds, Some(at), reason, still_idle)
+            let removed = remove_checked(&path, pass.bounds, Some(at), reason, still_idle);
+            drop(alone);
+            removed
         })
         .await;
         match removed {

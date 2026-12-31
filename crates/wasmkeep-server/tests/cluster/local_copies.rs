@@ -294,6 +294,37 @@ mod unused {
         read(&a, "6").await;
     }
 
+    /// The scan for alarms of a node that starts reads each database, and SQLite cleans up
+    /// after it by the files' names: none goes while it has it open, for the next one there
+    /// would be another database.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_that_the_alarm_scan_reads_stays() {
+        let store = bucket().await;
+        let dir = tempfile::tempdir().unwrap();
+        let a = start("a", dir.path(), &store, |_| {}).await;
+        sleep_here(&store, &a, "a").await;
+        drop(a);
+        wasmkeep_storage::faults::hold_next("alarm_scan");
+        let a = start("a", dir.path(), &store, |_| {}).await;
+        eventually("the scan reads the copy", async || {
+            wasmkeep_storage::faults::held("alarm_scan")
+        })
+        .await;
+        swept(&a, OLD, false).await;
+        assert!(files(dir.path()).db().exists());
+        wasmkeep_storage::faults::release("alarm_scan");
+        eventually("the scan has ended", async || {
+            !wasmkeep_storage::faults::held("alarm_scan")
+        })
+        .await;
+        eventually("the copy goes", async || {
+            swept(&a, OLD, false).await;
+            !files(dir.path()).db().exists()
+        })
+        .await;
+        read(&a, "3").await;
+    }
+
     /// The last use is in the file's time: a restart neither forgets it nor
     /// starts it again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
