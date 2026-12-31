@@ -894,6 +894,20 @@ async fn assets_a_rollback_preview_writes_nothing() {
     let plan = reader.preview_rollback().await.unwrap();
     assert_eq!(plan.diff.html_extension, Some((false, true)));
     assert!(reader.rollback_if(&plan).await.is_err());
+    // A node that cannot read the form came after the preview.
+    let node = format!(
+        "wasmkeep-node 3\nlive beef\n{}\nold\nhttp://old\n0.29.0\ndefault/shop\n\n\nserving\n\ntake\n",
+        crate::alarm::now_ms_i64()
+    );
+    let old = "nodes/old".into();
+    store.put(&old, node.into_bytes().into()).await.unwrap();
+    let why = app.rollback_if(&plan).await.unwrap_err().to_string();
+    assert!(
+        why.contains("wasmkeep-assets 3") && why.contains("0.30"),
+        "{why}"
+    );
+    assert_eq!(app.current().await.unwrap().unwrap(), plan.current);
+    store.delete(&old).await.unwrap();
     let back = app.rollback_if(&plan).await.unwrap();
     assert!(index_of(&app, &back.current.version).await.html_extension());
 }

@@ -75,6 +75,13 @@ fn reserved(name: &str) -> bool {
 
 impl Site {
     pub fn header(&mut self, path: &str, name: &str, value: &str) -> Result<(), String> {
+        // An escape would be compared as it stands with a decoded path, and
+        // the header be missing without a word.
+        if path.contains('%') {
+            return Err(format!(
+                "assets header prefix {path:?} has a `%`: write the folder's own name, without escapes"
+            ));
+        }
         let prefix = path
             .strip_prefix('/')
             .filter(|p| p.is_empty() || valid_prefix(p))

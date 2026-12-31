@@ -62,6 +62,10 @@ fn site_headers_reserve_server_names_and_bound_the_whole_set() {
     ] {
         rules.header("/", name, "value").unwrap();
     }
+    for path in ["/my%20docs/", "/%64ocs/", "/docs", "docs/", "/../"] {
+        assert!(rules.header(path, "X-Test", "v").is_err(), "{path}");
+    }
+    rules.header("/my docs/", "X-Test", "v").unwrap();
     let mut total = Site::default();
     for _ in 0..4 {
         total.header("/", "x", &"a".repeat(4000)).unwrap();

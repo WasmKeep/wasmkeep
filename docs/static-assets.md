@@ -115,7 +115,8 @@ A header rule matches the requested path, including on a range, a 304,
 a single-page fallback or a custom 404 page. It never changes a redirect,
 a plain error, or a reply from code. Use `/` for every file. Like
 `front-first = ["docs/"]`, `path = "/docs/"` covers `/docs/` and everything
-below it. It skips `/docs` and `/docs-old/`. Later rules replace earlier
+below it. It skips `/docs` and `/docs-old/`. Write
+the folder's own name, with a space and not `%20`. Later rules replace earlier
 values of the same name, regardless of case.
 
 You can override `Cache-Control`, including the defaults above, but not on
@@ -179,7 +180,8 @@ excluded without ending the session. Symlinks cannot escape the directory,
 even if substituted after the table was built.
 
 `wasmkeep serve --project .` uses the same local scan. Both commands
-apply the same redirects, HTML lookup and header rules as a deployed site.
+apply the same redirects, HTML lookup and header rules as a site deployed
+to an app with an [upgrade floor](#repair-rollback-and-collection) of 0.30.
 Dev creates and serves no compressed variants (siblings are
 hidden, unchecked), does not enforce immutable names across versions,
 has no previous index, and writes nothing to a bucket.
