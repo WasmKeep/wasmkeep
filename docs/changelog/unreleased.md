@@ -61,3 +61,5 @@ knows the mode, and the app writes ownership records with the recorded head.
   that wait.** With a bucket that did not answer, the actor could stand past the stop's deadline, and the node then let
   it go without counting what was lost in `wasmkeep_plain_events_dropped_total`. The wait now ends at the deadline, as
   one that begins after the stop does.
+- **`wasmkeep actor copies` said that a deleted actor had been used again** when a node had only taken it once more to
+  clear what was left of it. It now says that the newest of its history is the delete.
