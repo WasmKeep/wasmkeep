@@ -226,6 +226,86 @@ async fn an_actor_that_was_created_again_is_not_told_as_deleted() {
     }
 }
 
+/// A node takes a deleted actor again to clear late files, each time as a new generation of
+/// its record. Nobody used it: the newest of its history is still the delete.
+#[tokio::test]
+async fn a_node_that_clears_a_deleted_actor_is_not_told_as_use() {
+    use replication::{Segment, SegmentId};
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    let root = StateRoot::new("p", "t", "app");
+    let actor = ActorAddress::new("t", "c", "u").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Storage::new(
+        StorageConfig::new(dir.path()),
+        wasmkeep_storage::StateDir {
+            dir: "actors".into(),
+            scratch: "scratch".into(),
+            tenant: "t".into(),
+        },
+    )
+    .open("c", "u")
+    .unwrap();
+    db.set_meta("replaced", "delete 1 5 4").unwrap();
+    db.start_capture().unwrap();
+    let emptied: Vec<u8> = db.snapshot().unwrap().to_ltx(1, 1, 5).unwrap();
+    let reset = SegmentId {
+        generation: 4,
+        txid: 1,
+    };
+    let later = Segment {
+        id: SegmentId {
+            generation: 6,
+            txid: 2,
+        },
+        parent_generation: 4,
+    };
+    let (kept, held, used) = ("Deleted, or", "has held the actor since", "an earlier end");
+    for (generation, holder, written, says) in [
+        (4, None, false, kept),
+        (6, None, false, held),
+        (6, Some("a"), false, held),
+        (4, Some("a"), false, held),
+        (6, None, true, used),
+        (6, Some("a"), true, used),
+    ] {
+        let store: Store = Arc::new(object_store::memory::InMemory::new());
+        let put = async |key: String, body: Vec<u8>| {
+            let key = Key::from(root.whole(&key));
+            store.put(&key, body.into()).await.unwrap();
+        };
+        let tail = history::actor_tail("c", "u");
+        let object = |key: &str| root.key(Family::History, &format!("{tail}/{key}"));
+        put(
+            object(&replication::snapshot_key(reset)).to_string(),
+            emptied.clone(),
+        )
+        .await;
+        if written {
+            let key = object(&replication::segment_key(&later)).to_string();
+            put(key, b"a write".to_vec()).await;
+        }
+        let record = OwnerRecord {
+            holder: holder.map(|id| (id.to_owned(), "instance".to_owned())),
+            generation,
+            recorded: None,
+        };
+        put(root.key(Family::Owners, &tail).to_string(), record.encode()).await;
+        put(
+            removal::ended_key(&root, "c", "u", 4).to_string(),
+            Vec::new(),
+        )
+        .await;
+        let report = inspect(&store, &root, &actor, None, None, None).await;
+        let case = format!("generation {generation}, holder {holder:?}, written {written}");
+        assert!(!report.failed, "{case}: {:#}", report.json());
+        assert_eq!(report.kinds["delete_marker"].count, 1, "{case}");
+        let note = &report.kinds["ended_index"].note;
+        for word in [kept, held, used] {
+            assert_eq!(note.contains(word), word == says, "{case}: {note}");
+        }
+    }
+}
+
 #[test]
 fn long_name_and_numbered_replacements_without_a_database() {
     let dir = tempfile::tempdir().unwrap();
