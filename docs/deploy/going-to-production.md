@@ -190,7 +190,12 @@ demo/shop: seq 2
 
 - [ ] You deploy from one place, a CI job ([GitHub Actions](from-github.md)) or
   one machine. Never copy components to the nodes.
-- [ ] Each class names the secrets that it needs. Without them, it answers 503:
+- [ ] Each class names the secrets that it needs. Without them, it answers 503.
+
+**The next two commands are for the practice cluster.** `--actor` removes every
+class that it does not name. For your own app, put
+[`requires`](../reference/project-file.md) in its `wasmkeep.toml`, and deploy
+from its directory:
 
 <!-- test: deploy -->
 ```bash
@@ -287,7 +292,8 @@ does not have yet. Read
   one node at a time, and what needs a stop.
 - [ ] You make a backup before each upgrade.
 - [ ] You know the way back. **You can go back until
-  `wasmkeep cluster upgrade finalize`, and not after it.**
+  `wasmkeep cluster upgrade finalize`, and not after it.** Create no new app in
+  between.
 - [ ] If the upgrade stops the cluster, you planned a time for it, without
   deploys or changes of secrets.
 

@@ -16,7 +16,8 @@ watch, read [Monitoring](../operate/monitoring.md).
   can test a query before anything has happened. Series with a `class` label
   appear at the first event of the class.
 - Labels never hold an actor's name.
-- `wasmkeep_info` adds the app and version to a series that has neither:
+- `wasmkeep_info` adds the app and version to a series that has neither. This
+  works only where each process serves one app:
 
 ```promql
 wasmkeep_actors_resident * on (instance) group_left (tenant, app, version) wasmkeep_info
@@ -107,7 +108,7 @@ none.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `wasmkeep_admission_refused_total` | counter | `reason` | Requests, WebSocket upgrades and actor calls refused before their event ran. Counted once, by the node that answered. Alarms are not in it. |
+| `wasmkeep_admission_refused_total` | counter | `reason` | Requests, WebSocket upgrades and actor calls that the node refused. Counted once, by the node that answered. Alarms are not in it. |
 | `wasmkeep_admission_unavailable_total` | counter | `cause` | Why a request or call got `unavailable`. |
 | `wasmkeep_rate_limit_requests_total` | counter | `outcome` | Decisions of a project's [ingress limits](project-file.md#limitsname): `admitted`; `quota` (429, limit reached); `capacity` (429, no room to remember one more client); `invalid_key` (400). |
 | `wasmkeep_rate_limit_active_keys` | gauge | none | Clients remembered for those limits: at most 4,096 for each app and 65,536 for the process. |
@@ -360,7 +361,7 @@ actors leave a node that stays too full (`wasmkeep_load_moves_*`,
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
 | `wasmkeep_bucket_requests_total` | counter | `operation`, `status`, `family` | Requests to the bucket. |
-| `wasmkeep_bucket_request_seconds` | histogram | `operation`, `status` | Time of each request, body included. |
+| `wasmkeep_bucket_request_seconds` | histogram | `operation`, `status` | Time of each request. For a `get`, until its body begins. |
 | `wasmkeep_bucket_first_byte_seconds` | histogram | none | Time from sending an attempt to the headers of its answer. |
 | `wasmkeep_bucket_connections` | gauge | none | HTTP/1 connections to the bucket believed open. 0 with HTTP/2 or with the [preference for fast connections](../deploy/buckets.md#slow-connections-to-the-bucket) off. |
 | `wasmkeep_bucket_slow_connections_closed_total` | counter | none | Idle connections closed because they answered slowly. |
@@ -383,7 +384,7 @@ page of 1,000 keys. So your bill can show more listings than this page.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `wasmkeep_restore_failures_total` | counter | none | Restores of an actor that did not finish. The caller got a 503 and the next request tries again. Rising with a healthy bucket: a damaged history, or an actor too slow to restore. The log line `restore failed` names it. |
+| `wasmkeep_restore_failures_total` | counter | none | Restores of an actor that did not finish. The caller got a 503 and the next request tries again, or a 500 if the history or the local disk is broken. Rising with a healthy bucket: a damaged history, or an actor too slow to restore. The log line `restore failed` names it. |
 | `wasmkeep_restore_part_seconds` | histogram | `part` (`tail`, `list`, `read`, `whole`) | Where a restore spends its time: fetching writes from a witness, listing, reading and applying, and all of it. `list` grows with the writes kept, not with the database. |
 | `wasmkeep_restore_read_seconds` | histogram | none | One object read by a restore, retries included. |
 | `wasmkeep_restore_late_objects_total` | counter | app | Uploads that arrived after their node had lost the actor, left out of a restore. No confirmed write is in them. Nothing to do. |
@@ -468,7 +469,7 @@ These cover classes with `batched` writes, and their uploads in all modes.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `wasmkeep_unsent_age_seconds` | histogram | none | Age of the oldest unsent write at each capture. `--max-unsent-age` bounds it. |
+| `wasmkeep_unsent_age_seconds` | histogram | none | Age of the oldest unsent write at each capture. Past `--max-unsent-age`, the next event waits. |
 | `wasmkeep_batched_waits_total` | counter | `reason` | Times the next event had to wait: `age` (a write waited too long), `bytes` (the segment was full), `budget` (the node had too much in flight). |
 | `wasmkeep_event_start_rule_wait_seconds` | histogram | app, `class` | How long the next event was held back. |
 | `wasmkeep_flush_seconds` | histogram | none | How long a flush took. |
@@ -502,8 +503,8 @@ bucket has it ([how it works](../protocols/witnesses.md)).
 |---|---|---|---|
 | `wasmkeep_witness_tenures` | gauge | app, `class`, `level`, `reason` | Actors in memory, by `level`: `peer` (confirmed by a witness) or `strict` (confirmed by the bucket). `reason`, for strict: `unnamed` (no witness yet), `tail` (just taken over), `refused`, `ended` (the witness failed), `spent` (no more change until its next start). |
 | `wasmkeep_witness_call_seconds` | histogram | `call` (`append`, `landed`, `seal`) | Round trip of a call to a witness. Calls without an answer are not in it. |
-| `wasmkeep_witness_backlog_bytes` | gauge | none | The largest amount that one actor has on a witness and not yet in the bucket. At most 4 MiB. |
-| `wasmkeep_witness_backlog_age_seconds` | gauge | none | Age of the oldest such write. At most 2 s, then writes wait for the bucket. |
+| `wasmkeep_witness_backlog_bytes` | gauge | none | The largest amount that one actor has on a witness and not yet in the bucket. Above 4 MiB, writes wait for the bucket. |
+| `wasmkeep_witness_backlog_age_seconds` | gauge | none | Age of the oldest such write. Above 2 s, writes wait for the bucket. |
 | `wasmkeep_witness_backlog_waits_total` | counter | none | Writes that waited for the bucket at those limits: a busy actor or a slow bucket. |
 | `wasmkeep_witness_resumes_total` | counter | none | Witnesses that came back and were used again. |
 | `wasmkeep_witness_rewrites_total` | counter | `why`, `to` (`witness`, `none`), `outcome` (`written`, `conflict`, `unresolved`) | Changes of an actor's witness. `why`: `tail`, `unnamed`, `gone` (its disk was replaced), `leaving` (it drains), `silent` (no answer for two minutes). |

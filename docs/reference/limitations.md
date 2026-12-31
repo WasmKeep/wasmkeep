@@ -18,8 +18,8 @@ flags are for [`wasmkeep serve`](cli.md). With several apps on a node, the
 | Limit | Value | Change it |
 | --- | --- | --- |
 | Body | 16 MiB, then `413` | Fixed |
-| Head | 64 KiB and 100 fields, then `431` | Fixed |
-| Time to send the head | 30 s | Fixed |
+| Head | 64 KiB and 100 fields, then `431`. Between nodes, WasmKeep may add 24 KiB and 32 fields | Fixed |
+| Time to send the head, and idle time between two requests | 30 s | Fixed |
 | Connections, for the node | 10,000. The others wait | `--max-connections` |
 | Connections of one address, on HTTPS | 256 | `--max-connections-per-address` |
 | Front requests at once, for the node | A tenth of `--max-instances`, then `503` | `--max-front-requests` |
@@ -36,11 +36,12 @@ An event is one request, message or alarm that an actor handles.
 | CPU of SQL in an event | 2 s | `--sql-cpu-budget-ms` |
 | Time of an event, with waiting | 30 s | Fixed |
 | Events that wait for one actor | 1,024, then `429` | Fixed |
-| Memory | 128 MiB for each of 2 memories at most | Fixed |
+| Memory | 128 MiB for each of 2 memories at most, and 32 core instances | Fixed |
+| Host objects held at once | 4,096, then the event fails | Fixed |
 | Actors and front requests in memory, for the node | 1,000 | `--max-instances` |
 | Time before an idle actor leaves memory | 30 s | `--idle-timeout-secs` |
 | Wait before a failed alarm runs again | 1 s, doubled each time, 5 min at most | Fixed |
-| Log lines of an actor | 50 per second, 4,096 bytes each | `--guest-log-rate`. The size is fixed |
+| Log lines per second | 50 for an actor, 1,000 for an app, 5,000 for the node, 4,096 bytes each | `--guest-log-rate`, for an actor |
 
 ### Database of an actor
 
@@ -50,9 +51,9 @@ An event is one request, message or alarm that an actor handles.
 | One value | 16 MiB | Fixed |
 | Result of a query | 16 MiB | Fixed |
 | One call to the database, with its parameters | 32 MiB | Fixed |
-| Changes in an event | 256 MiB | Fixed |
+| Changes in an event | 256 MiB, then writes fail until it ends | Fixed |
 | Work of a statement | 2,000,000 compiled steps, then `quota-exceeded` | Fixed |
-| SQLite's memory, for the node | 4 GiB | `--sqlite-heap-bytes` |
+| SQLite's memory, for the node | 4 GiB | `--sqlite-heap-bytes`, 64 MiB at least |
 
 ### Names and settings
 
@@ -70,6 +71,7 @@ An event is one request, message or alarm that an actor handles.
 | Calls inside calls between actors | 16 deep | Fixed |
 | Calls at once with `call-many` | 16 | Fixed |
 | Path and headers of a call | 62 KiB, 96 headers | Fixed |
+| Headers that your code builds | 64 KiB, then the event fails | Fixed |
 | Outbound requests at once | 16 for an actor, 256 for the node | Fixed |
 | Name lookups at once | 4 for an actor, 32 for the node | Fixed |
 
@@ -86,7 +88,8 @@ lookups.
 | Waiting for a slow client | 256 messages or 4 MiB | Fixed |
 | Channels on one WebSocket | 32 | `--max-channels-per-socket` |
 
-[WebSocket limits](socket-limits.md) has the others.
+[WebSocket limits](socket-limits.md) has the others. The
+[security model](security.md#limits-at-a-glance) has those against hostile clients.
 
 ### Files
 
@@ -95,6 +98,8 @@ lookups.
 | Key | 512 bytes | Fixed |
 | File written with `put` | 16 MiB | Fixed |
 | File written as a stream | 1 GiB | `--max-blob-bytes`, 5 GiB at most |
+| Streams at once, for an actor | 16 writes and 16 reads | Fixed |
+| Files that wait on the node's disk | 1 GiB for an app, 4 GiB for the node | Fixed |
 | Downloads at once through a node | 512, then `503` | `--max-open-downloads` |
 | All files of an app | None | `--max-app-blob-bytes` |
 | Static assets | 20,000 files, 25 MiB each, 512 MiB in all | Fixed |
@@ -117,7 +122,7 @@ Each [service page](../connect/connections.md) has the limits of its calls.
 
 | What | How long | Change it |
 | --- | --- | --- |
-| Old history of an actor in the bucket | 1 hour | `--history-retention-secs` |
+| Old history of an actor in the bucket | 1 hour. That of a deleted actor goes at once | `--history-retention-secs` |
 | Old versions of an app | 1 hour, and the last five | `--version-retention-secs` |
 | Unused copies on a node's disk | 7 days | `--local-copy-retention-secs` |
 

@@ -40,9 +40,6 @@ front-env = ["env/shop-front.env"]
 [app.env]
 cart = ["env/cart.env"]             # CLASS = files, later files win
 
-[app.access]
-cart = "existing"
-
 [[app]]
 name = "acme/blog"
 node-id = "blog-1"
@@ -100,7 +97,7 @@ as `--no-placement`. The others have a flag with the name of the key. `id` has n
 | `https-public-port` | `--https-public-port` | The HTTPS port that clients see, if it is another one. It needs `http` |
 | `cluster`, `cluster-advertise` | `--cluster-listen`, `--cluster-advertise` | Address for the other nodes, and how they find it. Set both |
 | `metrics` | `--metrics-listen` | Address of `/metrics` |
-| `metrics-hosts` | `--metrics-host` | Names that `/metrics` answers to, besides `localhost` and IP addresses |
+| `metrics-hosts` | `--metrics-host` | More [names that `/metrics` answers to](security.md#what-a-client-can-reach) |
 
 ### `[certificates]`
 
@@ -151,7 +148,7 @@ One table for each app:
 | `no-secrets` | `--no-secrets` | `true`: runs without the app's secrets |
 | `env` | `--env` | Table: `CLASS = [files]` |
 | `front-env` | `--front-env` | Files for the front |
-| `access` | `--access` | Table: `CLASS = "MODE"`. Used until access rules are deployed |
+| `access` | `--access` | Do not set it: the node does not start. Access rules come [with a deploy](project-file.md#front-and-classesname) |
 | `connection` | `--connection` | Table: `NAME = "FILE"`, the file with the URL of a [connection](../connect/connections.md) |
 | `allow-connection` | `--allow-connection` | [Addresses that connections may reach](../connect/connections.md#which-addresses-a-node-may-reach), besides public ones |
 | `allow-outbound` | `--allow-outbound` | Addresses that outbound HTTP may reach, besides public ones. **It also opens the node's own addresses if they are in the range** |
@@ -166,8 +163,8 @@ Limits of the app on this node:
 | Key | Default | What it limits |
 | --- | --- | --- |
 | `max-sockets` | The node's | WebSockets, as `--max-sockets-per-app` |
-| `min-resident` | A share | Actors in memory that the app can always have |
-| `max-resident` | None | Actors in memory |
+| `min-resident` | A share | Actors in memory that the app can always have. Only with several apps or `hostnames` |
+| `max-resident` | None | Actors in memory. Only with several apps or `hostnames` |
 | `max-front-requests` | A share | Front requests at once |
 | `front-cpu-budget-ms` | 50 | CPU of a front request |
 | `actor-cpu-budget-ms` | 50 | CPU of an actor event. At most `--cpu-budget-ms` |
@@ -249,4 +246,5 @@ the line and the key.
 - The same app, node id or hostname twice, or two apps with data in one place.
 - An app limit above the node's, or `min-resident` values that are too high
   together.
-- Several apps without a cluster listener, or with `--cluster-plaintext accept`.
+- Several apps, or one with `hostnames`, without a `node-id` for each and a
+  cluster listener, or with `--cluster-plaintext accept`.

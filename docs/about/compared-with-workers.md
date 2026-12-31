@@ -27,7 +27,7 @@ which you can run yourself. Much of what makes Workers strong is the platform.
 - **More languages.** Actors are WebAssembly components: Rust, TypeScript,
   Python, C, Zig and Go. What each SDK can do [varies](../build/languages.md).
   On Workers, languages other than JavaScript run inside a JavaScript isolate.
-- **Less CPU for compiled languages.** See the numbers below.
+- **Less CPU in Rust, C and Zig.** See the numbers below.
 - **Your data and your bill.** SQLite files in a [documented
   format](../adr/0007-replication-protocol.md), in a bucket that you own. No
   WasmKeep fee: you pay your provider for servers, storage, requests and

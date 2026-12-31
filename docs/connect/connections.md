@@ -36,6 +36,9 @@ wasmkeep secrets set --bucket s3://my-bucket/prod --app acme/shop \
   --key secrets.key --connection main < url
 ```
 
+Start each node with the same key, `--secrets-key secrets.key`. If you have no key
+yet, [make one](../deploy/deploying.md#secrets-in-the-bucket).
+
 **3. Open the network**, if the server has a private address. Start each node
 with the range and the port:
 
@@ -63,6 +66,7 @@ const rows = pg.query("main", "SELECT id FROM orders WHERE customer = $1", [cust
   [mode of the secret file](../deploy/where-to-run.md#secret-files-in-a-container).
 - Keep the `wasmkeep dev` file out of version control.
 - Percent-encode special characters in the user and password: `@` is `%40`.
+  For S3, write the key and the secret as they are.
 - A URL that is not valid is refused when you set it. The message says why
   and never shows the URL.
 - `env.get` never returns the URL. The node does not write it in a log, a
@@ -83,9 +87,9 @@ A new password and a new host are the same operation:
 2. Run `wasmkeep secrets set ... --connection main` with the new URL. Each
    node follows within a few seconds. Calls that already run finish on the
    old URL.
-3. Wait until each node has connected with the new URL. A node connects at
-   its first call. Look for `wasmkeep_connect_connects_total{outcome="ok"}`
-   on each node, and no `auth`.
+3. Wait until each node has connected with the new URL. Its log says
+   `secrets updated`, and it connects at its next call. After that,
+   `wasmkeep_connect_connects_total{outcome="ok"}` grows, and `auth` does not.
 4. Revoke the old password.
 
 A URL from a `--connection` file changes only when the node restarts. A node
@@ -108,7 +112,7 @@ the app's secrets, it brings back the old URL too.
 - The ports blocked for outbound HTTP are blocked here too. Open one with
   `--allow-outbound-port`.
 - The node checks the real address each time it connects. A name that later
-  points somewhere else is refused.
+  points to an address outside these rules is refused.
 - TLS certificates are checked against the host name in the URL, with the
   public authorities and those of `--outbound-ca`.
 
@@ -142,7 +146,7 @@ allow-connection = ["10.0.1.0/24", "10.0.2.7:26379"]
 
 | Error | What happened | Call again? |
 | --- | --- | --- |
-| `not-allowed` | Nothing was sent. The connection does not exist, has another kind or no URL, the class is not listed, or the node refuses the statement or the address | No |
+| `not-allowed` | Nothing was sent. The connection does not exist, has another kind or no URL, the class is not listed, the node refuses the statement, or the connection's own `allow-connection` refuses the address | No |
 | `unavailable` | Nothing ran. The text says why, see below | Yes, it cannot run twice |
 | `timeout` | The call was sent, and no answer came in time. A write may have run, or may still run | Only with a [key](#make-every-write-safe-to-repeat) |
 | `unknown-outcome` | The connection broke after the call was sent. A write may have run | Only with a key |
@@ -156,10 +160,10 @@ Each service adds its own error, for what the server refused: `sql`,
 | Text | Meaning |
 | --- | --- |
 | `pool busy` | All connections stayed busy for 1 s, or too many calls wait already. [Raise `pool`](#pools) |
-| `node busy` | The node runs 256 calls already |
+| `node busy` | The node, or this app's part of it, runs too many calls already |
 | `breaker open` | [The server is down](#when-the-server-is-down) |
 | `no pool share` | This node has no part of [`pool-total`](#a-limit-for-the-whole-cluster-pool-total) yet |
-| `the connection could not be opened` | The network, TLS or login failed. The node's log and `wasmkeep_connect_connects_total` say which |
+| `the connection could not be opened` | The network, TLS or login failed, or the node may not reach this address. The node's log and `wasmkeep_connect_connects_total` say which |
 | `not held` | This node no longer runs the actor |
 | `no connection in time` | No connection was free or could be opened before the call's time ended |
 | `no time left` | S3: the call's time ended before it was sent |
@@ -219,9 +223,11 @@ Reads are separate too: the server may not show yet what the actor knows.
 
 To send something that must follow the actor's own data:
 
-1. Save what to send, with its key, using `exec-durable`. In a `peer-held`
-   class, call `storage.flush` after it.
-2. Send it from an [alarm](../build/concepts.md#alarms), with the key.
+1. In one transaction, save what to send with its key, and set an
+   [alarm](../build/concepts.md#alarms). Commit with `exec-durable`
+   ([the code](../build/apis-outside.md)). In a `peer-held` class, call
+   `storage.flush` after it.
+2. Send it from the alarm, with the key.
 3. Mark it as sent.
 
 A failure can then repeat the send, but never lose it.
@@ -278,7 +284,8 @@ pool-total = 40   # for the whole cluster, 1 to 4096
   when several classes share the connection. With less, some nodes get no part.
   `wasmkeep deploy` refuses this, and `cluster status` warns about it.
 - A node without a part answers `unavailable("no pool share")`. This is normal
-  for a few seconds after a node joins, 30 s at most.
+  for a few seconds after a node joins, 30 s at most. If it lasts, raise the
+  total.
 - A part comes back about 30 s after a node stops, and about a minute after
   a node dies.
 - The limits of the table above use the node's part in place of `pool`.

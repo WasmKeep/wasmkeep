@@ -4,9 +4,9 @@ A **map** is a key-value store whose shards you can split and merge while it
 serves. Use it when you cannot choose the number of shards now. It has more
 parts, and more to do after a restore, than the [ordinary key-value store](kv-and-queues.md).
 
-**After every restore of an app with a map, hold the map and check it,** before
-you use it: [the
-procedure](../operate/backup-and-restore.md#a-sharded-key-value-store-hold-then-check).
+**When you restore an app with a map, or one part of a map, follow [the
+procedure](../operate/backup-and-restore.md#a-sharded-key-value-store-hold-then-check).**
+The map must be held before clients use it, and before you restore one part.
 Otherwise acknowledged writes can be lost.
 
 ## Deploy a sharded map
@@ -38,7 +38,8 @@ access = "open"
 
 Deploy all three together, the operator too: you need it after a restore. One
 class can hold many maps. If the directory class has another name, tell the
-client and `Admin` with `with_directory_class`.
+client with `directory_class`, and `Admin` and `Operator` with
+`with_directory_class`.
 
 If you replace other classes on an existing map, [back it
 up](../operate/backup-and-restore.md) first, keep the names, and replace both
@@ -74,9 +75,10 @@ The complete example is in [Rust](../../examples/sharded-kv),
   request. `Shape(n)` starts from the `n` of `setup(n)`, and asks only when a
   shard refuses, so it is faster. `Snapshot(map)` starts from a copy of the map.
 - **A split or a merge** starts when the call returns, and ends later. Read
-  `admin.summary()` to follow it. The keys that move are away for 5 seconds at
-  most each time; the others go on. One change runs at a time.
-  `admin.cancel(op)` works only near its start.
+  `admin.summary()` to follow it. The keys that move are away for about 5
+  seconds at most each time, or longer if a server dies meanwhile; the others go
+  on. One change runs at a time. `admin.cancel(op)` works until the last keys are
+  copied.
 - **A list** is not a snapshot across shards.
 - **Limits:** keys of 1 KiB, values of 16 MiB less 64 KiB, 4,096 ranges in a
   map. You cannot choose the shard of a key. `expire-after-idle` skips a map's
@@ -91,8 +93,9 @@ minutes it reads the size of each shard. It splits one above 64 MiB, and merges
 two neighbours that stay under 16 MiB together for 6 readings. It makes one
 change at a time, at least 10 minutes apart, up to 64 shards.
 
-- If something is wrong, it stops. `admin.summary().auto` says why, and only
-  `auto` starts it again. `admin.auto_off()` turns it off.
+- If something is wrong, it stops. `admin.summary()?.auto` says why, and only
+  `auto` starts it again. `admin.auto_off()?` turns it off; a change under way
+  still ends.
 - After an upgrade or a rollback of the `kv` class, call `admin.summary()` to
   wake it and see that it runs.
 - **Hold the map before any restore,** of one shard too: a change can be running

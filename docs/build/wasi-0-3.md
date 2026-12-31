@@ -31,7 +31,8 @@ every app of the process.
 
 If a live node of the app does not have it, a deploy or a rollback of such a
 component is refused and names the node. A node that starts later without it is
-not ready on that version. The error begins with:
+not ready on that version. The error begins like this, with the first WASI 0.3
+name that it finds:
 
 ```text
 the component needs WASI 0.3 (it imports or exports `wasi:http/handler@0.3.0`), which this node runs only with `--experimental-wasi-0-3`
@@ -78,9 +79,10 @@ ready yet.
 - **`on-init`, `on-alarm` and the WebSocket hooks are synchronous.** Do not wait
   on a 0.3 import in them.
 - **Actors only.** A front built for 0.3 is refused.
-- **You can import** every WASI 0.2 interface as before, and of 0.3 `wasi:http`,
-  `wasi:clocks`, `wasi:random` and `wasi:cli`. There is no `wasi:sockets` and no
-  `wasi:filesystem` at 0.3: a component that imports one is refused.
+- **You can import** every WASI 0.2 interface as before, and of 0.3 `wasi:http`
+  (`types` and `client`), `wasi:clocks`, `wasi:random` and `wasi:cli`. There is
+  no `wasi:sockets` and no `wasi:filesystem` at 0.3: a component that imports
+  one is refused.
 - A component with only 0.2 names that uses the asynchronous ABI inside is
   refused too.
 

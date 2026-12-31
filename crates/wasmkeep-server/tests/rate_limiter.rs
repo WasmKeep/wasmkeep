@@ -98,3 +98,24 @@ async fn an_idle_key_deletes_itself() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_key_that_goes_quiet_deletes_itself() {
+    let data = tempfile::tempdir().unwrap();
+    let (addr, _stop) = start(data.path()).await;
+    for _ in 0..3 {
+        assert_eq!(
+            status(addr, "POST", "/actor/limit/busy?window_ms=400").await,
+            200
+        );
+    }
+    let db = data
+        .path()
+        .join("state/default/default/actors/limit/busy.db");
+    assert!(db.exists());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while db.exists() {
+        assert!(Instant::now() < deadline, "quiet key was not deleted");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

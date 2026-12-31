@@ -33,7 +33,7 @@ bucket's name and an optional prefix in `--bucket s3://BUCKET/PREFIX`.
 
 | Provider | Settings | Credentials |
 | --- | --- | --- |
-| **Cloudflare R2** (tested) | `AWS_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com`, `AWS_REGION=auto` | An R2 API token with *Object Read & Write* on this bucket only |
+| **Cloudflare R2** (tested) | `AWS_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com`, `AWS_REGION=auto` | An R2 API token with *Object Read & Write* on this bucket only. Use its S3 access key id and secret, not the token |
 | **OVHcloud Object Storage** (tested) | `AWS_ENDPOINT=https://s3.<region>.io.cloud.ovh.net`, `AWS_REGION=<region>`, for example `bhs` | An S3 user of the Public Cloud project with read and write on this bucket |
 | **AWS S3** | `AWS_REGION=<the bucket's region>`, no endpoint | A user or role with `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:ListBucket` on this bucket |
 | **MinIO** ([example](../../deploy/compose/README.md)) | `AWS_ENDPOINT=http://<host>:9000`, `AWS_REGION=us-east-1`. Add `AWS_ALLOW_HTTP=true` for plain HTTP on a private network | A MinIO user with read and write on this bucket |
@@ -96,7 +96,7 @@ rules:
 | Prefix | Who needs what |
 | --- | --- |
 | `formats/<tenant>/<app>/` | See [rights for encryption](encrypted-state.md#1-rights-on-the-bucket) |
-| `usage/<tenant>/<app>/` | Each node of the app: PUT. Any node can do the cleanup, which needs DELETE on `usage/*` and LIST with that prefix. A person who reads the usage: LIST and GET there, and GET on `nodes/*` |
+| `usage/<tenant>/<app>/` | Each node of the app: PUT. Any node can do the cleanup, which needs DELETE on `usage/*` and LIST with that prefix. A person who reads the usage: LIST and GET there and on `nodes/` |
 | `changes/<tenant>/<app>/` | People and jobs that run commands, not the nodes. See below |
 
 A node that cannot write its usage still serves the app and keeps its live
@@ -182,12 +182,12 @@ again from another one.
 | `--link-endpoint URL` | The bucket's address as browsers reach it, if the nodes use a private one |
 | `--app TENANT/APP --secrets-key FILE` | A different check, which only reads: is this machine ready for [an encrypted app](encrypted-state.md#check-it-cluster-diagnose---app)? |
 
-It does not check that the nodes answer. Use `wasmkeep cluster status` for that.
+It does not look at the nodes. Use `wasmkeep cluster status` for that.
 
 ### Checks for files
 
-These concern only apps that store [files](../build/files.md). They can warn,
-never fail, and do not change the exit code.
+These concern only apps that store [files](../build/files.md). They never fail,
+and a warning does not change the exit code.
 
 | Check | What a warning means |
 | --- | --- |

@@ -82,8 +82,8 @@ not enough.
 | Script | Writes |
 | --- | --- |
 | `scripts/notices.sh` | The notices of every crate in the binary, with the full licence texts and the NOTICE files ([about.toml](../../about.toml)) |
-| `scripts/notices.sh --components` | The same for the Rust components of a release, in `THIRD_PARTY_NOTICES-components.txt` |
-| `scripts/runtime-notices.sh` | Adds to that file the notices of the language runtimes inside the TypeScript, Python, Go, C and Zig counters: the runtime, its C libraries and its Rust crates |
+| `scripts/notices.sh --components OUT DIR...` | The same for the Rust components in the folders `DIR`. A release writes `THIRD_PARTY_NOTICES-components.txt` |
+| `scripts/runtime-notices.sh OUT` | Adds to that file the notices of the language runtimes inside the TypeScript, Python, Go, C and Zig counters: the runtime, its C libraries and its Rust crates |
 | `scripts/sbom.sh` | A CycloneDX SBOM of the binary for one target. The changes to SQLite are named in it as a patch |
 
 The runtimes' texts come from the installed tools, or from

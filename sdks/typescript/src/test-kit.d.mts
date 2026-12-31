@@ -10,11 +10,11 @@
  * test("an order sent again is kept once", async () => {
  *   await using app = await TestApp.start("wasmkeep.toml");
  *   const order = () =>
- *     app.fetch("/orders", { method: "POST", headers: { "idempotency-key": "k1" }, body: "tea" });
+ *     app.fetch("/actor/orders/main", { method: "POST", headers: { "idempotency-key": "k1" }, body: "tea" });
  *   await app.nodeDies({ after: "save", actor: "orders/main" });
  *   await assert.rejects(order());
  *   assert.equal((await order()).status, 200);
- *   assert.equal(await (await app.fetch("/orders")).text(), "tea\n");
+ *   assert.equal(await (await app.fetch("/actor/orders/main")).text(), "tea\n");
  * });
  * ```
  *

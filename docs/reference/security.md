@@ -39,74 +39,31 @@ secret, whatever app it serves.
 
 ## Limits at a glance
 
-These are the defaults, and the code enforces them. Limits "for the node" are for
-one process.
+These limits stop a hostile client or an actor with bugs. They are the defaults,
+for one process, and the code enforces them. All the others are in
+[Limits](limitations.md) and [WebSocket limits](socket-limits.md).
 
-**Requests and connections**
-
-| What | Limit |
+| A client | Limit |
 | --- | --- |
-| Request head | 64 KiB and 100 header fields, else 431. WasmKeep's own headers between nodes may add 24 KiB and 32 fields |
-| Request body | 16 MiB, else 413 |
-| Time to send the headers; idle time between two requests | 30 s |
-| Client that stops reading its answer | Closed after 60 to 120 s; a WebSocket ends with 1006 |
+| That stops reading its answer | Closed after 60 to 120 s; a WebSocket ends with 1006 |
 | Connections for the node | 10,000 (`--max-connections`). More wait |
 | HTTPS port | 256 connections (`--max-connections-per-address`) and 16 handshakes for one address, 10 s for a handshake |
 | Certificate checks on `--http-listen` | 20 a second, 5 for one address |
 | Metrics page | 16 KiB of headers, 10 s to send them, 60 s for a connection |
+| Messages waiting for one address | An eighth of its app's bytes (`--max-queued-bytes-per-client`) |
+| Channel control frames | 64 at once, then 16 a second, else closed with 1008 |
+| Upload by link | Stopped after 60 s without data, or below 16 KiB/s after 30 s |
 
 An IPv6 network of 64 bits counts as one address. The limit on clients that stop
 reading is exact on Linux (x86-64, 64-bit Arm and RISC-V). Elsewhere it can take
 about ten minutes. Behind a proxy, it is the proxy that reads.
 
-**WebSockets**
-
-| What | Limit |
+| An actor | Limit |
 | --- | --- |
-| Message from a client | 1 MiB |
-| Sockets of an actor | 1,000 (`--max-sockets-per-actor`) |
-| Sessions of an app, and of the node | 50,000 (`--max-sockets-per-app`, `--max-sockets-per-node`), or fewer if the system allows fewer open files. Past it: 503 |
-| Waiting for one client | 256 messages or 4 MiB |
-| Waiting for one client address | An eighth of its app's bytes |
-| Waiting for all clients | 1 GiB for the node (`--max-queued-bytes-per-node`) |
-| Channels on one socket | 32 (`--max-channels-per-socket`), 4 being opened, 16 MiB waiting (`--max-channel-bytes-per-socket`) |
-| Channel control frames | 64 at once, then 16 a second, else closed with 1008 |
-
-`--max-sockets-per-app` protects apps from each other only if you set it below
-the node's limit. [More about socket limits](socket-limits.md).
-
-**An actor's work**
-
-| What | Limit |
-| --- | --- |
-| CPU for one event | 50 ms (`--cpu-budget-ms`). The front has its own 50 ms (`--front-cpu-budget-ms`) |
-| CPU of SQL for one event | 2 s (`--sql-cpu-budget-ms`) |
-| Time for one event or front request | 30 s |
-| Memory | 128 MiB for each of at most 2 linear memories, and 32 core instances |
-| Actors and front requests in memory | 1,000 for the node (`--max-instances`) |
-| Host objects held at once | 4,096. Past it, the event fails |
-| Headers that a guest builds | 64 KiB, else the event fails |
-| `actors.call` | 96 headers, 62 KiB of path and headers, 16 calls deep |
-| Outbound HTTP at once | 16 for an actor, 256 for the node |
-| Name lookups at once | 4 for an actor, 32 for the node |
-| Log lines a second | 50 for an actor (`--guest-log-rate`), 1,000 for an app, 5,000 for the node, 4 KB a line |
-
-With several apps in a process, an app can use at most half of the node's
-outbound requests and lookups. In the worst case, a guest that fills its 4,096
-objects makes the node hold about 512 MiB, plus the requests it was sent.
-
-**Data and files**
-
-| What | Limit |
-| --- | --- |
-| Database | 1 GiB |
-| One value; one query result | 16 MiB |
-| Statement | 2,000,000 compiled steps, else `quota-exceeded` |
-| Write-ahead log not yet saved | 256 MiB. Past it, writes fail until the event ends |
-| SQLite memory for the node, sorts included | 4 GiB (`--sqlite-heap-bytes`, at least 64 MiB). Shared: one big statement can make others fail. Fit it to the machine's memory |
-| Files being streamed | 16 writes and 16 reads for an actor |
-| Files waiting on the node's disk | 1 GiB for an app, 4 GiB for the node |
-| Upload by link | Stopped after 60 s without data, or below 16 KiB/s after 30 s |
+| One event | 50 ms of CPU (`--cpu-budget-ms`), 2 s of CPU for SQL (`--sql-cpu-budget-ms`), 30 s in all |
+| Memory | 128 MiB for each of at most 2 linear memories |
+| Host objects held at once | 4,096. In the worst case, they make the node hold about 512 MiB, plus the requests it was sent |
+| SQLite memory for the node, sorts included | 4 GiB (`--sqlite-heap-bytes`). Shared: one big statement can make others fail. Fit it to the machine's memory |
 
 ## What a client can reach
 
@@ -122,7 +79,8 @@ objects makes the node hold about 512 MiB, plus the requests it was sent.
   certificate.
 - **The metrics page** answers only to an IP address, `localhost` or a
   [name that you allow](../operate/monitoring.md#metrics), so that a web page
-  cannot read it through a browser.
+  cannot read it through a browser. If it does not listen on loopback, it also
+  answers to a name without a dot, such as `node1`.
 - **A WebSocket** is hidden from the actor until the actor has accepted it. Close
   messages never carry errors of the node.
 
@@ -247,10 +205,11 @@ make these stops possible.
 - **Data read from the bucket is checked.** A restore refuses files without a
   checksum or with a wrong one, and a history too large for the database limit.
 
-**`--cluster-plaintext accept` turns this protection off.** Anyone on the path can
-then read the traffic and change answers, and anyone who can read the bucket can
-sign calls. Use it on a private network only. It is each node's own setting, so
-check the flags of all of them.
+**`--cluster-plaintext accept` turns this protection off.** The node then takes
+calls from other nodes on its public port too, and uses plain HTTP with nodes that
+have no cluster port. Anyone on the path can read that traffic and change answers,
+and anyone who can read the bucket can sign calls. Use it on a private network
+only. It is each node's own setting, so check the flags of all of them.
 
 The record of used signatures does not survive a restart. A node therefore refuses
 calls signed before it started. That assumes the old process has stopped: if you
@@ -263,16 +222,17 @@ both.
 wasmkeep cluster fence NODE --bucket s3://BUCKET/PREFIX
 ```
 
-The process stops at its next write to the bucket. The other nodes stop
-trusting it when they next look, within seconds, and can take its actors 15 s
-after its last write. A request it had already sent still runs to its end, but it
-gets no answer.
+The process stops at its next heartbeat. The other nodes stop trusting it when
+they next look, within seconds, and can take its actors 15 s after its last
+heartbeat. If the process serves several apps, only the app with this node id
+stops, and it starts again by itself. A request it had already sent still runs to
+its end, but it gets no answer.
 
 **This stops the process, not the machine.** If a service manager starts it again,
 it is trusted again. If the machine is compromised:
 
 1. Stop its service and keep it from starting again.
-2. Fence the node.
+2. Fence the node, with each node id that it had.
 3. Change the bucket's credentials.
 4. Replace the cluster secret, `cluster/secret` in the bucket, if somebody may
    have read it.
@@ -347,9 +307,9 @@ follow your umask, unless the app is encrypted.
   and revoke the old ones at the authority. Do both steps of
   [the key change](../deploy/deploying.md#change-the-secrets-key) with the same
   version of `wasmkeep`.
-- **A node that cannot open the secrets** refuses the app with 503 and gives its
-  actors to a node that can. It never runs an actor with old or missing secrets,
-  except for up to 30 s while it cannot reach the newest ones.
+- **A node that cannot open the newest secrets** refuses the app with 503 and
+  gives its actors to a node that can. If it cannot read them at all, it does so
+  after 30 s. While the whole bucket is away, it keeps the secrets that it has.
 
 **The cluster secret is in the bucket in plain text.** Someone who can read the
 bucket and reach a node can make [file links](../build/files.md) with it: to
@@ -378,15 +338,15 @@ false name or a false result.
 - **Actors of a node share one process.** This is not safe for code from people
   who may attack you.
 - **An actor or class can use up its app's share of a node:** memory slots,
-  connections and sockets, unless a limit above is for each actor.
+  connections and sockets, unless a [limit](limitations.md) is for each actor.
 - **The host's own work is not all counted.** Of it, only SQL has a CPU budget. The
   rest is bounded by the 30 s of an event. `webhook.verify` is the heavy one: some tenths
   of a second for a body of 16 MiB and 8 secrets. An app that does this in many
   actors at once slows SQLite and name lookups for the other apps.
 - **A deleted actor of an `existing` class can be woken again from outside**, as an
   empty one, for a day after its last write (`--ended-record-age-secs`).
-- **`--cluster-plaintext accept` removes the encryption between nodes**, and
-  nothing in the cluster shows that a node uses it.
+- **`--cluster-plaintext accept` allows traffic between nodes without
+  encryption**, and nothing in the cluster shows that a node uses it.
 
 ## Audits
 

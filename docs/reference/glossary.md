@@ -16,7 +16,7 @@ explains it.
 | **drain** | To make a node give its actors to the others, before you stop it. [Drain a node](../operate/cluster-operations.md#draining-a-node) |
 | **edge** | In a big room, an actor that holds some of the clients' WebSockets. [Live rooms](../build/live-rooms.md) |
 | **event** | One request, message or alarm that an actor handles. [Events](../build/concepts.md#events) |
-| **front** | The part of an app without its own data. It answers every path outside `/actor/` and calls actors. [The front](../build/concepts.md#the-front) |
+| **front** | The part of an app without its own data. It answers the paths outside `/actor/` that no static file has, and calls actors. [The front](../build/concepts.md#the-front) |
 | **gated writes** | A write mode, in preview: your code goes on at once, and the node holds the answer until the bucket has the write. [Gated writes](../build/what-saved-means.md#gated-writes) |
 | **generation** | A number that grows each time a node takes an actor. It stops an old owner from writing over a new one. [How a cluster works](../operate/cluster.md#how-it-works) |
 | **head** | The last state of an actor that the bucket confirmed. [Recorded heads](../operate/upgrading.md#the-recorded-head-ownership-format) |

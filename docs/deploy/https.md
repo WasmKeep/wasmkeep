@@ -16,7 +16,8 @@ WebSockets. A new certificate needs no restart and closes no connection.
 The node gets a free certificate from Let's Encrypt for each hostname, and
 renews it. You need:
 
-- a [bucket](buckets.md);
+- a [bucket](buckets.md), and its credentials in the unit
+  ([how](single-node.md#5-start-with-a-bucket));
 - a DNS record for each name, which points to your server;
 - ports 80 and 443 open to the internet. **Port 80 must stay open**: Let's
   Encrypt uses it at each renewal.
@@ -35,6 +36,9 @@ sudo chown wasmkeep /etc/wasmkeep/shop.key
 `node-id`.
 
 ```toml
+[process]
+data-dir = "/var/lib/wasmkeep/data"
+
 [listen]
 public = "10.0.0.11:8080"
 public-advertise = "http://10.0.0.11:8080"
@@ -69,7 +73,8 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 ExecStart=
 ExecStart=/usr/local/bin/wasmkeep serve --bucket s3://my-bucket/prod \
-  --node-file /etc/wasmkeep/wasmkeep-node.toml
+  --node-file /etc/wasmkeep/wasmkeep-node.toml \
+  --cache-dir /var/lib/wasmkeep/cache
 ```
 
 **4. Restart and check:**
@@ -82,15 +87,16 @@ wasmkeep cluster status --bucket s3://my-bucket/prod
 
 The first certificate takes some seconds, and up to a minute more to reach every
 node. Until then, port 80 answers 503 and port 443 refuses the name. The log
-says `certificate shop.example.com: new`.
+says `certificate shop.example.com: new`. Do not restart the node before that:
+the order can then wait 15 minutes.
 
 In a cluster, turn this on only when every node runs the same version of
 WasmKeep.
 
-Without a node file, use flags:
+Without a node file, add these flags to the command of
+[your node](three-nodes.md#3-start-the-nodes):
 
-```bash
-wasmkeep serve --bucket s3://my-bucket/prod --app acme/shop \
+```text
   --secrets-key /etc/wasmkeep/shop.key \
   --https-listen 0.0.0.0:443 --http-listen 0.0.0.0:80 \
   --auto-certificates shop.example.com --acme-terms-agreed
@@ -270,8 +276,9 @@ have not run certbot itself or a real authority. If something differs, please
 ### If a new certificate is refused
 
 The node takes new files only if they are good: both are whole, the key matches,
-the certificate is valid now, and it covers every name that the node serves. If
-not, the node keeps the old one. The log and
+the certificate is valid now, and it covers every name that the node serves.
+Without `hostnames` in a node file, that is every name and address of the old
+certificate. If not, the node keeps the old one. The log and
 `wasmkeep_https_certificate_refused` say which name is missing. You can change
 the two files one after the other.
 

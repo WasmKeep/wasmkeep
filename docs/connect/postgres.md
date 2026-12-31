@@ -225,8 +225,9 @@ tx.commit()?; // dropped instead, it is rolled back
 - **5 s at most**, or `transaction-timeout-ms`. After that the node rolls it
   back, and later calls answer `timeout`.
 - **It is rolled back** when the event ends without a commit.
-- **After an error**, it cannot be committed. Only a request that was too
-  large to send leaves it open.
+- **After an error, roll it back.** PostgreSQL's own errors make a commit
+  impossible. But if the node refused a statement before sending it, a `commit`
+  still keeps the statements before.
 - **`commit` can answer `unknown-outcome`.** It may have been kept. Use
   [a key](#make-a-write-safe-to-repeat).
 - It uses one connection of the pool. At most `pool - 1` transactions run at

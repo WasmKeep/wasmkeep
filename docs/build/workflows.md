@@ -86,8 +86,8 @@ and 8. Then the workflow fails.
 top each time the workflow moves on, and saved steps give their saved result.
 Put everything that can change inside a step: the time, random numbers, reads
 and HTTP calls. Otherwise the workflow fails with "the code changed the order of
-its steps". When you deploy new code, only add steps after those that running
-workflows have reached.
+its steps", or goes on with the saved result of other work. When you deploy new
+code, only add steps after those that running workflows have reached.
 
 **2. A step can run more than once.** A server can die after the work and before
 the result is saved. Use the step's key, and a service that honours it. See
@@ -188,9 +188,9 @@ orders := workflow.New("orders", wasmkeep.Caller)
 status, err := orders.Start("order-42", []byte("item=book")) // *workflow.Status
 status, err = orders.Status("order-42")                    // State, WakeAt, WaitingFor, Output, Error, Positions
 err = orders.SendEvent("order-42", "approved", nil)
+if errors.Is(err, workflow.ErrFinished) { /* takes no more events */ }
 status, err = orders.Cancel("order-42")
 if errors.Is(err, workflow.ErrUnknown) { /* never started, or past its retention */ }
-if errors.Is(err, workflow.ErrFinished) { /* takes no more events */ }
 ```
 
 `WakeAt` is 0, `Output` nil and `Error` empty when there is none.
@@ -306,9 +306,10 @@ Errors are raised as `ClientError`: `Unknown`, `Finished`, `CallFailed` or
 ## What is guaranteed
 
 - **What `status` reports is durable:** a start, a step's result, a wait, an
-  event, the end. It survives the loss of any server.
+  event, the end. In a cluster, it survives the loss of any server.
 - **A workflow never stays stuck.** An alarm brings it back after a crash. If
-  its function keeps crashing outside a step, it fails after twice its attempts.
+  its function keeps crashing outside a step, it fails after twice its attempts,
+  and at least three.
 - **Two runs of one workflow never overlap.**
 - **When a server dies,** the workflow goes on elsewhere after [about 15
   seconds](../operate/failover-and-scaling.md).

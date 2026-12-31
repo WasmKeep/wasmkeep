@@ -23,8 +23,8 @@ Static assets are never encrypted. Names, sizes and times stay visible
 
 | What is gone | What happens | What to do |
 | --- | --- | --- |
-| The key file on one node | That node refuses the app and gives its actors to the others | Put the file back. `cluster status` names the missing key |
-| The key file on every node | The app answers 503 | Put your copy back on every node |
+| The key file on one node | Nothing until it restarts. Then it does not start or refuses the app, and the others take its actors | Put the file back and restart the node |
+| The key file on every node | The same. Once all have restarted, the app is down | Put your copy back on every node and restart them |
 | **Every copy** | **The data, the files and the backups are lost** | **Nothing helps** |
 
 Keep a copy of the key:
@@ -44,8 +44,8 @@ acme/shop: this copy holds secrets key 1f722d6aa2ec5100, and opens data key 0 wi
 ```
 
 **Practise once** on a cluster that is not in production. Start one node without
-`--secrets-key`, look at `cluster status`, and put the file back. Then restore a
-backup into an empty bucket, with only your copy of the key.
+`--secrets-key`, read its log and `cluster status`, and put the key back. Then
+restore a backup into an empty bucket, with only your copy of the key.
 
 ## Encrypt a new app
 
@@ -88,7 +88,7 @@ If its files are encrypted too:
 | --- | --- |
 | Downloads | All go through your nodes, never straight to the bucket. Check the traffic of your nodes if you serve large files |
 | Part of a file | The node reads whole blocks of 64 KiB |
-| Large files | Read twice from the node's disk when written. The limit is 1.25 MiB less than 5 GiB |
+| Large files | Read twice from the node's disk when written. `--max-blob-bytes` can allow 1.25 MiB less than 5 GiB |
 | `etag` | A file that you write again gets a new one, even with the same content |
 | Limits and usage | Count 0.03 % more than the size of the files |
 | Still visible | Each file's key, size and time, and how many there are. If a name says too much, use random keys |
@@ -225,19 +225,21 @@ If the command names a node that stopped without a clean end, run
 The nodes cannot know if these actors were restored or deleted, so they leave
 them alone.
 
-**If the whole app was restored from a backup,** look at the list, then confirm:
+**They were probably deleted, and something was left.** Move their folders away,
+and keep them until you are sure. If you want one back, send it a request
+instead.
+
+**Only if an old version of WasmKeep restored the whole app from a backup** and
+left no mark, they can be restored actors. The list says which versions. Look at
+it, then confirm:
 
 ```bash
 wasmkeep state was-restored --bucket s3://live/prod --app acme/shop        # only shows the list
 wasmkeep state was-restored --bucket s3://live/prod --app acme/shop --yes
 ```
 
-The nodes then encrypt them, and you can run `--finish` again. An actor that you
-had deleted can come back with this.
-
-**If the app was never restored,** these actors were deleted and something was
-left. Do not run the command. Move their folders away, and keep them until you
-are sure. If you want one back, send it a request.
+The nodes then encrypt them, and you can run `--finish` again. **In any other
+case, do not use `--yes`: it brings deleted actors back.**
 
 ### If a restore runs at the same time
 
@@ -262,7 +264,7 @@ effects happen once:
 
 | Step | Who | Can you go back? |
 | --- | --- | --- |
-| 1. Look | You | It changes nothing |
+| 1. Look | You | It changes no file |
 | 2. Links first | You | **Yes** |
 | 3. Encrypt from now on | You, an hour later | **No, never again** |
 | 4. The old files | The nodes | No |
@@ -279,9 +281,9 @@ wasmkeep app files --app acme/shop --bucket s3://live/prod --probe
 
 It counts the files and names those that are a problem: too large, or starting
 with WasmKeep's own mark. Change these with your app first. `--probe` also
-checks the bucket. **If the bucket does not accept a condition on a large write,
-the nodes leave files over 16 MiB as they are.** Your app must then write them
-again itself before step 5.
+tests the bucket, with a small object that it writes and deletes. **If the
+bucket does not accept a condition on a large write, the nodes leave files over
+16 MiB as they are.** Your app must then write them again itself before step 5.
 
 ### 2. Links first
 
@@ -360,7 +362,8 @@ Between the two, wait as in [step 3](#3-wait-for-the-old-data). Until
 `--finish`, someone who has the old key and can write to the bucket can still
 put data there.
 
-**Old backups stay readable with the old data key.** To change the secrets key,
+**Old backups stay readable with the old data key, and so do the files that are
+there now**, until your app writes them again. To change the secrets key,
 see [Change the secrets key](deploying.md#change-the-secrets-key).
 
 ## Delete the app and use its name again
@@ -397,9 +400,10 @@ that was paused, or from someone who can write to your bucket and should not.
 
 1. **Copy the object to a safe place.** It can be the only one with that write.
 2. **Find where it comes from.**
-   `wasmkeep cluster verify --app acme/shop --secrets-key FILE` names every such
-   object. If there is more than one, or no machine was paused at that time,
-   someone else writes to your bucket: **change those credentials first.**
+   `wasmkeep cluster verify --bucket s3://live/prod --app acme/shop --secrets-key FILE`
+   counts such objects and names one. If there is more than one, or no machine
+   was paused at that time, someone else writes to your bucket: **change those
+   credentials first.**
 3. **Bring the actor back:**
    - If the log says that the object is the last of the actor's history, move it
      away. The actor opens without the writes in that object. You still have

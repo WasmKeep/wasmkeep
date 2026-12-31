@@ -36,15 +36,15 @@ with a list of what it did not run.
 | Command | When |
 | --- | --- |
 | `./scripts/check.sh` | Before every commit |
-| `./scripts/check.sh --full` | A wider check: all tests, examples, SDKs, simulations and the docs site |
+| `./scripts/check.sh --full` | A wider check: every test that needs no bucket or database, examples, SDKs, simulations and the docs site |
 | `./scripts/check.sh --s3` | You changed how WasmKeep uses a bucket |
 | `./scripts/check.sh --connect` | You changed the PostgreSQL connector |
 | `./scripts/test-tutorials.sh NAME` | You changed a tutorial or a command in it |
-| `python3 scripts/typescript-validation.py --output DIR` | You changed the TypeScript SDK or its tools. Use a throwaway checkout |
+| `python3 scripts/typescript-validation.py --output DIR` | You changed the TypeScript SDK or its tools. Use a throwaway checkout, and a new `DIR` outside it |
 
 - `CHECK_BASE` sets another base. `WASMKEEP_TEST_THREADS=4` limits the threads
   on a small machine. `CHECK_SKIP_LANGS=1` leaves out the other languages.
-- A missing tool means a skipped check, and the script says so.
+- If a tool is missing, the script stops or skips that check, and says so.
 
 ## Code rules
 

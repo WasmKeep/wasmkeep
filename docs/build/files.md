@@ -74,9 +74,9 @@ defer file.deinit();
   or `..`.
 - **Each file has** a size, a content type (`application/octet-stream` by
   default), an `etag` and a modified time. A list is in the order of the keys.
-- **`if_match(etag)`** replaces that version only.
-- **An `etag` names a write, not the content.** To know if two files are the
-  same, keep a hash of your own.
+- **`if_match(etag)`** replaces the file only if it still has that `etag`.
+- **An `etag` is not a hash.** The same bytes, written twice, can have the same
+  one or another. To know if two files are the same, keep a hash of your own.
 
 The experimental languages have no files.
 
@@ -110,6 +110,9 @@ for part in blobs.open_read("exports/1.csv") or ():
 
 ```go
 w, err := blobs.OpenWrite("exports/1.csv", blobs.PutOptions{ContentType: "text/csv"}) // an io.Writer
+if err != nil {
+	return err // w is nil
+}
 defer w.Abandon()
 _, err = w.Write(part)
 info, err := w.Finish()
@@ -136,8 +139,9 @@ var info = try w.finish();
 defer info.deinit();
 ```
 
-- **Nothing is written until `finish` returns.** If you abandon the write, or
-  the event or the node stops, the old file is untouched.
+- **Nothing is written before `finish`.** If you abandon the write, or the event
+  or the node stops before it, the old file is untouched. If it stops during
+  `finish`, [read the file](#writing-over-a-file) before you write again.
 - **A read that breaks off is an error (`unavailable`), never a shorter file.**
   To go on, open it again from where you stopped, and check that the `etag` is
   the same.
@@ -171,13 +175,15 @@ const up = blobs.linkUpload("uploads/7f3a9c", { size, contentType: "image/jpeg" 
 
 An upload goes to the app's own hostname, so a page there needs no CORS rule. A
 page on another origin cannot upload. The size and the content type must be
-those you gave to the link. On a bucket the limit is 16 MiB: for more, send the
-file to the actor and [write it in parts](#files-over-16-mib).
+those you gave to the link. On a bucket the limit is 16 MiB, as for every
+request to an actor. For more, upload pieces under keys of their own, then join
+them in one event with [a write in parts](#files-over-16-mib).
 
 | Answer | Meaning |
 | --- | --- |
+| `400` | Another size or content type, or a chunked body |
 | `408` | Nothing came for 60 s, or less than 16 KiB/s after the first 30 s |
-| `409` | The same link is already receiving on this node |
+| `409` | This node is already receiving a file for the same key |
 | `412` | The file exists |
 | `503` | The node's space for incoming files is in use: try later |
 | `507` | The app is over its [storage limit](#limits) |
@@ -314,8 +320,8 @@ total in the actor.
   `<prefix>state/*/*/blobs/` removes it, but also every file older than the
   rule: use one only if no file must live longer. Do not delete these folders by
   hand: a new actor with the same name keeps its files there too.
-  `wasmkeep_blob_sweeps_total{outcome="aged_out"}` counts files that wait for
-  more than 25 hours.
+  `wasmkeep_blob_sweeps_total{outcome="aged_out"}` counts actors whose files
+  still wait after 25 hours. The node tries them again.
 
 More in [choosing a bucket](../deploy/buckets.md).
 

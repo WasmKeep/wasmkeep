@@ -7,8 +7,8 @@ bucket's credentials.
 
 1. **Deploy once yourself** ([how](deploying.md)). If the app is to be
    [encrypted](encrypting-an-app.md), this keeps the secrets key off GitHub.
-   Then leave `encrypt = true` out of the file that you publish: encryption
-   stays on.
+   Then leave `encrypt = true` out of the file that you publish: with it, a
+   deploy also reads the data keys. Encryption stays on.
 2. **Protect the branch `main`.**
 3. **Create the GitHub environment `production`.** Allow only `main`, and
    require an approval.
@@ -96,7 +96,8 @@ jobs:
 - The action checks the signature of the `wasmkeep` that it installs. Without
   cosign 3 it stops.
 - **"Re-run all jobs" on an old run deploys the old commit again.**
-- The deploy job takes only the files built in the same run.
+- To try again after a failure, use "Re-run all jobs" too. The deploy job alone
+  does not find the files of an earlier attempt.
 
 The action refuses pull requests and forks. **It cannot see that another
 workflow built the code of a pull request**, for example one started by a
@@ -115,7 +116,7 @@ same.
 | --- | --- |
 | `deployed` | The version is current in the bucket. Check the nodes separately |
 | `unchanged` | It was current already |
-| `refused` | Nothing changed. The step failed |
+| `refused` | The version did not change. The step failed |
 | `uncertain`, or no result | It may have changed. The step failed, was cancelled or timed out |
 
 **Do not simply retry an uncertain deploy.** Look first:
@@ -138,6 +139,7 @@ are below your prefix, `prod/` here:
 | Path | Rights |
 | --- | --- |
 | `control/changed`, `formats/acme/shop/floor` | Read |
+| `formats/acme/shop/recorded-head`, only for `peer-held` or `gated` writes | Read |
 | `nodes/` | List, read |
 | `probe/clock/` | Create, read. Delete is only for cleaning |
 | `apps/acme/shop/deleted`, `restoring`, `recreated` | Read |

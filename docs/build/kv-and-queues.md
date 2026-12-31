@@ -32,10 +32,9 @@ In an app with a [project file](../reference/project-file.md), name them there,
 with `access = "internal"`. Outside requests are then refused before an actor is
 created.
 
-`queue.wasm` makes three attempts, at most a second apart, with a visibility
-timeout of 5 seconds. Only `queue/jobs`
-pushes, to `app/worker`. For other settings, [write your own queue
-class](#a-queue-class-of-your-own).
+`queue.wasm` makes three attempts, with pauses of a second at most and a
+visibility timeout of 5 seconds. Only `queue/jobs` pushes, to `app/worker`. For
+other settings, [write your own queue class](#a-queue-class-of-your-own).
 
 ## Key-value
 
@@ -108,7 +107,8 @@ if queue::is_delivery(&request) {
 ```
 
 **A message can come twice,** with the same `id` and a higher `attempt`. Record
-the ids that you handled in the same event as the work.
+the queue and the ids that you handled in the same durable transaction as the
+work.
 
 A message can have 16 MiB less 64 KiB. A send takes up to 1,000 messages and 16
 MiB in all; one that is too large refuses the whole send. A lease can give fewer
@@ -214,9 +214,9 @@ export default defineActor({
     const v1 = store.put("user:42", "Ada");           // the new version, once durable
     const entry = store.get("user:42");               // { value: Uint8Array, version, expiresAt? } or undefined
     store.compareAndSet("user:42", v1, "Ada L.");     // throws KvError (kind "conflict") if it moved
-    store.compareAndSet("user:43", undefined, "Bob"); // only if absent
+    const bob = store.compareAndSet("user:43", undefined, "Bob"); // only if absent
     store.putWith("session:9", "...", { ttlMs: 60_000, durable: true });
-    store.deleteIf("user:43", 7);                     // only at that version
+    store.deleteIf("user:43", bob);                   // only at that version
     const page = store.list("user:", undefined, 100); // Uint8Array keys, in byte order
 
     const id = emails.send("welcome ada@example.com");
@@ -255,9 +255,9 @@ class App(Actor):
         v1 = store.put("user:42", "Ada")                 # the new version, once durable
         entry = store.get("user:42")                     # Entry(value=b"Ada", version, expires_at) or None
         store.compare_and_set("user:42", v1, "Ada L.")   # raises KvError (kind "conflict") if it moved
-        store.compare_and_set("user:43", None, "Bob")    # only if absent
+        bob = store.compare_and_set("user:43", None, "Bob")  # only if absent
         store.put_with("session:9", "...", ttl_ms=60_000, durable=True)  # expect="any" | "absent" | a version
-        store.delete_if("user:43", 7)                    # only at that version
+        store.delete_if("user:43", bob)                  # only at that version
         page = store.list("user:", None, 100)            # bytes keys, in byte order
 
         message_id = emails.send("welcome ada@example.com")
@@ -497,8 +497,10 @@ fn fetch(req : @wasmkeep.Request) -> @wasmkeep.Response raise {
 - **No transaction across keys,** nor with your actor's own database. If your
   event fails after a `put` or a `send`, that write stays.
 - **Messages are delivered at least once.** A lost reply, a lease that ran out
-  or a dead server gives the message again. The oldest comes first. Strict order
-  needs one consumer, batches of one and no retries.
+  or a dead server gives the message again. Each of these uses an attempt, so
+  look at the [dead letters](#dead-letters): your code may never have seen one.
+  The message due first comes first. Strict order needs one consumer, batches of
+  one and no retries.
 - **An `ack` after the lease ran out does nothing** and returns `false`. A
   pushed message has no such deadline: the queue waits for the consumer.
 - **Message ids are never used again,** even after an `actor restore`; they jump

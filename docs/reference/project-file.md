@@ -39,9 +39,9 @@ More examples: [`todo-front`](../../examples/todo-front) in Rust,
 
 ## Where the file is
 
-- The commands read `./wasmkeep.toml`, in the current directory only. Use
+- `dev` and `deploy` read `./wasmkeep.toml`, in the current directory only. Use
   `--project PATH` for another file or directory, and `--no-project` to ignore
-  the file.
+  the file. `serve` reads it only with `--project`.
 - Paths in the file start from the file's directory. Builds run there.
 - An unknown key or a wrong type is an error, with its line and column.
 - No key holds a secret, a value or the bucket. So one file serves staging and
@@ -53,7 +53,7 @@ More examples: [`todo-front`](../../examples/todo-front) in Rust,
 | Table | What it describes |
 | --- | --- |
 | [`[app]`](#app) | The app's name. Required |
-| [`[front]`, `[classes.NAME]`](#front-and-classesname) | The code. At least one of them |
+| [`[front]`, `[classes.NAME]`](#front-and-classesname) | The code. At least one of them, or `[assets]` |
 | [`[jobs.NAME]`](#jobsname) | Calls on a schedule |
 | [`[limits.NAME]`](#limitsname) | Rate limits for requests |
 | [`[connections.NAME]`](#connectionsname) | Outside databases and services |
@@ -65,13 +65,13 @@ More examples: [`todo-front`](../../examples/todo-front) in Rust,
 | Key | Default | What it does |
 | --- | --- | --- |
 | `tenant`, `name` | Required | The app is `tenant/name`. Each matches `[a-z][a-z0-9-]{0,63}` |
-| `encrypt` | `false` | `true` encrypts the app's data and files in the bucket, from its first deploy. **This is for good**: removing the line changes nothing. The first deploy needs `--secrets-key` and `--key-is-backed-up`. An app that exists already is refused. [Read this first](../deploy/encrypting-an-app.md) |
+| `encrypt` | `false` | `true` encrypts the app's data and files in the bucket, from its first deploy. **This is for good**: removing the line changes nothing. The first deploy needs `--secrets-key` and `--key-is-backed-up`. An app that exists already is refused, unless it is encrypted. [Read this first](../deploy/encrypting-an-app.md) |
 
 ### `[front]` and `[classes.NAME]`
 
-The [front](../build/concepts.md#the-front) answers every path outside
-`/actor/`. There is one at most. Each class is a kind of actor. Its name matches
-`[a-z][a-z0-9-]{0,63}`.
+The [front](../build/concepts.md#the-front) answers what `/actor/`,
+`/_wasmkeep/` and the static files do not. There is one at most. Each class is a
+kind of actor. Its name matches `[a-z][a-z0-9-]{0,63}`.
 
 Both take these keys:
 
@@ -80,7 +80,7 @@ Both take these keys:
 | `component` | Required | The `.wasm` file |
 | `build` | None | A shell command that runs before `component` is read |
 | `watch` | None | Sources. `wasmkeep dev` runs `build` again when one changes. Do not list what the build writes |
-| `config` | None | A file of `NAME=value` lines, 1 MiB at most. **Stored in the clear: never put secrets in it** |
+| `config` | None | A file of `NAME=value` lines, 1 MiB at most. No build can create it: it must be there first. **Stored in the clear: never put secrets in it** |
 | `requires` | None | Names that must have a value. Without one, the class or front answers `503` |
 
 Only classes take these:
@@ -166,7 +166,7 @@ burst = 15
 | --- | --- |
 | `match` | A path, with an optional method in front. `/api/*` covers `/api/` and below, not `/api`. At most 1,024 bytes. `GET` covers `HEAD` too |
 | `key` | `ip`: one count for each client address. `header`: one for each value of a header |
-| `header` | The header's name in lowercase, 128 bytes at most. Only with `key = "header"` |
+| `header` | The header's name in lowercase, 128 bytes at most. Only with `key = "header"`. Not `host`, `forwarded`, `x-forwarded-for`, `x-wasmkeep-*` or one of the connection, such as `upgrade` |
 | `rate` | Requests per `/s`, `/m` or `/h`: 1 to 1,000,000 |
 | `burst` | How many can come at once: 1 to 1,000,000 |
 
@@ -218,7 +218,7 @@ pool = 5
 | `pooler` | `postgres` | None | `"transaction"`: [through PgBouncer](../connect/postgres.md#through-pgbouncer) |
 | `transaction-timeout-ms` | `postgres` | `5000` | The longest [transaction](../connect/postgres.md#transactions-with-code-between-statements), 1 to 10,000 |
 | `mode` | `redis` | None | `"cluster"` or `"sentinel"`: [several servers](../connect/redis.md#several-servers) |
-| `master` | `redis` | None | The primary's name, with `"sentinel"` |
+| `master` | `redis` | None | Required with `"sentinel"`: the primary's name, 1 to 64 letters, digits, `.`, `_` or `-` |
 | `conditional-writes` | `s3` | `false` | Allows [conditional writes](../connect/s3.md#conditional-writes). Test your provider first |
 | `signed-size` | `s3` | `false` | Allows [upload links](../connect/s3.md#links). Test your provider first |
 
@@ -303,8 +303,8 @@ acme/todo: version 3c2f0a9e41d5b7a0 is current (deploy 7)
   allowed if it names the same app.
 - **`--rollback`** goes back to the version before, as the bucket has it. It reads
   only `[app]`, and the file must be valid TOML. Without a valid file, use
-  `wasmkeep deploy --no-project --app TENANT/APP --rollback`. If it would open a class
-  to more people, it needs `--allow-reopen`.
+  `wasmkeep deploy --no-project --bucket s3://my-bucket/prod --app TENANT/APP --rollback`.
+  If it would open a class to more people, it needs `--allow-reopen`.
 - **After a restore, a held [sharded map](../operate/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)
   stays held.** A deploy that drops it from `WASMKEEP_SHARD_HOLD` in `config` is refused,
   unless you pass `--lift-hold CLASS/MAP` or `--lift-hold CLASS`.

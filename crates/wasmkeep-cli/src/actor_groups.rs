@@ -131,8 +131,8 @@ pub(crate) fn group_listing(
                 let group = if exceeded {
                     Err(anyhow::anyhow!(
                         "{actor_prefix}: actor listing memory budget exceeded \
-                         ({count} objects; 32 MiB limit); reduce the actor write rate or \
-                         configured history retention, let collection run, then retry"
+                         ({count} objects; 32 MiB limit); check this actor alone with \
+                         --actor, or let its history be collected, then retry"
                     ))
                 } else {
                     let mut objects = BTreeMap::new();
@@ -240,7 +240,7 @@ mod tests {
             message,
             format!(
                 "{actor}: actor listing memory budget exceeded (34 objects; 32 MiB limit); \
-             reduce the actor write rate or configured history retention, let collection run, then retry"
+             check this actor alone with --actor, or let its history be collected, then retry"
             )
         );
         let (actor, group) = groups.try_next().await.unwrap().unwrap();

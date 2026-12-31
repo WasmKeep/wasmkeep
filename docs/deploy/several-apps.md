@@ -82,8 +82,8 @@ the advertised addresses. Keep the limits.
   300 requests per second. A node cannot use what another did not.
 - Keep the `max-sockets` of each app below `max-sockets-per-node`
   ([socket limits](../reference/socket-limits.md)).
-- `sql-cpu-budget-ms` and `max-sql-in-flight` stop one app's slow queries from
-  slowing the others. In
+- `sql-cpu-budget-ms` and `max-sql-in-flight` limit how much one app's slow
+  queries slow the others. In
   [our test](../../bench/results/2026-12-28-sql-pair.csv), they cut the blog's
   p99 from 9.18 to 5.78 ms.
 - Watch [refused requests](../operate/monitoring.md#requests-are-refused) on

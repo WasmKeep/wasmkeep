@@ -81,8 +81,8 @@ For an encrypted app, add `--secrets-key`. These changes are recorded in
 - **`run` only asks for a run.** Look at `show` to see that it finished. A
   paused or busy job refuses.
 - **`--request-id`** is a name you choose, up to 128 bytes. If a command times
-  out, look at `show`, then repeat it **with the same ID**: it does not start a
-  second run. IDs are kept for one day, the last 64 of them.
+  out, look at `show`, then repeat it **with the same ID** within a day: it does
+  not start a second run. After 64 IDs in a day, `run` refuses new ones.
 - **`pause`** stops new runs. One that is running can finish. **`resume`** waits
   for the next planned time.
 - A job that did not answer is in the list with the reason.

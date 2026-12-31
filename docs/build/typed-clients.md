@@ -162,7 +162,7 @@ The rules, limits and failure kinds are those of TypeScript. What differs:
   Integers go up to 2^53 - 1. There is no `union` and no `body` function.
 - Build paths with `url_path!` and `with_query`. A path closure must name its
   type: `|i: &AddItem| ...`.
-- For a batch: `client.batch()`, `add` for each call, `send`, then
+- For a batch: `alice.client().batch()`, `add` for each call, `send`, then
   `take(handle)` for each result.
 - An error code that the operation does not declare is `Failure::Problem`.
 - JSON answers have at most 64 keys in an object and 16 levels.
@@ -199,8 +199,8 @@ A typed call does not make a write durable. The handler does: use an
 [`exec-durable` or a flush](what-saved-means.md) before it answers, and answer
 an error if that fails.
 
-A success body can have up to 1 MiB. Change it with `maxResponseBytes` on the
-operation.
+A success body can have up to 1 MiB. Change it with `maxResponseBytes`
+(`max_response_bytes` in Rust) on the operation.
 
 ## The error envelope
 

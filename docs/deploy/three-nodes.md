@@ -147,9 +147,9 @@ curl -i -X POST https://actors.example.com/actor/counter/alice
 
 Now test a failure. Stop the node that answered (`sudo systemctl stop wasmkeep`)
 and repeat the request. Another node answers `2` at once. Then try `kill -9` on
-a node: the answer comes about 15 seconds later, plus the time to restore the
-actor. [When a server dies](../operate/failover-and-scaling.md) says what
-clients see.
+the node that answers now. For about 15 seconds, a `POST` gets 503 and a `GET`
+waits. After that, another node answers.
+[When a server dies](../operate/failover-and-scaling.md) says what clients see.
 
 Next: the [checklist for production](going-to-production.md).
 
@@ -177,6 +177,10 @@ memory stay where they are. The new node takes others as they wake
 
 ### Remove or replace a node
 
+**With `writes = "peer-held"`, do not delete its disk yet.** It can hold
+confirmed writes of actors on other nodes. The node's log says when you can
+([the steps](../operate/cluster-operations.md#removing-a-node-for-good)).
+
 Drain it first, then stop it:
 
 ```bash
@@ -193,9 +197,9 @@ of idle actors can fire late.
 You have nothing to do: the others take over. A write that was not durable can
 be lost ([what saved means](../build/what-saved-means.md)).
 
-**With `writes = "peer-held"`, keep the node's data directory** until its actors
-run elsewhere. It can hold confirmed writes that the bucket does not have yet
-([more](../build/what-saved-means.md#what-peer-held-writes-can-lose)).
+**With `writes = "peer-held"`, keep the node's data directory**, and start the
+node on it again if you can. It can hold confirmed writes that the bucket does
+not have yet ([more](../build/what-saved-means.md#what-peer-held-writes-can-lose)).
 
 ### Give a node 35 seconds to stop
 

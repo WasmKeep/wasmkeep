@@ -153,7 +153,8 @@ actor starts, then give the engine's class and your function to the helper. The
 [API reference](../reference/api.md#named-steps) has the names.
 
 **Your own SQL.** Use plain SQL in the function. The helper saves it in one
-transaction with your answer, and undoes it on a retry or an error.
+transaction with your answer, also with `fail`, and undoes it on a retry or an
+error.
 
 **Errors.** A Python exception, a Go panic, or an error in Rust or Zig asks for
 a retry with its text, up to 1,024 bytes. Keep secrets out of it. In C, call
@@ -204,7 +205,8 @@ panic.
    | `FIRST` | `reserve` | The first step |
    | `RETENTION_MS` | `604800000` | How long a finished run is kept. Optional: 7 days. 60 seconds to 365 days |
 
-5. Set `PROVIDER_URL` for the handler, and allow outbound requests to it.
+5. Set `PROVIDER_URL` for the handler, and allow outbound requests to it. It
+   must answer `200` to a `POST`, in at most 4,096 bytes.
 6. Try it with `wasmkeep dev` and the [example's
    routes](../../examples/order-steps/README.md#try-an-order). **They have no
    authentication: protect them before you deploy.**
@@ -214,8 +216,9 @@ panic.
 - The order `one` uses the actors `orders/one` and `order-steps/one`. A handler
   cannot call the engine that waits for it.
 - **To change the steps, use a new `DEFINITION`.** A run keeps the definition,
-  handler and first step that it started with. Keep the old code until those
-  runs have ended.
+  handler and first step that it started with. Keep the old steps until those
+  runs have ended, and the handler's class until their retention is over:
+  without it, the engine cannot clean up, and the IDs stay taken.
 
 ## Start, follow and cancel
 

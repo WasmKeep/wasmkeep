@@ -75,8 +75,8 @@ let placed = mysql::exec(
     &params![key, customer, item],
 )?; // placed.rows is 1 for a new row
 let outcomes = mysql::batch("main", &[
-    mysql::exec_stmt("UPDATE stock SET n = n - 1 WHERE item = ? AND n > 0", &params![item]),
-    mysql::exec_stmt("INSERT INTO picks (order_id, item) VALUES (?, ?)", &params![id, item]),
+    mysql::exec_stmt("INSERT IGNORE INTO orders (idempotency_key, customer, item) VALUES (?, ?, ?)", &params![key, customer, item]),
+    mysql::query_stmt("SELECT id, customer, item FROM orders WHERE idempotency_key = ?", &params![key]),
 ])?;
 ```
 
@@ -132,8 +132,9 @@ These get `not-allowed`, and nothing is sent:
 | Always | Several statements in one string, MariaDB blocks (`IF`, `CASE`, `LOOP`, `WHILE`, `REPEAT`, `FOR`), a `/*!` or `/*M!` comment before the first word |
 | In a batch. Use `exec` | `CREATE`, `ALTER`, `DROP`, `RENAME`, `TRUNCATE`, `GRANT`, `REVOKE`, `ANALYZE`, `OPTIMIZE`, `REPAIR`, `INSTALL`, `UNINSTALL`, `CACHE`, `CHECK`, `STOP`, `CHANGE`, `PURGE`, `IMPORT`, `CLONE`: MySQL commits them on its own |
 
-**Do not `CALL` a procedure that commits in a batch.** The node cannot see it
-before. It then answers `unknown-outcome`, and what ran before can stay. A
+**Do not `CALL` a procedure that commits in a batch.** What ran before stays,
+even if the batch fails later. The node answers `unknown-outcome` when it sees
+this, but it cannot see it if the procedure starts a new transaction. A
 procedure that returns rows gives an error.
 
 ### Values
@@ -167,6 +168,8 @@ SELECT id, idempotency_key, customer, item FROM orders WHERE idempotency_key = ?
   see `ABC` and `abc` as the same key. If something differs, answer `409`. If
   the row is missing, report an error.
 - Check the lengths first. `INSERT IGNORE` can cut a value that is too long.
+- A batch goes on when a statement changes no row. So a second write, such as
+  a stock count, must itself check that the order is new.
 
 ## What an error means
 
@@ -183,9 +186,9 @@ duplicate key. The server's own message is
 - **A batch that is cut** before `COMMIT` is rolled back. If the answer to
   `COMMIT` is lost, you get `unknown-outcome`.
 - **After a timeout**, the node sends `KILL QUERY` on a second connection. If
-  a proxy shares one address between several servers, that can stop another
-  query of the same user. Use a proxy that keeps a client on one server, or
-  connect to the server.
+  that fails, a write can go on. If a proxy shares one address between several
+  servers, that can stop another query of the same user. Use a proxy that keeps
+  a client on one server, or connect to the server.
 
 ## Several servers
 

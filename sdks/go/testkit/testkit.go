@@ -3,14 +3,14 @@
 //
 //	func TestAnOrderSentAgainIsKeptOnce(t *testing.T) {
 //		app := testkit.Start(t, "wasmkeep.toml")
-//		order := testkit.Request{Method: "POST", Path: "/orders", Body: "tea",
+//		order := testkit.Request{Method: "POST", Path: "/actor/orders/main", Body: "tea",
 //			Header: map[string]string{"idempotency-key": "k1"}}
 //		app.NodeDies(testkit.AfterSave, "orders/main") // at its next durable write, once
 //		if _, err := app.Send(order); err == nil {     // no answer: it may have happened
 //			t.Fatal("an answer")
 //		}
 //		app.SendUntilAnswered(order) // on a new node, with an empty disk
-//		all := app.SendUntilAnswered(testkit.Request{Path: "/orders"}).Text()
+//		all := app.SendUntilAnswered(testkit.Request{Path: "/actor/orders/main"}).Text()
 //		if all != "tea\n" {
 //			t.Fatal(all)
 //		}
@@ -19,7 +19,7 @@
 //	func TestAnOrderIsKeptOnceWhereverTheNodeDies(t *testing.T) {
 //		testkit.EveryDeath(t, "wasmkeep.toml", func(t testing.TB, app *testkit.App) {
 //			app.SendUntilAnswered(order)
-//			all := app.SendUntilAnswered(testkit.Request{Path: "/orders"}).Text()
+//			all := app.SendUntilAnswered(testkit.Request{Path: "/actor/orders/main"}).Text()
 //			if all != "tea\n" {
 //				t.Fatal(all)
 //			}

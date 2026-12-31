@@ -57,13 +57,16 @@ send each actor's path, `/actor/<class>/<name>`, always to the same node.
 
 ```haproxy
 frontend public
+    mode http
     bind :443 ssl crt /etc/haproxy/site.pem alpn http/1.1
+    http-request set-header X-Forwarded-Proto https
     # Client IP for actors: replace whatever the client sent.
     http-request del-header X-Forwarded-For
     option forwardfor
     default_backend wasmkeep
 
 backend wasmkeep
+    mode http
     balance uri depth 3
     hash-type consistent
     option httpchk
@@ -115,6 +118,9 @@ upstream wasmkeep {
 }
 server {
     listen 443 ssl;
+    ssl_certificate /etc/nginx/site.pem;
+    ssl_certificate_key /etc/nginx/site.key;
+    client_max_body_size 16m;                              # as WasmKeep; the default is 1m
     location / {
         proxy_pass http://wasmkeep;
         proxy_http_version 1.1;
@@ -249,6 +255,7 @@ HAProxy on each node with the [configuration above](#haproxy).
 
 ```keepalived
 vrrp_script wasmkeep_ready {
+    # This node's own address. With hostnames, add: -H 'Host: shop.example.com'
     script "/usr/bin/curl -fsS --max-time 2 http://10.0.0.11:8080/_wasmkeep/ready"
     interval 2
     fall 2
@@ -284,6 +291,7 @@ and this frontend:
 
 ```haproxy
 frontend tunnel
+    mode http
     # Only the connector on this machine connects here.
     bind 127.0.0.1:8081
     # Whatever the client sent.

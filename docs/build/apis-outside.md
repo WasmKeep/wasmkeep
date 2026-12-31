@@ -58,7 +58,9 @@ gets the current result. The same name with another body gets `409`.
 
 **The example accepts orders from anyone.** In your app, authenticate the
 caller, check the price yourself, and make the IDs belong to the customer. Keep
-the provider's credentials in [class secrets](../reference/project-file.md).
+the provider's credentials in [class secrets](../reference/project-file.md). Do
+not change the provider's account or URL while orders are pending: a key counts
+only where it was first used.
 
 ## Call the provider from the alarm
 
@@ -168,7 +170,8 @@ the words as they come to a [big room](hot-actors.md#many-people-in-one-room),
 so that every open tab can read along. The saved text is at
 `GET /actor/answer/<id>/result` once the room says `done`.
 
-- Give each question a new actor name. A second one on the same actor waits.
+- Give each question a new actor name. Another question to the same actor gets
+  `409`.
 - Read the reply with [`http.open`](../reference/api.md#stream-an-answer), as
   server-sent events. Save the text only once you saw the provider's end marker.
 - The event still ends after 30 seconds, waiting included, with 50 ms of CPU.

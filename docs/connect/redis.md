@@ -236,9 +236,10 @@ a replica. The database must be 0.
   `cluster-preferred-endpoint-type hostname`, or put the IP addresses in the
   certificates.
 
-When a slot moves, the node follows it. If it moves too often, the call
-answers `unavailable`: nothing ran. Two cases give a `TRYAGAIN` error instead.
-A command of a `pipeline` did not run. A script may have run.
+When a slot moves, the node follows it. If it moves too often, the call answers
+`unavailable`: nothing ran. If only a part of a `pipeline` ran, you get
+`unknown-outcome`. Two cases give a `TRYAGAIN` error instead. A command of a
+`pipeline` did not run. A script may have run.
 
 Without `mode = "cluster"`, a cluster's `MOVED` comes back as an error that
 tells you to set the mode.
@@ -260,7 +261,7 @@ redis://:PASSWORD@sentinel-1:26379,sentinel-2:26379,sentinel-3:26379/0
 ```
 
 The node asks them for the primary, and asks again every two seconds while
-calls come. After a failover it moves to the new primary. You restart nothing.
+calls come. When they name a new primary, it moves there. You restart nothing.
 
 - **One password for all.** The sentinels and the servers must accept the same
   user and password. A sentinel without a password works too.
@@ -289,8 +290,13 @@ Give each app its own user, with only its keys, its channels and the commands
 it needs:
 
 ```text
-ACL SETUSER app on >PASSWORD ~app:* &app:* +@all -migrate -cluster|meet
+ACL SETUSER app reset on >PASSWORD ~app:* &app:* +@all -migrate -cluster|meet
 ```
+
+`reset` removes what the user had before. In place of `+@all`, list your app's
+commands, such as `+get +set`. Add what the node sends itself: `+select`,
+`+multi +exec` for `atomic`, `+role` for Sentinel, and
+`+cluster|shards +cluster|slots +asking +exists` for a cluster.
 
 - **The refused commands are only a second lock.** They do not apply inside
   scripts, to module commands, or to commands that you renamed. The user's

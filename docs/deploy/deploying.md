@@ -21,7 +21,7 @@ rule that the file no longer has is removed. The actors' data stays.
 
 - Nodes look for a new version every 3 seconds. Each actor switches at its next
   event. A new version of a class runs its `init` once in each actor.
-- If nothing changed, it says `nothing changed` and writes nothing.
+- If nothing changed, it says `nothing changed` and keeps the version.
 - A node can start before the first deploy. It logs
   `waiting for the first deploy of TENANT/APP`, and does not listen until then.
 - To build in one place and deploy in another, see
@@ -195,11 +195,14 @@ empty value counts as set.
 ### When a node cannot open the secrets
 
 It answers 503 with `Retry-After`, gives its actors to a node that can, and
-reports not ready. It never runs an actor with old or missing secrets.
-`cluster status` shows it as drained. Give it the right key file and restart it.
+reports not ready. `cluster status` shows it as drained. Give it the right key
+file and restart it. If the bucket has lost the new secrets, the node goes on
+with the ones before for 30 seconds first.
 
 - **After you restore the bucket from a backup, restart the nodes.** Otherwise
   they refuse the older secrets.
+- **Never delete `secrets/current` in the bucket.** A node that restarts would
+  run without the secrets. Use `secrets unset`.
 - `secrets set`, `unset` and `reset` are refused while a live node runs with
   `--no-secrets`, because that node would miss the values. `--force` goes on
   anyway.
@@ -221,8 +224,8 @@ either file until you are done.**
    ```
 
    A node without the new key answers 503 from here on.
-4. If the app encrypts its files, wait an hour. Links to files that are already
-   out still need the old key.
+4. If the app encrypts its files, or you ran `state seal --files --links-only`,
+   wait an hour. Links to files that are already out still need the old key.
 5. Remove the old key from the nodes, one at a time.
 6. Delete what the old key sealed:
 
@@ -265,11 +268,12 @@ The message names the object. **Keep the old key until `--finish` succeeds.**
 
 1. Make sure that no other `--finish` runs, not even a paused or stuck one. End
    such a process.
-2. Run `wasmkeep state status --secrets-key` with your key alone. Every data key
-   must open. **If one does not, stop.**
+2. Run `wasmkeep state status` with the same `--bucket` and `--app`, and
+   `--secrets-key` with your key alone. Every data key must open. **If one does
+   not, stop.**
 3. Delete the one object that the message names, and run `--finish` again.
 
-**A damaged copy.** Run `wasmkeep state status --secrets-key old.key`. If the
+**A damaged copy.** Run the same command with `--secrets-key old.key`. If the
 old copy opens, delete the damaged object that the message names, and run step 3
 again. **If it does not open, delete nothing.**
 
@@ -317,4 +321,5 @@ wasmkeep deploy --app acme/shop --bucket s3://my-bucket/prod --replace-lost-vers
 
 The deploy is refused if you leave out something that the bucket still shows. To
 leave it out on purpose, name it: `--without CLASS,_front`. The actors of that
-class stay in the bucket. You cannot roll back until the next deploy.
+class stay in the bucket. After a lost manifest, you cannot roll back until the
+next deploy.

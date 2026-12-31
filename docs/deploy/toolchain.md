@@ -27,7 +27,7 @@ TypeScript, run `npm install` the same way first.
 To develop, `wasmkeep dev` must listen on every address of the container:
 
 ```bash
-podman run --rm -it -v "$PWD:/src" -w /src -p 8080:8080 \
+podman run --rm -it -v "$PWD:/src" -w /src -p 127.0.0.1:8080:8080 \
   ghcr.io/wasmkeep/toolchain:$v wasmkeep dev --listen 0.0.0.0:8080
 ```
 
@@ -35,7 +35,7 @@ podman run --rm -it -v "$PWD:/src" -w /src -p 8080:8080 \
 to root:
 
 ```bash
-docker run --rm -it -v "$PWD:/src" -w /src -p 8080:8080 --user "$(id -u):$(id -g)" \
+docker run --rm -it -v "$PWD:/src" -w /src -p 127.0.0.1:8080:8080 --user "$(id -u):$(id -g)" \
   -e HOME=/tmp -e CARGO_HOME=/tmp/cargo \
   ghcr.io/wasmkeep/toolchain:$v wasmkeep dev --listen 0.0.0.0:8080
 ```
@@ -54,7 +54,7 @@ you the same commands. Set `v` as above first.
 
 ```bash
 wasmkeep() {
-  docker run --rm -it -v "$PWD:/src" -w /src -p 8080:8080 \
+  docker run --rm -it -v "$PWD:/src" -w /src -p 127.0.0.1:8080:8080 \
     -v wasmkeep-cargo:/usr/local/cargo/registry \
     ghcr.io/wasmkeep/toolchain:$v wasmkeep "$@"
 }
@@ -118,7 +118,7 @@ From a clone, at the release's tag:
 
 ```bash
 docker build -f deploy/toolchain/Dockerfile -t wasmkeep-toolchain .
-podman run --rm -v "$PWD:/src:ro" wasmkeep-toolchain deploy/toolchain/test.sh
+docker run --rm -v "$PWD:/src:ro" wasmkeep-toolchain deploy/toolchain/test.sh
 ```
 
 The second command tests it: it builds an example app and a counter in each

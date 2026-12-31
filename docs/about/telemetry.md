@@ -11,8 +11,9 @@ WASMKEEP_USAGE_PING_URL=https://collector.example.com/ping \
 ```
 
 With `--usage-ping` alone, the node logs that it has no endpoint and sends
-nothing. If the project ever runs a collector, its address will be built into the
-release and written here.
+nothing. A [node file](../reference/node-file.md) with several apps or with
+hostnames sends nothing either. If the project ever runs a collector, its
+address will be built into the release and written here.
 
 ## What the report contains
 

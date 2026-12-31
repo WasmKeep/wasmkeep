@@ -4,14 +4,14 @@
  *
  *   static int an_order_sent_again_is_kept_once(wk_test_app *app, void *data) {
  *     (void)data;
- *     wk_test_request order = {.method = "POST", .path = "/orders",
+ *     wk_test_request order = {.method = "POST", .path = "/actor/orders/main",
  *                              .headers = "idempotency-key: k1\r\n", .body = "tea"};
  *     wk_test_response r;
  *     wk_test_node_dies(app, WK_AFTER_SAVE, "orders/main"); // at its next durable write, once
  *     if (wk_test_send(app, &order, &r) == 0) return 1;     // no answer: it may have happened
  *     if (wk_test_send_until_answered(app, &order, &r) != 0) return 1; // on a new node
  *     wk_test_response_free(&r);
- *     if (wk_test_get_until_answered(app, "/orders", &r) != 0) return 1;
+ *     if (wk_test_get_until_answered(app, "/actor/orders/main", &r) != 0) return 1;
  *     int wrong = strcmp(r.body, "tea\n") != 0;
  *     wk_test_response_free(&r);
  *     return wrong;

@@ -172,7 +172,10 @@ location / {
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
     proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $remote_addr;   # replace, never append
     proxy_read_timeout 1h;   # idle WebSockets
+    client_max_body_size 16m;   # as WasmKeep; the default is 1m
 }
 ```
 
@@ -246,8 +249,10 @@ With a bucket:
   sudo chown wasmkeep:wasmkeep /etc/wasmkeep/secrets.key   # stays 0600
   ```
 
-- To add servers later, start them on the same bucket, and set `--advertise` to
-  an address that the others can reach ([three nodes](three-nodes.md)).
+- To add servers later, first replace `127.0.0.1` with this server's private
+  address in `--listen`, `--advertise`, `--cluster-listen` and
+  `--cluster-advertise`, and in your proxy. Then follow
+  [three nodes](three-nodes.md).
 
 ## 6. Take snapshots
 
@@ -339,7 +344,7 @@ with `--no-alarms`. Without that flag, the copy sends what the real app sends.
 
 | What | How | What clients see |
 | --- | --- | --- |
-| Your app, without a bucket | Copy the new files as in step 2, then `sudo systemctl restart wasmkeep` | A 502 from the proxy until the node listens again. WebSockets close and reconnect |
+| Your app, without a bucket | Copy the new files as in step 2, delete those that the app no longer has (an old asset stays public), then `sudo systemctl restart wasmkeep` | A 502 from the proxy until the node listens again. WebSockets close and reconnect |
 | Your app, with a bucket | `wasmkeep deploy` ([more](deploying.md)) | Nothing stops |
 | WasmKeep | Read [Upgrading](../operate/upgrading.md), run the installer of the new version, restart | As the first row |
 
@@ -408,7 +413,8 @@ configuration, `requires` and `[limits]`. These keys are different:
 | --- | --- |
 | `expire-after-idle` | The start is refused: no idle actor would be deleted. Delete old data in the class, on an alarm |
 | `writes = "peer-held"` | The start is refused: there is no second node to hold a write |
-| `writes = "batched"`, `apart-from`, `spread` | No effect on one node. The log says so once |
+| `writes = "batched"` or `"gated"`, `apart-from`, `spread` | No effect on one node. The log says so once |
+| `encrypt`, `[jobs]` | No effect: the disk is not encrypted, and no scheduled job runs |
 | `[assets]` | Served from the directory, without compressed variants |
 | `[connections]` | Give each URL with `--connection NAME=FILE` |
 | `build`, `watch`, `[dev]` | Not used |

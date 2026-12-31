@@ -17,10 +17,11 @@ For one app and 30 days, in US dollars:
 Nodes ask the bucket all the time, even when nobody uses the app. These numbers
 come from
 [our model of an idle cluster](../operate/cluster.md#what-an-idle-cluster-asks-of-the-bucket),
-without actors. Alarms, open sockets and actors that wake add to it. Each app
-more adds a little more than the first one.
+without actors. Alarms, open sockets and actors that wake add to it. Each
+further app on the same nodes adds a little less than the first one.
 
-Storage is small: each actor's database and its last hour of changes.
+Storage is small: each actor's database, its last hour of changes, and your
+app's files.
 
 ## Prices of requests
 

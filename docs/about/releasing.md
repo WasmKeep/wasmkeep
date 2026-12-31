@@ -23,6 +23,9 @@ half-way](#if-a-run-stops-half-way).
 - `prepare` also needs the pinned Rust target and `wasm-tools` of [the scheduler
   component](../../crates/wasmkeep-server/components/scheduler/README.md).
   `WASM_TOOLS` can name a separate copy.
+- `verify` and the mixed-version check run on Linux x86_64 only. The check also
+  needs `cargo` with `wasm32-wasip2`, Node 22 or later, and `uv` or
+  `moto_server`.
 - A working tree without changes.
 - For a minor release, **look at the last nightly**. It runs the cluster suites
   as the version after the next (`NEXT_RELEASE_VERSION=after-next`), and the

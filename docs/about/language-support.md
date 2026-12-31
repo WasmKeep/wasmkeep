@@ -73,7 +73,8 @@ A language needs all of these:
 1. **Build class** N, T, M or W, for WASI 0.2.
 2. **Bindings** that are maintained: a release of the generator in the last 12
    months, or generated bindings that WasmKeep owns and can make again. The
-   versions are pinned, and the SDK names an owner.
+   versions are pinned, the SDK names an owner, and the shared tests use every
+   interface that criterion 4 needs.
 3. **Toolchain** with a release in the last 12 months that is not a preview,
    beta or release candidate, and no upstream change in that time that broke
    users' source. A version 0.x is fine.

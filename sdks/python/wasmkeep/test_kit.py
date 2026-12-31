@@ -6,18 +6,18 @@ from wasmkeep.test_kit import NoAnswer, TestApp, every_death
 
 def test_an_order_sent_again_is_kept_once():
     with TestApp("wasmkeep.toml") as app:
-        order = lambda: app.post("/orders", b"tea", {"idempotency-key": "k1"})
+        order = lambda: app.post("/actor/orders/main", b"tea", {"idempotency-key": "k1"})
         app.node_dies(after="save", actor="orders/main")  # at its next durable write, once
         with pytest.raises(NoAnswer):                     # it may have happened
             order()
         assert order().status == 200                      # on a new node, with an empty disk
-        assert app.get("/orders").text() == "tea\\n"
+        assert app.get("/actor/orders/main").text() == "tea\\n"
 
 def test_an_order_is_kept_once_wherever_the_node_dies():
     def test(app):
-        order = app.send_until_answered("POST", "/orders", b"tea", {"idempotency-key": "k1"})
+        order = app.send_until_answered("POST", "/actor/orders/main", b"tea", {"idempotency-key": "k1"})
         assert order.status == 200
-        assert app.send_until_answered("GET", "/orders").text() == "tea\\n"
+        assert app.send_until_answered("GET", "/actor/orders/main").text() == "tea\\n"
 
     every_death("wasmkeep.toml", test)
 ```

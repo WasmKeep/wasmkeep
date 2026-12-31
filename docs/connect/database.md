@@ -179,9 +179,9 @@ defer for (&out) |*o| o.deinit(); // out[0].rows(), out[1].changed()
 </details>
 
 - Placeholders are `?`, `?N` or `:name`. One statement in each text.
-- In TypeScript, a whole number is stored as an integer and any other as a
-  real. Use `{ tag: "real", val: 2 }` for a whole real. Integers over 2^53 come
-  back as `bigint`. Booleans become 1 or 0.
+- In TypeScript, a whole number below 2^53 is stored as an integer and any
+  other number as a real. Pass a larger integer as a `bigint`. It comes back as
+  one. Use `{ tag: "real", val: 2 }` for a whole real. Booleans become 1 or 0.
 - `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT` and `RELEASE` are refused.
 
 ## Change the tables
@@ -214,7 +214,7 @@ Settings are plain configuration, in the class's
 
 | Setting | What it does | Default |
 | --- | --- | --- |
-| `CALLERS` | Who may send SQL, separated by commas: `front`, a class such as `worker`, or one actor such as `worker/main`. `worker/{name}` gives each worker the database of its own name | Everybody in the app |
+| `CALLERS` | Who may send SQL, separated by commas: `front` for the app's front, a class such as `worker`, or one actor such as `worker/main`. `worker/{name}` gives each worker the database of its own name | Everybody in the app |
 | `MIGRATORS` | Which of them may bring migrations. It prevents accidents only: whoever may use the database can send any SQL | All of them |
 | `MAX_REQUEST_BYTES`, `MAX_STATEMENTS`, `MAX_SQL_BYTES`, `MAX_PARAMS`, `MAX_RESPONSE_BYTES` | [The limits](#limits) of a request | See below |
 
@@ -240,7 +240,8 @@ and `wk_db_error` in C. Its kind says what happened:
 - **One request is one transaction.** The first statement that fails undoes all
   of it.
 - **A write is safe when it is answered**: in the bucket in a cluster, on disk
-  on a single node.
+  on a single node. If you give the class `writes = "peer-held"`, it is on two
+  nodes, and in the bucket a little later.
 - **A read changes nothing.** A write inside `query` or `read` is undone.
 - **There is no transaction across two databases**, or with the caller's own
   data. If your event fails after a write, the write stays.

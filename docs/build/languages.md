@@ -243,18 +243,19 @@ files in the module: [the full command](../../sdks/go/README.md#install). The
 
 ### Standard Go
 
-The same source builds with Go 1.27 and
+The same source builds with Go 1.27.1 or later and
 [componentize-go](https://github.com/bytecodealliance/componentize-go) 0.5.4:
-run `componentize-go build` in the app's directory
+run `componentize-go build -o actor.wasm` in the app's directory
 ([README](../../sdks/go/README.md#standard-go)). What builds with `go build` for
 `wasip1` builds here.
 
 - Each actor carries Go's runtime: 5 times the memory of TinyGo, but a shorter
   tail (1.0 ms against 1.9 ms for the slowest 1% of reads).
-- The build needs `-buildvcs=false` inside a git checkout.
-- Install the tools with `scripts/install-standard-go.sh`, which checks their
-  SHA-256. With `go install`, componentize-go downloads its own binary on first
-  use, unchecked.
+- Inside a git checkout, set `GOFLAGS=-buildvcs=false`.
+- On Linux x86_64, install the tools with `scripts/install-standard-go.sh DIR`.
+  It checks their SHA-256 and prints where they are: it does not change `PATH`.
+  With `go install`, componentize-go downloads its own binary on first use,
+  unchecked.
 
 It is Supported [by exception](../about/language-support.md#exceptions): its
 tests must stay green for 90 days, until 2027-03-10.
