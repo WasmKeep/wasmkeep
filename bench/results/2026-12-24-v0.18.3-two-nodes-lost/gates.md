@@ -8,15 +8,15 @@ stopped acknowledging after 0.23 s of writes, as it should, and those were 8 s o
 when it was killed. And the clients first wrote without a pause: on the servers
 the backlog reached its 2 s within seconds, the next write waited, as documented,
 and nobody was writing when the nodes died.) In the
-[two hours on 0.18.2](../../../docs/benchmarks.md#two-hours-on-0182-killing-a-node-every-three-minutes)
+[two hours on 0.18.2](../../../docs/about/benchmarks.md#two-hours-on-0182-killing-a-node-every-three-minutes)
 one node died at a time, and in 387 of 388 takeovers of `peer-held` actors the
 bucket already had everything. This test kills the node and its witness
 together, while writes are acknowledged that only those two hold.
 
 ## What the contract says
 
-From [What saved means](../../../docs/what-saved-means.md) and
-[An actor that waits for its witness](../../../docs/cluster-operations.md#an-actor-that-waits-for-its-witness):
+From [What saved means](../../../docs/build/what-saved-means.md) and
+[An actor that waits for its witness](../../../docs/operate/cluster-operations.md#an-actor-that-waits-for-its-witness):
 
 - Such an actor **waits**: 503, rather than an answer without those writes.
 - If the witness comes back with its data directory, **nothing is lost**.

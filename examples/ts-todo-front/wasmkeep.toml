@@ -1,4 +1,4 @@
-# The project file (docs/project-file.md, ADR 0026): the TypeScript front
+# The project file (docs/reference/project-file.md, ADR 0026): the TypeScript front
 # over the `todos` class of examples/todo-front. Run `npm ci` here once
 # (after `npm ci` in sdks/typescript), then `wasmkeep dev`.
 

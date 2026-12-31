@@ -1,5 +1,5 @@
 //! Orders kept in PostgreSQL, reached through the app's binding `main`
-//! (ADR 0032, docs/connect-postgres.md). One actor per customer
+//! (ADR 0032, docs/connect/postgres.md). One actor per customer
 //! (`orders/<customer>`); the node holds the database's URL, the actor
 //! only names the binding.
 //!

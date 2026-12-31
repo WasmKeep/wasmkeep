@@ -28,7 +28,7 @@ to list every upload that it answered, as
 A new app gets the setting at its first deploy or first node, and a restored
 app at its whole-app restore, if the resulting floor is at least 0.28. An encrypted
 app needs the setting too. Otherwise use
-[`wasmkeep app format --enable`](../cluster-upgrades.md#the-recorded-head-ownership-format).
+[`wasmkeep app format --enable`](../operate/upgrading.md#the-recorded-head-ownership-format).
 Run no backup during this one-way switch. With every node stopped, wait 40 s after the last
 lease write. On exit code 3 the switch is made. Repeat `--enable` to wait again.
 
@@ -194,7 +194,7 @@ decides what counts, not the listing alone. [ADR 0068](../adr/0068-which-history
 has the reasons and the model that was searched for a counterexample.
 
 An app **goes by its ownership records** if they carry a head, the app's
-[upgrade floor](../cluster-upgrades.md#versions-the-upgrade-floor-and-finalize) is at least 0.28, and every live node says
+[upgrade floor](../operate/upgrading.md#versions-the-upgrade-floor-and-finalize) is at least 0.28, and every live node says
 `history-by-record` in its heartbeat. A node withholds the word while it still holds an actor that it took before the app
 [was switched](#switching-it-on). A node looks at this again after 10 s.
 
@@ -213,7 +213,7 @@ fails, the event is not run (`503`), and the actor is given up. An actor that wa
 case is the first wake after a crash.
 
 **The tools ask the same.** Backup, restore, export, the change feed and `actor history` read the record before and after the listing,
-leave the same objects out, and say whether an end is [certified or provisional](../deploy/backup-and-restore.md#how-certain-a-backed-up-actor-is).
+leave the same objects out, and say whether an end is [certified or provisional](../operate/backup-and-restore.md#provisional-actors).
 In the background, one node of each app stamps the sleeping actors that are provisional.
 
 ## When the head is not visible
@@ -290,4 +290,4 @@ must then find a lost write.
   could prove the head. The actor waits instead.
 - **Records of the app `default/default`, removed by hand while a node runs,** can
   leave an actor refused. Stop the nodes first
-  ([deleting an app](../cluster-operations.md#deleting-an-app)).
+  ([deleting an app](../operate/cluster-operations.md#deleting-an-app)).

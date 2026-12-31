@@ -4,7 +4,7 @@
   room core, edges, browser client, scaling, one relay layer, the large-room
   example, the 300-client cluster proof and the remote benchmark harness.
   R8, the 10,000-client benchmark, ran on 2026-11-19 at 3,000 to 10,000
-  clients ([results](../benchmarks.md#a-big-room-on-three-nodes-preview)):
+  clients ([results](../about/benchmarks.md#a-big-room-on-three-nodes-preview)):
   the room holds its sockets without wedging, but its publish path keeps
   delivery p99 at 5 to 15 s, so the room ships as a preview in 0.6.0. The
   publish path comes before the optional host "send to all my sockets"
@@ -79,7 +79,7 @@
 
 One actor holds at most 1,000 sockets by default (ADR 0037) and runs one
 event at a time. A room larger than that is today the application's own
-work: [Designing for hot actors](../designing-for-hot-actors.md) says to
+work: [Designing for hot actors](../build/hot-actors.md) says to
 keep one sequencer, relay to delivery actors, and build membership,
 replay, slow-client handling and reconnects by hand. Every app would
 invent a different protocol, and the next scaling patterns (aggregation
@@ -805,14 +805,14 @@ its own slice, and answers the edges' answers.
 | What happens | What follows |
 |---|---|
 | The room hibernates, is moved, or its node is drained | No socket is touched. The next publish or poke wakes it; a new epoch with nothing lost. |
-| The room's node dies | Publishes and pokes fail until the takeover (`failed` or `503`; [failover](../failover-and-scaling.md)); clients stay connected and receive nothing. Then a new epoch; in a batched room without `confirm`, numbers above `base` are announced void. A pending operation resumes. |
+| The room's node dies | Publishes and pokes fail until the takeover (`failed` or `503`; [failover](../operate/failover-and-scaling.md)); clients stay connected and receive nothing. Then a new epoch; in a batched room without `confirm`, numbers above `base` are announced void. A pending operation resumes. |
 | An edge's node dies | Its sockets die without a close frame; clients notice at once or by keepalive (55 s at most) and rejoin with backoff. The lookup still names the edge; the hand-off waits for the takeover, then creates it on a live node, empty, with its durable range. The room marks it suspect meanwhile and resends from its position after. The range is not given to other edges. |
 | An edge is moved or its node drained | Sockets close with 1012; clients rejoin within 2 s and resume from the buffer or over HTTP. |
 | A relay's node dies | Its edges miss rounds until the takeover; their clients stay connected and catch up from the next pushes. |
 | The directory moves or its node dies | Lookups fail meanwhile, so joins and rejoins back off; open sockets and pushes are unaffected; scale operations wait in their row. No change answered `ok` is lost. |
 | A push is cut by the call deadline | The entries that answered keep their answer; the others are suspect and get the same numbers again. |
 | A client stops reading | Section 5: lagging, then `behind`, then 4802. |
-| A client stops reading and the node's write to it waits past the write-idle limit (60 s, [security](../security.md)) | The node closes the connection before section 5 runs its course: the edge sees the socket end with 1006, not 4802, and the client rejoins as after any abnormal close. |
+| A client stops reading and the node's write to it waits past the write-idle limit (60 s, [security](../reference/security.md)) | The node closes the connection before section 5 runs its course: the edge sees the socket end with 1006, not 4802, and the client rejoins as after any abnormal close. |
 
 ### 10. Stats
 
@@ -822,7 +822,7 @@ the last and the longest round, edges, relays, sockets, lagging
 sockets, slow closes, refusals by reason, suspects, splits, merges,
 epochs with lost numbers, and one line per edge. The front may publish
 it. The node's own series still count sockets, calls and refusals
-([Monitoring](../monitoring.md)).
+([Monitoring](../operate/monitoring.md)).
 
 ### 11. The example
 
@@ -1900,7 +1900,7 @@ the edge hibernated: it no longer knows its clients' points), and of an edge tha
 **Not covered.** The pusher and the directory both put back by hand, to before an edge that still
 holds clients: neither knows it, and it hears nothing. Its clients are silent until they connect again.
 Restore a room alone, or [set the group up
-anew](../designing-for-hot-actors.md#when-some-clients-cannot-join-or-hear-nothing).
+anew](../build/live-rooms.md#when-some-clients-cannot-join-or-hear-nothing).
 
 An older build after a rollback reads the state as before: there is no new row but the one in
 `wasmkeep_life`, and the counter is a number like any other.
@@ -2029,9 +2029,9 @@ answers 400. The others do their part all the same. The bytes are in `disconnect
 
 ## Docs to change when accepted
 
-[Designing for hot actors](../designing-for-hot-actors.md) (the planned
+[Designing for hot actors](../build/hot-actors.md) (the planned
 section becomes the pattern, with measured figures from `bench/results`),
-[languages](../languages.md), [benchmarks](../benchmarks.md) (the
+[languages](../build/languages.md), [benchmarks](../about/benchmarks.md) (the
 group benchmark), the API reference, the ROADMAP item.
 
 ## Open questions
@@ -2225,6 +2225,6 @@ close reasons and sampled topology/optional node metrics. Results require an
 explicit output file; no measurements are published by this slice.
 `scripts/check-room-bench.py` checks 24 clients against a temporary local node,
 including forced reconnects and one dropped frame recovered over HTTP, within
-30 seconds. See the [harness contract](../benchmarks.md#reconnecting-room-harness)
-and [room design guide](../designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream).
+30 seconds. See the [harness contract](../about/benchmarks.md#reconnecting-room-harness)
+and [room design guide](../build/live-rooms.md).
 R8 still owns real-bucket load, grow/shrink, slow-client and node-loss evidence.

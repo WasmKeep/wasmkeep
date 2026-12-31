@@ -1,5 +1,5 @@
 # cargo-deny: `cargo deny check` (advisories, licenses, bans, sources).
-# Keep the license list in step with scripts/licenses.py and docs/legal.md.
+# Keep the license list in step with scripts/licenses.py and docs/about/legal.md.
 
 [graph]
 all-features = true

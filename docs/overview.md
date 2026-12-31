@@ -1,107 +1,94 @@
 # What is WasmKeep?
 
-WasmKeep runs **actors**: small, long-lived, addressable programs that each own
-their state. You write an actor once (a *class*, compiled to a WebAssembly
-component) and WasmKeep runs as many *instances* of it as you have names.
+WasmKeep runs **actors** on your own servers. An actor is a small program that
+has a name and its own SQLite database.
 
+You write the program once, as a *class*, and build it to WebAssembly. Each name
+you use is a separate actor of that class:
+
+```text
+/actor/chat/room-42      class "chat", actor "room-42"
+/actor/limit/api-key-7   class "limit", actor "api-key-7"
 ```
-/actor/chat/room-42      → the chat-room class, instance "room-42"
-/actor/limit/api-key-7   → the rate-limiter class, instance "api-key-7"
-```
 
-The first request to a name creates the actor. There is no "create" call, no
-registry and no database to provision.
+The first request to a name creates the actor. There is nothing to register and
+no database to set up.
 
-## The guarantees
+## How an actor behaves
 
-Each actor:
+- **One event at a time.** HTTP requests, WebSocket messages and alarms wait in
+  a queue and run in order of arrival. You never write a lock.
+- **Its own database.** No other actor can open it. A plain write is fast, and
+  can be lost if the node dies. A durable write is answered once it is safe: on
+  disk on a single server, in the bucket on a cluster. [What saved
+  means](build/what-saved-means.md) has every mode.
+- **It sleeps when idle.** After 30 seconds without an event its code leaves
+  memory. The next event wakes it. Its data, its alarm and its open WebSockets
+  stay.
+- **It runs in a sandbox.** It has its database, alarms, calls to other actors,
+  WebSockets, outbound HTTP, clocks, random numbers, and its own configuration
+  and secrets. It has no files. What it prints goes to the node's log.
+- **It has limits.** By default 50 ms of CPU for each event, and 128 MiB for
+  each of at most two linear memories.
 
-1. **Handles one event at a time, in arrival order.** HTTP requests, WebSocket
-   messages and alarms queue up in the actor's mailbox. Inside an actor you
-   never need a lock.
-2. **Owns a private SQLite database.** Other actors have no direct access to it.
-   Use `exec-durable` for acknowledgement after fsync on a standalone node
-   or replication to the bucket in a cluster, while the hold is valid (or,
-   for a class that opts in, once a second node holds the write:
-   [writes held by a peer](what-saved-means.md#opt-in-to-writes-held-by-a-peer)).
-   Plain writes may be lost on failure.
-3. **Hibernates when idle.** Its code leaves memory after a timeout (30 s by
-   default). The next event brings it back.
-   Data, the pending alarm and open WebSockets all survive this.
-4. **Is sandboxed and limited.** It can only use what the
-   [`wasmkeep:actor` interface](../crates/wasmkeep-wit/wit/actor.wit) grants:
-   its database, alarms, calls to other actors, WebSockets, outbound HTTP,
-   clocks, randomness, and its configuration and secrets (the `env`
-   interface). What it prints to stdout or stderr reaches the node's log.
-   Each event gets a CPU budget (50 ms by default) and each actor a memory
-   cap (128 MiB per linear memory, at most two, by default).
+Different actors run in parallel. More actors use more cores and more servers;
+one actor does not get faster.
 
-Different actors run in parallel, so a server's throughput comes from having
-many actors, not from making one actor busy.
+## When to use it
 
-## What it is good for
+Use WasmKeep when your app has many things that each keep their own state. Good
+signs:
 
-Anything with *many independent pieces of state*, each touched by a modest
-stream of events ([use cases](use-cases.md) compares this with stateless
-servers, Postgres and Valkey, and walks through each pattern):
+- **Two requests must not both win:** the last seat, a quota, a payment.
+- **People see each other's changes live:** chat, boards, games.
+- **Something must happen later:** a reminder, a retry, an expiry.
+- **Each customer needs separate data**, and a limit on what they use.
+- **You run it yourself:** your servers, your bucket, no fee for each request to
+  a platform.
 
-| Use case | One actor per… | Uses |
-| --- | --- | --- |
-| Chat, presence, collaborative editing | room or document | WebSockets, history in SQLite |
-| Multiplayer game lobbies | match | WebSockets, alarms for timeouts |
-| Rate limiting and quotas | API key or user | alarms to reset windows |
-| Shopping carts, sessions, workflows | user or order | durable state, alarms for reminders |
-| Per-user AI agents | user or conversation | durable memory, outbound HTTP |
-| Device twins (IoT) | device | latest state, alarms for missed heartbeats |
-| Automations of a SaaS, one per customer (your code; [not theirs yet](security.md)) | customer | a database and limits per actor |
+It also runs functions that keep nothing. A plain `wasi:http` component answers
+[without any actor](../examples/hello), and a node serves [static
+sites](build/static-site.md) and [React apps](build/react.md). So one program
+can hold your whole app.
 
-## When not to use it
+[What to build with it](start/use-cases.md) has examples, step by step.
+[wasmkeep.dev](https://wasmkeep.dev) is a WasmKeep app
+([source](https://github.com/WasmKeep/website)).
 
-- **One big shared dataset** (analytics, reporting, search across all users):
-  use a real database. Actors are islands; querying across all of them is
-  slow by design.
-- **A single very hot object**: one actor runs on one core at a time. Split
-  the state (one actor per room, not one per app).
-- **Stateless functions**: plain `wasi:http` components work in WasmKeep, but
-  Spin or wasmCloud are built for that.
-- **A global edge network**: WasmKeep is self-hosted; it does not route users to
-  the nearest of hundreds of locations.
-- **The only copy of data you cannot lose, today**: WasmKeep is alpha.
-  Side projects, internal tools and staging are a good fit, with
-  [backups](deploy/backup-and-restore.md). Clustering has been
-  tested on three servers with processes killed under load ([measured](benchmarks.md#three-nodes-against-a-real-bucket)), but
-  has not yet carried real users' traffic.
+## When to add something else
 
-[WasmKeep and Cloudflare Workers](compared-with-workers.md) compares the
-two in more detail: where each is the better choice, and why.
+| You need | Do this |
+| --- | --- |
+| Search and reports over all your data | Use [PostgreSQL](connect/postgres.md) beside WasmKeep. Actors can write to it |
+| One thing that everybody writes to at once | [Split it](build/hot-actors.md) over several actors. One actor uses one core at a time |
+| A server near every user in the world | Use a worldwide network. WasmKeep runs in [one region](deploy/three-nodes.md#one-region). See [the comparison](about/compared-with-workers.md) |
+| To run code from strangers | Give each one servers and a bucket of its own. [Why](reference/security.md) |
 
-Next: [Concepts](concepts.md) for how actors behave, or
-[your first hour](tutorials/first-actor.md) to try it.
+We [test clusters](about/benchmarks.md#three-nodes-against-a-real-bucket) by
+killing processes on three servers under load. Keep
+[backups](operate/backup-and-restore.md) all the same. [Where it
+stands](../README.md#where-it-stands): alpha today, beta next.
 
-## How it works, briefly
+## How it is built
 
-- **Runtime**: [Wasmtime](https://wasmtime.dev), with a pooling allocator and
-  ahead-of-time compiled, cached components.
-- **Interface**: a [WIT world](../crates/wasmkeep-wit/wit/actor.wit) on top of
-  the standard `wasi:http/proxy`, so the request handler is ordinary WASI
-  HTTP, plus WasmKeep's storage, alarms, actor calls and WebSockets.
-- **Languages**: toolchains that build WASI 0.2 components implementing
-  WasmKeep's interfaces. SDK capabilities and runtime tradeoffs vary. Rust,
-  TypeScript, Python, C, Zig and Go (TinyGo and standard Go) have SDKs and
-  pass the same tests; D, MoonBit, Blood and Goose are experimental,
-  and C# builds a counter (see [languages](languages.md) and the
-  [language support policy](language-support.md)).
-- **Storage**: SQLite in WAL mode, one file per actor, sandboxed (no `ATTACH`,
-  no extensions, no state-changing pragmas).
-- **Clustering**: each actor's changes stream to an S3-compatible bucket;
-  several nodes share the bucket and use it to decide, with conditional
-  writes, which node owns each actor. If a node dies, another takes its
-  actors over. No separate consensus service is required. Availability
-  depends on live nodes, network access, valid leases and the bucket;
-  actors pause during takeover and restore.
+- **Runtime:** [Wasmtime](https://wasmtime.dev). Components are compiled ahead
+  of time and cached.
+- **Interface:** the standard `wasi:http/proxy`, plus WasmKeep's own
+  [`wasmkeep:actor`](../crates/wasmkeep-wit/wit/actor.wit) for storage, alarms,
+  calls and WebSockets.
+- **Languages:** Rust, TypeScript, Python, Go, C and Zig have SDKs and pass the
+  same tests. [Others are experimental](about/language-support.md).
+- **Storage:** one SQLite file for each actor. `ATTACH`, extensions and pragmas
+  that change state are refused.
+- **Cluster:** nodes share one S3-compatible bucket. It holds the data and says
+  which node owns each actor. If a node dies, another one takes its actors, and
+  they pause until then. There is no other service to run.
 
-Design details and the reasoning behind each decision are in
-[`docs/adr`](adr/); [Concepts](concepts.md) and [Running a cluster](cluster.md)
-describe how it behaves, and
-[When a node dies, and how it scales](failover-and-scaling.md) says what
-an application sees of it.
+## Next
+
+- [Your first actor](start/first-actor.md): try it.
+- [What to build with it](start/use-cases.md): is it right for your app?
+- [Concepts](build/concepts.md): how actors behave, in detail.
+- [When a server dies, and how it scales](operate/failover-and-scaling.md): what
+  your callers see.
+- [Design decisions](adr/): why it is built this way.

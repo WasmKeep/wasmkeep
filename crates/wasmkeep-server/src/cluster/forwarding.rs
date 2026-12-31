@@ -618,7 +618,7 @@ impl Cluster {
             Err(response) => return *response,
         };
         let client = B::client(&self.clients());
-        match tokio::time::timeout(FORWARD_TIMEOUT, client.request(req)).await {
+        match tokio::time::timeout(FORWARD_TIMEOUT, crate::cluster_tls::send(&client, req)).await {
             // The owner answered, so it read the request: it may have run.
             Ok(Ok(response)) => {
                 // The hop ends at the owner's answer; its body streams on.
@@ -675,7 +675,7 @@ impl Cluster {
 /// it and lost the connection.
 fn failed_forward(
     base: &str,
-    error: &hyper_util::client::legacy::Error,
+    error: &crate::cluster_tls::SendError,
 ) -> Response<HyperOutgoingBody> {
     if error.is_connect() || never_read_by_peer(base, error) {
         unavailable("the actor's node did not answer; retry\n")
@@ -707,7 +707,7 @@ fn failed_forward(
 ///   connection before the write looks like this; so does any other close
 ///   of a new connection before the write, which is as safe to send
 ///   again.
-pub(super) fn never_read_by_peer(base: &str, error: &hyper_util::client::legacy::Error) -> bool {
+pub(super) fn never_read_by_peer(base: &str, error: &crate::cluster_tls::SendError) -> bool {
     crate::cluster_tls::handshake_refused(error)
         || (base.starts_with("https://") && crate::cluster_tls::request_unsent(error))
 }
@@ -715,6 +715,16 @@ pub(super) fn never_read_by_peer(base: &str, error: &hyper_util::client::legacy:
 #[cfg(test)]
 mod admission_tests {
     use super::*;
+    /// A request the client lost unwritten did not run, and the answer says
+    /// so: retry, with no word of an unknown outcome.
+    #[test]
+    fn a_forward_lost_before_it_was_written_may_be_sent_again() {
+        let lost = crate::cluster_tls::SendError::Lost;
+        let answer = failed_forward("https://b.test:7443", &lost);
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(answer.headers().contains_key(hyper::header::RETRY_AFTER));
+        assert!(!answer.headers().contains_key(OUTCOME));
+    }
     #[test]
     fn review_forward_headers_strip_client_receipt() {
         let mut h = hyper::HeaderMap::new();

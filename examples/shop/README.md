@@ -1,6 +1,6 @@
 # A shop that calls outside APIs
 
-The [guide](../../docs/apis-outside.md) follows a payment from the order
+The [guide](../../docs/build/apis-outside.md) follows a payment from the order
 to the receipt. The [tests](tests/provider.rs) play the provider on a
 local port. They need no account. They set `PROVIDER_URL` and a test
 `HOOK_SECRET` and allow loopback for the test node.

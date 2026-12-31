@@ -198,8 +198,7 @@ impl Cluster {
         headers.insert(APP, self.app_header()?);
         self.sign_call(headers, &secret, node, &method, PATH, &body_hash)?;
         let call = self.clients().call.clone();
-        let response = call
-            .request(req)
+        let response = crate::cluster_tls::send(&call, req)
             .await
             .map_err(|e| format!("node {node}: {e}"))?;
         let response = self

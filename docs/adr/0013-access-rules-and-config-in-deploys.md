@@ -12,7 +12,7 @@
   [ADR 0027](0027-sockets-through-the-front.md) (a class made `internal`
   keeps the sockets its front handed over).
 - Date: 2026-11-05
-- Milestone: [M3](../../ROADMAP.md#m3-first-public-release)
+- Milestone: [M3](../../ROADMAP.md)
 
 ## Context
 
@@ -398,7 +398,7 @@ without `--access` serves every class open, and says so in its log.
 - `serve --app` with `--access` is refused once rules are deployed: the
   one breaking change, pre-release, with the replacement in the error.
 - Configuration is readable by whoever reads the bucket (already trusted
-  with everything: [security](../security.md)). Secrets stay on nodes.
+  with everything: [security](../reference/security.md)). Secrets stay on nodes.
 
 ## Tests
 

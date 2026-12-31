@@ -1,4 +1,4 @@
-# The project file (docs/project-file.md): `wasmkeep dev` runs this app
+# The project file (docs/reference/project-file.md): `wasmkeep dev` runs this app
 # locally, `wasmkeep deploy` deploys it.
 
 [app]

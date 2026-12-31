@@ -6,14 +6,14 @@ works, who may serve a key, and what happens when a part is put back by a restor
 and what was rejected, is in [ADR 0049](../adr/0049-sharding-on-the-directory.md) (the
 map) and [ADR 0058](../adr/0058-a-restore-brings-back-rows-not-rights.md) (restores).
 
-- To use a map: [Key-value and queues](../kv-and-queues.md#a-store-on-a-map-preview).
+- To use a map: [Key-value and queues](../build/sharded-maps.md).
 - To restore a part of one, step by step:
-  [Back up and restore](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check).
+  [Back up and restore](../operate/backup-and-restore.md#a-sharded-key-value-store-hold-then-check).
 
 The map is SDK code. It runs in the app's own actors. The host has one part in it: it
 tells an actor whether it was restored.
 
-These rules describe the [release components](../kv-and-queues.md#the-map-without-a-rust-toolchain)
+These rules describe the [release components](../build/sharded-maps.md#deploy-a-sharded-map)
 and classes built with the Rust SDK.
 
 ## The actors
@@ -648,7 +648,7 @@ ignores what follows the fields that it knows.** Another meaning needs a `v2`.
   that served it.
 
 **The calls between the members,** all under that path. An operator's calls are in
-[Key-value and queues](../kv-and-queues.md#a-store-on-a-map-preview).
+[Key-value and queues](../build/sharded-maps.md).
 
 | From, to | Call | What it asks |
 | --- | --- | --- |

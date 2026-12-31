@@ -1579,7 +1579,7 @@ What the build found, and what it changed in the record above.
     **Counted**: `wasmkeep_local_copies` and `wasmkeep_local_copies_bytes`,
     the copies set aside on this node's disk, from a listing at the start and
     once an hour. Copies already there stay, and
-    [cluster.md](../cluster.md#copies-a-restore-set-aside) says which may be
+    [cluster.md](../operate/cluster.md#copies-a-restore-set-aside) says which may be
     removed.
 
     **Considered and dropped: proof by descent**, for an actor back after the

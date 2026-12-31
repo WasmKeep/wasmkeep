@@ -1381,7 +1381,7 @@ requests that build the parts they concern:
      floor says that it was sealed is not believed. Where the deleted app was not `sealed-only`, an object in the clear
      of its history still opens, until `state seal --finish` in the new one.
      **Built in 0.26:** 0.22 to 0.25 did not do it
-     ([what to do then](../deploy/encrypting-an-app.md#deleting-the-app-and-using-its-name-again)).
+     ([what to do then](../deploy/encrypting-an-app.md#delete-the-app-and-use-its-name-again)).
 
    A restore into another prefix draws a new number and does **not** raise
    it, since the copy's history keeps its bytes. The copy's new objects do

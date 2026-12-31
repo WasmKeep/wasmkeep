@@ -75,7 +75,7 @@ These runs cannot establish a 5% bound.
 ## Consequences
 
 A slot cap can delay short calls in the same app. Keep the total below
-the number of cores if possible. Watch [waits and timeouts](../monitoring.md#app-limits).
+the number of cores if possible. Watch [waits and timeouts](../reference/metrics.md#app-limits).
 Neither control reserves CPU or space on SQLite's shared heap.
 
 Omit both keys to keep the node budget and no queue. Each node enforces

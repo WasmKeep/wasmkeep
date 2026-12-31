@@ -1,31 +1,13 @@
 # The node file
 
-`wasmkeep-node.toml` describes a node process: which apps it serves and
-how ([ADR 0038](../adr/0038-several-apps-per-process.md)). It is the
-operator's file, separate from an app's [project file](../project-file.md):
-the project file says what an app is, the node file says which apps this
-process runs and on which ports.
-
-```sh
-wasmkeep serve --bucket s3://my-bucket/prod --node-file /etc/wasmkeep/wasmkeep-node.toml
-```
-
-`--node-file` replaces the flags it describes (`--app`, `--node-id`,
-`--advertise`, `--listen`, the cluster and metrics listeners, the data
-directory, the per-app settings below): giving one of them beside it is an
-error. Process flags it does not describe (`--bucket`, `--max-instances`,
-`--cache-dir`, `--idle-timeout-secs`, `--cluster-plaintext`, ...) stay on
-the command line. The file is read once, at start; to add, remove or change
-an app, edit it and restart the process.
-
-`serve --app TENANT/APP` and its flags keep working unchanged: they are a
-one-entry node file with the same meaning.
-
-## Example
+`wasmkeep-node.toml` says which apps a node runs, on which ports, and with
+which limits. You need it to run [several apps on one node](../deploy/several-apps.md).
+It belongs to the person who runs the servers. The [project file](project-file.md)
+describes the app itself.
 
 ```toml
 [process]
-id = "edge-1"                       # the process identity, [a-z0-9-]
+id = "edge-1"
 data-dir = ".wasmkeep/data"
 
 [listen]
@@ -34,11 +16,11 @@ public-advertise = "http://10.0.0.11:8080"
 cluster = "0.0.0.0:7443"
 cluster-advertise = "https://10.0.0.11:7443"
 metrics = "127.0.0.1:9100"
-metrics-hosts = ["node1.internal"]  # names scrapers use, besides addresses
+metrics-hosts = ["node1.internal"]
 
 [limits]
 max-sockets-per-node = 50000
-sqlite-heap-bytes = 4294967296      # SQLite's heap for the process
+sqlite-heap-bytes = 4294967296
 
 [[app]]
 name = "acme/shop"
@@ -58,206 +40,211 @@ front-env = ["env/shop-front.env"]
 [app.env]
 cart = ["env/cart.env"]             # CLASS = files, later files win
 
-[app.access]
-cart = "existing"
-
 [[app]]
 name = "acme/blog"
 node-id = "blog-1"
 hostnames = ["blog.example.com", "www.blog.example.com"]
-data-dir = "data/blog"              # optional: another data directory
+data-dir = "data/blog"
 no-secrets = true
 ```
 
-Relative paths are read from the file's directory.
+```bash
+wasmkeep serve --bucket s3://my-bucket/prod --node-file /etc/wasmkeep/wasmkeep-node.toml
+```
 
-## Fields
+- Paths start from the file's directory.
+- The node reads the file once, at start. **Restart it after a change.**
+- A flag that the file can replace is refused beside `--node-file`, even if the
+  file does not set it. Other flags stay on the command line, such as `--bucket`,
+  `--max-instances`, `--cache-dir`, `--idle-timeout-secs`, `--max-blob-bytes`,
+  `--max-open-downloads`, `--blob-links` and `--blob-link-endpoint`.
+- Without a node file, `serve --app TENANT/APP` and its flags do the same for one
+  app.
 
-`[process]`
+## Keys
 
-| Field | Meaning |
+### `[process]`
+
+For every app of the node. A key that is `true` by default has a `--no-` flag, such
+as `--no-placement`. The others have a flag with the name of the key. `id` has none.
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `id` | None | The node's name, `[a-z0-9-]`. It is in the cluster certificate and in the heartbeats |
+| `data-dir` | `.wasmkeep/data` | Where the data is |
+| `placement` | `true` | `false`: the node keeps every actor that it wakes. See [placement](../operate/failover-and-scaling.md#placement-at-wake-up) |
+| `rebalance` | `true` | `false`: the edges of big rooms do not go back to their node after it returns. Off without `placement` |
+| `rebalance-by-load` | `false` | `true`: a node that stays too full for 300 s [moves running actors](../operate/failover-and-scaling.md) to lighter nodes. Only nodes with this setting receive them. Off without `placement` or `rebalance` |
+| `witness` | `true` | `false`: the node holds no writes for other nodes. While it is live, `peer-held` classes save to the bucket, and a deploy of such a class is refused. See [cluster operations](../operate/cluster-operations.md#an-actor-that-waits-for-its-witness) |
+| `idle-compaction` | `true` | `false`: no snapshot when an actor goes idle. **Set it the same on every node of the app** |
+| `idle-sweep` | `true` | `false`: the node does not look for idle actors whose snapshot was missed. Off without `idle-compaction`. **Set it the same on every node of the app** |
+| `resealing` | `true` | `false`: other nodes encrypt the old history of an [encrypted app](../deploy/encrypting-an-app.md) again |
+| `lease-removal` | `true` | `false`: keeps the records of nodes that left. By default they are removed after a day |
+| `local-copy-retention-secs` | `604800`, 7 days | How long an [unused local copy](../operate/cluster.md#unused-local-copies) stays. At least 3600, or `"never"`. When the disk is nearly full, it becomes 3600, except with `"never"` |
+| `experimental-wasi-0-3` | `false` | `true` runs [WASI 0.3](../build/wasi-0-3.md) actors. Experimental, only for code that you trust |
+| `otlp-endpoint` | None | Where [traces](../operate/monitoring.md#traces) go: the base URL of an OTLP/HTTP collector |
+| `trace-sample` | `0.01` | The part of requests to trace, 0 to 1 |
+| `trace-trust-incoming` | `false` | `true` follows the sampled flag of an incoming `traceparent` |
+
+### `[listen]`
+
+| Key | Flag | What it does |
+| --- | --- | --- |
+| `public` | `--listen` | Address for clients |
+| `public-advertise` | `--advertise` | The `http://` address where other nodes find this one |
+| `https`, `http` | `--https-listen`, `--http-listen` | Addresses for [HTTPS without a proxy](../deploy/https.md). `http` needs `https` |
+| `acme-webroot` | `--acme-webroot` | A directory for certificate challenges. It needs `http` |
+| `https-public-port` | `--https-public-port` | The HTTPS port that clients see, if it is another one. It needs `http` |
+| `cluster`, `cluster-advertise` | `--cluster-listen`, `--cluster-advertise` | Address for the other nodes, and how they find it. Set both |
+| `metrics` | `--metrics-listen` | Address of `/metrics` |
+| `metrics-hosts` | `--metrics-host` | More [names that `/metrics` answers to](security.md#what-a-client-can-reach) |
+
+### `[certificates]`
+
+The node orders a certificate for every hostname in the file, and renews it. It
+needs `https` and `http`. Each app with `hostnames` needs a `secrets-key`. See
+[automatic certificates](../deploy/https.md#automatic-certificates).
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `auto` | `false` | `true` orders them |
+| `terms-agreed` | None | `true`: you accept the authority's terms. The node does not start without it, and tells you where they are |
+| `authority` | `"letsencrypt"` | Or `"letsencrypt-staging"` for tests, or the `https://` directory of another ACME authority. The same on every node |
+| `contact` | None | An e-mail address for the authority |
+
+### `[[certificate]]`
+
+A certificate [that you bring](../deploy/https.md#a-certificate-that-you-bring).
+Repeat the table for more. It needs `https`. Nothing is ordered for its names.
+
+| Key | What it does |
 | --- | --- |
-| `id` | The process's name: its cluster certificate is named for it, and each of its node ids publishes `process=<id>` in its heartbeat. |
-| `data-dir` | Every app's data directory unless its entry names its own (default `.wasmkeep/data`, as `--data-dir`). |
-| `placement` | `false` turns placement at wake-up off for every app of the process, as `--no-placement` ([ADR 0041](../adr/0041-placement-at-wake-up.md)): its node ids keep every actor they wake and do not announce `place`. Default `true`. |
-| `experimental-wasi-0-3` | `true` runs actor classes built for WASI 0.3, an experimental world, for every app of the process, as `--experimental-wasi-0-3` ([WASI 0.3](../wasi-0-3.md)): for code the operator trusts. The node then announces `wasi3`. Default `false`. |
-| `rebalance` | `false` stops spread actors (a big room's edges) being moved to their home node after a node rejoins, for every app of the process, as `--no-rebalance` ([ADR 0040, section 14](../adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#amendment-2026-11-26-edges-return-home)). Default `true`; off anyway with `placement = false`. |
-| `rebalance-by-load` | `true` moves running actors from a node that has stayed well above its app's fill for 300 s to lighter nodes, one at a time, for every app of the process, as `--rebalance-by-load` ([ADR 0057](../adr/0057-moving-running-actors-by-load.md)). Its nodes announce `load-moves`, and only nodes announcing it receive such moves. Default `false`; off anyway with `placement = false` or `rebalance = false`. |
-| `witness` | `false` withholds the capability word `witness` for every app of the process, as `--no-witness`: its nodes hold no other node's writes, and while one is live no new tenure of its app names a witness (a `peer-held` class's next tenures acknowledge at the bucket) and a deploy of such a class is refused ([ADR 0046](../adr/0046-a-write-acknowledged-once-another-node-holds-it.md), [cluster operations](../cluster-operations.md#an-actor-that-waits-for-its-witness)). Default `true`: announced by a node with a cluster listener. |
-| `idle-compaction` | `false` turns idle compaction off for every app of the process, as `--no-idle-compaction` ([ADR 0042](../adr/0042-compacting-an-idle-actors-history.md)): no snapshot at the head when an actor hibernates, and no idle pass a retention window later. Default `true`. App-wide: set this switch on every node serving the app, or on none; peers still defer to a disabled elected sweeper. |
-| `idle-sweep` | `false` disables recovery of lost first idle passes from ownership records, as `--no-idle-sweep`. Default `true`; also disabled by `idle-compaction = false`. App-wide: set this switch on every node serving the app, or on none; peers still defer to a disabled elected sweeper. |
-| `resealing` | `false`: this process leaves it to other nodes to seal an app's old history again after its state was encrypted, or its data key rotated ([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md), section 7); the actors it holds keep theirs as it is meanwhile. Default `true`. It matters only for an app that you [encrypted](../deploy/encrypting-an-app.md). |
-| `local-copy-retention-secs` | How long to keep an unused local copy. Default 604800 seconds (7 days). Set at least 3600 or use `"never"`. When low disk space makes the node unready, the time falls to 3600 unless set to `"never"`. The flag `--local-copy-retention-secs` is refused beside a node file. See [Unused local copies](../cluster.md#unused-local-copies). |
-| `lease-removal` | `false` keeps released node leases for every app of the process, as `--no-lease-removal` ([ADR 0020](../adr/0020-one-lease-per-node.md#amendment-of-2026-11-27-released-leases-removed-by-the-live-nodes)): by default the lowest-id live node of an app removes them a day after their release. Default `true`. |
-| `otlp-endpoint` | The OTLP/HTTP collector base URL traces are exported to, as `--otlp-endpoint` ([traces](../monitoring.md#traces), [ADR 0044](../adr/0044-traces.md)). Not set by default: no traces. |
-| `trace-sample` | The fraction (0 to 1) of what starts a trace on a node that is traced, as `--trace-sample`. Default `0.01`. |
-| `trace-trust-incoming` | `true` honours both values of an incoming `traceparent`'s sampled flag, as `--trace-trust-incoming`. Default `false`. |
+| `cert`, `key` | Two PEM files, as `--tls-cert` and `--tls-key` |
 
-With `serve --node-file`, set tracing under `[process]`:
-`serve` rejects `--otlp-endpoint`, `--trace-sample` and
-`--trace-trust-incoming` alongside `--node-file`, even if the file omits
-the corresponding key.
+### `[limits]`
 
-`[listen]`: `public`, `https`, `http`, `acme-webroot`, `https-public-port`, `public-advertise`,
-`cluster`, `cluster-advertise`,
-`metrics` and `metrics-hosts`, as `--listen`, `--https-listen`, `--http-listen`,
-`--acme-webroot`, `--https-public-port`, `--advertise`,
-`--cluster-listen`, `--cluster-advertise`, `--metrics-listen` and
-`--metrics-host` (a list: the names the metrics page answers to besides
-IP addresses and `localhost`, see [monitoring](../monitoring.md#metrics)).
-`cluster` and `cluster-advertise` go together.
+For the whole node, shared by its apps. Each has a flag of the same name.
 
-`[certificates]`, with `https` and `http`: the nodes order a certificate for every hostname
-of the file's apps, and renew it ([automatic certificates](../deploy/https.md#automatic-certificates)).
-Each app with `hostnames` needs a `secrets-key`.
+| Key | Default | What it limits |
+| --- | --- | --- |
+| `max-connections-per-address` | 256 | Connections of one client address, on HTTPS. 0 is no limit |
+| `max-sockets-per-node` | 50,000 | WebSockets |
+| `max-queued-bytes-per-node` | 1 GiB | [Bytes that wait](socket-limits.md#queued-bytes) for slow clients |
+| `max-queued-bytes-per-client` | An eighth of the app's | The same for one client address. **Set 0, no limit, behind a load balancer** |
+| `max-channels-per-socket` | 32 | [Channels](socket-limits.md#channels) on one WebSocket, 256 at most |
+| `max-channel-bytes-per-socket` | 16 MiB | Bytes that wait on one channel socket |
+| `sqlite-heap-bytes` | 4 GiB | SQLite's memory, 64 MiB at least. Over it, a statement gets `quota-exceeded` |
 
-| Key | Meaning |
-| --- | --- |
-| `auto` | `true` orders them. Default `false`. |
-| `terms-agreed` | `true`: you agree to the terms of service of the authority. The node does not start without it, and says where they are. |
-| `authority` | `"letsencrypt"` (the default), `"letsencrypt-staging"` for trials, or the `https://` address of another ACME authority's directory. The same on every node. |
-| `contact` | An e-mail address that the authority may write to. None by default. |
+### `[[app]]`
 
-`[[certificate]]`, one or more with `https`: `cert` and `key`, two PEM files that you
-bring, as `--tls-cert` and `--tls-key` ([HTTPS without a proxy](../deploy/https.md#a-certificate-that-you-bring)).
-For its names nothing is ordered.
+One table for each app:
 
-`[limits]`: `max-connections-per-address`, as `--max-connections-per-address`,
-`max-sockets-per-node`, as `--max-sockets-per-node`,
-`max-queued-bytes-per-node`, as `--max-queued-bytes-per-node` (bytes all
-sockets may hold queued toward their clients, default 1 GiB, see
-[socket limits](socket-limits.md#queued-bytes)), `max-queued-bytes-per-client`,
-as `--max-queued-bytes-per-client` (bytes one client address may hold
-queued, default an eighth of each app's, 0 for none: behind a load
-balancer), `max-channels-per-socket`
-and `max-channel-bytes-per-socket`, as their flags (channels, see
-[socket limits](socket-limits.md#channels)), and
-`sqlite-heap-bytes`, as `--sqlite-heap-bytes`: SQLite's heap for the whole
-process, temporary data included, in bytes (default 4 GiB, at least
-64 MiB; past it a statement that needs more fails with `quota-exceeded`,
-see [security](../security.md)). All are the process's, shared by every
-app of the file.
+| Key | Flag | What it does |
+| --- | --- | --- |
+| `name` | `--app` | `TENANT/APP`. Required |
+| `node-id` | `--node-id` | The app's node id in the cluster. It needs `public-advertise` |
+| `hostnames` | | The names that reach this app |
+| `secrets-key` | `--secrets-key` | One or two key files |
+| `no-secrets` | `--no-secrets` | `true`: runs without the app's secrets |
+| `env` | `--env` | Table: `CLASS = [files]` |
+| `front-env` | `--front-env` | Files for the front |
+| `access` | `--access` | Do not set it: the node does not start. Access rules come [with a deploy](project-file.md#front-and-classesname) |
+| `connection` | `--connection` | Table: `NAME = "FILE"`, the file with the URL of a [connection](../connect/connections.md) |
+| `allow-connection` | `--allow-connection` | [Addresses that connections may reach](../connect/connections.md#which-addresses-a-node-may-reach), besides public ones |
+| `allow-outbound` | `--allow-outbound` | Addresses that outbound HTTP may reach, besides public ones. **It also opens the node's own addresses if they are in the range** |
+| `allow-outbound-port` | `--allow-outbound-port` | More ports for outbound HTTP |
+| `outbound-ca` | `--outbound-ca` | More certificate authorities for outbound HTTP |
+| `no-alarms` | `--no-alarms` | `true`: this node runs no alarms for the app |
+| `data-dir` | `--data-dir` | Another data directory. Two apps cannot share one place |
+| `blob-link-base` | `--blob-link-base` | Where links to [files](../build/files.md) point, `https://HOST[:PORT]`. By default the first hostname, or `public-advertise` |
 
-`[[app]]`, one per app:
+Limits of the app on this node:
 
-| Field | As the flag |
-| --- | --- |
-| `name` | `--app TENANT/APP` |
-| `node-id` | `--node-id`: the app's logical node id, kept as it is today |
-| `hostnames` | (none): the hosts that reach this app on the public port |
-| `secrets-key`, `no-secrets` | `--secrets-key` (one or two files), `--no-secrets` |
-| `env` (table by class), `front-env` | `--env CLASS=FILE`, `--front-env` |
-| `access` (table by class) | `--access CLASS=MODE`, until access rules are deployed |
-| `allow-outbound`, `allow-outbound-port`, `outbound-ca` | the egress flags. `allow-outbound` also opens an address of the node's own, public or not, to this app's outbound HTTP ([security](../security.md)) |
-| `connection` (table by name) | `--connection NAME=FILE`: the file with the URL of the app's connection NAME on this node ([connections](../connections.md)) |
-| `allow-connection` | `--allow-connection`: what this app's connections may reach beyond public addresses ([ADR 0032](../adr/0032-external-databases-and-brokers.md)) |
-| `no-alarms` | `--no-alarms` |
-| `max-front-requests`, `front-cpu-budget-ms` | the front limits |
-| `requests-per-second`, `request-burst` | Tokens earned per second and the most the app can hold on this node. Set both or neither. |
-| `actor-cpu-budget-ms` | Guest CPU per actor event in milliseconds. Defaults to `--cpu-budget-ms` (50). |
-| `sql-cpu-budget-ms` | CPU time for all guest SQLite statements in one event. Defaults to `--sql-cpu-budget-ms` (2000). |
-| `max-sql-in-flight` | Guest SQLite calls at once for this app in this process. No cap by default. |
-| `max-sockets` | `--max-sockets-per-app` |
-| `min-resident`, `max-resident` | (none): the app's floor and cap in the process's resident pool |
-| `data-dir` | `--data-dir`, for this app alone |
-| `blob-link-base` | `--blob-link-base`: where the app's node links to [files](../files.md) point, `https://HOST[:PORT]` (default `https://` and the first hostname, else `public-advertise`) |
-| `max-app-blob-bytes` | `--max-app-blob-bytes`: the app's stored-bytes limit for files, at least 1, none by default; enforced with an hour's lag ([files](../files.md#limits)) |
-
-`--max-blob-bytes`, `--max-open-downloads`, `--blob-links` and
-`--blob-link-endpoint` stay on
-the command line: they are the process's, shared by every app.
+| Key | Default | What it limits |
+| --- | --- | --- |
+| `max-sockets` | The node's | WebSockets, as `--max-sockets-per-app` |
+| `min-resident` | A share | Actors in memory that the app can always have. Only with several apps or `hostnames` |
+| `max-resident` | None | Actors in memory. Only with several apps or `hostnames` |
+| `max-front-requests` | A share | Front requests at once |
+| `front-cpu-budget-ms` | 50 | CPU of a front request |
+| `actor-cpu-budget-ms` | 50 | CPU of an actor event. At most `--cpu-budget-ms` |
+| `sql-cpu-budget-ms` | 2000 | CPU of all SQL in one event. At most `--sql-cpu-budget-ms`. Over it, a statement gets `quota-exceeded` |
+| `max-sql-in-flight` | None | SQL calls at once. The others wait in order, and the wait counts in the event's 30 s |
+| `requests-per-second`, `request-burst` | None | [Requests](#request-and-actor-limits). Set both |
+| `max-app-blob-bytes` | None | Bytes of files, as `--max-app-blob-bytes`. It can be [an hour late](../build/files.md#limits) |
 
 ## Request and actor limits
 
-These settings take positive integers. The actor budget cannot exceed
-`--cpu-budget-ms`. It works with any listener. With `node-id`, the rate pair
-requires a separate cluster listener with mutual TLS and refuses
-`--cluster-plaintext accept`. Without `node-id` there is no cluster.
-The public port strips forward headers and charges the request.
+`requests-per-second` is how fast an app earns requests on this node.
+`request-burst` is how many it can save.
 
-Each `tenant/app` starts with `request-burst` tokens. The public node
-spends one after routing to a running app, before client rules, owner or
-asset lookups and body reads. This covers fronts, assets, direct actors,
-node links and WebSocket upgrades. Each channel subscription costs
-another token. Other frames, probes, verified forwards, actor calls and
-alarms cost none. A move never costs a second token.
+| What | Counts |
+| --- | --- |
+| A request to the front, an asset, an actor or a file link; a WebSocket upgrade; each channel | One |
+| WebSocket messages, health checks, calls between actors, alarms, requests from other nodes | Nothing |
 
-An empty bucket gives HTTP 429 and `Retry-After: 1`. A channel gets
-`refused` with `s` set to 429 and `a` to 1. A later refusal still costs
-the attempt. The [project rules](../project-file.md) spend their own
-tokens only when all matching rules pass.
+- **Over the limit**, the client gets `429` with `Retry-After: 1`. A channel gets
+  `refused`, with `s` 429 and `a` 1.
+- **Set the limit on every node.** A node without it can send requests to the
+  others uncounted.
+- A deploy keeps the count. A restart of the node starts it again.
+- With `node-id`, the pair needs a cluster listener with TLS, not
+  `--cluster-plaintext accept`.
+- On a node with several apps, the log names each app without a request limit.
+- The [limits of the project file](project-file.md#limitsname) apply too.
+- **For an upgrade:** add these keys after every node is upgraded. Remove them
+  before you go back to a version without them.
 
-The actor budget applies where the event runs, including calls and
-alarms. The front keeps its own budget. A CPU trap still discards the
-instance and gives 500 if the actor has yet to answer.
+An event over `actor-cpu-budget-ms` is stopped, and its instance is dropped. The
+client gets a `500`, if the actor did not answer yet.
 
-Set either SQLite limit on its own or both together. The SQL budget
-cannot exceed `--sql-cpu-budget-ms`. Failed statements count too. A
-statement that spends the budget gets `quota-exceeded`.
-
-A busy app waits for its own next free slot in arrival order. Waiting
-uses event wall time and no SQL CPU. A deploy or app restart keeps
-the queue. Neither limit reserves memory. See [ADR 0065](../adr/0065-sqlite-work-per-app.md).
-
-Omit the rate pair for no app request cap. On a shared node startup
-names each app without one. A deploy or an app restart keeps the credit.
-A process restart refills it. A node without the keys can send a request
-to a capped owner without a rate check. Finish the cluster upgrade before
-adding the keys. Remove them before downgrading to a version that rejects them.
-
-See [Several apps on one node](../deploy/several-apps.md) for a complete
-example and the numbers for three nodes.
+[ADR 0065](../adr/0065-sqlite-work-per-app.md) describes the SQL limits.
 
 ## Several apps in one process
 
-A file with more than one `[[app]]`, or with `hostnames`, is served as
-several apps behind the process's three ports:
+**This does not isolate apps from a hostile one.** They share one process. The
+limits protect only from a noisy neighbour. See the
+[security model](security.md#several-apps-in-one-process).
 
-- **The public port routes by hostname only.** Exactly one `Host` is
-  required (400 on HTTP/1.1 otherwise; 421 on HTTP/1.0 without Host;
-  400 when an absolute-form target names another authority); an unknown
-  host answers **421**, and so does a second host on
-  one connection; `Forwarded` and `X-Forwarded-Host` are ignored. Every
-  `x-wasmkeep-*` request header is removed: on this port every request is a
-  client's. `/_wasmkeep/health` is the process's; an app's readiness is
-  asked with one of its hostnames.
-- **The cluster port routes by the app a hop names,** which that app's
-  runtime checks against the hop's signature, its destination and its
-  sender. A hop without a node's proof answers 503.
-- **Each app keeps its node id, its lease, its state and its restarts.** A
-  verdict on one app's node id (another process writing it, a fence, a
-  release) stops that app's runtime alone; its hostnames answer 503 with
-  `Retry-After`, and it starts again in place, through the start check, 1 s
-  later, doubling to 60 s while it keeps failing. A deleted app's hostnames
-  answer 503 without `Retry-After`.
-- **Budgets are shared by a floor rule.** Residents (a pool sized from
-  `--max-instances`), public connections, front instance reservations,
-  batched uploads and restore reads: each app has an equal part, half of
-  it a floor never lent; an app may use any capacity outside the other
-  apps' unused floors, but takes nothing above its part while an app below
-  its own waits. `min-resident` sets an app's resident floor; an app
-  without one gets an equal part of half of what the set floors leave.
-  When the pool is full and no app above its floor has an idle resident,
-  a wake-up evicts its own app's least recently active idle resident.
+With more than one `[[app]]`, or with `hostnames`, the host name chooses the app:
 
-Health checks on the public port must send one of the app's configured
-hostnames, for example `Host: shop.example.com`, with
-`GET /_wasmkeep/ready`. This checks that app, so probe each app separately
-if the balancer tracks their readiness independently. An unknown host
-returns 421; a missing Host returns 421 on HTTP/1.0 or 400 on HTTP/1.1.
-The metrics port (`[listen].metrics` / `--metrics-listen`) serves
-`/metrics` only: `/_wasmkeep/ready` there returns 404, not readiness.
-The public port's `/_wasmkeep/health` works without an app hostname but
-checks process liveness only; it is not a readiness substitute.
+| Request | Answer |
+| --- | --- |
+| Unknown host, or a second host on the same connection | `421` |
+| No `Host`, or two | `400` on HTTP/1.1, `421` on HTTP/1.0 |
+| A full address in the request line, with another host than `Host` | `400` |
+| The app's node is starting again | `503` with `Retry-After` |
+| The app was deleted | `503` |
 
-Start refuses, before binding a listener or writing a heartbeat: an
-unknown field; a duplicate app, node id or hostname; an invalid name or
-hostname; an app ceiling above the node's; resident floors above the
-process's limit; two apps whose local roots overlap; a second app
-without a cluster listener; and several apps with `--cluster-plaintext
-accept`. Errors name the file, line
-and field.
+`Forwarded` and `X-Forwarded-Host` are ignored, and `x-wasmkeep-*` headers from
+clients are removed.
 
-Several apps share one process, one engine and one address space: the
-shares protect apps from a noisy neighbour, they do not isolate them from
-a hostile one. See the [security model](../security.md#several-apps-in-one-process).
+**Health checks:**
+
+| Check | Send | What it says |
+| --- | --- | --- |
+| Is this app ready? | `GET /_wasmkeep/ready` on the public port, with one of its hostnames as `Host` | For this app only: check each one |
+| Is the process alive? | `GET /_wasmkeep/health` on the public port, with any host | Not that an app is ready |
+
+The metrics port has only `/metrics`.
+
+**Each app has its own node id, lease and restarts.** If one stops, the others go
+on. It starts again after 1 s, then waits longer each time, up to 60 s.
+
+**Apps share the node fairly.** This covers actors in memory (`--max-instances`),
+public connections, front requests, uploads and restores. Each app has an equal
+part, and half of it is always free for that app. The rest can be used by others
+until the app needs it. `min-resident` changes the part that is always free for
+actors.
+
+## What stops the node at start
+
+The node opens no port when the file has one of these. The error names the file,
+the line and the key.
+
+- An unknown key, or an invalid name or hostname.
+- The same app, node id or hostname twice, or two apps with data in one place.
+- An app limit above the node's, or `min-resident` values that are too high
+  together.
+- Several apps, or one with `hostnames`, without a `node-id` for each and a
+  cluster listener, or with `--cluster-plaintext accept`.

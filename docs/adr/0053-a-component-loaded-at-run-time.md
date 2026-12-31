@@ -3,7 +3,7 @@
 - Status: proposed (2026-12-10). **Not built.** The full design, with its interfaces,
   failure cases and tests, is in Git, in this file at the tag `v0.19.0`. Read it before
   you build.
-- Milestone: none. See "After that" in the [roadmap](../../ROADMAP.md#after-that).
+- Milestone: none. See "After that" in the [roadmap](../../ROADMAP.md).
 - Follows: [ADR 0008](0008-deploy-and-rolling-upgrades.md) (deploys),
   [ADR 0023](0023-the-front.md) (budgets of a front),
   [ADR 0038](0038-several-apps-per-process.md) (shares between apps),

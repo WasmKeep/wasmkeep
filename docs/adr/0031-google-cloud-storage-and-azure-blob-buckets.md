@@ -6,7 +6,7 @@
   read on 2026-11-14. Only the real test in Verification, run from
   inside each provider's network, can accept it.
 - Date: 2026-11-14
-- Milestone: [Later, on demand](../../ROADMAP.md#later-on-demand),
+- Milestone: [Later, on demand](../../ROADMAP.md),
   on hold until the owner authorizes it; not part of `0.5.0` or `0.6.0`
 - Follows: [ADR 0005](0005-replication-format-ltx-v3.md) and
   [ADR 0007](0007-replication-protocol.md) (replication),
@@ -297,7 +297,7 @@ million LISTs in all. The table below predates it and leaves it out.
 
 The 0.6.0 ten-minute loopback measurement on `14f7ea2` reported
 3.1–3.3 GET/s. The source-attributed repeat and its raw key/status counts
-are in [Bucket requests at rest](../benchmarks.md#bucket-requests-at-rest).
+are in [Bucket requests at rest](../about/benchmarks.md#bucket-requests-at-rest).
 Not-found GETs are included when summing all status labels; do not add
 them again. The table below recomputes the request arithmetic using this
 corrected model and the original quoted prices, not a new price survey.

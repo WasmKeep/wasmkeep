@@ -214,7 +214,7 @@ fn review_compression_backend_and_version_contract() {
         .unwrap();
     assert!(resolved.contains("\"miniz_oxide\""));
     assert!(!resolved.contains("\"zlib-rs\""));
-    let docs = include_str!("../../../docs/static-assets.md");
+    let docs = include_str!("../../../docs/build/static-assets.md");
     assert!(docs.contains("compressed variants depend on the CLI version"));
     assert!(docs.contains("unchanged deploy into a changed deploy"));
 }

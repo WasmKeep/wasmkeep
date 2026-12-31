@@ -22,7 +22,7 @@
 //		return wasmkeep.HandOff(edge.Class, edge.Name, edge.Path)
 //	}
 //
-// [hot actors]: https://github.com/WasmKeep/wasmkeep/blob/main/docs/designing-for-hot-actors.md
+// [hot actors]: https://docs.wasmkeep.dev/build/hot-actors.html
 package room
 
 import (

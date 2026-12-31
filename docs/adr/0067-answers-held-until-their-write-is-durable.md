@@ -6,7 +6,7 @@
   ([as built](#as-built-the-mode-and-the-gate)), the flush in front of [every other way out](#as-built-the-other-ways-out),
   [what the host does by itself](#as-built-what-the-host-does-by-itself), [how a hold ends](#as-built-how-a-hold-ends),
   its [metrics](../reference/metrics.md#batched-writes) and its
-  [page in the guide](../what-saved-means.md#opt-in-to-gated-writes). It stays a preview until it has run under kills on
+  [page in the guide](../build/what-saved-means.md#gated-writes). It stays a preview until it has run under kills on
   a real cluster and a mixed-version run. Not built: a component of WASI 0.3 in such a class. There is
   a model of it, `sim/tests/madsim_gated.rs`, and it [changed the design](#what-the-model-changed).
 - Issue: [#816](https://github.com/WasmKeep/wasmkeep/issues/816)
@@ -14,7 +14,7 @@
   [ADR 0034](0034-batched-plain-writes.md) (one segment in flight; it reserved the name
   `gated` for this), [ADR 0046](0046-a-write-acknowledged-once-another-node-holds-it.md)
   (`peer-held`), [ADR 0049](0049-sharding-on-the-directory.md) (sharded maps) and
-  [What saved means](../what-saved-means.md)
+  [What saved means](../build/what-saved-means.md)
 - Would amend, if accepted: ADR 0034 (sections 2, 3, 4, 8 and 12), and the text of
   `exec-durable` in the interface. No signature changes.
 
@@ -732,7 +732,7 @@ time. So:
 - **0.28 at the earliest:** the capture, then `gated` as a preview.
 
 What an app can do until then is written down and measured
-([hot actors](../designing-for-hot-actors.md#budget-for-the-bucket-round-trip)): send what is
+([hot actors](../build/hot-actors.md#send-several-changes-at-once)): send what is
 ready in one request, queue in the client (five times the writes with ten writers), or use
 more shards.
 
@@ -760,7 +760,7 @@ more shards.
 - A read of a busy actor waits for two uploads at most, not for all writes ahead of it.
 - Fewer uploads: one for each round trip, not one for each write.
 - One failed upload fails several callers with "unknown", where it failed one. Their retries
-  need [an identity](../what-saved-means.md#give-retries-an-identity), as before.
+  need [an identity](../build/what-saved-means.md#make-retries-safe), as before.
 - The guest no longer learns that its write failed. What it did about that in the same event is
   gone.
 - A log line can name a write that is lost.

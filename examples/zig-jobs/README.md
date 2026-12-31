@@ -1,7 +1,7 @@
 # Jobs, in Zig
 
 The [jobs app](../jobs/app) in Zig, with the [Zig SDK](../../sdks/zig)'s `kv`
-and `queue` clients ([guide](../../docs/kv-and-queues.md#zig)). Only the app
+and `queue` clients ([guide](../../docs/build/kv-and-queues.md#zig)). Only the app
 is Zig: the shard and queue classes are the Rust components from
 [`examples/jobs`](../jobs) (`kv` and `queue`), which the Zig SDK calls
 (through the C SDK) over `actors.call` with the same protocol as the Rust
@@ -39,7 +39,7 @@ curl -X POST "$A/inbox/ack?id=1&attempt=1"
 
 It also has the order routes of the [workflows app](../workflows/app),
 over the Zig SDK's workflow client
-([guide](../../docs/workflows.md#zig)): they start, query, approve and
+([guide](../../docs/build/workflows.md#zig)): they start, query, approve and
 cancel orders of the Rust `orders` workflow class. To try them, serve
 [`examples/workflows`](../workflows)' `orders` and `ledger` classes too:
 

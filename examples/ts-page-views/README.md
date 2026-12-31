@@ -18,7 +18,7 @@ and these routes:
 | `POST /setup` | grows the tree to `LEAVES` leaves (once, or to grow it) |
 
 The three classes behind the front are ready components of a release
-([an aggregation tree](../../docs/designing-for-hot-actors.md#add-into-an-aggregation-tree)): you
+([an aggregation tree](../../docs/build/hot-actors.md#count-across-many-callers)): you
 write the front alone. Build it, and fetch them (`$v` is the version of your `wasmkeep`):
 
 ```bash

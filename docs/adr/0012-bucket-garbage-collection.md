@@ -11,7 +11,7 @@
   (2026-11-24, shipped in 0.8.0): an idle actor's history is compacted
   one retention window after it hibernates (decision 3, amended below).
 - Date: 2026-11-05
-- Milestone: [M3](../../ROADMAP.md#m3-first-public-release)
+- Milestone: [M3](../../ROADMAP.md)
 
 ## Context
 
@@ -25,7 +25,7 @@ history (a delete only adds a segment resetting the database).
 Periodic snapshots bound what a restore *replays* (fewer than 64 segments),
 but not what it *lists*: restore lists the whole prefix, twice when there
 are segments to download (once since 2026-11-07, ADR 0007). Measured in
-memory ([benchmarks](../benchmarks.md#restore-against-history-length)),
+memory ([benchmarks](../about/benchmarks.md#restore-against-history-length)),
 a restore at 10,000 writes takes 6.1 ms against 2.6 ms at 1,000
 while replaying fewer segments; against S3 or R2, which page listings by
 1,000 keys, each listing of 10,158 objects is 11 requests. Storage grows
@@ -193,7 +193,7 @@ Amended (2026-12-09): "bounded by the number of nodes and actors" is
 not true of three kinds of object, which nothing collects today. They
 are accepted for now and listed here so an operator can size them;
 the operator's view is in
-[cluster operations](../cluster-operations.md#what-the-bucket-keeps-for-good).
+[cluster operations](../operate/cluster-operations.md#what-the-bucket-keeps-for-good).
 
 - **Ended and deleted actors.** A delete (`delete-self`, `actor delete`,
   idle expiry; ADR 0028) erases the history before its reset but keeps
@@ -565,7 +565,7 @@ One PR each, with tests that fail before it:
    recorded in `bench/results/2026-11-05-4c8b21a.csv`: at 10,000 writes a
    restore takes 1.23 ms after collection against 6.13 ms before, and the
    listing 1.7 µs against 1.72 ms; the collected prefix holds at most 65
-   objects. [Benchmarks](../benchmarks.md#restore-against-history-length).)
+   objects. [Benchmarks](../about/benchmarks.md#restore-against-history-length).)
 
 ## Decisions on the open questions (2026-11-05)
 

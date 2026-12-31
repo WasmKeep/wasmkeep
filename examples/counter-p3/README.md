@@ -1,7 +1,7 @@
 # Counter, for WASI 0.3
 
 The [Rust counter](../counter) built for WASI 0.3, which is experimental and for
-code you trust ([WASI 0.3](../../docs/wasi-0-3.md)). A node runs it only with
+code you trust ([WASI 0.3](../../docs/build/wasi-0-3.md)). A node runs it only with
 `--experimental-wasi-0-3`.
 
 ```bash

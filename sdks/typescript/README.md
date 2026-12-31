@@ -66,7 +66,7 @@ after `npm ci` in `sdks/typescript`).
 | | |
 | --- | --- |
 | `storage.exec(sql, ...params)` | run a statement, return rows changed; a safe integer binds as an integer, any other number as a real (as `db.Client` binds it), a `bigint` as an integer |
-| `storage.execDurable(sql, ...params)` | same, returns once the write is durable (replicated in a cluster). In a class with `gated` writes it returns once committed on this node, and what leaves the actor waits for the bucket ([what saved means](../../docs/what-saved-means.md#opt-in-to-gated-writes)) |
+| `storage.execDurable(sql, ...params)` | same, returns once the write is durable (replicated in a cluster). In a class with `gated` writes it returns once committed on this node, and what leaves the actor waits for the bucket ([what saved means](../../docs/build/what-saved-means.md#gated-writes)) |
 | `storage.query(sql, ...params)` | rows as objects (every column an own field, `__proto__` too); integers beyond 2^53 come back as `bigint` |
 | `storage.deleteSelf()` | delete this actor when the event ends |
 | `storage.deleteSelfDurable()` | delete this actor now; returns once the delete is durable (throws `SqlError`) |
@@ -88,7 +88,7 @@ after `npm ci` in `sdks/typescript`).
 | `http.fetch(url, { method, headers, body, timeoutMs, limit })` | outbound HTTP, synchronously: `{ status, headers, body, text(), json() }`; throws `http.FetchError` when there is no response, or when its body breaks before its end (`incomplete body`; a body longer than `limit`, 16 MiB by default, is cut to it without an error). Works on both engines (QuickJS has no `fetch`, and StarlingMonkey's is asynchronous) |
 | `http.fetchAll([{ url, ...options }, ...])` | several outbound requests at once, waited for together: one `{ ok: true, response }` or `{ ok: false, error }` per request, in input order ([below](#several-outbound-requests-at-once)) |
 | `new db.Client(address, { migrations })` | a database kept by one actor: the client of a release's `db.wasm` (`query`, `exec`, `batch`, `read`) ([below](#a-database-kept-by-one-actor)) |
-| `workflow.define(fn, config)`, `new workflow.Client(class)` | durable workflows: `wf.step`, `wf.sleep`, `wf.waitForEvent` ([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/workflows.md#typescript)) |
+| `workflow.define(fn, config)`, `new workflow.Client(class)` | durable workflows: `wf.step`, `wf.sleep`, `wf.waitForEvent` ([guide](https://docs.wasmkeep.dev/build/workflows.html#write-a-workflow)) |
 
 **The classes behind a sharded map, a counting tree, a big room and a database are components of the release,** in Rust:
 `sharded-kv.wasm`, `directory.wasm`, `map-operator.wasm`, `tree.wasm`, `big-room.wasm` and `db.wasm`. This SDK has their
@@ -144,7 +144,7 @@ an actor, a front, a test or plain Node. A call returns a result and never
 throws for what the callee or the network did; `client.batch` sends several
 at once over `callMany` and keeps order and the limit of 16. Actors can answer
 failures with `problem(409, "code", "message", details)`, an opt-in envelope
-the Rust SDK reads and writes too. The raw `actors.call` stays. See `docs/typed-clients.md` in the
+the Rust SDK reads and writes too. The raw `actors.call` stays. See `docs/build/typed-clients.md` in the
 repository (the typed clients guide).
 
 ## Several outbound requests at once
@@ -299,7 +299,7 @@ is a front over the `todos` class of
 ## Key-value and queues
 
 `kv` and `queue` are the clients of the Rust SDK's key-value and queue
-patterns ([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/kv-and-queues.md#typescript),
+patterns ([guide](https://docs.wasmkeep.dev/build/kv-and-queues.html#typescript),
 [ADR 0015](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/adr/0015-kv-and-queues-as-sdk-patterns.md)). Only
 the fixed-count client side is in TypeScript: the fixed-count shard and queue classes are deployed
 as the Rust components from [`examples/jobs`](https://github.com/WasmKeep/wasmkeep/tree/v0.31.0/examples/jobs)
@@ -338,13 +338,13 @@ Versions, ids and times are `number`s; failures throw `kv.KvError` or
 `queue.QueueError` with a `kind` (`conflict`, `key-too-long`, `call`,
 `refused`, ...). [`examples/ts-jobs`](https://github.com/WasmKeep/wasmkeep/tree/v0.31.0/examples/ts-jobs) runs against
 the Rust classes; the differences from the Rust API are listed in the
-[guide](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/kv-and-queues.md#typescript).
+[guide](https://docs.wasmkeep.dev/build/kv-and-queues.html#typescript).
 
 ## A database kept by one actor
 
 `db` makes one actor the owner of an app's shared tables, like a
 Cloudflare D1 database
-(the guide is `docs/database.md` in the repository, the design ADR 0029).
+(the guide is `docs/connect/database.md` in the repository, the design ADR 0029).
 Its class is a release's `db.wasm`: deploy it `internal`. Any other actor of the app brings the
 schema and sends SQL, with every value bound:
 
@@ -377,7 +377,7 @@ either talks to the other
 ## PostgreSQL
 
 `@wasmkeep/sdk/pg` reaches an external PostgreSQL through a binding the
-app declares in `[connections]` (the guide is `docs/connect-postgres.md`
+app declares in `[connections]` (the guide is `docs/connect/postgres.md`
 in the repository, the design ADR 0032). The node holds
 the URL and its password; the code names the binding. Actors and fronts
 alike:
@@ -440,7 +440,7 @@ vectors (`crates/wasmkeep-sdk/src/pg/*-vectors.txt`).
 
 `@wasmkeep/sdk/redis` reaches an external Redis or Valkey through a
 binding of `kind = "redis"` in `[connections]` (the guide is
-`docs/connect-redis.md` in the repository). Actors and
+`docs/connect/redis.md` in the repository). Actors and
 fronts alike:
 
 ```ts
@@ -488,7 +488,7 @@ functions.
 
 `@wasmkeep/sdk/mysql` reaches an external MySQL or MariaDB through a
 binding of `kind = "mysql"` in `[connections]` (the guide is
-`docs/connect-mysql.md` in the repository). The shape of
+`docs/connect/mysql.md` in the repository). The shape of
 `@wasmkeep/sdk/pg`, with `?` parameters:
 
 ```ts
@@ -521,7 +521,7 @@ SDK's `mysql` module has the same functions.
 
 `@wasmkeep/sdk/nats` reaches an external NATS server or cluster through a
 binding of `kind = "nats"` in `[connections]` (the guide is
-`docs/connect-nats.md` in the repository): publish, and
+`docs/connect/nats.md` in the repository): publish, and
 request with one reply. No subscribe.
 
 ```ts
@@ -560,25 +560,25 @@ engines, pre-initialized with your bundle:
   `crypto.randomUUID` and `crypto.getRandomValues`,
   UTF-8 `TextEncoder`/`TextDecoder` and a `console` writing to stdout and
   stderr, as on the other engine; the node logs both
-  ([what actors print](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/monitoring.md#what-actors-print)).
+  ([what actors print](https://docs.wasmkeep.dev/operate/monitoring.html#what-actors-print)).
 - **StarlingMonkey**, with `--engine starlingmonkey`
   ([ComponentizeJS](https://github.com/bytecodealliance/ComponentizeJS)):
   those Web APIs, and faster on JavaScript-heavy code, for components of
   about 13 MB and about 4.7× the memory per resident actor. Its engine,
   SpiderMonkey, is MPL-2.0: a component built this way contains it, so
   distributing the component requires making SpiderMonkey's source
-  available ([legal](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/legal.md)).
+  available ([legal](https://docs.wasmkeep.dev/about/legal.html)).
 
 **Make ids, tokens and anything random in a handler,** not at the top of a module: that code runs
 once, at the build, and every actor and request would have its result. Use `crypto` for a secret,
 never `Math.random`
-([more](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/languages.md)).
+([more](https://docs.wasmkeep.dev/build/languages.html)).
 
 Code that uses a global QuickJS lacks fails with an error that says to
 build with `--engine starlingmonkey`: at build time if module code uses
 it, otherwise from the handler that does. The first load of a component
 on a node compiles it (cached afterwards). See
-[TypeScript engines](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/languages.md#typescript-on-quickjs) for the
+[TypeScript engines](https://docs.wasmkeep.dev/build/languages.html#quickjs-or-starlingmonkey) for the
 measurements and the full list.
 
 ## Tests in which a node dies
@@ -679,7 +679,7 @@ many **leaf** actors each take a share of the adds, keep a small sum and pass
 it up every couple of seconds to a **sum** actor, the root, which holds the
 total a little late. Deploy a release's `tree.wasm` as both classes and its
 `directory.wasm` as the directory's
-([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/designing-for-hot-actors.md#add-into-an-aggregation-tree)).
+([guide](https://docs.wasmkeep.dev/build/hot-actors.html#count-across-many-callers)).
 
 ```ts
 import { aggregate } from "@wasmkeep/sdk";
@@ -710,7 +710,7 @@ same vectors. `examples/ts-page-views` in the repository runs it.
 
 Deploy a release's `big-room.wasm` as the internal classes `room`, `pusher`, `edge` and `relay`, and its
 `directory.wasm`
-([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream)).
+([guide](https://docs.wasmkeep.dev/build/live-rooms.html)).
 A stateless front imports `broadcast` from `@wasmkeep/sdk/front` and uses
 `new broadcast.Client("room/name")`. It authorizes HTTP publishes and
 `GET /history?after=e.n` requests before calling `publish` or `history`.
@@ -735,11 +735,11 @@ WebSocket, so `RoomClient` asks the history, twice, and then stops, with the sta
 as `disconnect` makes it, ends it too (`ended`). `connect()` starts again.
 
 `room.serve(req, { path: "/rooms/", who })` answers all three routes of a page for you
-([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/designing-for-hot-actors.md#the-fronts-half)).
+([guide](https://docs.wasmkeep.dev/build/live-rooms.html#write-the-front)).
 
 In the page, `@wasmkeep/sdk/browser` has `live(url, load)`, which loads again after each change, and `openRoom(url)`,
 with the messages and `send`; `@wasmkeep/sdk/react` has them as the hooks `useLive` and `useRoom`
-([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/designing-for-hot-actors.md#the-pages-half)). Both are over
+([guide](https://docs.wasmkeep.dev/build/live-rooms.html#write-the-page)). Both are over
 `RoomClient`.
 
 `RoomClient` also sends, if you give it `publish`, the address of your front's route:

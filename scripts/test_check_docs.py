@@ -48,6 +48,27 @@ class Docs(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn('broken local link', result.stderr)
 
+    def test_our_addresses_outside_the_book_are_checked(self):
+        readme = self.root / 'sdks/x/README.md'
+        readme.parent.mkdir(parents=True)
+        good = (
+            'https://github.com/WasmKeep/wasmkeep/blob/main/docs/guide.md#twice',
+            'https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/guide.md',
+            'https://docs.wasmkeep.dev/guide.html#custom',
+            'https://github.com/WasmKeep/wasmkeep/blob/v0.1.0/docs/gone.md',
+        )
+        readme.write_text(''.join(f'[x]({link})\n' for link in good))
+        self.assertEqual(self.check('# Page\n').returncode, 0)
+        for link, said in (
+            ('https://github.com/WasmKeep/wasmkeep/blob/main/docs/gone.md', 'no page docs/gone.md'),
+            ('https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/guide.md#nope', 'no heading "#nope"'),
+            ('https://docs.wasmkeep.dev/gone.html', 'no page docs/gone.md'),
+        ):
+            readme.write_text(f'[x]({link})\n')
+            result = self.check('# Page\n')
+            self.assertEqual(result.returncode, 1, link)
+            self.assertIn(said, result.stderr, link)
+
 
 if __name__ == '__main__':
     unittest.main()

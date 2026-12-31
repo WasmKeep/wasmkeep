@@ -2,7 +2,7 @@
 
 The [engine](../patterns/workflow) calls the [handler](src/lib.rs)
 once per alarm. The [project](wasmkeep.toml) reuses the
-[order client](../workflows/app). See [named steps](../../docs/named-steps.md)
+[order client](../workflows/app). See [named steps](../../docs/build/named-steps.md)
 for the protocol and limits.
 
 A handler can run twice. The payment provider must remember the first

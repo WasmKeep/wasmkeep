@@ -2,7 +2,7 @@
 
 The [sharded key-value store](../sharded-kv) and an aggregation tree, with
 the app in Zig: the [Zig SDK](../../sdks/zig)'s `wk.kv.MapClient`, `wk.shard.Admin` and `wk.aggregate.Client`
-([guide](../../docs/kv-and-queues.md#zig)). Only the app is Zig: the
+([guide](../../docs/build/kv-and-queues.md#zig)). Only the app is Zig: the
 shard, directory and operator classes are the Rust components of
 [`examples/sharded-kv`](../sharded-kv) (`kv`, `directory` and `operator`), and the tree's
 `leaf` and `sum` classes those of the Rust SDK's aggregation guest, which

@@ -1,13 +1,13 @@
 # Helpers for the tutorial tests, sourced by scripts/test-tutorials.sh before
 # each scripts/tutorials/<name>.sh. A test runs the commands of
-# docs/tutorials/<name>.md as written: each fenced block that follows a
+# the page as written: each fenced block that follows a
 # `<!-- test: ID -->` comment is run by `run ID`, in this one shell, as a
 # reader would paste it into one terminal. The test file adds only the
 # checks of what the page says you should see.
 #
 # A test exits 77 to say it was skipped (a tool it needs is missing).
 
-TUTORIAL=${TUTORIAL:?set TUTORIAL to docs/tutorials/<name>.md}
+TUTORIAL=${TUTORIAL:?set TUTORIAL to the page}
 OUT=
 _out_file=$(mktemp)
 _err_file=$(mktemp)

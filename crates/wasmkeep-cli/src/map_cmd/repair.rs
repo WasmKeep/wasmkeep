@@ -25,8 +25,8 @@ use super::{App, Map, operator_there, wire};
 /// What a component has in it whose shards know that they were put back (the SDK of 0.19
 /// or later, in Rust): the table where each keeps what it last ran as.
 const KNOWS_A_RESTORE: &[u8] = b"wasmkeep_shard_life";
-const OLDER: &str = "https://github.com/wasmkeep/wasmkeep/blob/main/docs/deploy/backup-and-restore.md\
-     #with-classes-in-typescript-or-an-sdk-before-019";
+const OLDER: &str = "https://docs.wasmkeep.dev/operate/backup-and-restore.html\
+     #if-map-repair-leaves-a-map-alone";
 /// How often a call to an operator that failed, or a repair that did not end, is made
 /// again.
 const TRIES: usize = 5;

@@ -1482,7 +1482,7 @@ jobs:
   # release.yml and publish.yml build and publish only a commit with a
   # "full suite" that passed, in a run on main or on the release branch,
   # or a version-bump commit whose parent's did (scripts/ci-gate.sh,
-  # docs/releasing.md). It runs on a push, nightly and by hand; skipped on
+  # docs/about/releasing.md). It runs on a push, nightly and by hand; skipped on
   # a pull request and a merge queue entry, and not a required check.
   # macOS is not in it: it runs nightly and by hand only. The shard matrices are listed beside their aggregators, which
   # accept a matrix skipped as a whole.

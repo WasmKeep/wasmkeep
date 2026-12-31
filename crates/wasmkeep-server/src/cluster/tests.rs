@@ -10411,7 +10411,7 @@ async fn a_process_whose_rounds_ended_still_reads_each_node_every_period() {
 }
 
 /// Each round of the process is timed in `wasmkeep_listing_seconds`, as
-/// each runtime's round was (docs/monitoring.md): once a period.
+/// each runtime's round was (docs/operate/monitoring.md): once a period.
 #[tokio::test]
 async fn each_round_of_the_process_is_timed() {
     let store = Arc::new(SlowNodeReads::default());

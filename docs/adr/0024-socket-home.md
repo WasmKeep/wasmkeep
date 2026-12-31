@@ -5,7 +5,7 @@
   drains on every pass, the safeguard re-read)
 - Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15, accepted and shipped in 0.5.0): a batched actor's hold is parked only once flushed.
 - Date: 2026-11-14
-- Release: [0.4.0](../../ROADMAP.md#m4-operating-a-cluster)
+- Release: [0.4.0](../../ROADMAP.md)
 - Amends: [ADR 0020](0020-one-lease-per-node.md) (section 3, "Release":
   hibernation with open sockets keeps the ownership record) and
   [ADR 0023](0023-the-front.md) ("Socket home: a gate for clustered use":

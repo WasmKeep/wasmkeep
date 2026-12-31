@@ -1001,7 +1001,7 @@ fn maps_say(keepers: &Keepers) -> Vec<String> {
     }));
     says.push(
         "Hold them before you start a node, then check and repair each: \
-         https://github.com/wasmkeep/wasmkeep/blob/main/docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check"
+         https://docs.wasmkeep.dev/operate/backup-and-restore.html#a-sharded-key-value-store-hold-then-check"
             .to_owned(),
     );
     says

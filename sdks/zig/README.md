@@ -65,15 +65,15 @@ each resident actor would use more memory.
 | `req.caller()` | Who sent the request: `.front` (the app's front), `.{ .actor = address }` (another actor) or `.outside` (a client). A client cannot forge it: `if (req.caller() != .front) return wk.reply(403, "forbidden\n", .{});` |
 | `req.host()`, `req.scheme()`, `wk.unavailable()` | The request's authority, or `null`; `"https"` or `"http"`; and the answer to the call that failed just now: 503 with `Retry-After: 1` when trying again may work, else 500. A client chooses the first two: never decide by them what a request may do |
 | `wk.reply(status, fmt, args)`, `wk.replyBytes(status, content_type, body)` | Responses |
-| `wk.env(name)` | The class's configuration value or secret (`deploy --config`, `secrets set`, `serve --env`; last wins; see [`env`](https://github.com/WasmKeep/wasmkeep/blob/main/docs/reference/api.md#interface-env)), or `null` |
+| `wk.env(name)` | The class's configuration value or secret (`deploy --config`, `secrets set`, `serve --env`; last wins; see [`env`](https://docs.wasmkeep.dev/reference/api.html#interface-env)), or `null` |
 | `wk.selfAddress()` | This actor's `Address` (`tenant`, `class`, `name`) |
 | `wk.setHeader(&response, name, value)` | Adds a header to a response |
-| `wk.blobs`: `put`, `get`, `head`, `delete`, `list`, `listAll`, `openRead`, `openWrite`, `linkDownload`, `linkUpload` | [Files](../../docs/files.md); `error.Conflict`, `error.Unavailable`, ... |
-| `wk.db.Client`: `query`, `exec`, `batch`, `read`, `migrations`, `migrate` | The client of a [database kept by one actor](../../docs/database.md): SQL that another actor runs; `error.Sql`, `error.Call`, ... and `wk.db.lastError()`. Add the C SDK's `wasmkeep_db.c` to the build |
-| `wk.pg`: `query`, `exec`, `batch`, `begin` (a `Transaction`) | [PostgreSQL](../../docs/connect-postgres.md) through a connection of the app; `error.Sql`, `error.Timeout`, ... and `wk.pg.lastFailure()`, with the SQLSTATE and if a retry is safe. Add the C SDK's `wasmkeep_connect.c` to the build |
-| `wk.mysql`: `query`, `exec`, `batch` | [MySQL and MariaDB](../../docs/connect-mysql.md), the same way; `wk.mysql.lastFailure()` has the error number |
-| `wk.redis`: `command`, `pipeline`, `atomic` | [Redis and Valkey](../../docs/connect-redis.md), the same way: a `Reply`, whose `value()` has `text`, `int`, `at`, ... |
-| `wk.nats`: `publish`, `publishToStream`, `request` | [NATS](../../docs/connect-nats.md), the same way; `wk.nats.lastFailure()` |
+| `wk.blobs`: `put`, `get`, `head`, `delete`, `list`, `listAll`, `openRead`, `openWrite`, `linkDownload`, `linkUpload` | [Files](../../docs/build/files.md); `error.Conflict`, `error.Unavailable`, ... |
+| `wk.db.Client`: `query`, `exec`, `batch`, `read`, `migrations`, `migrate` | The client of a [database kept by one actor](../../docs/connect/database.md): SQL that another actor runs; `error.Sql`, `error.Call`, ... and `wk.db.lastError()`. Add the C SDK's `wasmkeep_db.c` to the build |
+| `wk.pg`: `query`, `exec`, `batch`, `begin` (a `Transaction`) | [PostgreSQL](../../docs/connect/postgres.md) through a connection of the app; `error.Sql`, `error.Timeout`, ... and `wk.pg.lastFailure()`, with the SQLSTATE and if a retry is safe. Add the C SDK's `wasmkeep_connect.c` to the build |
+| `wk.mysql`: `query`, `exec`, `batch` | [MySQL and MariaDB](../../docs/connect/mysql.md), the same way; `wk.mysql.lastFailure()` has the error number |
+| `wk.redis`: `command`, `pipeline`, `atomic` | [Redis and Valkey](../../docs/connect/redis.md), the same way: a `Reply`, whose `value()` has `text`, `int`, `at`, ... |
+| `wk.nats`: `publish`, `publishToStream`, `request` | [NATS](../../docs/connect/nats.md), the same way; `wk.nats.lastFailure()` |
 | `wk.flush()` | Returns once everything committed so far is durable; `error.Sql` |
 | `wk.deleteSelf()`, `wk.deleteSelfDurable()` | Deletes this actor when the event ends, or now, returning once the delete is durable (`error.Sql`) |
 | `wk.nowMs()` | |
@@ -114,7 +114,7 @@ the C SDK's `wasmkeep_front.c`
 | `req.isWebSocket()`, `wk.handOff(class, name, path)` | A client's WebSocket upgrade, and the answer that opens it on an actor. Check the client and the name first: an `internal` class trusts the path |
 | `req.isChannelHandshake()`, `wk.acceptChannels(req, paths, keep)` | A channel socket, which carries several actors, and the answer that accepts it |
 | `req.isChannel()` | One channel of it, to `wk.handOff` or refuse. `isWebSocket` is false for it |
-| `wk.room.serve(req, rooms)` | Answers a page's three requests to a room (`@wasmkeep/sdk/browser`): you say who may do what ([guide](https://github.com/WasmKeep/wasmkeep/blob/main/docs/designing-for-hot-actors.md#the-fronts-half)) |
+| `wk.room.serve(req, rooms)` | Answers a page's three requests to a room (`@wasmkeep/sdk/browser`): you say who may do what ([guide](https://docs.wasmkeep.dev/build/live-rooms.html#write-the-front)) |
 | `wk.room.Client.join(directory, client, after)` | The answer that hands a client to the edge of a big room that has it |
 
 A front has every client of the SDK. Each request gets a new instance, so it has no
@@ -126,7 +126,7 @@ is in the log.
 
 `wk.fetch` sends one request and waits for its response; `wk.fetchAll`
 sends several
-[at once](https://github.com/WasmKeep/wasmkeep/blob/main/docs/languages.md#several-outbound-requests-at-once)
+[at once](https://docs.wasmkeep.dev/build/languages.html#several-outbound-requests-at-once)
 and waits for all of them. They wrap the C SDK's `wk_http_fetch` and
 `wk_http_fetch_all`, and pass the same shared tests.
 
@@ -170,7 +170,7 @@ _ = try jobs.send("resize 42");
 // In fetch: if (wk.queue.isDelivery(req)) return wk.queue.handleDelivery(req, work);
 ```
 
-The guide is [Key-value and queues](https://github.com/WasmKeep/wasmkeep/blob/main/docs/kv-and-queues.md#zig); the
+The guide is [Key-value and queues](https://docs.wasmkeep.dev/build/kv-and-queues.html#zig); the
 jobs app is [`examples/zig-jobs`](https://github.com/WasmKeep/wasmkeep/tree/main/examples/zig-jobs).
 
 ## Scaling patterns
@@ -197,14 +197,14 @@ _ = try users.put("user:42", "Ada"); // error.Closed if its range kept moving
 try views.add("10.0.0.7", &.{.{ .series = "total", .amount = 1 }});
 ```
 
-The guide is [Key-value and queues](https://github.com/WasmKeep/wasmkeep/blob/main/docs/kv-and-queues.md#zig).
+The guide is [Key-value and queues](https://docs.wasmkeep.dev/build/kv-and-queues.html#zig).
 
-`wk.room.Client` publishes into a [big room](https://github.com/WasmKeep/wasmkeep/blob/main/docs/designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream)
+`wk.room.Client` publishes into a [big room](https://docs.wasmkeep.dev/build/live-rooms.html)
 and reads its history: `publish`, `history`, `historyJson`.
 
 ## Workflows
 
-For [named steps](https://github.com/WasmKeep/wasmkeep/blob/main/docs/named-steps.md),
+For [named steps](https://docs.wasmkeep.dev/build/named-steps.html),
 link `wasmkeep_steps.c`. Use `wk.workflow.initHandler` and `wk.workflow.handle`.
 Set `pub const panic = wk.workflow.panic;` in the root file.
 
@@ -223,7 +223,7 @@ defer status.deinit(); // status.state, .wake_at, .waitingFor(i), .output, .fail
 try orders.sendEvent("order-42", "approved", "");
 ```
 
-The guide is [Workflows](https://github.com/WasmKeep/wasmkeep/blob/main/docs/workflows.md#zig); the jobs app's
+The guide is [Workflows](https://docs.wasmkeep.dev/build/workflows.html#zig); the jobs app's
 order routes use it.
 
 Examples: [counter](https://github.com/WasmKeep/wasmkeep/tree/main/examples/zig-counter),

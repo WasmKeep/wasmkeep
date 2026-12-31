@@ -59,7 +59,7 @@ cargo build --release --target wasm32-wasip2
 
 The result, `target/wasm32-wasip2/release/<name>.wasm`, is a component for
 the `wasmkeep:actor/actor` world; run it with `wasmkeep serve`. The
-[tutorial](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/tutorials/first-actor.md)
+[tutorial](https://docs.wasmkeep.dev/start/first-actor.html)
 goes from an empty directory to an actor whose state survives a restart.
 
 ## What is in the crate
@@ -79,18 +79,18 @@ goes from an empty directory to an actor whose state survives a restart.
 - `problem`: the structured error envelope an actor may answer a failure with
   (`Problem`, `problem::response`, `problem::classify`), the same bytes the
   TypeScript SDK's typed clients write and read
-  (`docs/typed-clients.md` in the repository).
+  (`docs/build/typed-clients.md` in the repository).
 - `client` (feature `client`): typed clients for calls to other actors,
   `contract!` and `record!`; see below.
   It works in a front too.
 - `kv`, `queue`, `workflow`: a key-value store, queues and durable workflows,
   each built from actors
-  ([KV and queues](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/kv-and-queues.md),
-  [workflows](https://github.com/WasmKeep/wasmkeep/blob/v0.31.0/docs/workflows.md)).
+  ([KV and queues](https://docs.wasmkeep.dev/build/kv-and-queues.html),
+  [workflows](https://docs.wasmkeep.dev/build/workflows.html)).
 - `db`: a database kept by one actor, like a Cloudflare D1 database: the
   class's handler and migrations, and the client the app's other actors
   use ([below](#a-database-kept-by-one-actor)).
-- `blobs`: the actor's or the front's files, in the bucket or on the node's disk (`docs/files.md`
+- `blobs`: the actor's or the front's files, in the bucket or on the node's disk (`docs/build/files.md`
   in the repository).
 - `directory`, `broadcast`, `aggregate`, `shard`: a map of ranges to actors, and
   the patterns built on it: rooms past one actor, aggregation trees and
@@ -134,7 +134,7 @@ let reply = cart::Client::new("cart/alice").add_item(&AddItem { sku: "A1".into()
 ```
 
 `client.batch()` sends several operations at once over `call_many`. See
-`docs/typed-clients.md` in the repository for the rules and how Rust differs
+`docs/build/typed-clients.md` in the repository for the rules and how Rust differs
 from TypeScript.
 
 ## Several outbound requests at once
@@ -174,7 +174,7 @@ Headers are ordered pairs whose names compare without case:
 ## A database kept by one actor
 
 `db` makes one actor the owner of an app's shared tables
-(the guide is `docs/database.md` in the repository, the design ADR 0029).
+(the guide is `docs/connect/database.md` in the repository, the design ADR 0029).
 The class mounts the handler and lists its schema; deploy it `internal`:
 
 ```rust
@@ -225,7 +225,7 @@ format: either talks to the other
 ## PostgreSQL
 
 `pg` reaches an external PostgreSQL through a binding the app declares in
-`[connections]` (the guide is `docs/connect-postgres.md` in the
+`[connections]` (the guide is `docs/connect/postgres.md` in the
 repository, the design ADR 0032). The node holds the URL
 and its password; the code names the binding. Actors and fronts alike:
 
@@ -286,7 +286,7 @@ the same vectors (`src/pg/*-vectors.txt`). A component imports
 ## Redis and Valkey
 
 `redis` reaches an external Redis or Valkey through a binding of
-`kind = "redis"` (the guide is `docs/connect-redis.md` in the repository).
+`kind = "redis"` (the guide is `docs/connect/redis.md` in the repository).
 Actors and fronts alike:
 
 ```rust
@@ -317,7 +317,7 @@ functions, and is deployed only once every node carries it.
 ## MySQL
 
 `mysql` reaches an external MySQL or MariaDB through a binding of
-`kind = "mysql"` (the guide is `docs/connect-mysql.md` in the repository).
+`kind = "mysql"` (the guide is `docs/connect/mysql.md` in the repository).
 The shape of `pg`, with `?` parameters:
 
 ```rust
@@ -346,7 +346,7 @@ deployed only once every node carries it.
 ## NATS
 
 `nats` reaches an external NATS server or cluster through a binding of
-`kind = "nats"` (the guide is `docs/connect-nats.md` in the repository):
+`kind = "nats"` (the guide is `docs/connect/nats.md` in the repository):
 publish, and request with one reply. No subscribe.
 
 ```rust

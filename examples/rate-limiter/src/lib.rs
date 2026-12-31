@@ -8,8 +8,9 @@
 //! - `GET /` shows the current window without taking from it.
 //!
 //! The first request of a window sets an alarm for its end. The alarm closes
-//! the window; if the window saw no requests beyond the first, the key is
-//! idle and the actor deletes itself, so unused keys cost nothing.
+//! the window. If the window saw no requests beyond the first, or none came
+//! since the last one closed, the key is idle and the actor deletes itself,
+//! so unused keys cost nothing.
 
 use wasmkeep_sdk::http::{self, IncomingRequest, Method, ResponseOutparam};
 use wasmkeep_sdk::{Actor, SqlError, Value, alarms, now_ms, params, storage};
@@ -77,9 +78,13 @@ impl Actor for RateLimiter {
     }
 
     fn on_alarm() -> Result<(), String> {
-        let idle = matches!(window(), Ok(Some((_, _, used))) if used <= 1);
+        let busy = matches!(window(), Ok(Some((_, _, used))) if used > 1);
         storage::exec("DELETE FROM win", &[]).map_err(|e| e.to_string())?;
-        if idle {
+        if busy {
+            // Look again later. A request before then opens a window, whose own
+            // alarm takes the place of this one.
+            alarms::set_alarm(now_ms() + DEFAULT_WINDOW_MS as u64);
+        } else {
             // Nobody is using this key: drop the whole actor.
             storage::delete_self();
         }

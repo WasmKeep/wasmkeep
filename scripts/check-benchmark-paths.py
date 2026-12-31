@@ -80,22 +80,17 @@ REVIEWED_PATHS = {
     CHANGELOG: {"/setup", "/user", "/api/live", "/api/team", "/history", "/about", "/rooms/lobby", "/rooms/lobby/join"},
     # Public ingress-policy grammar and literal HTTP route examples (ADR 0036).
     "docs/adr/0036-per-node-ingress-rate-limits.md": {"/api/*", "/api/", "/api", "/s", "/m", "/h"},
-    # Addresses of pages that went, redirected by the site.
-    "docs/book.toml": {
-        "/dogfood.html", "/benchmarks-archive.html", "/deploy/upgrading-before-0.15.html",
-        *(f"/deploy/upgrading-to-0.{v}.html" for v in range(4, 27)),
-    },
     "docs/adr/0029-a-database-client-as-an-sdk-pattern.md": {"/wasmkeep-db/v1/migrate"},
     # Addresses of a site of files: its pages, a header rule's folder, old addresses that lead on.
     "docs/adr/0030-files-and-static-assets.md": {"/about"},
-    "docs/build/static-site.md": {"/about", "/about.html", "/old", "/guide/"},
-    "docs/cluster-deploying.md": {"/about"},
-    "docs/static-assets.md": {
+    "docs/build/static-site.md": {"/about", "/about.html", "/old", "/guide/", "/guide"},
+    "docs/deploy/deploying.md": {"/about"},
+    "docs/build/static-assets.md": {
         "/about", "/about/", "/about.html", "/old", "/old/", "/old/*", "/old/start?q=1",
         "/docs", "/docs/", "/docs/*", "/docs-old/", "/docs/start?q=1",
     },
-    "docs/designing-for-hot-actors.md": {"/stats", "/rooms/", "/rooms/lobby", "/rooms/lobby/join"},
-    "docs/project-file.md": {"/signin", "/about", "/old", "/api/*", "/api/", "/api", "/s", "/m", "/h", "/a%2Fb", "/a/b"},
+    "docs/build/live-rooms.md": {"/stats", "/rooms/", "/rooms/lobby", "/rooms/lobby/join"},
+    "docs/reference/project-file.md": {"/signin", "/about", "/old", "/api/*", "/api/", "/api", "/s", "/m", "/h", "/a%2Fb", "/a/b"},
     "bench/compare/src/main.rs": {"/actor/counter/{name}", "/counter/{name}", "/work"},
     "bench/compare/src/cluster.rs": {
         "/actor/counter/{name}", "/counter/{name}",
@@ -162,12 +157,18 @@ REVIEWED_PATHS = {
     "bench/celld/cluster.js": {"/ledger/", "/ledger/{name}"},
     "bench/workerd/config.capnp": {"/workerd/workerd.capnp"},
     "bench/workerd/counter.js": {"/counter/", "/counter/{name}"},
-    "docs/benchmarks.md": {"/work"},
-    "docs/concepts.md": {"/history?limit=20"},
+    "docs/about/benchmarks.md": {"/work"},
+    "docs/build/concepts.md": {"/history?limit=20"},
     # A route of the examples of a sharded map.
-    "docs/kv-and-queues.md": {"/setup"},
+    "docs/build/sharded-maps.md": {"/setup"},
+    # The user of a connection's URL (`postgres://shop:PASSWORD@...`), and a bucket's path in one.
+    "docs/connect/postgres.md": {"/shop", "/USER"},
+    "docs/connect/mysql.md": {"/shop", "/USER"},
+    "docs/connect/nats.md": {"/shop"},
+    "docs/connect/redis.md": {"/app"},
+    "docs/connect/s3.md": {"/my-bucket/images"},
     # The scheduled report handler's HTTP route, not a local directory.
-    "docs/scheduled-jobs.md": {"/daily"},
+    "docs/build/scheduled-jobs.md": {"/daily"},
     # Historical scheduler protocol route in the ADR, not a local directory.
     "docs/adr/0062-scheduled-jobs-in-a-version.md": {"/wasmkeep-jobs/v1/"},
     "docs/deploy/three-nodes.md": {"/var/lib/wasmkeep/data", "/var/lib/wasmkeep/cache"},
@@ -183,7 +184,7 @@ REVIEWED_PATHS = {
         "/var/backups/wasmkeep", "/var/backups/wasmkeep/2027-01-31-0300/state",
     },
     # A route of the page as it was before 0.19 (--range reads old commits too).
-    "docs/tutorials/first-actor.md": {"/?who=alice"},
+    "docs/start/first-actor.md": {"/?who=alice"},
     # The route of the example that the test kit's page tests.
     "docs/build/testing.md": {"/orders"},
     # The React tutorial's source files: URL paths and a regular expression
@@ -220,11 +221,11 @@ REVIEWED_LITERALS = {
     # The names that a front lets in, as a pattern.
     "docs/build/react.md": ("(/^[a-z0-9-]{1,32}$/.test(list)",),
     # A step in a cron expression, not a filename.
-    "docs/project-file.md": ("`*/5 * * * *`",),
+    "docs/reference/project-file.md": ("`*/5 * * * *`",),
     # A Redis URL's database index, not a filename.
-    "docs/connect-redis.md": ("`/0` to `/9999`",),
+    "docs/connect/redis.md": ("`/0` to `/9999`",),
     # Where the first hour installs the binary: a common place in anyone's home.
-    "docs/tutorials/first-actor.md": ("~/.local/bin/", "~/.local/bin", "${f%.tar.gz}/wasmkeep"),
+    "docs/start/first-actor.md": ("~/.local/bin/", "~/.local/bin", "${f%.tar.gz}/wasmkeep"),
     # A certificate's subject, as openssl writes it.
     "docs/deploy/https.md": ("-subj /CN=shop.example.com",),
     "docs/deploy/single-node.md": (
@@ -247,7 +248,7 @@ REVIEWED_LITERALS = {
         '$(dirname "$0")/..',
     ),
     # The lines of the project file that `sed` changes.
-    "docs/tutorials/first-app.md": (r"/^\[front\]/,/^watch/",),
+    "docs/start/first-app.md": (r"/^\[front\]/,/^watch/",),
     # The same reviewed expressions in the one-node bucket comparison's runner.
     "bench/bucket.sh": (
         "'s/^Model name: *//p'",

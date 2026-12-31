@@ -22,6 +22,9 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
 
+mod send;
+pub(crate) use send::{SendError, send};
+
 use pinning::{Identity, Pin32, PinSet};
 use wasmkeep_cluster::lease::Until;
 use wasmkeep_cluster::membership::NodeInfo;
@@ -503,8 +506,12 @@ pub(crate) fn handshake_refused(error: &(dyn std::error::Error + 'static)) -> bo
 /// this side: then this, not [`handshake_refused`], is what arrives. Its
 /// `is_canceled` is private, so the kind is read from the message, which
 /// the pinned version writes as `client error (Canceled)`.
-pub(crate) fn request_unsent(error: &hyper_util::client::legacy::Error) -> bool {
-    error.to_string() == "client error (Canceled)"
+/// [`SendError::Lost`] is that same case, when the client did not say so.
+pub(crate) fn request_unsent(error: &SendError) -> bool {
+    match error {
+        SendError::Client(e) => e.to_string() == "client error (Canceled)",
+        SendError::Lost => true,
+    }
 }
 
 /// `host:port` of an `https://` address, lowercased, the port 443 if not
@@ -566,7 +573,9 @@ impl tower_service::Service<Uri> for ClusterConnector {
             }),
             Some("http") => {
                 let connecting = tower_service::Service::call(&mut self.http, uri);
-                Box::pin(async move { Ok(ClusterConn::Plain(connecting.await?)) })
+                Box::pin(
+                    async move { Ok(ClusterConn::Plain(connecting.await?, send::Alive::new())) },
+                )
             }
             // Never plaintext to an address published as TLS.
             Some("https") => match self.tls.clone() {
@@ -616,7 +625,10 @@ impl ClusterConnector {
             let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(name, tcp))
                 .await
                 .map_err(|_| "TLS handshake with the node timed out")??;
-            Ok(ClusterConn::Tls(Box::new(TokioIo::new(stream))))
+            Ok(ClusterConn::Tls(
+                Box::new(TokioIo::new(stream)),
+                send::Alive::new(),
+            ))
         }
     }
 }
@@ -652,18 +664,21 @@ fn tls_config(
 #[derive(Debug)]
 pub(crate) enum ClusterConn {
     /// Plain HTTP.
-    Plain(TokioIo<TcpStream>),
+    Plain(TokioIo<TcpStream>, send::Alive),
     /// Mutual TLS to a peer's cluster listener.
-    Tls(Box<TokioIo<tokio_rustls::client::TlsStream<TcpStream>>>),
+    Tls(
+        Box<TokioIo<tokio_rustls::client::TlsStream<TcpStream>>>,
+        send::Alive,
+    ),
 }
 
 impl Connection for ClusterConn {
     fn connected(&self) -> Connected {
         match self {
-            Self::Plain(s) => s.connected(),
-            Self::Tls(s) => {
+            Self::Plain(s, alive) => s.connected().extra(alive.end()),
+            Self::Tls(s, alive) => {
                 let (tcp, session) = s.inner().get_ref();
-                let connected = tcp.connected();
+                let connected = tcp.connected().extra(alive.end());
                 match session.peer_certificates().and_then(|c| c.first()) {
                     Some(cert) => connected.extra(PeerPin(pinning::fingerprint(cert))),
                     None => connected,
@@ -680,8 +695,8 @@ impl Read for ClusterConn {
         buf: ReadBufCursor<'_>,
     ) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            Self::Plain(s, _) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s, _) => Pin::new(s.as_mut()).poll_read(cx, buf),
         }
     }
 }
@@ -693,29 +708,29 @@ impl Write for ClusterConn {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            Self::Plain(s, _) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s, _) => Pin::new(s.as_mut()).poll_write(cx, buf),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_flush(cx),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            Self::Plain(s, _) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s, _) => Pin::new(s.as_mut()).poll_flush(cx),
         }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            Self::Plain(s, _) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s, _) => Pin::new(s.as_mut()).poll_shutdown(cx),
         }
     }
 
     fn is_write_vectored(&self) -> bool {
         match self {
-            Self::Plain(s) => s.is_write_vectored(),
-            Self::Tls(s) => s.is_write_vectored(),
+            Self::Plain(s, _) => s.is_write_vectored(),
+            Self::Tls(s, _) => s.is_write_vectored(),
         }
     }
 
@@ -725,8 +740,8 @@ impl Write for ClusterConn {
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
         match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_write_vectored(cx, bufs),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            Self::Plain(s, _) => Pin::new(s).poll_write_vectored(cx, bufs),
+            Self::Tls(s, _) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
         }
     }
 }
@@ -791,7 +806,7 @@ mod tests {
         let mut c = ClusterConnector::plain();
         let uri: Uri = format!("http://{addr}/").parse().unwrap();
         let conn = c.call(uri).await.unwrap();
-        assert!(matches!(conn, ClusterConn::Plain(_)));
+        assert!(matches!(conn, ClusterConn::Plain(..)));
         // The same address published as TLS: never reached in plaintext.
         let uri: Uri = format!("https://{addr}/").parse().unwrap();
         let err = c.call(uri).await.unwrap_err();
@@ -852,7 +867,7 @@ mod tests {
 
     /// Refreshes `tls` with `nodes`, all heartbeats written now and live
     /// for a minute.
-    fn refresh(tls: &ClusterTls, nodes: &Listed) -> bool {
+    pub(super) fn refresh(tls: &ClusterTls, nodes: &Listed) -> bool {
         let now = now_ms();
         let listed: Vec<NodeInfo> = nodes
             .iter()
@@ -862,7 +877,9 @@ mod tests {
     }
 
     /// A port for node `id`'s cluster listener, and its identity.
-    async fn listener(id: &str) -> (ClusterTls, tokio::net::TcpListener, std::net::SocketAddr) {
+    pub(super) async fn listener(
+        id: &str,
+    ) -> (ClusterTls, tokio::net::TcpListener, std::net::SocketAddr) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let tls = ClusterTls::generate(id, &format!("https://{addr}")).unwrap();
@@ -871,7 +888,7 @@ mod tests {
 
     /// Accepts one TLS connection as `server`: the handshake's outcome
     /// comes back on the handle.
-    fn accept_one(
+    pub(super) fn accept_one(
         server: &ClusterTls,
         listener: tokio::net::TcpListener,
     ) -> tokio::task::JoinHandle<Result<(), String>> {
@@ -896,7 +913,7 @@ mod tests {
         let accepted = accept_one(&b, listener);
         let mut c = ClusterConnector::new(Some(Arc::clone(&a)), false);
         let conn = c.call(format!("https://{addr}/").parse().unwrap()).await;
-        assert!(matches!(conn, Ok(ClusterConn::Tls(_))), "{conn:?}");
+        assert!(matches!(conn, Ok(ClusterConn::Tls(..))), "{conn:?}");
         // b accepted a's certificate: a's pin is live.
         assert_eq!(accepted.await.unwrap(), Ok(()));
         // Plain addresses are still reached in plaintext.
@@ -909,7 +926,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(matches!(conn, ClusterConn::Plain(_)));
+        assert!(matches!(conn, ClusterConn::Plain(..)));
     }
 
     #[tokio::test]
@@ -963,7 +980,7 @@ mod tests {
         assert!(early.await.is_ok(), "lapse not reported");
         refresh(&a, &nodes);
         let conn = call.await.unwrap();
-        assert!(matches!(conn, Ok(ClusterConn::Tls(_))), "{conn:?}");
+        assert!(matches!(conn, Ok(ClusterConn::Tls(..))), "{conn:?}");
         assert_eq!(accepted.await.unwrap(), Ok(()));
     }
 

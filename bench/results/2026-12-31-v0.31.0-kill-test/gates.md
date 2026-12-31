@@ -39,7 +39,7 @@ About six hours if nothing is run again. *Paused owner* and *moving clock* run o
 
 Four ledgers with 32 callers each and twenty with one caller, in a class with `writes = "gated"`, on three nodes that are killed in
 turn (`bench/kill/gated.py`). `gated_check.py` judges, from the callers' logs, the receiver's log and the readings. The mode promises
-that [nobody is told of a write that can still be lost](../../../docs/what-saved-means.md#opt-in-to-gated-writes). So:
+that [nobody is told of a write that can still be lost](../../../docs/build/what-saved-means.md#gated-writes). So:
 
 - **Nothing that was told is lost or renumbered.** Each number in an answer, on a socket, in another actor's rows after a call, and in a
   request that the receiver got, stands with the same operation in every later reading: after each kill, at the end from the bucket at

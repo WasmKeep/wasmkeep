@@ -60,8 +60,8 @@ outbound HTTP (`wasi:http/outgoing-handler`): the host resolves the name,
 refuses private and reserved addresses unless the operator opened a range
 with `--allow-outbound`, refuses the ports browsers block, checks TLS
 against the name, and allows 16 requests in flight per actor and 256 per
-node ([concepts](../concepts.md#what-an-actor-cannot-do),
-[security](../security.md)). Toolchains import `wasi:sockets` anyway, so
+node ([concepts](../build/concepts.md#what-an-actor-cannot-do),
+[security](../reference/security.md)). Toolchains import `wasi:sockets` anyway, so
 the host links it inert: every socket and lookup is refused.
 
 The question asked: *if an app needs an external database, is HTTP
@@ -70,7 +70,7 @@ database or broker that exists outside the cluster and outlives it:
 PostgreSQL, MySQL, Redis or Valkey, NATS. It is shared with other systems,
 holds more than 1 GB, takes many writers at once, or answers queries
 across every entity, which actors do not
-([actors or a database](../failover-and-scaling.md#actors-or-a-database)).
+([actors or a database](../operate/failover-and-scaling.md#actors-or-a-database)).
 
 [ADR 0029](0029-a-database-client-as-an-sdk-pattern.md) answers a
 different need: tables several actors share, kept *inside* the cluster by
@@ -285,7 +285,7 @@ change while connectors are young (arrays, composite types, streamed
 rows), and a 0.x package of its own can break without touching the
 actor package that every built component imports. Adding the imports to
 the worlds changes nothing for a component that does not use them
-([versions](../languages.md#versions)). Every copy of the WIT carries
+([versions](../build/languages.md#upgrading-an-sdk)). Every copy of the WIT carries
 it.
 
 **What `0.1.0` holds.** `0.1.0` is exactly the interface `types` and the
@@ -876,10 +876,10 @@ These are the semantics to state plainly in the guide:
 - **No two-phase commit.** Nothing makes an actor's SQLite write and an
   external write happen together. Either can land without the other.
 - **At least once.** An event can run again: a client retries a `503`
-  that may have run ([failover](../failover-and-scaling.md#what-callers-get-meanwhile)),
+  that may have run ([failover](../operate/failover-and-scaling.md#what-callers-see)),
   an alarm is retried until it succeeds
-  ([alarms](../concepts.md#alarms)), a workflow step is retried
-  ([workflows](../workflows.md#two-rules)), and after a node dies its
+  ([alarms](../build/concepts.md#alarms)), a workflow step is retried
+  ([workflows](../build/workflows.md#the-two-rules)), and after a node dies its
   actor's event may run again on another node. Its external writes then
   happen again. They need an **idempotency key**: a unique column and
   `INSERT ... ON CONFLICT DO NOTHING` in Postgres, `SET key value NX` in

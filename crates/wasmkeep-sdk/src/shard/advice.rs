@@ -517,7 +517,7 @@ impl<'a> Advisor<'a> {
                 Some(
                     "A repair does nothing more here. Next: put back the shard, the keeper or the \
                      directory that a line names to a point where it agrees with the others: \
-                     docs/deploy/backup-and-restore.md, \"What is left to you\"."
+                     docs/operate/backup-and-restore.md, \"What is left to you\"."
                         .into(),
                 )
             }),

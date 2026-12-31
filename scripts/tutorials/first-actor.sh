@@ -1,4 +1,4 @@
-# docs/tutorials/first-actor.md, the first hour, as someone who never cloned
+# docs/start/first-actor.md, the first hour, as someone who never cloned
 # the repository has it: a release-like tarball checked and installed in an
 # empty home, `wasmkeep new`, dev, the changed handler, a restart, three
 # nodes, a kill -9, a backup and its restore. In Rust from start to end, and

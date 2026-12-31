@@ -9,7 +9,7 @@
 //! writes a project its registries can build. A `wasmkeep` built from a
 //! checkout writes its version too; until that version is on the
 //! registries, build such a project against the checkout's SDK
-//! (docs/tutorials/first-actor.md says how).
+//! (docs/start/first-actor.md says how).
 
 use std::path::{Path, PathBuf};
 
@@ -272,7 +272,7 @@ fn part(lang: Lang, front: bool) -> Part {
 
 fn project_file(plan: &Plan) -> String {
     let mut out = format!(
-        "# The project file (https://docs.wasmkeep.dev/project-file.html):\n\
+        "# The project file (https://docs.wasmkeep.dev/reference/project-file.html):\n\
          # `wasmkeep dev` runs this app locally, `wasmkeep deploy --bucket ...`\n\
          # deploys exactly it.\n\n\
          [app]\n\

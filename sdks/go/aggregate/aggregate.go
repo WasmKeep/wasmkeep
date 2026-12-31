@@ -15,7 +15,7 @@
 // answer the host marks as of unknown outcome) is never sent again, since
 // it would count twice.
 //
-// [languages]: https://github.com/WasmKeep/wasmkeep/blob/main/docs/languages.md
+// [languages]: https://docs.wasmkeep.dev/build/languages.html
 package aggregate
 
 import (

@@ -1,4 +1,4 @@
-# The project file (docs/project-file.md, ADR 0026): the Go front over the
+# The project file (docs/reference/project-file.md, ADR 0026): the Go front over the
 # `todos` class of examples/todo-front.
 
 [app]

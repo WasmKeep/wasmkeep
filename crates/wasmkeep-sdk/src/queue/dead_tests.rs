@@ -209,7 +209,7 @@ fn a_start_does_not_build_the_index_over_very_many_letters() {
     assert!(!storage::query(index, &[]).unwrap().is_empty());
 }
 
-/// The procedure of docs/kv-and-queues.md for a letter: send it again, then delete it.
+/// The procedure of docs/build/kv-and-queues.md for a letter: send it again, then delete it.
 /// It must not send the empty body that stands for one left out.
 #[test]
 fn a_body_left_out_is_told_from_an_empty_one() {

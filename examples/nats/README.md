@@ -3,7 +3,7 @@
 An actor per customer (`orders/<customer>`) that publishes its orders to a
 NATS JetStream stream, and asks a pricing service for quotes, through the
 app's connection binding `events`
-([guide](../../docs/connect-nats.md),
+([guide](../../docs/connect/nats.md),
 [ADR 0032](../../docs/adr/0032-external-databases-and-brokers.md)). The
 node holds the server's URL and credentials; the actor only names the
 binding, with [`wasmkeep_sdk::nats`](../../crates/wasmkeep-sdk/src/nats.rs).

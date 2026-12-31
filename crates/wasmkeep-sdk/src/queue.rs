@@ -46,7 +46,7 @@
 //! in a cluster). That allows roughly 18 writes a second with nodes next to their
 //! bucket, under 2 from a desktop to R2. Those figures are the durable
 //! write latencies measured on the actor soak, not on queues alone; see
-//! the [limits](https://github.com/wasmkeep/wasmkeep/blob/main/docs/kv-and-queues.md#limits).
+//! the [limits](https://docs.wasmkeep.dev/build/kv-and-queues.html#limits).
 //! [`Client::send_batch`] shares one write; several queues (by key hash)
 //! multiply it. A push delivery holds the queue's event while the consumer
 //! runs. Ordering is by visibility time then id, so FIFO only with one

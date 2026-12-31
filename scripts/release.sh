@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The release, in three steps (docs/releasing.md):
+# The release, in three steps (docs/about/releasing.md):
 #
 #   scripts/release.sh prepare X.Y.Z [--base BRANCH]
 #       Bumps every version on a new branch from origin/BRANCH (main by

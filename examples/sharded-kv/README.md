@@ -135,14 +135,14 @@ printf 'users 7\norders 3\n' |
 ```
 
 Take the hold out and deploy with `--lift-hold kv` once every map is clean
-([back up and restore](../../docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
+([back up and restore](../../docs/operate/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
 
 ## Run on three nodes
 
 Build as above. Use a fresh bucket/prefix for this demo and the same
 `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` and optional
 `AWS_ENDPOINT` on all nodes. For a local S3 service, also set
-`AWS_ALLOW_HTTP=true`; see [Running a cluster](../../docs/cluster.md).
+`AWS_ALLOW_HTTP=true`; see [Running a cluster](../../docs/operate/cluster.md).
 The following local-only demo starts three processes with separate data
 folders on one machine, sharing the bucket and token file:
 
@@ -169,7 +169,7 @@ Repeat setup, writes, split and merge above with ports 8081, 8082 or 8083.
 Use different app actor names for the writer and operator so they can run
 concurrently. Every node can route to every actor; three nodes do not imply
 three shards. For separate machines use reachable addresses and the
-[mutual TLS cluster listener](../../docs/cluster.md),
+[mutual TLS cluster listener](../../docs/operate/cluster.md),
 not this loopback plaintext configuration. Stop the demo processes with
 `kill $(cat .wasmkeep/sharded-kv/node-*.pid)`.
 

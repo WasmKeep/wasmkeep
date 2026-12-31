@@ -1,19 +1,15 @@
 # A static site
 
-Put your HTML on your own server now and add an API later. WasmKeep is
-a good fit when the pages, actors and API belong to one app. Every node
-serves files without waking an actor. With a bucket, you deploy and roll
-back files and code together. The deploy makes Brotli and gzip copies
-of HTML, CSS and JavaScript when they save at least 10%.
-
-For files alone, a static host is less work. For readers around the world,
-a CDN keeps copies nearby. See [what it costs to run](../deploy/cost.md).
+Serve your HTML from your own server, and add an API later in the same app. If
+you only have files, a static host is less work. If your readers are all over
+the world, use a CDN.
 
 ## 1. The smallest site
 
-[Install WasmKeep](../../README.md#install) on Linux. Start in an empty folder.
-Already have HTML? Skip the first two lines and replace `public` with
-your folder's name. Keep secrets outside it.
+[Install WasmKeep](../../README.md#install). Start in an empty folder. If you
+already have HTML, skip the first two lines and put your folder's name in place
+of `public`. **Everything in that folder becomes public: keep secrets out of
+it.**
 
 ```bash
 mkdir public
@@ -29,18 +25,13 @@ EOF
 wasmkeep dev
 ```
 
-When you see `listening on http://127.0.0.1:8080`, run this in another terminal.
+Open <http://127.0.0.1:8080/>. Stop with Ctrl-C.
 
-```bash
-curl -s http://127.0.0.1:8080/
-# <!doctype html><title>Home</title><h1>Hello</h1>
-```
-
-Open <http://127.0.0.1:8080/>, then stop `dev` with Ctrl-C.
-Create an [S3-compatible bucket](../deploy/buckets.md) and set
-[your provider's variables](../deploy/three-nodes.md#connection-settings-by-provider).
-Replace `my-bucket` with its name. Use a new app name for a new site.
-Check the list and type `y` to deploy. Then [start the server](#6-online).
+To put it online, you need an [S3-compatible bucket](../deploy/buckets.md) and
+[your provider's
+variables](../deploy/buckets.md#connection-settings-by-provider). Give a new site
+its own `name`: a deploy replaces the app that has it. Use your bucket's name,
+check the list of files, and type `y`:
 
 ```bash
 wasmkeep deploy --bucket s3://my-bucket/wasmkeep
@@ -54,10 +45,11 @@ Deploy these assets? [y/N] y
 acme/site: version ... is current (deploy 1)
 ```
 
+Then [start the server](#6-put-it-online).
+
 ## 2. With a generator
 
-Point `dir` at the built site, relative to the [project file](../project-file.md).
-For Vite with an npm build script, replace `[assets]` with this section.
+Set `dir` to the folder that your tool writes. For Vite:
 
 ```toml
 [assets]
@@ -67,11 +59,11 @@ watch = ["src", "index.html"]
 immutable = ["assets/"]
 ```
 
-`dev` and `deploy` run the build. In `dev`, changing `src/` or `index.html`
-runs it again. Use `immutable` only for folders where each file name has
-a content hash, as in `assets/main-B9NGg959.js`. New contents need a new name.
+`dev` and `deploy` run the build. `dev` runs it again when a `watch` path
+changes.
 
-Other generators need other values.
+**Use `immutable` only for folders where each file name has a content hash,**
+such as `assets/main-B9NGg959.js`. Browsers keep these files for a year.
 
 | Made with | Set in the framework | `dir` | `not-found` | `immutable` |
 | --- | --- | --- | --- | --- |
@@ -80,33 +72,25 @@ Other generators need other values.
 | SvelteKit, every page prerendered | `adapter-static` with `fallback: '404.html'`; `prerender = true` | `build` | `404` | `_app/immutable/` |
 | SvelteKit, single-page app | `adapter-static` with `fallback: 'index.html'`; `ssr = false` | `build` | `spa` | `_app/immutable/` |
 | Astro | Nothing | `dist` | `404` | `_astro/` |
-| Next.js | `output: 'export'` | `out` | `404` | `_next/static/` |
-| Nuxt, with `nuxi generate` | Nothing | `.output/public` | `404` | Leave out |
+| Next.js | `output: 'export'`, without `cacheComponents` or `partialPrefetching` | `out` | `404` | `_next/static/` |
+| Nuxt, with `nuxi generate` | Nothing | `.output/public` | `404` | Leave out: `_nuxt/builds/latest.json` changes |
 | Hugo, Zola | Nothing | `public` | `404` | Leave out |
 
-- **Next.js:** `cacheComponents` and `partialPrefetching` do not go with `output: 'export'`.
-- **Nuxt** writes `_nuxt/builds/latest.json` anew at each build, so `_nuxt/` is not immutable.
+Pages that a framework renders on the server for each visit need Node.js. See
+[Use WasmKeep with your Node app](beside-node.md).
 
-These are files only. Pages that a framework renders on the server for each visit need its
-own Node.js server. See [Use WasmKeep with your Node app](beside-node.md).
+## 3. Pages, errors and redirects
 
-## 3. Pages
+| Address | File |
+| --- | --- |
+| `/about` and `/about.html` | `about.html` |
+| `/guide/` | `guide/index.html`. `/guide` redirects to it |
 
-Put a page in `about.html`. Both `/about` and `/about.html` serve it.
-An exact file or a directory with its own `index.html` takes priority.
-Set `html-extension = false` under `[assets]` to require the extension.
-
-Put the guide in `guide/index.html`. A visit to `https://example.com/guide`
-gets a 308 redirect to `https://example.com/guide/`, keeping any query.
-
-For a custom error page, put `404.html` at the root of the site and set
-`not-found = "404"` under `[assets]`. A missing page still answers 404.
-
-For a single-page app, set `not-found = "spa"` instead. On a missing path,
-a browser navigation gets the root `index.html`. A script request still gets 404.
-
-To send visitors from `/old` to `/about`, add this to `wasmkeep.toml`.
-The default is a 308 redirect that keeps the query.
+- **Your own error page:** put `404.html` in the folder and set
+  `not-found = "404"`.
+- **A single-page app:** set `not-found = "spa"`. A missing page gets
+  `index.html`, and a missing script gets a 404.
+- **A redirect:** add this. It keeps the query, and uses status 308.
 
 ```toml
 [[assets.redirects]]
@@ -116,22 +100,12 @@ to = "/about"
 
 ## 4. Caching and headers
 
-| Response | `Cache-Control` |
-| --- | --- |
-| Ordinary file (check each time) | `public, max-age=0, must-revalidate` |
-| File under an `immutable` prefix (keep for a year) | `public, max-age=31536000, immutable` |
-| Redirect or single-page app fallback | `no-cache` |
-| Missing file (404) on a site of files alone | `no-store` |
+Browsers check each file again on every visit, and get a short 304 if it did not
+change. Files under an `immutable` prefix are kept for a year. The deploy makes
+Brotli and gzip copies when they save at least 10%.
 
-Files come with `Content-Type`, `Content-Length`, `X-Content-Type-Options: nosniff`,
-`Accept-Ranges: bytes` and an `ETag`. A matching `If-None-Match` on an
-ordinary GET gives 304. Each encoding has its own tag. With compressed
-copies, the node sends `Vary: Accept-Encoding` and marks compressed replies
-with `Content-Encoding: br` or `gzip`. The single-page fallback also varies
-on `Sec-Fetch-Mode, Accept`. See [Static assets](../static-assets.md).
-
-Set headers for the whole site with `path = "/"`. Test the policy on
-your pages. Add `Strict-Transport-Security` only once HTTPS works reliably.
+Add headers for the whole site with `path = "/"`, or for one folder with
+`path = "/guide/"`:
 
 ```toml
 [[assets.headers]]
@@ -139,31 +113,39 @@ path = "/"
 set = { "Content-Security-Policy" = "default-src 'self'" }
 ```
 
-Use `path = "/guide/"` for just that folder. A later rule can replace
-`Cache-Control` or another value. If you give a [front](../tutorials/first-app.md)
-the prefix with `front-first = ["guide/"]`, its code handles the requests
-under it, including headers and redirects.
+Test a policy on your pages first. Add `Strict-Transport-Security` only when
+HTTPS works well. [Static assets](static-assets.md) has all the rules.
 
 ## 5. Add something live
 
-Add the counter actor from [Your first hour](../tutorials/first-actor.md).
-With `access = "open"`, anyone can POST to `/actor/counter/guide` to add
-one and GET the same address to read the count.
+Add the counter of [Your first actor](../start/first-actor.md) to the same
+project. With `access = "open"`, a page can POST to `/actor/counter/guide` to
+add one, and GET it to read the count. Anyone else can too.
 
-## 6. Online
+For your own code on some paths, add a [front](../start/first-app.md) and
+`front-first = ["api/"]` under `[assets]`.
 
-- Follow [One server](../deploy/single-node.md) with [a bucket](../deploy/single-node.md#5-start-with-a-bucket).
-  Use `--app acme/site` and the same bucket and prefix as the deploy.
-- Without a bucket, `wasmkeep serve --project .` serves files uncompressed like `dev`.
-- Use a reverse proxy or [serve HTTPS yourself](../deploy/https.md).
-- For [GitHub Actions](../deploy/from-github.md), package `wasmkeep.toml`
-  and the built folder. Set `yes: 'true'` on the action for changed assets.
-- To [go back one version](../cluster-deploying.md#deploying), run
-  `wasmkeep deploy --bucket s3://my-bucket/wasmkeep --rollback`.
+## 6. Put it online
 
-## 7. Limits
+1. Follow [One server](../deploy/single-node.md), with [a
+   bucket](../deploy/single-node.md#5-start-with-a-bucket). Use
+   `--app acme/site`, and the same bucket and prefix as in the deploy.
+2. Add HTTPS, with a proxy or [in WasmKeep](../deploy/https.md).
 
-- Use Linux or macOS to scan files. Keep symlinks out of the folder.
-- At most 20,000 files, 25 MiB each and 512 MiB in all.
-- At most 1,024 bytes per path and 8 MiB for the index.
-- The top-level names `actor` and `_wasmkeep` are reserved.
+Without a bucket, build the site, then run `wasmkeep serve --project .`. It
+serves the folder without compression. Restart it after each build.
+
+To [deploy from GitHub Actions](../deploy/from-github.md), package
+`wasmkeep.toml` and the built folder, and set `yes: 'true'` on the action.
+
+To go back one version:
+
+```bash
+wasmkeep deploy --bucket s3://my-bucket/wasmkeep --rollback
+```
+
+## Limits
+
+At most 20,000 files, 25 MiB for each and 512 MiB in all. Links (symlinks) are
+refused. The names `actor` and `_wasmkeep` at the top are reserved. You can
+deploy from Linux or macOS.

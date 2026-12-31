@@ -98,4 +98,4 @@ rename. A bucket PUT replaces the whole object. Neither needs a journal
 or a request on the serving path. A crash can lose five minutes of work
 plus the delay and time to write. A write outage can lose more. A
 process that never wrote may leave no evidence. See
-[coverage](../monitoring.md#saved-app-usage).
+[coverage](../operate/monitoring.md#saved-app-usage).

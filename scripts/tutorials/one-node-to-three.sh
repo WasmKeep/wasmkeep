@@ -1,4 +1,4 @@
-# docs/tutorials/one-node-to-three.md: three nodes against moto, one actor
+# docs/deploy/one-node-to-three.md: three nodes against moto, one actor
 # through every node, a kill -9 and a failover, a restart, a drain.
 # Sourced by scripts/test-tutorials.sh after lib.sh, from the repository's
 # root, which stands for the reader's clone (the `clone` block is not run).

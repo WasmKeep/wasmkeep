@@ -6,7 +6,7 @@
 //! and coarse buckets of how many classes and resident actors it serves.
 //! Nothing that identifies the operator, the node or the actors: no id,
 //! no names, no addresses. Every report is logged before it is sent, and a
-//! failure to send never affects serving. See docs/telemetry.md.
+//! failure to send never affects serving. See docs/about/telemetry.md.
 
 use std::time::Duration;
 

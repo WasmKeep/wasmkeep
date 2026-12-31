@@ -1,7 +1,7 @@
 # Jobs, in C
 
 The [jobs app](../jobs/app) in C, with the [C SDK](../../sdks/c)'s `kv`
-and `queue` clients ([guide](../../docs/kv-and-queues.md#c)). Only the app
+and `queue` clients ([guide](../../docs/build/kv-and-queues.md#c)). Only the app
 is C: the shard and queue classes are the Rust components from
 [`examples/jobs`](../jobs) (`kv` and `queue`), which the C SDK calls over
 `actors.call` with the same protocol as the Rust clients.
@@ -38,7 +38,7 @@ curl -X POST "$A/inbox/ack?id=1&attempt=1"
 
 It also has the order routes of the [workflows app](../workflows/app),
 over the C SDK's workflow client
-([guide](../../docs/workflows.md#c)): they start, query, approve and
+([guide](../../docs/build/workflows.md#c)): they start, query, approve and
 cancel orders of the Rust `orders` workflow class. To try them, serve
 [`examples/workflows`](../workflows)' `orders` and `ledger` classes too:
 

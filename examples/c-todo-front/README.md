@@ -8,7 +8,7 @@ checks and error answers follow the same rules; see
 
 [`build.sh`](build.sh) needs clang for `wasm32-wasip2` (wasi-sdk) and `wit-bindgen`,
 as [the C counter](../c-counter) does.
-With the [project file](wasmkeep.toml) ([reference](../../docs/project-file.md)),
+With the [project file](wasmkeep.toml) ([reference](../../docs/reference/project-file.md)),
 from this directory:
 
 ```bash

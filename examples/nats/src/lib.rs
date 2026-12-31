@@ -1,5 +1,5 @@
 //! Order events published to NATS, reached through the app's binding
-//! `events` (ADR 0032, docs/connect-nats.md). One actor per customer
+//! `events` (ADR 0032, docs/connect/nats.md). One actor per customer
 //! (`orders/<customer>`); the node holds the server's URL and credentials,
 //! the actor only names the binding.
 //!

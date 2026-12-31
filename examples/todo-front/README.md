@@ -23,7 +23,7 @@ in Python [`py-todo-front`](../py-todo-front), in Go
 ## Run it
 
 The app is [`wasmkeep.toml`](wasmkeep.toml) (the
-[project file](../../docs/project-file.md)): the front, the `todos`
+[project file](../../docs/reference/project-file.md)): the front, the `todos`
 class (`internal`, the default), how each is built, and that the front
 requires `TOKENS`. From this directory:
 

@@ -1,5 +1,5 @@
 //! The counter contract every supported language must pass (see
-//! docs/languages.md): the same black-box test, against the same HTTP API,
+//! docs/build/languages.md): the same black-box test, against the same HTTP API,
 //! whatever language the actor is written in. And the behaviour script: a
 //! list of requests with the answers every SDK must give ([`behaviour`]).
 //!

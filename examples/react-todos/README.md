@@ -5,7 +5,7 @@ A todo app in two parts over one contract: a TypeScript actor class
 Vite, which calls the actor from the browser with a typed client and shows what others
 change while it is open (`useLive`). In
 development Vite proxies `/actor/` and `/rooms/` to `wasmkeep dev`; deployed, the built
-page is served as [static assets](../../docs/static-assets.md)
+page is served as [static assets](../../docs/build/static-assets.md)
 (`not-found = "spa"`) by the same node that runs the actor.
 
 The step-by-step tutorial, from an empty directory to a deployed app, is

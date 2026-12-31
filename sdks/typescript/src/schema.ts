@@ -20,7 +20,7 @@
  * Every form is version 1 so far. A release may add a column with a default
  * and keep the version: an SDK that does not know it opens the table. Any
  * other change raises the version, in one transaction with the tables, and
- * older SDKs refuse them (docs/languages.md, "The SDKs' own tables"). The
+ * older SDKs refuse them (docs/build/languages.md, "The SDKs' own tables"). The
  * Rust SDK's `schema` module is this one's counterpart. */
 import type { Value, Rows } from "wasmkeep:actor/types@0.2.0";
 

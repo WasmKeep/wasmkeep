@@ -20,7 +20,7 @@
 //! Every form is version 1 so far. A release may add a column with a default
 //! and keep the version: an SDK that does not know it opens the table. Any
 //! other change raises the version, in one transaction with the tables, and
-//! older SDKs refuse them (docs/languages.md, "The SDKs' own tables").
+//! older SDKs refuse them (docs/build/languages.md, "The SDKs' own tables").
 //!
 //! The forms both SDKs declare are listed in
 //! `conformance/schema/patterns.json`; the TypeScript SDK's

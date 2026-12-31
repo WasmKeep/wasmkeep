@@ -28,8 +28,8 @@ it), so a retry is never answered before the first write is durable.
 
 The class's `writes` mode decides what "durable" means: `strict` waits for
 the bucket, `peer-held` waits for a second node
-([project file](../../docs/project-file.md), [what saved
-means](../../docs/what-saved-means.md)). To run it in each, deploy the same
+([project file](../../docs/reference/project-file.md), [what saved
+means](../../docs/build/what-saved-means.md)). To run it in each, deploy the same
 component as two classes with different `writes`:
 
 ```toml

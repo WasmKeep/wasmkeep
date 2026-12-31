@@ -10,7 +10,7 @@
 //! Messages are kept in the room's SQLite database (the last 100). One that
 //! could not be stored is shown to nobody, and its `POST` answers 500. The
 //! write is a plain one: if the node dies, the last messages may be lost.
-//! To promise more, insert with `exec_durable` (docs/what-saved-means.md).
+//! To promise more, insert with `exec_durable` (docs/build/what-saved-means.md).
 //!
 //! The host owns the sockets, so the room can hibernate while people stay connected:
 //! the next message wakes it.

@@ -368,7 +368,8 @@ pub(super) async fn late_listings(
     let (first, last) = (at + HOUR, at + 25 * HOUR);
     if now_ms < first {
         format!(
-            "Files: uploads through links issued before the delete may still land. Run              `{resume}` in {} min and again in {} min to remove them.",
+            "Files: uploads through links issued before the delete may still land. Run \
+             `{resume}` in {} min and again in {} min to remove them.",
             left(first),
             left(last)
         )

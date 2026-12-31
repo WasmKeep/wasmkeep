@@ -1,5 +1,5 @@
 //! The SQL sandbox from inside a real guest: attacks found by the
-//! security review (docs/security.md#audits) fail safely, and the node
+//! security review (docs/reference/security.md#audits) fail safely, and the node
 //! keeps serving.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code

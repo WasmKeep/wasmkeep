@@ -930,7 +930,7 @@ async fn accept_loss_recorded(
                 "An actor given up can answer 503 for another 30 s: a node that waited for it asks \
                  again less and less often. The writes may still be in the actor's local file on the \
                  node that ran it. Before that node starts again, copy the file: see \"An actor that \
-                 waits for its witness\" in docs/cluster-operations.md.",
+                 waits for its witness\" in docs/operate/cluster-operations.md.",
             );
         }
         Ok(())

@@ -90,12 +90,12 @@ same with 64 KiB and with 1 MiB.
 | `wk_fail(msg)` | Fails the current `init` or `alarm` event (an alarm is retried) |
 | `wk_env(name)` | The class's configuration value or secret (`deploy --config`, `secrets set`, `serve --env`; last wins; see [`env`](../../docs/reference/api.md#interface-env)), or `NULL`; kept for the instance's life |
 | `wk_self_address()` | This actor's `wk_address` (`tenant`, `class_name`, `name`; NUL-terminated, kept for the instance's life) |
-| `wk_blobs_put`, `wk_blobs_get`, `wk_blobs_head`, `wk_blobs_delete`, `wk_blobs_list`, `wk_blobs_list_all`, `wk_blobs_open_read`, `wk_blobs_open_write`, `wk_blobs_link_download`, `wk_blobs_link_upload` | [Files](../../docs/files.md); on failure `wk_error_kind()` is `conflict`, `unavailable`, ... |
-| `wk_db_client`, `wk_db_query`, `wk_db_exec`, `wk_db_batch`, `wk_db_read`, `wk_db_migrate` | The client of a [database kept by one actor](../../docs/database.md) ([`wasmkeep_db.h`](wasmkeep_db.h)): SQL that another actor runs; a `wk_db_error` says why a request failed |
-| `wk_pg_query`, `wk_pg_exec`, `wk_pg_batch`, `wk_pg_begin` (`wk_pg_tx_query`, `wk_pg_tx_exec`, `wk_pg_commit`, `wk_pg_rollback`, `wk_pg_close`) | [PostgreSQL](../../docs/connect-postgres.md) through a connection of the app ([`wasmkeep_connect.h`](wasmkeep_connect.h)); on failure `wk_pg_last_error()` has the SQLSTATE and says if a retry is safe |
-| `wk_mysql_query`, `wk_mysql_exec`, `wk_mysql_batch` | [MySQL and MariaDB](../../docs/connect-mysql.md), the same way; `wk_mysql_last_error()` |
-| `wk_redis_command`, `wk_redis_pipeline`, `wk_redis_atomic` | [Redis and Valkey](../../docs/connect-redis.md), the same way: a `wk_redis_reply`, a tree of values |
-| `wk_nats_publish`, `wk_nats_publish_to_stream`, `wk_nats_request` | [NATS](../../docs/connect-nats.md), the same way; `wk_nats_last_error()` |
+| `wk_blobs_put`, `wk_blobs_get`, `wk_blobs_head`, `wk_blobs_delete`, `wk_blobs_list`, `wk_blobs_list_all`, `wk_blobs_open_read`, `wk_blobs_open_write`, `wk_blobs_link_download`, `wk_blobs_link_upload` | [Files](../../docs/build/files.md); on failure `wk_error_kind()` is `conflict`, `unavailable`, ... |
+| `wk_db_client`, `wk_db_query`, `wk_db_exec`, `wk_db_batch`, `wk_db_read`, `wk_db_migrate` | The client of a [database kept by one actor](../../docs/connect/database.md) ([`wasmkeep_db.h`](wasmkeep_db.h)): SQL that another actor runs; a `wk_db_error` says why a request failed |
+| `wk_pg_query`, `wk_pg_exec`, `wk_pg_batch`, `wk_pg_begin` (`wk_pg_tx_query`, `wk_pg_tx_exec`, `wk_pg_commit`, `wk_pg_rollback`, `wk_pg_close`) | [PostgreSQL](../../docs/connect/postgres.md) through a connection of the app ([`wasmkeep_connect.h`](wasmkeep_connect.h)); on failure `wk_pg_last_error()` has the SQLSTATE and says if a retry is safe |
+| `wk_mysql_query`, `wk_mysql_exec`, `wk_mysql_batch` | [MySQL and MariaDB](../../docs/connect/mysql.md), the same way; `wk_mysql_last_error()` |
+| `wk_redis_command`, `wk_redis_pipeline`, `wk_redis_atomic` | [Redis and Valkey](../../docs/connect/redis.md), the same way: a `wk_redis_reply`, a tree of values |
+| `wk_nats_publish`, `wk_nats_publish_to_stream`, `wk_nats_request` | [NATS](../../docs/connect/nats.md), the same way; `wk_nats_last_error()` |
 | `wk_flush()` | Returns once everything committed so far is durable; false on failure (then `wk_error_kind()`) |
 | `wk_delete_self()`, `wk_delete_self_durable()` | Deletes this actor when the event ends, or now, returning once the delete is durable (false on failure) |
 | `wk_now_ms()` | |
@@ -141,7 +141,7 @@ and `wasmkeep_front.c` with the other files
 | `wk_is_websocket(req)`, `wk_hand_off(class_name, name, path)` | A client's WebSocket upgrade, and the answer that opens it on an actor. Check the client and the name first: an `internal` class trusts the path |
 | `wk_is_channel_handshake(req)`, `wk_accept_channels(req, paths, n, keep, m)` | A channel socket, which carries several actors, and the answer that accepts it |
 | `wk_is_channel(req)` | One channel of it, to `wk_hand_off` or refuse. `wk_is_websocket` is false for it |
-| `wk_rooms_serve(req, &rooms, &out)` | Answers a page's three requests to a room (`@wasmkeep/sdk/browser`): you say who may do what ([guide](../../docs/designing-for-hot-actors.md#the-fronts-half)) |
+| `wk_rooms_serve(req, &rooms, &out)` | Answers a page's three requests to a room (`@wasmkeep/sdk/browser`): you say who may do what ([guide](../../docs/build/live-rooms.md#write-the-front)) |
 | `wk_room_join(&room, directory, client, after, &out, &err)` | The answer that hands a client to the edge of a big room that has it |
 
 A front has every client of the SDK. Each request gets a new instance, so it has no
@@ -152,7 +152,7 @@ compiler says why.
 
 `wk_http_fetch` sends one request and waits for its response;
 `wk_http_fetch_all` sends several
-[at once](../../docs/languages.md#several-outbound-requests-at-once) and
+[at once](../../docs/build/languages.md#several-outbound-requests-at-once) and
 waits for all of them. Both behave as the Rust SDK's `http::fetch` and
 `http::fetch_all` do, and pass the same shared tests.
 
@@ -210,7 +210,7 @@ if (!wk_kv_put(&store, wk_str("user:42"), wk_str("Ada"), &version, &err))
   return wk_reply(502, "%s\n", err.message);
 ```
 
-The guide is [Key-value and queues](../../docs/kv-and-queues.md#c); the
+The guide is [Key-value and queues](../../docs/build/kv-and-queues.md#c); the
 jobs app is [`examples/c-jobs`](../../examples/c-jobs). `test/run.sh` runs
 the native unit tests of the framing, codecs, shard hash, read cache,
 workflow status and clients with the host's C compiler.
@@ -230,7 +230,7 @@ key-value calls on a sharded map), `wk_shard_admin` (setup, split, merge,
 boundary moves, status and the keeper's policy), `wk_map_operator` (check
 and repair after a restore, by the release's `map-operator.wasm`) and
 `wk_room` (`wk_room_publish`, `wk_room_history`, `wk_room_history_json`), the
-client of a [big room](../../docs/designing-for-hot-actors.md#use-the-reconnecting-room-for-one-ordered-stream). The
+client of a [big room](../../docs/build/live-rooms.md). The
 wire, routes, retries and errors are the Go SDK's; results that hold
 memory have a `_free` function.
 
@@ -243,7 +243,7 @@ if (!wk_kv_map_put(&users, wk_str("user:42"), wk_str("Ada"), &version, &err))
   return wk_reply(err.kind == WK_KV_CLOSED ? 503 : 502, "%s\n", err.message);
 ```
 
-The guide is [Key-value and queues](../../docs/kv-and-queues.md#c). Its
+The guide is [Key-value and queues](../../docs/build/kv-and-queues.md#c). Its
 `test/run.sh` runs the shared vector files
 ([`conformance/patterns`](../../conformance/patterns/README.md)) the
 callers use: `directory/point`, `broadcast/unicode`, `aggregate/{client,shape,wire,batch}`
@@ -259,7 +259,7 @@ instead. A `wk_kv_map` owns its snapshot route's map: copy it with
 
 ## Workflows
 
-For [named steps](../../docs/named-steps.md), link [wasmkeep_steps.c](wasmkeep_steps.c).
+For [named steps](../../docs/build/named-steps.md), link [wasmkeep_steps.c](wasmkeep_steps.c).
 Call `wk_step_init_handler` in `wk_init`. Pass your handler to `wk_step_handle`.
 
 The client side of [ADR 0019](../../docs/adr/0019-workflows-as-an-sdk-pattern.md)'s
@@ -281,7 +281,7 @@ wk_response r = wk_reply(200, "%s\n", wk_workflow_state_name(s.state));
 wk_workflow_status_free(&s);
 ```
 
-The guide is [Workflows](../../docs/workflows.md#c); the jobs app's
+The guide is [Workflows](../../docs/build/workflows.md#c); the jobs app's
 order routes use it.
 
 Examples: [counter](../../examples/c-counter), [chat room](../../examples/c-chat-room), [jobs](../../examples/c-jobs), [sharded key-value](../../examples/c-sharded-kv).

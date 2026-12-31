@@ -54,7 +54,7 @@ export {
 /** Synchronous outbound HTTP (`http.fetch(url, {...})`); see ./http.ts. */
 export * as http from "./http";
 /** Typed operation contracts, codecs, the structured error envelope and
- * the typed client (`actorClient()`); see ./pure.ts and docs/typed-clients.md. */
+ * the typed client (`actorClient()`); see ./pure.ts and docs/build/typed-clients.md. */
 export * from "./pure";
 export { actorClient, actorTransport } from "./transport";
 

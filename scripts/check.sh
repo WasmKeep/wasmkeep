@@ -67,13 +67,13 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
   echo "docs/changelog/$version.md has no notes for the workspace version" >&2; exit 1;
 }
 # Reminders, never a failure: a long page may not open in the GitHub mobile
-# app, and docs/releasing.md says how long the notes of a change are.
+# app, and docs/about/releasing.md says how long the notes of a change are.
 page_limit=$(sed -n 's/^PAGE_LIMIT = //p' scripts/release_bump.py)
 for page in CHANGELOG.md docs/changelog/*.md; do
   max=$page_limit
   [ "$page" != docs/changelog/unreleased.md ] || max=8000
   size=$(wc -c < "$page")
-  [ "$size" -le "$max" ] || echo "warning: $page is $size bytes, over $max: see \"The changelog\" in docs/releasing.md"
+  [ "$size" -le "$max" ] || echo "warning: $page is $size bytes, over $max: see \"The changelog\" in docs/about/releasing.md"
 done
 # The SDKs carry the server's version: a manifest left behind by a bump
 # would be released under another number than the binary's.

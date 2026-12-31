@@ -12,7 +12,7 @@
   (`sim/tests/madsim_two_apps.rs`). Built in 0.3.0: the guard only
   (below, "Old binaries").
 - Date: 2026-11-12
-- Release: [0.4.0](../../ROADMAP.md#m4-operating-a-cluster)
+- Release: [0.4.0](../../ROADMAP.md)
 - Amends: [ADR 0007](0007-replication-protocol.md),
   [0009](0009-alarms-in-a-cluster.md),
   [0012](0012-bucket-garbage-collection.md),

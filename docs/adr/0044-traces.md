@@ -8,7 +8,7 @@
   size and dependency checks were measured on the building branch and
   the size accepted there; the load test is still to run, on the `0.9.0`
   fleet (no bench in the repository starts nodes with an exporter).
-- Milestone: `0.9.0` (see [Now](../../ROADMAP.md#now) in ROADMAP.md)
+- Milestone: `0.9.0` (see [Now](../../ROADMAP.md) in ROADMAP.md)
 - Follows: ADR 0011 (the cluster port), ADR 0023 (the front; the
   `x-wasmkeep-` range is the host's), ADR 0025 (several calls at once),
   ADR 0034 (batched writes), ADR 0038 (the sender and the proof on every
@@ -588,7 +588,7 @@ replaced by what happened; it is written once, when the span ends.
     followed and the app has rate limits: once for the flag, once for
     admission.
 11. *Settled by the mixed-version check's tracing phase*
-    ([releasing](../releasing.md#the-mixed-version-check)): the
+    ([releasing](../about/releasing.md#the-mixed-version-check)): the
     end-to-end case of a sender without the word. Two `0.9` nodes export
     to a collector with `--trace-sample 0`. A client's sampled
     `traceparent` forwarded by a `0.8.1` node is continued and not

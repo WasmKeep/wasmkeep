@@ -1,7 +1,7 @@
 # Jobs: key-value and queues as actors
 
 The Rust SDK's KV and queue patterns ([ADR 0015](../../docs/adr/0015-kv-and-queues-as-sdk-patterns.md),
-[guide](../../docs/kv-and-queues.md)) in one small app. Nothing here is a
+[guide](../../docs/build/kv-and-queues.md)) in one small app. Nothing here is a
 platform feature: the shards and the queues are ordinary actors with an
 SQLite table, reached with `actors.call`.
 

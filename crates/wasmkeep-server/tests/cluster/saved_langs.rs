@@ -1,6 +1,6 @@
 //! `flush` and the durable delete of every SDK, on two nodes: what a guest
 //! was told is saved is what another node has once the first is gone
-//! (docs/what-saved-means.md). The guests are the behaviour script's
+//! (docs/build/what-saved-means.md). The guests are the behaviour script's
 //! (tests/languages.rs has its answers); Rust always runs, the others when
 //! they are built. CI's languages job builds them and requires each.
 

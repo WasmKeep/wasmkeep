@@ -7,10 +7,10 @@ meaning is the first sentence of the flag's help; `wasmkeep <command> --help` pr
 text. This page is generated from the built binary, and `./scripts/cli-reference.sh --check` fails
 when it is stale.
 
-For how the flags fit together, see [Running a cluster](../cluster.md),
+For how the flags fit together, see [Running a cluster](../operate/cluster.md),
 [the node file](node-file.md), [Socket admission options](socket-limits.md) and
-[Going to production](../tutorials/going-to-production.md). For what to do when a node refuses to
-start, see [Troubleshooting](../troubleshooting.md).
+[Going to production](../deploy/going-to-production.md). For what to do when a node refuses to
+start, see [Troubleshooting](../operate/troubleshooting.md).
 
 Global options are listed once under `wasmkeep`. Only commands that record changes use `--operator`.
 
@@ -286,7 +286,7 @@ Usage: `wasmkeep serve [OPTIONS] [COMPONENT]`
 | `--max-queued-bytes-per-client <MAX_QUEUED_BYTES_PER_CLIENT>` |  | Bytes the WebSockets of one client address may hold queued toward their clients (default an eighth of the app's); past it an actor's `send` reports backpressure. |
 | `--max-channels-per-socket <MAX_CHANNELS_PER_SOCKET>` |  | Channels one channel socket may carry (ADR 0050), pending and closing ones included: default 32, at most 256. |
 | `--max-channel-bytes-per-socket <MAX_CHANNEL_BYTES_PER_SOCKET>` |  | Bytes one channel socket may hold queued toward its client, shared by its channels, each with a reserved share: default 16 MiB |
-| `--env <CLASS=FILE>` |  | Configuration and secrets for a class, as CLASS=FILE: `NAME=value` lines its actors read with `env.get` (see docs/concepts.md). |
+| `--env <CLASS=FILE>` |  | Configuration and secrets for a class, as CLASS=FILE: `NAME=value` lines its actors read with `env.get` (see docs/build/concepts.md). |
 | `--front-env <FILE>` |  | The front's configuration and secrets on this node: `NAME=value` lines it reads with `env.get`, as --env gives a class's. |
 | `--connection <NAME=FILE>` |  | A connection's URL on this node, as NAME=FILE (ADR 0032): FILE holds the whole URL of the app's binding NAME, and wins over the app's `_connection` secret of that name. |
 | `--max-front-requests <N>` |  | Front requests running at once on this node; past it, 503 with `Retry-After: 1`. |
@@ -301,7 +301,7 @@ Usage: `wasmkeep serve [OPTIONS] [COMPONENT]`
 | `--no-rebalance` |  | Never move a spread actor (a big room's edge) to its home node after a node rejoins (ADR 0040, section 14): it stays where it woke until it wakes again. |
 | `--rebalance-by-load` |  | Move running actors from a node that has stayed well above its app's fill for five minutes to lighter nodes of the app, one at a time (ADR 0057): off by default, and off anyway with --no-placement or --no-rebalance. |
 | `--no-witness` |  | Withhold the capability word `witness` (ADR 0046): this node holds no other node's writes, and while it is live no new tenure of the app names a witness (a `peer-held` class's next tenures acknowledge at the bucket), and a deploy of such a ... |
-| `--experimental-wasi-0-3` |  | Run actor classes built for WASI 0.3, an experimental world (docs/wasi-0-3.md): for code you trust. |
+| `--experimental-wasi-0-3` |  | Run actor classes built for WASI 0.3, an experimental world (docs/build/wasi-0-3.md): for code you trust. |
 | `--writes <CLASS=MODE>` |  | How a class given with --actor writes, as CLASS=MODE: `strict` (the default), `batched` (ADR 0034: plain writes are uploaded behind the events), `peer-held` (ADR 0046: a write is acknowledged once another node holds it, when the app's gate ... |
 | `--max-unsent-age <MS>` | `500` | How long a committed write of a batched class may wait unsent behind the segment in flight, in milliseconds, before its actor stops starting events (ADR 0034, section 3): 100 to 5000 |
 | `--front-cpu-budget-ms <MS>` | `50` | The front's CPU time per request, in milliseconds (apart from --cpu-budget-ms, the actors'). |
@@ -328,9 +328,9 @@ Usage: `wasmkeep dev [OPTIONS] [CRATES]...`
 | `--guest-log-rate <LINES>` | `50` | Lines a second each actor instance may print to the node's log, as with `serve`; 0 discards what actors print |
 | `--transparent-huge-pages <MODE>` | `off` | Transparent huge pages for this process (Linux): `off` (the default) or `system` (whatever the kernel is set to). One of: off, system. |
 | `--outbound-ca <FILE>` |  | Also trust this certificate authority (PEM) for actors' outbound HTTPS, besides the public ones: for an internal API behind a private CA. |
-| `--env <CLASS=FILE>` |  | Configuration and secrets for a class, as CLASS=FILE: `NAME=value` lines its actors read with `env.get` (see docs/concepts.md). |
+| `--env <CLASS=FILE>` |  | Configuration and secrets for a class, as CLASS=FILE: `NAME=value` lines its actors read with `env.get` (see docs/build/concepts.md). |
 | `--access <CLASS=MODE>` |  | Who may reach a class from outside, as CLASS=MODE: `open` (the default: any request, and a new name creates the actor), `existing` (only actors that exist; other actors create them with actors.call), `existing:NAME,...` (also lets outside ... |
-| `--experimental-wasi-0-3` |  | Run actor classes built for WASI 0.3, an experimental world, as `serve --experimental-wasi-0-3` does (docs/wasi-0-3.md): for code you trust. |
+| `--experimental-wasi-0-3` |  | Run actor classes built for WASI 0.3, an experimental world, as `serve --experimental-wasi-0-3` does (docs/build/wasi-0-3.md): for code you trust. |
 
 ### `wasmkeep deploy`
 

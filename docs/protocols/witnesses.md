@@ -4,7 +4,7 @@ A class with `writes = "peer-held"` answers a durable write once a second node h
 it on disk. The bucket gets it a moment later. This page says how that works, and
 what a takeover does then. Why, and what was measured, is in
 [ADR 0046](../adr/0046-a-write-acknowledged-once-another-node-holds-it.md). What an
-app may rely on is in [What saved means](../what-saved-means.md#opt-in-to-writes-held-by-a-peer).
+app may rely on is in [What saved means](../build/what-saved-means.md#peer-held-writes).
 
 It builds on [node leases](leases.md) and on [the recorded head](hand-over.md).
 
@@ -130,7 +130,7 @@ So the store keeps 4 MiB for them, in the file `<data_dir>/witness-reserve`:
 - **A landing or a seal that finds the disk short removes the file,** and is written then. No
   other write does that, an append least of all.
 - **It is made again** before the next append, once the disk is not
-  [almost full](../troubleshooting.md#node-not-ready) with it.
+  [almost full](../operate/troubleshooting.md#node-not-ready) with it.
 - **A start does not need it.** A store on a full disk opens, and lands and seals with what an
   earlier process kept. If it holds segments and has no such file, it makes one then, or logs that it cannot.
 
@@ -189,7 +189,7 @@ the late app came: its lease names the run, and nothing says whether it held som
 
 The words are on line 12 of the lease: `witness-beat=<n>:<run>`,
 `witness-past=<id>:<n>:<run>` and `witness-older=<id>`. The limits of detection are
-[in the guide](../cluster-operations.md#a-witness-with-an-older-disk).
+[in the guide](../operate/cluster-operations.md#a-witness-with-an-older-disk).
 
 ## Writing
 
@@ -407,7 +407,7 @@ with the process, a copy is gone, and the actor waits for the witness as before.
 
 **A node that drains takes no actor,** and a peer has no copy to give it to. So its copies
 wait until it serves again. It says so in its log when it reports `drained`, and when it stops
-([what to do](../cluster-operations.md#an-actor-that-waits-for-its-witness)).
+([what to do](../operate/cluster-operations.md#an-actor-that-waits-for-its-witness)).
 
 ### Without a call
 
@@ -638,7 +638,7 @@ one at a time, and must then lose a write or find an actor that nobody can serve
 - **A witness's disk put back from an older copy** is detected at startup
   ([how](#an-older-copy-of-the-disk)), except for changes that no lease had said yet:
   about the last 2 s before the witness died
-  ([each case](../cluster-operations.md#a-witness-with-an-older-disk)).
+  ([each case](../operate/cluster-operations.md#a-witness-with-an-older-disk)).
 - **A bucket cloned with other tools** has the same `reclaim-root`. A node that is
   pointed at the clone sees another bucket only if the clone's floor is lower.
 - **A bucket put back by hand to an earlier state** may name a tail whose bytes were

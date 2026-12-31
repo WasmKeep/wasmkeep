@@ -5,7 +5,7 @@
   order of steps, the bytes, and each failure case with its test. This record
   keeps why it was decided, and what was measured then.
 - Date: 2026-11-07
-- Milestone: [M3](../../ROADMAP.md#m3-first-public-release)
+- Milestone: [M3](../../ROADMAP.md)
 - Amends: [ADR 0007](0007-replication-protocol.md),
   [0009](0009-alarms-in-a-cluster.md),
   [0012](0012-bucket-garbage-collection.md),
@@ -26,7 +26,7 @@ Before this record, every actor in memory held a lease of its own and renewed it
 every 3.3 s with a conditional PUT.
 
 In the 30-minute soak against R2
-([benchmarks](../benchmarks.md#three-nodes-against-a-real-bucket)), Cloudflare
+([benchmarks](../about/benchmarks.md#three-nodes-against-a-real-bucket)), Cloudflare
 counted 47,083 PUTs
 ([requests](../../bench/results/2026-11-07-0f2986f-soak-r2-requests.csv)). About
 23,000 of them were renewals of 60 busy actors: more than the 21,260 writes that
@@ -85,7 +85,7 @@ tests use for it. The full texts are in Git, in this file at the tag `v0.19.0`.
 | 2026-11-23 | A copy of the lease that a restart replaced is not another process: one restart in 15 stopped itself | [Renewing](../protocols/leases.md#renewing-the-lease) |
 | <a id="amendment-of-2026-11-24-lease-reads-and-the-upgrade-floor"></a><a id="nodes-of-080-beside-this-version"></a>2026-11-24, lease reads | A lease read to judge a record is never older than one read before. An old body freed a held record. | [Old answers](../protocols/leases.md#old-answers-from-the-bucket) |
 | <a id="the-upgrade-floor-record"></a>2026-11-24, the floor | The app's upgrade floor, read twice at start | [The upgrade floor](../protocols/leases.md#the-upgrade-floor), [starting](../protocols/leases.md#starting-a-node) |
-| <a id="amendment-of-2026-11-24-availability"></a>2026-11-24, availability | A body kept from before is no news; 32 reads at once; a node that is gone is forgotten | [Watching](../protocols/leases.md#watching-the-other-nodes), [failover](../failover-and-scaling.md) |
+| <a id="amendment-of-2026-11-24-availability"></a>2026-11-24, availability | A body kept from before is no news; 32 reads at once; a node that is gone is forgotten | [Watching](../protocols/leases.md#watching-the-other-nodes), [failover](../operate/failover-and-scaling.md) |
 | <a id="amendment-of-2026-11-27-released-leases-removed-by-the-live-nodes"></a>2026-11-27 | The live nodes remove old leases, with a mark. Rejected on 2026-11-20, when there was no mark. | [Removing](../protocols/leases.md#removing-old-leases) |
 | <a id="second-part-same-amendment-the-renewals-budget"></a>2026-11-27, second part | A renewal every 2 s: with 3 s, one timeout and one slow answer ran the lease out | [Renewing](../protocols/leases.md#renewing-the-lease) |
 | <a id="amendment-of-2026-11-28-a-created-fence-dated-ahead"></a>2026-11-28 | A created fence is dated 40 s ahead: its create could land late, over a lease deleted since (#303) | [By an operator](../protocols/leases.md#by-an-operator) |
@@ -146,16 +146,16 @@ Rejected later:
 | Failover, actor writable again | median 18.2 s, before 17.0 s; p99 24.4 s; worst 89.6 s, most of it one slow restore |
 | Alternating blocks of 30 minutes, same night | Node leases made 27 % fewer writes than per-actor leases, and durable writes had a p99 about 1.7 times as high: a cost of that build, not of the bucket. Where it lies was left open. |
 
-All are in [benchmarks](../benchmarks.md#three-nodes-against-a-real-bucket).
+All are in [benchmarks](../about/benchmarks.md#three-nodes-against-a-real-bucket).
 
 Later changes, each on its own:
 
 | Change | Result |
 | --- | --- |
 | Fewer listings, three nodes | 0.033 LIST/s per node, before 0.33; GETs unchanged at 1.0 |
-| One read per process, two apps on three processes | 2.0 GET/s, before 4.0 (by the model of [the requests at rest](../benchmarks.md#bucket-requests-at-rest)) |
+| One read per process, two apps on three processes | 2.0 GET/s, before 4.0 (by the model of [the requests at rest](../about/benchmarks.md#bucket-requests-at-rest)) |
 | Restart after a complete stop, one app, bucket 30 ms away | 2.1 s, before 19.6 s ([file](../../bench/results/2026-12-24-17d2f893-restart-one-node.csv)) |
-| The same in a cluster of three, bucket 90 ms away | 4.1 s, before 19.7 s ([benchmarks](../benchmarks.md#restarting-a-node-of-three)) |
+| The same in a cluster of three, bucket 90 ms away | 4.1 s, before 19.7 s ([benchmarks](../about/benchmarks.md#restarting-a-node-of-three)) |
 
 ## Consequences
 

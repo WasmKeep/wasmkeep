@@ -62,7 +62,7 @@ One actor per conversation: the history lives in the conversation's SQLite
 database, the model is called over outbound HTTP, replies and progress go
 out over a WebSocket, and a "remind me in N minutes" tool waits on an
 alarm, with the actor hibernated meanwhile. The design is the one in
-[use cases: AI agents](../../docs/use-cases.md#ai-agents).
+[use cases: AI agents](../../docs/start/use-cases.md#ai-agents).
 
 | Route | What it does |
 | --- | --- |
@@ -108,7 +108,7 @@ From the class configuration, read at each event:
 The key is never written to the history, the database or the server's
 logs (the host does not log guest requests' headers, and the agent prints
 nothing: what an actor prints to stdout or stderr does reach the node's
-log, see [what actors print](../../docs/monitoring.md#what-actors-print)),
+log, see [what actors print](../../docs/operate/monitoring.md#what-actors-print)),
 and it is removed from error text before that text is returned
 (some endpoints repeat a wrong key in their error). Keep it in a
 `serve --env` file readable only by the server's user, not in a

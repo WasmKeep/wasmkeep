@@ -22,7 +22,7 @@ cd "$work"
 wit=crates/wasmkeep-wit/wit
 
 echo '-- examples/todo-front with wasmkeep dev'
-# The tutorial's place for a copy (docs/tutorials/first-app.md): its crates
+# The tutorial's place for a copy (docs/start/first-app.md): its crates
 # find the SDK at the same depth.
 mkdir -p .wasmkeep
 cp -r examples/todo-front .wasmkeep/todo

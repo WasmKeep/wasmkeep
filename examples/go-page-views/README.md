@@ -7,7 +7,7 @@ reached through the [Go SDK](../../sdks/go)'s `aggregate` client. Each view
 goes to one of 8 **leaf** actors, which pass their sums up to the **sum**
 actor, the root; a **directory** actor holds the tree's map. Those
 classes are [ready components of a
-release](../../docs/designing-for-hot-actors.md#add-into-an-aggregation-tree). The Go app is class
+release](../../docs/build/hot-actors.md#count-across-many-callers). The Go app is class
 `app`, at `/actor/app/main`:
 
 | Route | What it does |

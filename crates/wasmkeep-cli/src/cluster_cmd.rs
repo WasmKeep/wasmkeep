@@ -66,8 +66,8 @@ pub(super) enum ClusterCommand {
     /// lease's ttl plus grace, the defaults). What revoking a node means;
     /// safe on a live node too (it exits, and its service manager restarts
     /// it as a new process). With no heartbeat object (deleted, the
-    /// machine gone), writes a fence so the node's actors are freed 15 s
-    /// from now.
+    /// machine gone), writes a fence so the node's actors are freed about
+    /// 55 s from now.
     Fence(NodeArgs),
     /// Remove an unreadable node object by key, after stopping its writer,
     /// or a released node lease older than 41 s (a request of its process

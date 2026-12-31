@@ -248,7 +248,7 @@ pub(super) fn render_page(
         &mut out,
         "wasmkeep_witness_sweeps_total",
         "counter",
-        "Tenures no owner called about for a day that the witness store's sweep judged, by outcome (dropped once the bucket returned their last segment; kept otherwise).",
+        "Tenures no owner called about for an hour that the witness store's sweep judged, by outcome (dropped once the bucket returned their last segment; kept otherwise).",
     );
     m.witness_sweeps.each(|labels, v| {
         let _ = writeln!(
@@ -673,7 +673,7 @@ pub(super) fn render_page(
         &mut out,
         "wasmkeep_clock_offset_milliseconds",
         "gauge",
-        "How far this node's clock is ahead of the bucket's (to=bucket) and of the middle of all nodes' (to=nodes), to about a second; behind is negative. Absent while not known.",
+        "How far this node's clock is ahead of the bucket's (to=bucket) and of the middle of all nodes' (to=nodes), to about half a second; behind is negative. Absent while not known.",
     );
     for (to, ms) in ["bucket", "nodes"].iter().zip(&CLOCK_OFFSETS) {
         let ms = ms.load(Ordering::Relaxed);

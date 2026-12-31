@@ -13,7 +13,7 @@
 - Amended 2026-12-26: an alarm whose actor cannot start waits its pause, one failure counts once, and a deploy or a new secret brings it forward. See "Amendment of 2026-12-26" below.
 - Amended 2026-12-31: in a `gated` class an alarm is named before every boundary inside its event, not only at a flush and at the event's end, so a segment that lands while the event still runs never carries an alarm that no entry lists. See "Amendment of 2026-12-31" below.
 - Date: 2026-11-03
-- Milestone: [M3](../../ROADMAP.md#m3-first-public-release)
+- Milestone: [M3](../../ROADMAP.md)
 
 ## Context
 
@@ -99,7 +99,7 @@ pending alarms that any node can read cheaply, and every node sweeps it.
      actor's lease at once: held until the idle timeout, it would route
      client requests to this node, whose first would create the actor
      empty in the same way (as any request reaching another node first
-     already can, see [cluster](../cluster.md): start the node with the
+     already can, see [cluster](../operate/cluster.md): start the node with the
      data first).
    - **R3. Never delete an entry with a generation above one's own.** A
      newer owner wrote it (the owner's lease ran out between its check and
@@ -404,7 +404,7 @@ Pure decisions in `alarm_index`, used by the timer (`alarm.rs`) and by
 `wasmkeep_alarm_deliveries_total{tenant,app,class,outcome}` counts the
 deliveries a mailbox ran: `ran`, `stale`, `duplicate` (a stale hint the
 belt skipped) and `deferred`. Stale per ran was well above one on such a
-room before; it should be near zero after ([monitoring](../monitoring.md#alarm-deliveries)).
+room before; it should be near zero after ([monitoring](../reference/metrics.md#alarm-deliveries)).
 
 ### Tests
 

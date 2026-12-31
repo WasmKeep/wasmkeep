@@ -19,4 +19,4 @@ curl localhost:8080/actor/chat/lobby               # the recent messages
 
 `sent` means the message is in the room's database and was shown to everyone. It is a plain
 write: if the node dies, the last messages may be lost. To promise more, insert with
-`exec_durable` ([what saved means](../../docs/what-saved-means.md)).
+`exec_durable` ([what saved means](../../docs/build/what-saved-means.md)).

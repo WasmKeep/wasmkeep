@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Third-party notices for the wasmkeep binary: every crate compiled into it
 # for the release targets (about.toml), grouped by license, each license's
-# full text. A binary distribution must carry this file (docs/legal.md).
+# full text. A binary distribution must carry this file (docs/about/legal.md).
 #
 #   scripts/notices.sh [OUT]      (default: target/notices/THIRD_PARTY_NOTICES.txt)
 #   scripts/notices.sh --components OUT DIR...

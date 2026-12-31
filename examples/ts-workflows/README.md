@@ -1,7 +1,7 @@
 # Workflows in TypeScript
 
 The order workflow of [`examples/workflows`](../workflows), written in
-TypeScript with `@wasmkeep/sdk` ([guide](../../docs/workflows.md#typescript)):
+TypeScript with `@wasmkeep/sdk` ([guide](../../docs/build/workflows.md#write-a-workflow)):
 reserve, cool off, wait for approval, charge, notify. Every side effect is
 an HTTP request with `http.fetch` to a ledger service at `LEDGER_URL`,
 carrying the step's idempotency key.

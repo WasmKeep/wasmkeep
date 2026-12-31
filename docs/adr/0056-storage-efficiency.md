@@ -73,7 +73,7 @@ numerical target in this record has been met.
 ### Per process and per app
 
 Source-accounted on three local processes, exact keys and statuses
-([Bucket requests at rest](../benchmarks.md#bucket-requests-at-rest)).
+([Bucket requests at rest](../about/benchmarks.md#bucket-requests-at-rest)).
 Per process and second, default 3 s periods:
 
 | Source | One app | Two apps | Note |
@@ -93,7 +93,7 @@ heartbeat period (3 s). Since 0.10 it is renewed every 2 s at the defaults
 0.333 is low by a third: 1.0 PUT/s for one app on three processes is 1.5,
 the three leases' $13 a month are $19.50, and target 6's 1,200 an hour are
 1,800. The GETs are those of the measured build, before options 2 and 3:
-[the idle model](../cluster.md#what-an-idle-cluster-asks-of-the-bucket) has
+[the idle model](../operate/cluster.md#what-an-idle-cluster-asks-of-the-bucket) has
 today's.
 
 Per app, on its collecting node: idle expiry (every 10 min), the removal

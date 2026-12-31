@@ -1348,7 +1348,7 @@ to = "/new"
 
 #[test]
 fn assets_settings_are_documented_and_the_examples_parse() {
-    let reference = include_str!("../../../../docs/project-file.md");
+    let reference = include_str!("../../../../docs/reference/project-file.md");
     let section = reference
         .split_once("### `[assets]`")
         .unwrap()
@@ -1371,7 +1371,7 @@ fn assets_settings_are_documented_and_the_examples_parse() {
     }
     for doc in [
         section,
-        include_str!("../../../../docs/static-assets.md"),
+        include_str!("../../../../docs/build/static-assets.md"),
         include_str!("../../../../docs/build/static-site.md"),
     ] {
         let mut seen = 0;

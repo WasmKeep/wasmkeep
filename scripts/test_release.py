@@ -193,7 +193,7 @@ class Files(unittest.TestCase):
         for path in ('CHANGELOG.md', 'docs/changelog/0.12.md', 'docs/adr/0043-rolling-upgrades.md', 'docs/deploy/upgrading-to-0.13.md',
                      'docs/deploy/upgrading-before-0.15.md', 'bench/README.md'):
             self.assertTrue(rb.PINNED_SKIP.match(path), path)
-        for path in ('README.md', 'docs/languages.md', 'sdks/go/README.md'):
+        for path in ('README.md', 'docs/build/languages.md', 'sdks/go/README.md'):
             self.assertFalse(rb.PINNED_SKIP.match(path), path)
 
     def test_ts_sdk_entries(self):
@@ -346,7 +346,7 @@ class ReleaseNotes(unittest.TestCase):
         # What WasmKeep is and where to begin, then the notes.
         what, links, blank, text = whole.split('\n', 3)
         self.assertTrue(what.startswith('WasmKeep runs stateful actors'), what)
-        self.assertIn(f'/blob/v{version}/README.md#start-here)', links)
+        self.assertIn(f'/blob/v{version}/README.md#install)', links)
         self.assertEqual(blank, '')
         return text
 
@@ -355,9 +355,9 @@ class ReleaseNotes(unittest.TestCase):
 
     def test_the_text_and_its_links(self):
         base = 'https://github.com/WasmKeep/wasmkeep/blob/v0.13.1/'
-        self.assertEqual(self.notes('0.13.1', '[a](../files.md#limits), [b](../../README.md), [c](0.12.0.md), [d](#fixed), '
+        self.assertEqual(self.notes('0.13.1', '[a](../build/files.md#limits), [b](../../README.md), [c](0.12.0.md), [d](#fixed), '
                                               '[e](https://example.invalid/docs/x.md)\n'),
-                         f'[a]({base}docs/files.md#limits), [b]({base}README.md), [c]({base}docs/changelog/0.12.0.md), '
+                         f'[a]({base}docs/build/files.md#limits), [b]({base}README.md), [c]({base}docs/changelog/0.12.0.md), '
                          '[d](#fixed), [e](https://example.invalid/docs/x.md)\n')
         self.assertEqual(self.notes('0.13.2', 'Text.\n'), '')
 

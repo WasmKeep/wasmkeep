@@ -3,7 +3,7 @@ name: publish
 # Publishes a release's SDKs to their registries: the Rust crate to
 # crates.io, the TypeScript package to npm and the Python package to PyPI,
 # from the release's tag, without a stored token (the registries trust this
-# workflow by name: docs/releasing.md says how each is set up).
+# workflow by name: docs/about/releasing.md says how each is set up).
 #
 # It runs when a maintainer publishes the draft that release.yml opened, or
 # by hand on the release's tag (Run workflow, with the tag as the ref), to
@@ -123,7 +123,7 @@ jobs:
           import json, sys
           crate = next(p for p in json.load(sys.stdin)["packages"] if p["name"] == "wasmkeep-sdk")
           if crate["publish"] == []:
-              sys.exit("::error::crates/wasmkeep-sdk/Cargo.toml says publish = false: a release sets it true (docs/releasing.md)")
+              sys.exit("::error::crates/wasmkeep-sdk/Cargo.toml says publish = false: a release sets it true (docs/about/releasing.md)")
           '
       - name: the release is published, and CI passed on its commit
         env:
@@ -136,7 +136,7 @@ jobs:
           [[ $TAG =~ ^v([0-9]+\.[0-9]+)\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::$TAG is not vX.Y.Z"; exit 1; }
           line=${BASH_REMATCH[1]}
           # The same rule as release.yml's, for releases made by hand too
-          # (scripts/ci-gate.sh, docs/releasing.md): among the CI runs for
+          # (scripts/ci-gate.sh, docs/about/releasing.md): among the CI runs for
           # this commit on main or on the release branch of the tag's minor
           # version, of any event, one whose job "full suite" passed; or, for
           # a release-only commit (the version bump and nothing else), its
@@ -155,12 +155,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           environment=$(gh api "repos/$GH_REPO/environments/registries") \
-            || { echo "::error::no environment named registries: see docs/releasing.md"; exit 1; }
+            || { echo "::error::no environment named registries: see docs/about/releasing.md"; exit 1; }
           reviewers=$(jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]?] | length' <<<"$environment")
           [ "$reviewers" -gt 0 ] || {
-            echo "::error::the registries environment has no required reviewers: see docs/releasing.md"; exit 1; }
+            echo "::error::the registries environment has no required reviewers: see docs/about/releasing.md"; exit 1; }
           [ "$(jq '.deployment_branch_policy != null' <<<"$environment")" = true ] || {
-            echo "::error::the registries environment accepts any branch or tag: see docs/releasing.md"; exit 1; }
+            echo "::error::the registries environment accepts any branch or tag: see docs/about/releasing.md"; exit 1; }
 
   # Builds every package from the tag's commit, the one this run is on, with no
   # publishing identity, and asks each registry what it already has.

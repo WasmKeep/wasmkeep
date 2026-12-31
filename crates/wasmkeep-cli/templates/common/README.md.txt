@@ -37,7 +37,7 @@ wasmkeep serve --project .
 ```
 
 It needs no bucket (https://docs.wasmkeep.dev/deploy/single-node.html). With
-nodes that share a bucket (https://docs.wasmkeep.dev/cluster.html), deploy
+nodes that share a bucket (https://docs.wasmkeep.dev/operate/cluster.html), deploy
 instead:
 
 ```bash
@@ -52,4 +52,4 @@ new version. `wasmkeep deploy --rollback` brings the previous one back.
 The SDK is pinned to {{version}}, the version of the `wasmkeep` that wrote
 this project. Upgrade the two together.
 
-The project file: https://docs.wasmkeep.dev/project-file.html
+The project file: https://docs.wasmkeep.dev/reference/project-file.html

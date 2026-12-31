@@ -1,7 +1,7 @@
 # Workflows: an order as a durable workflow
 
 The Rust SDK's workflow runner ([ADR 0019](../../docs/adr/0019-workflows-as-an-sdk-pattern.md),
-[guide](../../docs/workflows.md)) in one small app. Nothing here is a
+[guide](../../docs/build/workflows.md)) in one small app. Nothing here is a
 platform feature: each order is an ordinary actor with an SQLite table,
 moved forward by its alarm.
 

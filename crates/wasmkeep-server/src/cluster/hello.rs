@@ -496,10 +496,12 @@ impl Cluster {
             peer_client_builder(PEER_POOL_IDLE)
                 .pool_max_idle_per_host(0)
                 .build(self.transport.connector.clone());
-        let response = client.request(req).await.map_err(|e| Failed {
-            refused: super::forwarding::never_read_by_peer(&base, &e),
-            why: format!("node {peer}: {e}"),
-        })?;
+        let response = crate::cluster_tls::send(&client, req)
+            .await
+            .map_err(|e| Failed {
+                refused: super::forwarding::never_read_by_peer(&base, &e),
+                why: format!("node {peer}: {e}"),
+            })?;
         if response.status() == StatusCode::OK && base.starts_with("https://") {
             self.trusted_by(peer, instance, publication);
         }

@@ -1,5 +1,5 @@
 //! Typed clients for calls between actors: the Rust side of the TypeScript
-//! SDK's typed clients (`@wasmkeep/sdk/contracts`, `docs/typed-clients.md`).
+//! SDK's typed clients (`@wasmkeep/sdk/contracts`, `docs/build/typed-clients.md`).
 //!
 //! An operation (a name, a method, a path, an input, an answer and the errors
 //! it may return) is declared once with [`contract!`](crate::contract), and
@@ -51,7 +51,7 @@
 //! `actors::call` and `calls::call_many`, as in TypeScript. Nothing here
 //! retries, and nothing says a call is safe to retry: after a
 //! [`Failure::Transport`] or a 5xx a write may have been committed. See
-//! `docs/typed-clients.md` for the contract rules both SDKs share.
+//! `docs/build/typed-clients.md` for the contract rules both SDKs share.
 
 use std::any::Any;
 use std::collections::BTreeMap;

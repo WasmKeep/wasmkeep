@@ -19,8 +19,8 @@ The code is in `crates/wasmkeep-cluster/src/node_lease.rs`, `holds.rs` and
 `lease_removal.rs`, and in `crates/wasmkeep-server/src/cluster/`. The
 simulations in `sim/` run the same code.
 
-Related pages: [operating a cluster](../cluster-operations.md),
-[when a node dies](../failover-and-scaling.md), and
+Related pages: [operating a cluster](../operate/cluster-operations.md),
+[when a node dies](../operate/failover-and-scaling.md), and
 [the bucket's guarantees](../deploy/buckets.md).
 
 ## Words and times

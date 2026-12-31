@@ -7,7 +7,7 @@
 // `wasmkeep-ts build` (for a failed build) add which engine has it. The
 // names are not stubbed: libraries test `typeof fetch` to pick a fallback.
 
-/** Globals StarlingMonkey has and QuickJS does not (docs/languages.md). */
+/** Globals StarlingMonkey has and QuickJS does not (docs/build/languages.md). */
 export const QUICKJS_MISSING: readonly string[] = [
   "AbortController", "AbortSignal", "Blob", "CryptoKey", "Event",
   "EventTarget", "fetch", "File", "FormData", "Headers", "ReadableStream",

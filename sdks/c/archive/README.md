@@ -78,7 +78,7 @@ SYSROOT=${SYSROOT:-$WASI_SDK/share/wasi-sysroot}
   [chat room](https://github.com/WasmKeep/wasmkeep/tree/@REF@/examples/c-chat-room),
   [jobs](https://github.com/WasmKeep/wasmkeep/tree/@REF@/examples/c-jobs),
   [sharded key-value](https://github.com/WasmKeep/wasmkeep/tree/@REF@/examples/c-sharded-kv).
-- [Languages](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/languages.md)
+- [Languages](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/build/languages.md)
 
 These links go to the files of `@REF@`, the commit this archive was built
 from: they describe this version.

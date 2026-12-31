@@ -429,7 +429,7 @@ class Round:
         self.step(f"the uploads of {node} landed")
 
     async def rule(self, node):
-        """What a node counted of the ownership records (docs/monitoring.md)."""
+        """What a node counted of the ownership records (docs/operate/monitoring.md)."""
         page, found = await self.page(node), {}
         for name, labels, n in re.findall(r"^wasmkeep_(ownership_anchors_total|restore_late_objects_total)\{([^}]*)\} (\d+)", page, re.M):
             outcome = re.search('outcome="([a-z]+)"', labels)

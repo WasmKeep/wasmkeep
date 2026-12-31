@@ -27,7 +27,7 @@ The tenant, class and job names match `[a-z][a-z0-9-]{0,63}`.
 The decoded actor name takes 1 to 256 UTF-8 bytes. Reject `.`, `..`,
 a slash or a control character. The target class must belong to this
 version and have `internal` access. A front cannot receive a job.
-Check these rules even for a backup. The [project file](../project-file.md)
+Check these rules even for a backup. The [project file](../reference/project-file.md)
 uses the same names.
 
 UTC is built in. It has no zone line. Write each other zone used by a

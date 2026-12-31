@@ -495,7 +495,8 @@ impl Cluster {
             Err(_) => return Hop::Unsent,
         };
         let client = self.clients().call.clone();
-        let answer = tokio::time::timeout(FORWARD_TIMEOUT, client.request(req)).await;
+        let answer =
+            tokio::time::timeout(FORWARD_TIMEOUT, crate::cluster_tls::send(&client, req)).await;
         if let Ok(Ok(response)) = &answer {
             hop.answered(Some(response.status()));
         }

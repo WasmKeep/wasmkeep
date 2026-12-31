@@ -30,7 +30,7 @@
   node told to stop starts no release for a move; see "Second amendment of
   2026-12-24" at the end.
 - Date: 2026-11-05
-- Milestone: [M4](../../ROADMAP.md#m4-operating-a-cluster) (the part [ADR 0014](0014-draining-a-node-and-moving-an-actor.md) left open)
+- Milestone: [M4](../../ROADMAP.md) (the part [ADR 0014](0014-draining-a-node-and-moving-an-actor.md) left open)
 
 ## Context
 

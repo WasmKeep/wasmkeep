@@ -52,7 +52,7 @@ a collection passes it.
 
 **Many deaths:**
 
-- **The upgrade ends within 18 minutes** as the [upgrade page](../../../docs/cluster-upgrades.md#from-027-to-028) says it: all three
+- **The upgrade ends within 18 minutes** as the [upgrade page](../../../docs/operate/upgrading.md) says it: all three
   nodes on 0.28.0, both apps finalized, and `kill/main`, whose records carried no head, switched while it runs.
 - **No answer to a read is taken back.** Six strict and six `peer-held` actors get five writes each and are then only read, every 5 s,
   each time through the next node. Each answer says the same, and so does the bucket at the end.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Whether CI passed on a commit to be released: the one rule of
-# scripts/release.sh tag, release.yml and publish.yml (docs/releasing.md,
+# scripts/release.sh tag, release.yml and publish.yml (docs/about/releasing.md,
 # "What CI must pass").
 #
 #   scripts/ci-gate.sh SHA VERSION (--branch NAME | --line X.Y) [--tries N] [--pause SECONDS]

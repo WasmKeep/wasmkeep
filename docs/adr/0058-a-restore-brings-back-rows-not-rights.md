@@ -39,7 +39,7 @@ The parts had numbers, and code and tests name them by these:
 | 4 | A keeper that was put back, or whose directory was, is not confirmed | [A keeper or a directory](../protocols/sharded-maps.md#a-keeper-or-a-directory-that-was-put-back), [whom a member believes](../protocols/sharded-maps.md#whom-a-member-believes) |
 | 5 | `repair` lists what the map leaves behind before it does anything; what `check` promises | [Holding, checking, repairing](../protocols/sharded-maps.md#holding-checking-repairing) |
 | 6 | What stays, and the frozen names | [The bytes](../protocols/sharded-maps.md#the-bytes) |
-| 7 | Moving an existing map over: nodes first, then the SDK | [Back up and restore](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check), [upgrading to 0.19](https://github.com/WasmKeep/wasmkeep/blob/v0.26.1/docs/deploy/upgrading-to-0.19.md) |
+| 7 | Moving an existing map over: nodes first, then the SDK | [Back up and restore](../operate/backup-and-restore.md#a-sharded-key-value-store-hold-then-check), [upgrading to 0.19](https://github.com/WasmKeep/wasmkeep/blob/v0.26.1/docs/deploy/upgrading-to-0.19.md) |
 
 ## What was withdrawn, and why
 
@@ -126,14 +126,14 @@ After each change of what members say to each other, run the mixes beside a rele
   [Known limits](../protocols/sharded-maps.md#known-limits).
 - Classes written in TypeScript do not follow these rules, and are protected only by the older procedure. From 0.22 the
   TypeScript SDK has none, so every map that is built with 0.22 follows them. Those that are deployed run on as they are:
-  the way out is [one deploy](../kv-and-queues.md#from-the-typescript-classes-to-the-components).
+  the way out is [one deploy](../build/sharded-maps.md#deploy-a-sharded-map).
 
 ## The known ways to lose writes, case by case
 
 [#835](https://github.com/WasmKeep/wasmkeep/issues/835) collected them. **Rust** is a class built with the Rust SDK of 0.19 or
 later, a release's components included. **TypeScript** is one built with an SDK from 0.19.1 to 0.21, the last that has them;
 what is open there stays open, and only the
-[older procedure](../deploy/backup-and-restore.md#with-classes-in-typescript-or-an-sdk-before-019) avoids it. Rust classes
+[older procedure](../operate/backup-and-restore.md#if-map-repair-leaves-a-map-alone) avoids it. Rust classes
 from before 0.19 do not follow these rules either.
 
 | Case | Rust, since 0.19.0 | Test | TypeScript |

@@ -45,7 +45,7 @@
   to. A drain withdrawn during the flush (up to 20 s) released the actor
   all the same, for nobody to take before its next event.
 - Date: 2026-11-05
-- Milestone: [M4](../../ROADMAP.md#m4-operating-a-cluster)
+- Milestone: [M4](../../ROADMAP.md)
 
 ## Context
 

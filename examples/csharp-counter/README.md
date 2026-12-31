@@ -6,7 +6,7 @@ The [Rust counter](../counter) in C#, built with
 the actor world: there is no C# SDK yet. It passes the same black-box test
 (`crates/wasmkeep-server/tests/languages.rs`). The component is about
 929 KB once its debug sections are stripped. What works and what is
-missing: [C#](../../docs/languages.md#c-spike).
+missing: [C#](../../docs/build/languages.md#c-and-net).
 
 ```bash
 (cd examples/csharp-counter && ./build.sh)   # writes examples/csharp-counter/counter.wasm (see build.sh for the tools)

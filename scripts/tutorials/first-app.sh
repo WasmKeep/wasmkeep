@@ -1,4 +1,4 @@
-# docs/tutorials/first-app.md: the todo-front example copied, `wasmkeep
+# docs/start/first-app.md: the todo-front example copied, `wasmkeep
 # dev` with a token from .env.local (the page, 401, 201/200, 403 on
 # /actor/), then a deploy to moto, one node, the front's 503 until its
 # secret is set, a change of the front redeployed and rolled back, then the front
