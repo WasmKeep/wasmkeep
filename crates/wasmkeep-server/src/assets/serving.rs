@@ -815,7 +815,8 @@ impl State {
             "public, max-age=0, must-revalidate"
         };
         let mut navigation_vary = false;
-        if file.is_none() {
+        let stand_in = file.is_none();
+        if stand_in {
             match index.not_found.as_str() {
                 "spa" if navigation(req, &path) => {
                     name = "index.html".into();
@@ -949,7 +950,7 @@ impl State {
                 })
         {
             if let Some(site) = &index.site {
-                site.apply(&path, response.headers_mut());
+                site.apply(&path, stand_in, response.headers_mut());
             }
             *response.status_mut() = StatusCode::NOT_MODIFIED;
             crate::metrics::asset_request(&self.labels, "not_modified");
@@ -988,7 +989,7 @@ impl State {
             .headers_mut()
             .insert("content-length", length.into());
         if let Some(site) = &index.site {
-            site.apply(&path, response.headers_mut());
+            site.apply(&path, stand_in, response.headers_mut());
         }
         if let Some(bytes) = local_bytes {
             if req.method() != hyper::Method::HEAD {

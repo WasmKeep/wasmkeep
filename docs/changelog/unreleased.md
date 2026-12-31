@@ -6,9 +6,6 @@
 
 ### Added
 
-- [Static sites](../static-assets.md) can set response headers and redirect
-  old links in `wasmkeep.toml`. A visit to `/about` finds `about.html` by default.
-
 - **A node orders and renews its HTTPS certificates by itself.** Write `[certificates]` with `auto = true` and
   `terms-agreed = true` in the node file, and each hostname gets one of Let's Encrypt, or of another ACME authority. The
   certificate and its sealed private key are in the bucket: one node orders, any node answers the authority on port 80,
@@ -20,6 +17,10 @@
 - **Drain a node or roll back a deploy from the local page.** `wasmkeep inspect --manage` shows what a change would do,
   and makes it once you type the name in your terminal ([the inspector](../inspector.md#make-changes-from-the-page)).
   Without `--manage` the page only reads, as before.
+- **Headers and redirects for a site of files**, in `wasmkeep.toml`: a `Content-Security-Policy` for every page, or an old
+  address that leads to the new one. And `/about` finds `about.html`, as SvelteKit and Next.js write it
+  ([static assets](../static-assets.md#headers-and-redirects)). They need an app's upgrade floor at this version; deploy
+  the files again after it.
 
 ### Changed
 

@@ -357,7 +357,13 @@ async fn an_immutable_name_keeps_its_bytes_across_later_deploys() {
 #[tokio::test]
 async fn a_removed_immutable_name_keeps_its_bytes_when_added_again() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let app = AppRef::new(store.clone(), "", "default", "shop");
+    // The last version that writes this form.
+    let app = AppRef::new(store.clone(), "", "default", "shop").as_version(
+        wasmkeep_cluster::app_format::floor::Minor {
+            major: 0,
+            minor: 29,
+        },
+    );
     let runtime = runtime();
     let first = app
         .deploy_changes(&runtime, at(b"abc", &["static/"]))
@@ -793,4 +799,135 @@ async fn assets_first_deploy_rechecks_the_floor_after_review() {
             .iter()
             .any(|m| m.location.as_ref().contains("_assets/"))
     );
+}
+
+/// A bucket that takes no write at all.
+#[derive(Debug)]
+struct ReadOnly(Arc<dyn ObjectStore>);
+impl std::fmt::Display for ReadOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("read only")
+    }
+}
+fn written<T>() -> object_store::Result<T> {
+    Err(object_store::Error::Generic {
+        store: "read only",
+        source: "a write".into(),
+    })
+}
+#[async_trait::async_trait]
+impl ObjectStore for ReadOnly {
+    async fn put_opts(
+        &self,
+        _: &object_store::path::Path,
+        _: object_store::PutPayload,
+        _: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        written()
+    }
+    async fn put_multipart_opts(
+        &self,
+        _: &object_store::path::Path,
+        _: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        written()
+    }
+    async fn get_opts(
+        &self,
+        key: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.0.get_opts(key, options).await
+    }
+    fn delete_stream(
+        &self,
+        keys: futures_util::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+    {
+        use futures_util::StreamExt as _;
+        keys.map(|_| written()).boxed()
+    }
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.0.list(prefix)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.0.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        _: &object_store::path::Path,
+        _: &object_store::path::Path,
+        _: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        written()
+    }
+}
+
+/// The preview of a rollback to a version with site rules asks for their
+/// gate, which writes a clock probe, only once it is accepted.
+#[tokio::test]
+async fn assets_a_rollback_preview_writes_nothing() {
+    use wasmkeep_cluster::app_format::floor::Minor;
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let at_30 = |store| {
+        AppRef::new(store, "", "default", "shop").as_version(Minor {
+            major: 0,
+            minor: 30,
+        })
+    };
+    let app = at_30(Arc::clone(&store));
+    let rt = runtime();
+    for rules in ["html-extension true\n", "html-extension false\n"] {
+        app.deploy_changes(&rt, site_change(rules)).await.unwrap();
+    }
+    let reader = at_30(Arc::new(ReadOnly(Arc::clone(&store))));
+    let plan = reader.preview_rollback().await.unwrap();
+    assert_eq!(plan.diff.html_extension, Some((false, true)));
+    assert!(reader.rollback_if(&plan).await.is_err());
+    let back = app.rollback_if(&plan).await.unwrap();
+    assert!(index_of(&app, &back.current.version).await.html_extension());
+}
+
+/// Beside a live node from before the site index, on a floor that allows it,
+/// files alone are written in the form that node reads.
+#[tokio::test]
+async fn assets_beside_an_older_node_keep_the_older_form() {
+    use wasmkeep_cluster::app_format::floor::{self, Minor};
+    let new = Minor {
+        major: 0,
+        minor: 30,
+    };
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(store.clone(), "", "default", "shop").as_version(new);
+    let node = format!(
+        "wasmkeep-node 3\nlive beef\n{}\nold\nhttp://old\n0.29.0\ndefault/shop\n\n\nserving\n\ntake\n",
+        crate::alarm::now_ms_i64()
+    );
+    for (key, body) in [
+        ("formats/default/shop/floor", floor::encode(new)),
+        ("nodes/old", node.into_bytes()),
+    ] {
+        store.put(&key.into(), body.into()).await.unwrap();
+    }
+    let rt = runtime();
+    let plain = at_name("about.html", b"about", &[]);
+    let done = app.deploy_changes(&rt, plain).await.unwrap();
+    let index = index_of(&app, &done.current.version).await;
+    assert!(index.bytes().starts_with(b"wasmkeep-assets 1\n"));
+    let why = app
+        .deploy_changes(&rt, site_change("html-extension true\n"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("old") && why.contains("0.30"), "{why}");
 }

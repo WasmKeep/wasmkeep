@@ -536,7 +536,13 @@ async fn assets_two_nodes_serve_the_same_site_rules() {
         actors: Some(nodes[0].service.clone()),
         front: Some(wasmkeep_server::HttpComponent::new(runtime, &component).unwrap()),
     };
-    let server = spawn_serve(listener, None, service, async {
+    // Nodes over mutual TLS are not served without a cluster listener.
+    let port = if over_tls() {
+        Some(TcpListener::bind("127.0.0.1:0").await.unwrap())
+    } else {
+        None
+    };
+    let server = spawn_serve(listener, port, service, async {
         let _ = stopped.await;
     });
     let front = send(addr, "GET", "/missing", "").await;

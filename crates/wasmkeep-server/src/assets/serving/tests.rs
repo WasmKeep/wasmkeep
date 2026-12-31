@@ -1233,7 +1233,7 @@ async fn site(mode: &str, rules: &str) -> (tempfile::TempDir, State) {
     (dir, state)
 }
 
-const HEADERS: &str = "html-extension true\nheader / x-page root\nheader / cache-control private\nheader /docs/ x-page docs\nheader /docs/ x-doc yes\n";
+const HEADERS: &str = "html-extension true\nheader / x-page root\nheader / cache-control private\nheader / expires 0\nheader /docs/ x-page docs\nheader /docs/ x-doc yes\n";
 
 #[tokio::test]
 async fn site_headers_follow_the_request_on_all_file_answers() {
@@ -1274,7 +1274,14 @@ async fn site_headers_follow_the_request_on_all_file_answers() {
         assert_eq!(res.headers()["x-page"], page);
         assert_eq!(res.headers().get_all("x-page").iter().count(), 1);
         assert_eq!(res.headers().contains_key("x-doc"), page == "docs");
-        assert_eq!(res.headers()["cache-control"], "private");
+        // A page sent for a missing file keeps the server's caching.
+        let (cache, expires) = match (mode, path) {
+            ("spa", _) => ("no-cache", false),
+            ("404", _) => ("no-store", false),
+            _ => ("private", true),
+        };
+        assert_eq!(res.headers()["cache-control"], cache, "{path}");
+        assert_eq!(res.headers().contains_key("expires"), expires, "{path}");
         assert_eq!(res.headers()["x-content-type-options"], "nosniff");
         assert!(res.headers().contains_key("etag"));
         if method == "HEAD" {

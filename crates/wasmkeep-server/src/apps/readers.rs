@@ -422,7 +422,9 @@ impl AppRef {
             Ok(()) => {
                 index.site.get_or_insert_default();
             }
-            Err(Blocked::Floor { .. }) if index.site.is_none() => {}
+            // One that asks for none of it is written as before.
+            Err(Blocked::Floor { .. } | Blocked::OlderNodes { .. } | Blocked::Nodes { .. })
+                if index.site.is_none() => {}
             Err(e) => {
                 return Err(DeployError::Refused(format!(
                     "{}: assets headers, redirects and html-extension need the site index. {e}",

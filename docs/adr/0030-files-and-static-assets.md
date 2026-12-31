@@ -2292,7 +2292,8 @@ target supplies one. Refuse duplicate sources, redirects to themselves
 and redirects that hide files. After the file and directory checks,
 try adding `.html` to a path without a trailing slash, before `not-found`.
 Apply headers in order by requested prefix to file responses, including
-304, 206 and fallback pages. The last value wins. The server keeps
+304, 206 and fallback pages. The last value wins. A fallback page keeps
+the server's caching, or a cache would hide the file added later. The server keeps
 control of framing, validators and its own fields.
 
 `wasmkeep-assets 3` adds a required `html-extension` line, ordered header

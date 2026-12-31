@@ -118,13 +118,16 @@ a plain error, or a reply from code. Use `/` for every file. Like
 below it. It skips `/docs` and `/docs-old/`. Later rules replace earlier
 values of the same name, regardless of case.
 
-You can override `Cache-Control`, including the defaults above. The node
+You can override `Cache-Control`, including the defaults above, but not on
+a page sent for a missing file: a browser that kept it would not see the
+file once you add it. The node
 reserves its own headers such as `ETag` and `X-Content-Type-Options`, framing
 and connection headers, `Location` and `Set-Cookie`. A deploy checks names
 and values and refuses control characters. Use at most 64 assignments,
 128 bytes per name, 4,096 per value and 16 KiB for all names and values.
 
-Here `/old/start?q=1` goes to `/docs/start?q=1`. For one address, omit
+Here `/old/start?q=1` goes to `/docs/start?q=1`, and `/old/` to `/docs/`.
+`/old` itself needs a rule of its own. For one address, omit
 `/*` on both sides. An exact match wins, then the longest matching prefix.
 The target can include a query of its own to replace the original. Use a
 path starting with `/` or an HTTPS URL. HTTP works only on loopback.

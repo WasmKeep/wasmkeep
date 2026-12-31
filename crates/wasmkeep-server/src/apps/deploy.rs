@@ -59,6 +59,8 @@ pub struct RollbackPlan {
     read: UpdateVersion,
     manifest: Manifest,
     back: Manifest,
+    /// The files of `back`, whose form is asked for once it is accepted.
+    assets: Option<crate::assets::Index>,
     lifted: Vec<(String, Vec<u8>)>,
 }
 
@@ -1438,15 +1440,16 @@ impl AppRef {
         back.check_written_schedules()
             .map_err(DeployError::Refused)?;
         let mut html_change = None;
+        let mut assets = None;
         if let Some(hash) = &back.assets {
             let target = self.read_assets_index(hash).await?;
-            self.check_site(&target).await?;
             if let Some(current) = &manifest.assets
                 && current != hash
                 && let Ok(old) = self.read_assets_index(current).await
             {
                 html_change = Diff::html_change(&old, &target);
             }
+            assets = Some(target);
         }
         let (access, config) = match self.settings(&current.version, &manifest).await {
             Ok(settings) => settings,
@@ -1475,6 +1478,7 @@ impl AppRef {
             read,
             manifest,
             back,
+            assets,
             lifted,
         })
     }
@@ -1491,9 +1495,13 @@ impl AppRef {
             read,
             manifest,
             back,
+            assets,
             lifted,
             ..
         } = plan;
+        if let Some(assets) = &assets {
+            self.check_site(assets).await?;
+        }
         // Back to a version with a front: its readers are checked as a
         // deploy writing it checks them, and its components' imports too.
         self.check_readers(&back).await?;

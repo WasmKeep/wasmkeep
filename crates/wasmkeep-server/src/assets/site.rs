@@ -40,6 +40,10 @@ impl Site {
     }
 }
 
+fn caching(name: &str) -> bool {
+    name.ends_with("cache-control") || matches!(name, "expires" | "surrogate-control" | "pragma")
+}
+
 fn reserved(name: &str) -> bool {
     name.starts_with("x-wasmkeep-")
         || matches!(
@@ -104,9 +108,12 @@ impl Site {
         Ok(())
     }
 
-    pub(super) fn apply(&self, path: &str, headers: &mut HeaderMap) {
+    /// Sets the headers of `path`. A `stand_in`, the page sent for a missing
+    /// file, keeps the server's caching: a cache told to hold it would hide
+    /// the file once it is there.
+    pub(super) fn apply(&self, path: &str, stand_in: bool, headers: &mut HeaderMap) {
         for h in &self.headers {
-            if path.starts_with(&h.prefix) {
+            if path.starts_with(&h.prefix) && !(stand_in && caching(h.name.as_str())) {
                 headers.insert(h.name.clone(), h.value.clone());
             }
         }
