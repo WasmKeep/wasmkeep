@@ -1695,6 +1695,114 @@ async fn a_backup_holds_nothing_of_the_certificates() {
     }
 }
 
+const CERTIFICATES: [&str; 5] = [
+    "apps/acme/shop/tls/account",
+    "apps/acme/shop/tls/a.test/order",
+    "apps/acme/shop/tls/a.test/key/1",
+    "apps/acme/shop/tls/a.test/cert/0000000000000001",
+    "apps/acme/shop/tls/a.test/current",
+];
+
+async fn put_certificates(store: &Store) {
+    for path in CERTIFICATES {
+        put(store, path, path.as_bytes().to_vec(), false)
+            .await
+            .unwrap();
+    }
+}
+
+async fn assert_certificates(store: &Store, when: &str) {
+    for path in CERTIFICATES {
+        let held = optional(store, path).await.unwrap();
+        assert_eq!(held.as_deref(), Some(path.as_bytes()), "{when}: {path}");
+    }
+}
+
+/// No backup holds an app's certificates: a restore over it that is undone leaves them.
+#[tokio::test]
+async fn an_undone_restore_keeps_the_certificates() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    put_certificates(&f.source).await;
+    let live = b"wasmkeep-manifest 1".to_vec();
+    put(&f.source, "apps/acme/shop/v1/manifest", live, true)
+        .await
+        .unwrap();
+    let mut args = restore_args(&id, true);
+    args.deploy = Some(DeployChoice::Backup);
+    let over = async |args: &Restore| {
+        restore::execute(args, &f.dest, "", &f.source, "", std::time::Duration::ZERO).await
+    };
+    over(&args).await.unwrap_err();
+    assert_certificates(&f.source, "stopped in copy").await;
+    let journal = read(&f.source, "apps/acme/shop/restoring", META_MAX)
+        .await
+        .unwrap();
+    let journal: Value = serde_json::from_slice(&journal).unwrap();
+    args.run = Some(text(&journal, "before_restore").unwrap().into());
+    over(&args).await.unwrap();
+    assert_certificates(&f.source, "undone").await;
+}
+
+/// A root that has certificates and nothing else is an empty one: an app is restored into it,
+/// also as a trial, the restore is aborted and made again, and `app delete` removes it whole.
+#[tokio::test]
+async fn an_app_is_restored_beside_its_certificates() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    for trial in [false, true] {
+        let target: Store = Arc::new(object_store::memory::InMemory::new());
+        put_certificates(&target).await;
+        let mut args = restore_args(&id, false);
+        args.trial = trial;
+        args.deploy = Some(DeployChoice::Backup);
+        // It stops once the deploy is copied: the first actor's alarm cannot be written.
+        let stops: Store = Arc::new(FailMutation {
+            inner: target.clone(),
+            count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            fail: 8,
+            lost: false,
+            stray: false,
+        });
+        let onto = async |args: &Restore, target: &Store| {
+            restore::execute(args, &f.dest, "", target, "", std::time::Duration::ZERO).await
+        };
+        onto(&args, &stops).await.unwrap_err();
+        args.abort = true;
+        args.run = None;
+        onto(&args, &target).await.unwrap();
+        assert_certificates(&target, "aborted").await;
+        args.abort = false;
+        args.run = Some(id.clone());
+        onto(&args, &target).await.unwrap();
+        assert_certificates(&target, "restored").await;
+        let current = optional(&target, "apps/acme/shop/current").await.unwrap();
+        assert!(current.is_some());
+
+        let delete = wasmkeep_server::apps::DeleteApp {
+            resume: None,
+            wait: std::time::Duration::ZERO,
+            force: true,
+            who: "test".into(),
+            late: std::time::Duration::ZERO,
+        };
+        wasmkeep_server::apps::delete_app(
+            target.clone(),
+            "",
+            "acme",
+            "shop",
+            &delete,
+            &mut |_| {},
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        let left = list_bounded(&target, "apps/acme/shop/").await.unwrap();
+        assert!(left.keys().all(|tail| !tail.starts_with("tls")), "{left:?}");
+    }
+}
+
 #[tokio::test]
 async fn restore_empty_refuses_nonempty_and_tombstone() {
     let f = Fixture::new().await;
@@ -3240,6 +3348,8 @@ async fn restore_abort_empty_root_every_phase_without_archive() {
                 "state/acme/shop2/keep",
                 "apps/acme/shop2/current",
                 "apps/acme/shop/recreated",
+                "apps/acme/shop/tls/account",
+                "apps/acme/shop/tls/a.test/order",
             ] {
                 put(&target, path, b"keep-or-clean".to_vec(), false)
                     .await
@@ -3308,6 +3418,8 @@ async fn restore_abort_empty_root_every_phase_without_archive() {
             for path in [
                 "apps/acme/shop/restored",
                 "apps/acme/shop/recreated",
+                "apps/acme/shop/tls/account",
+                "apps/acme/shop/tls/a.test/order",
                 "state/acme/shop2/keep",
                 "apps/acme/shop2/current",
             ] {

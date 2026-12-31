@@ -735,19 +735,27 @@ fn not_its_record(name: &str, undo: Option<&str>) -> String {
     )
 }
 
-/// Deletes the app's deploy and secrets, never a marker of its lifecycle.
+/// Whether an object under the app's root is of the certificates that nodes order for its
+/// hostnames. No backup holds them and no restore writes them: they are the live app's, and
+/// stay whatever becomes of a restore.
+fn of_certificates(tail: &str) -> bool {
+    tail.starts_with("tls/")
+}
+
+/// Deletes the app's deploy and secrets, never a marker of its lifecycle nor its certificates.
 async fn clear_deploy(target: &Store, base: &str, lanes: &Lanes) -> anyhow::Result<()> {
     let mut held = list_bounded(target, &format!("{base}/")).await?;
     held.retain(|tail, _| {
-        ![
-            "restoring",
-            "restored",
-            "restore-lock",
-            "recreated",
-            "deleted",
-            "changed",
-        ]
-        .contains(&tail.as_str())
+        !of_certificates(tail)
+            && ![
+                "restoring",
+                "restored",
+                "restore-lock",
+                "recreated",
+                "deleted",
+                "changed",
+            ]
+            .contains(&tail.as_str())
     });
     lanes.step("removing the app's deploy", 0, held.len() as u64);
     delete_all(target, held.into_values(), lanes).await
@@ -1069,7 +1077,10 @@ async fn check_root(args: &Restore, target: &Store, base: &str, state: &str) -> 
             list_bounded(target, &format!("{base}/"))
                 .await?
                 .keys()
-                .all(|k| matches!(k.as_str(), "restore-lock" | "changed" | "restored")),
+                .all(|k| {
+                    of_certificates(k)
+                        || matches!(k.as_str(), "restore-lock" | "changed" | "restored")
+                }),
             "a trial needs an empty app root"
         );
     } else if let Some(bytes) = optional(target, &key(base, "current")).await? {
@@ -2234,7 +2245,7 @@ async fn execute_in(
             for &object in &objects {
                 let tail = text(object, "key")?.strip_prefix(&source_app).context("app object outside app")?;
                 ensure!(tail != "deleted" && tail != "restoring" && tail != "restored"
-                    && tail != "restore-lock" && tail != "recreated", "invalid app metadata");
+                    && tail != "restore-lock" && tail != "recreated" && !of_certificates(tail), "invalid app metadata");
                 if tail == "current" || tail == "secrets/current" { pointers.push((tail, object)); }
                 else { payloads.push((tail, object)); }
             }
