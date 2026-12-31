@@ -58,6 +58,7 @@ pub(crate) struct Process {
     /// keeps released node leases for every app of the process, as `serve
     /// --no-lease-removal` does; `None`: removed a day after release.
     pub(crate) lease_removal: Option<bool>,
+    pub(crate) local_copy_retention_secs: Option<crate::serve::CopyRetention>,
     pub(crate) otlp_endpoint: Option<String>,
     pub(crate) trace_sample: Option<f64>,
     pub(crate) trace_trust_incoming: Option<bool>,
@@ -168,6 +169,7 @@ const PROCESS: &[&str] = &[
     "idle-sweep",
     "resealing",
     "lease-removal",
+    "local-copy-retention-secs",
     "otlp-endpoint",
     "trace-sample",
     "trace-trust-incoming",
@@ -305,6 +307,17 @@ pub(crate) fn parse_any(text: &str, path: &Path) -> Result<NodeFile, String> {
         }
         if crate::project::get(t, "idle-compaction").is_some() {
             file.process.idle_compaction = Some(boolean(&src, t, "idle-compaction", "[process]")?);
+        }
+        let key = "local-copy-retention-secs";
+        if let Some((_, v)) = get(t, key) {
+            let value = match integer(v.get_ref()) {
+                Some(n) => n.to_string(),
+                None => crate::project::string(&src, t, key, "[process]")?.unwrap_or_default(),
+            };
+            match value.parse() {
+                Ok(keep) => file.process.local_copy_retention_secs = Some(keep),
+                Err(why) => return src.err(v.span(), format!("[process] {key} {why}")),
+            }
         }
         if crate::project::get(t, "lease-removal").is_some() {
             file.process.lease_removal = Some(boolean(&src, t, "lease-removal", "[process]")?);
@@ -1085,6 +1098,7 @@ impl NodeFile {
                 idle_sweep: args.no_idle_sweep.then_some(false),
                 resealing: args.no_resealing.then_some(false),
                 lease_removal: args.no_lease_removal.then_some(false),
+                local_copy_retention_secs: Some(args.local_copy_retention_secs),
                 otlp_endpoint: args.otlp_endpoint.clone(),
                 trace_sample: Some(args.trace_sample),
                 trace_trust_incoming: Some(args.trace_trust_incoming),
@@ -1244,6 +1258,12 @@ impl NodeFile {
         }
         if self.process.idle_compaction == Some(false) {
             args.no_idle_compaction = true;
+        }
+        // A "never" in either place wins, as for the off switches.
+        if args.local_copy_retention_secs.0.is_some()
+            && let Some(keep) = self.process.local_copy_retention_secs
+        {
+            args.local_copy_retention_secs = keep;
         }
         // The removal of released node leases, the same way.
         if self.process.lease_removal == Some(false) {

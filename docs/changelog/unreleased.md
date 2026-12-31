@@ -24,6 +24,8 @@
 
 ### Changed
 
+- A node removes a database that nobody used there for seven days, once the bucket is proven to hold the same data ([unused local copies](../cluster.md#unused-local-copies)). `--local-copy-retention-secs` sets the time, or `never`. `wasmkeep_local_reclaimed_total` and `wasmkeep_local_reclaimed_bytes_total` have a `reason` label now, `removed` or `unused`.
+
 ### Fixed
 
 - A slow disk or an unread log pipe could stop a node from answering requests

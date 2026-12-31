@@ -580,6 +580,47 @@ Each actor's database follows it from node to node (ADR 0007):
   actor is deleted, which removes them all with a warning naming each, or
   until an operator removes them.
 
+### Unused local copies
+
+After an actor sleeps or moves, its database stays on the node, so that
+the next wake there needs no download. A node removes such a copy once
+nobody has used it for seven days. A wake that only reads counts as a
+use, and a restart of the node changes nothing.
+
+Set the time with `--local-copy-retention-secs`, or
+`[process] local-copy-retention-secs` in the
+[node file](reference/node-file.md): 3600 seconds at least, or `never`.
+When free space falls below the readiness limit (1 GiB or 5% of the disk,
+whichever is less), the node keeps unused copies for one hour, except
+with `never`.
+
+A copy goes only if the bucket holds exactly the same data now:
+
+- the actor's ownership record names the copy's position and checksum,
+  and no other node may still hold writes of it;
+- the actor's history in the bucket is complete and ends there;
+- the file is what its replication sidecar says, with nothing in its
+  write-ahead log.
+
+In any doubt the file stays. So these copies stay on the disk:
+
+- the copy of an actor that was written on another node since. The next
+  wake here replaces it;
+- a file changed after its last upload, or without a sidecar;
+- one beside [a copy that a restore set aside](#copies-a-restore-set-aside);
+- one written before this node used this bucket and prefix;
+- the file of an actor whose long name was shortened with a hash.
+
+`wasmkeep_local_copies_not_in_use_bytes` counts all of them, and
+`wasmkeep_local_reclaimed_bytes_total{reason="unused"}` what was freed
+([Local copies not in use](monitoring.md#local-copies-not-in-use)).
+
+Every ten minutes a node looks at up to 1,000 files of each app. One that
+is old enough costs a read of its ownership record, once a day while it
+stays. One that goes also costs a listing of the actor's history and six
+small reads, and in an encrypted app a read of the first bytes of each
+object that a restore would need. No history is downloaded.
+
 ### Copies a restore set aside
 
 A `<name>.db.replaced` or `<name>.db.replaced.<n>` in a node's data
@@ -697,6 +738,7 @@ curl -i -X POST localhost:8082/actor/counter/alice   # 2, forwarded to a
 | `--cluster-advertise` | `https://HOST:PORT` the other nodes reach the cluster listener at |
 | `--cluster-plaintext` | `refuse` (default) or `accept`: whether plain HTTP between nodes is still used (see below). With `refuse`, a node needs `--cluster-listen` |
 | `--failover-wait-secs` | How long a `GET` or `HEAD` without a body, or a WebSocket upgrade, for an actor whose node died or is stopping is kept until another node took the actor over, instead of a 503 at once; default 25 (from the lease timing), 0 turns it off (see "When a node dies: what a caller sees") |
+| `--local-copy-retention-secs` | Keep [unused local copies](#unused-local-copies) for this many seconds (default 604800, minimum 3600) or `never` reclaim them. |
 | `--history-retention-secs` | How long old actor history stays in the bucket before garbage collection may delete it; default 3600, 0 allowed (see "History in the bucket") |
 | `--no-idle-sweep` | Disable the recovery sweep over released ownership records; `[process] idle-sweep = false` says the same. On by default, with one node per app listing every 30 minutes, ±10% jitter. App-wide: set this switch on every node serving the app, or on none; peers still defer to a disabled elected sweeper. |
 | `--no-idle-compaction` | Never take a snapshot at the head when an actor hibernates, nor run the idle pass a retention window later ([ADR 0042](adr/0042-compacting-an-idle-actors-history.md), see "History in the bucket"); on by default; `[process] idle-compaction = false` in a node file says the same. App-wide: set this switch on every node serving the app, or on none; peers still defer to a disabled elected sweeper. |

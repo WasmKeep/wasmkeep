@@ -252,6 +252,7 @@ Usage: `wasmkeep serve [OPTIONS] [COMPONENT]`
 | `--cluster-advertise <URL>` |  | URL the other nodes reach the cluster listener at, e.g. https://10.0.0.11:7443 (needs --cluster-listen) |
 | `--cluster-plaintext <MODE>` | `refuse` | Plain HTTP between nodes. One of: accept, refuse. |
 | `--history-retention-secs <SECS>` | `3600` | Seconds an actor's old history stays in the bucket before garbage collection may delete it (ADR 0012); 0 deletes it as soon as the rule allows. |
+| `--local-copy-retention-secs <SECS\|never>` | `604800` | Keep an unused local copy for this many seconds (at least 3600), or never reclaim it. |
 | `--no-idle-compaction` |  | Never compact an idle actor's history (ADR 0042): no snapshot at the head when an actor hibernates, no idle pass a retention window later, and no recovery sweep. |
 | `--no-idle-sweep` |  | Disable recovery of lost first idle passes from ownership records (ADR 0042). |
 | `--no-resealing` |  | Leave it to other nodes to seal an app's old history again after `state seal` or `state rotate-key` (ADR 0051); this node's own actors keep theirs as it is meanwhile, and `--finish` waits for them. |

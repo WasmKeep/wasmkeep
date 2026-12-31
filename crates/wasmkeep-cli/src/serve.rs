@@ -2,6 +2,25 @@
 
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CopyRetention(pub(crate) Option<std::time::Duration>);
+
+impl std::str::FromStr for CopyRetention {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "never" => Ok(Self(None)),
+            _ => value
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n >= 3600)
+                .map(|n| Self(Some(std::time::Duration::from_secs(n))))
+                .ok_or("expected at least 3600 seconds or never"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Args)]
 pub(super) struct ServeArgs {
     /// Write plain text or one JSON event per line to stderr.
@@ -126,6 +145,12 @@ pub(super) struct ServeArgs {
     /// plus clock and timestamp margins).
     #[arg(long, value_name = "SECS", default_value_t = 3600)]
     pub(super) history_retention_secs: u64,
+
+    /// Keep an unused local copy for this many seconds (at least 3600),
+    /// or never reclaim it. On a nearly full disk the time falls to one
+    /// hour unless set to never. Only copies proven in the bucket go.
+    #[arg(long, value_name = "SECS|never", default_value = "604800")]
+    pub(super) local_copy_retention_secs: CopyRetention,
 
     /// Never compact an idle actor's history (ADR 0042): no snapshot at
     /// the head when an actor hibernates, no idle pass a retention window
@@ -1136,6 +1161,7 @@ fn serve_on(
                 cluster.lease_removal = None;
             }
             cluster.ended_record_age = ended_record_age(&args);
+            cluster.local_copy_retention = args.local_copy_retention_secs.0;
             cluster.failover_wait = args.failover_wait_secs.map(std::time::Duration::from_secs);
             // Three quarters of the connections stay for everything else.
             cluster.failover_wait_max = max_connections / 4;

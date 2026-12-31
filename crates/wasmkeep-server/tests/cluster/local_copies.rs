@@ -193,3 +193,424 @@ async fn local_copies_not_in_use_after_a_move() {
     assert_eq!(report(&a).await, (1, bytes.iter().sum()));
     assert_eq!(report(&b).await, (0, 0));
 }
+
+mod unused {
+    use super::*;
+    use object_store::{ObjectStoreExt as _, path::Path as Key};
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    use wasmkeep_cluster::recorded_head::{NodeName, Position, StoreId, Tail};
+    use wasmkeep_storage::files::{ActorFiles, SIDECAR, WAL};
+
+    const OLD: Duration = Duration::from_secs(8 * 86400);
+
+    async fn bucket() -> Arc<dyn ObjectStore> {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let key = Key::from(wasmkeep_cluster::app_format::key("", "default", "default"));
+        store
+            .put(
+                &key,
+                wasmkeep_cluster::app_format::ENABLED_BODY.to_vec().into(),
+            )
+            .await
+            .unwrap();
+        store
+    }
+
+    async fn start(
+        id: &str,
+        data: &Path,
+        store: &Arc<dyn ObjectStore>,
+        adjust: impl FnOnce(&mut ActorConfig),
+    ) -> Node {
+        let node = node_configured(
+            id,
+            data,
+            store,
+            Duration::from_millis(150),
+            &["t"],
+            test_actor_wasm(),
+            Duration::from_secs(30),
+            "",
+            |config| {
+                no_placement(config);
+                adjust(config);
+            },
+        )
+        .await;
+        settle().await;
+        node.service.reclaim_for_tests(Duration::ZERO, false).await;
+        node
+    }
+
+    fn files(data: &Path) -> ActorFiles {
+        ActorFiles::new(data.join(test_dir("t")).join("x.db"))
+    }
+
+    async fn sleep_here(store: &Arc<dyn ObjectStore>, node: &Node, id: &str) {
+        works_on(store, node, id, 3).await;
+        eventually("mailbox retired", async || node.service.resident() == 0).await;
+    }
+
+    async fn read(node: &Node, expected: &str) {
+        let r = send(node.addr, "GET", "/actor/t/x/durable", "").await;
+        assert_eq!((r.status, r.body.trim()), (200, expected));
+    }
+
+    /// Asleep: out of memory, its record released.
+    async fn asleep(store: &Arc<dyn ObjectStore>, node: &Node) {
+        eventually("asleep", async || {
+            node.service.resident() == 0 && lease_holder(store, "x").await.is_none()
+        })
+        .await;
+    }
+
+    /// A copy left behind goes while the bucket's history still ends at it,
+    /// whoever ran the actor since. Once it was written elsewhere it stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn moved_away_then_back_keeps_every_write() {
+        let store = bucket().await;
+        let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = start("a", da.path(), &store, |_| {}).await;
+        let b = start("b", db.path(), &store, |_| {}).await;
+        sleep_here(&store, &a, "a").await;
+        read(&b, "3").await;
+        asleep(&store, &b).await;
+        assert!(files(da.path()).db().exists());
+        a.service.reclaim_for_tests(OLD, false).await;
+        assert!(!files(da.path()).db().exists());
+        assert!(files(db.path()).db().exists());
+        read(&a, "3").await;
+        asleep(&store, &a).await;
+        sleep_here(&store, &b, "b").await;
+        a.service.reclaim_for_tests(OLD * 2, false).await;
+        assert!(files(da.path()).db().exists(), "older than the record");
+        read(&a, "6").await;
+    }
+
+    /// The last use is in the file's time: a restart neither forgets it nor
+    /// starts it again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restart_neither_forgets_a_read_nor_starts_the_time_again() {
+        let store = bucket().await;
+        let dir = tempfile::tempdir().unwrap();
+        let a = start("a", dir.path(), &store, |_| {}).await;
+        sleep_here(&store, &a, "a").await;
+        let f = files(dir.path());
+        let time = || f.db().metadata().unwrap().modified().unwrap();
+        let written = time();
+        // Six days on: too young. Then it is only read.
+        let six = Duration::from_secs(6 * 86400);
+        a.service.reclaim_for_tests(six, false).await;
+        read(&a, "3").await;
+        asleep(&store, &a).await;
+        assert!(time() > written + six - Duration::from_secs(60));
+        drop(a);
+        let a = start("a", dir.path(), &store, |_| {}).await;
+        a.service.reclaim_for_tests(OLD, false).await;
+        assert!(f.db().exists(), "read two days before");
+        a.service.reclaim_for_tests(OLD * 2, false).await;
+        assert!(!f.db().exists());
+        read(&a, "3").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn asleep_here_age_and_disk_pressure() {
+        let store = bucket().await;
+        let dir = tempfile::tempdir().unwrap();
+        let a = start("a", dir.path(), &store, |_| {}).await;
+        sleep_here(&store, &a, "a").await;
+        let f = files(dir.path());
+        for (secs, low) in [(3500, true), (604700, false)] {
+            a.service
+                .reclaim_for_tests(Duration::from_secs(secs), low)
+                .await;
+            assert!(f.db().exists());
+        }
+        let bytes = [f.db(), &f.with(SIDECAR)]
+            .map(|p| p.metadata().unwrap().len())
+            .iter()
+            .sum::<u64>();
+        a.service
+            .reclaim_for_tests(Duration::from_secs(3650), true)
+            .await;
+        assert!(!f.db().exists() && !f.with(SIDECAR).exists());
+        let page = super::super::snapshots::metrics_page().await;
+        assert!(page.contains("wasmkeep_local_reclaimed_total{reason=\"unused\"} 1\n"));
+        assert!(page.contains(&format!(
+            "wasmkeep_local_reclaimed_bytes_total{{reason=\"unused\"}} {bytes}\n"
+        )));
+        read(&a, "3").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn never_keeps_even_on_a_full_disk() {
+        let store = bucket().await;
+        let dir = tempfile::tempdir().unwrap();
+        let a = start("a", dir.path(), &store, |c| {
+            c.cluster.as_mut().unwrap().local_copy_retention = None
+        })
+        .await;
+        sleep_here(&store, &a, "a").await;
+        a.service.reclaim_for_tests(OLD, true).await;
+        assert!(files(dir.path()).db().exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_a_known_head_without_a_witness_or_tail() {
+        let store = bucket().await;
+        let dir = tempfile::tempdir().unwrap();
+        let a = start("a", dir.path(), &store, |c| {
+            c.peer_held.insert("t".into());
+        })
+        .await;
+        sleep_here(&store, &a, "a").await;
+        let key = Key::from(test_key(Family::Owners, "t/x"));
+        let body = store.get(&key).await.unwrap().bytes().await.unwrap();
+        let record = OwnerRecord::decode(&body).unwrap();
+        let mut below = record.clone();
+        let Position::Known { txid, .. } = &mut below.recorded.as_mut().unwrap().head else {
+            panic!()
+        };
+        *txid -= 1;
+        let mut conflict = record.clone();
+        let Position::Known { checksum, .. } = &mut conflict.recorded.as_mut().unwrap().head else {
+            panic!()
+        };
+        *checksum ^= 1;
+        let mut tail = record.clone();
+        tail.recorded.as_mut().unwrap().tail = Some(Tail {
+            node: NodeName::new("b").unwrap(),
+            store: StoreId([1; 16]),
+            generation: record.generation,
+        });
+        let mut witness = record.clone();
+        witness.holder = Some(("c".into(), "other".into()));
+        witness.generation += 1;
+        let held = witness.recorded.as_mut().unwrap();
+        held.completeness = wasmkeep_cluster::recorded_head::Completeness::LowerBound;
+        held.witness = Some(wasmkeep_cluster::recorded_head::Witness {
+            node: NodeName::new("b").unwrap(),
+            store: StoreId([1; 16]),
+        });
+        for changed in [
+            below,
+            conflict,
+            tail,
+            witness,
+            OwnerRecord {
+                recorded: None,
+                ..record
+            },
+        ] {
+            let bytes = changed.encode();
+            assert_eq!(OwnerRecord::decode(&bytes), Some(changed.clone()));
+            store.put(&key, bytes.into()).await.unwrap();
+            a.service.reclaim_for_tests(OLD, false).await;
+            assert!(files(dir.path()).db().exists(), "{changed:?}");
+        }
+        store.put(&key, "wasmkeep-owner 99\n".into()).await.unwrap();
+        a.service.reclaim_for_tests(OLD, false).await;
+        assert!(files(dir.path()).db().exists());
+        store.put(&key, body.into()).await.unwrap();
+        a.service.reclaim_for_tests(OLD, false).await;
+        assert!(!files(dir.path()).db().exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wal_changed_database_set_aside_and_wrong_root_stay() {
+        let store = bucket().await;
+        let dir = tempfile::tempdir().unwrap();
+        let a = start("a", dir.path(), &store, |_| {}).await;
+        sleep_here(&store, &a, "a").await;
+        let f = files(dir.path());
+        let original = std::fs::read(f.db()).unwrap();
+        for suffix in [WAL, ".replaced.1", ""] {
+            std::fs::write(f.with(suffix), b"unrecorded").unwrap();
+            a.service.reclaim_for_tests(OLD, false).await;
+            assert!(f.db().exists() && f.with(suffix).exists(), "{suffix}");
+            std::fs::remove_file(f.with(suffix)).unwrap();
+        }
+        std::fs::write(f.db(), original).unwrap();
+        let root = Key::from("apps/default/default/reclaim-root");
+        store
+            .put(&root, "wasmkeep-reclaim-root 1\nother\n".into())
+            .await
+            .unwrap();
+        a.service.reclaim_for_tests(OLD, false).await;
+        a.service.reclaim_for_tests(OLD, false).await;
+        assert!(f.db().exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hole_or_a_record_changed_during_the_listing_keeps_the_copy() {
+        let flaky = Arc::new(Flaky::new(bucket().await, Arc::default()));
+        let store: Arc<dyn ObjectStore> = flaky.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let a = start("a", dir.path(), &store, |_| {}).await;
+        sleep_here(&store, &a, "a").await;
+        let f = files(dir.path());
+        let key = Key::from(test_key(Family::Owners, "t/x"));
+        let body = store.get(&key).await.unwrap().bytes().await.unwrap();
+        // A newer segment with its predecessor missing.
+        let orphan = Key::from(test_key(
+            Family::History,
+            "t/x/wal/0000000000000009-0000000000000008-0000000000000008.ltx",
+        ));
+        store.put(&orphan, vec![1; 128].into()).await.unwrap();
+        a.service.reclaim_for_tests(OLD, false).await;
+        assert!(f.db().exists());
+        store.delete(&orphan).await.unwrap();
+
+        let (entered, held) = oneshot::channel();
+        let (resume, release) = oneshot::channel();
+        *flaky.hold_next_list_of.lock().unwrap() = Some(HeldListing {
+            prefix: test_key(Family::History, "t/x"),
+            entered,
+            release,
+        });
+        let change = async {
+            held.await.unwrap();
+            store.put(&key, "wasmkeep-owner 99\n".into()).await.unwrap();
+            resume.send(()).unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(a.service.reclaim_for_tests(OLD, false), change);
+        })
+        .await
+        .unwrap();
+        assert!(f.db().exists());
+        store.put(&key, body.into()).await.unwrap();
+        a.service.reclaim_for_tests(OLD, false).await;
+        assert!(!f.db().exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bucket_error_silence_and_read_only_wake_during_a_job() {
+        let flaky = Arc::new(Flaky::new(bucket().await, Arc::default()));
+        let store: Arc<dyn ObjectStore> = flaky.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let a = start("a", dir.path(), &store, |_| {}).await;
+        sleep_here(&store, &a, "a").await;
+        let f = files(dir.path());
+        let owner = test_key(Family::Owners, "t/x");
+        *flaky.fail_gets_of.lock().unwrap() = Some(owner.clone());
+        a.service.reclaim_for_tests(OLD, false).await;
+        assert!(f.db().exists());
+        *flaky.fail_gets_of.lock().unwrap() = None;
+        let (entered, held) = oneshot::channel();
+        let (_release, release) = oneshot::channel();
+        *flaky.hold_next_get_of.lock().unwrap() = Some(HeldRequest {
+            key: owner,
+            entered,
+            release,
+        });
+        a.service.reclaim_for_tests(OLD, false).await;
+        tokio::time::timeout(Duration::from_secs(1), held)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(f.db().exists());
+
+        let (entered, held) = oneshot::channel();
+        let (resume, release) = oneshot::channel();
+        *flaky.hold_next_list_of.lock().unwrap() = Some(HeldListing {
+            prefix: test_key(Family::History, "t/x"),
+            entered,
+            release,
+        });
+        let pass = a.service.reclaim_for_tests(OLD, false);
+        let queued = async {
+            held.await.unwrap();
+            let wake = read(&a, "3");
+            let unblock = async {
+                while a.service.jobs_waiting_for_tests("t", "x") == 0 {
+                    tokio::task::yield_now().await;
+                }
+                resume.send(()).unwrap();
+            };
+            tokio::join!(wake, unblock);
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(pass, queued);
+        })
+        .await
+        .unwrap();
+        assert_eq!(flaky.history_gets.load(Ordering::SeqCst), 0);
+        eventually("read-only wake ended", async || {
+            a.service.resident() == 0 && lease_holder(&store, "x").await.is_none()
+        })
+        .await;
+        a.service.reclaim_for_tests(OLD, false).await;
+        assert!(f.db().exists());
+        a.service.reclaim_for_tests(OLD * 2, false).await;
+        assert!(!f.db().exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interrupted_removal_restarts_at_the_bucket_head() {
+        for point in ["reclaim:companions", "reclaim:database"] {
+            let store = bucket().await;
+            let dir = tempfile::tempdir().unwrap();
+            let a = start("a", dir.path(), &store, |_| {}).await;
+            sleep_here(&store, &a, "a").await;
+            wasmkeep_storage::faults::fail_next(point);
+            a.service.reclaim_for_tests(OLD, false).await;
+            let f = files(dir.path());
+            assert!(f.with(SIDECAR).exists());
+            assert_eq!(f.db().exists(), point == "reclaim:companions");
+            drop(a);
+            let b = start("b", dir.path(), &store, |_| {}).await;
+            read(&b, "3").await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sealed_copy_restores_but_a_plain_object_blocks_removal() {
+        let store = bucket().await;
+        let dir = tempfile::tempdir().unwrap();
+        let secret = wasmkeep_server::secrets::SecretsKey::generate().unwrap();
+        sealed_app::seal_app(
+            &sealed_state::whole(&store),
+            &sealed_state::root("default"),
+            &secret,
+            wasmkeep_server::state_keys::Use::SealedOnly,
+        )
+        .await;
+        let sealed = |c: &mut ActorConfig| {
+            c.cluster.as_mut().unwrap().sealing = wasmkeep_server::SealingConfig {
+                secrets: vec![secret.clone()],
+                on: true,
+                serves: true,
+                ..Default::default()
+            }
+        };
+        let a = start("a", dir.path(), &store, sealed).await;
+        sleep_here(&store, &a, "a").await;
+        let f = files(dir.path());
+        // The same names, but no key of the app sealed what is under them.
+        let history = Key::from(test_key(Family::History, "t/x"));
+        let listed: Vec<_> = futures_util::TryStreamExt::try_collect(store.list(Some(&history)))
+            .await
+            .unwrap();
+        let mut saved = Vec::new();
+        for meta in listed {
+            let body = store.get(&meta.location).await.unwrap();
+            saved.push((meta.location.clone(), body.bytes().await.unwrap()));
+            store
+                .put(&meta.location, vec![0; 128].into())
+                .await
+                .unwrap();
+        }
+        a.service.reclaim_for_tests(OLD, false).await;
+        assert!(f.db().exists());
+        for (key, body) in saved {
+            store.put(&key, body.into()).await.unwrap();
+        }
+        // Another process of the node, which uploaded none of it.
+        drop(a);
+        let a = start("a", dir.path(), &store, sealed).await;
+        a.service.reclaim_for_tests(OLD, false).await;
+        assert!(!f.db().exists());
+        read(&a, "3").await;
+    }
+}

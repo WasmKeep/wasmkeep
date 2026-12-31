@@ -79,9 +79,9 @@ pub(super) async fn app_node_adjusted(
     store: &Arc<dyn ObjectStore>,
     adjust: impl FnOnce(&mut wasmkeep_server::ClusterConfig),
 ) -> Result<(Node, tokio::task::JoinHandle<()>), DeployError> {
-    app_node_configured(id, data, store, |config| {
+    Box::pin(app_node_configured(id, data, store, |config| {
         adjust(config.cluster.as_mut().unwrap());
-    })
+    }))
     .await
 }
 

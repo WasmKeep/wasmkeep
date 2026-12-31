@@ -1671,3 +1671,44 @@ What the build found, and what it changed in the record above.
     every entry is now tried for an hour, as those of a name shortened with a hash were (#702). One that
     is dropped after that, or because 100,000 wait, leaves its actor's record until idle expiry finds it
     or the actor is deleted again.
+
+## Amendment of 2026-12-31
+
+36. **An unused copy of an actor that exists goes if it is what the record
+    names** (#484, item 5). Actors that sleep or move leave their database
+    on every node they ran on, until the disk is full. The sweep of
+    amendment 25 now takes those too, in the same job and with the same
+    checks of the root, the marker, the lease, the app and the file.
+
+    **The proof** compares content, as amendment 33 does:
+    - the ownership record names the copy's exact position **with its
+      checksum**, and no witness and no tail;
+    - the history listed now makes a whole plan by restore's own judge,
+      with nothing left out, and that plan ends at the same position;
+    - in an encrypted app, each object of the plan is one that the app
+      still takes, by its first bytes;
+    - the record is read again after the listing and is unchanged.
+
+    So a bucket put back to an earlier point proves nothing: its generations
+    count over the same numbers, with other checksums. The generation floor
+    has no part in it. It guards the case of no record, and an actor that
+    lives can be the first of its app, with the floor at zero.
+
+    **When.** Nobody used the copy for seven days (`--local-copy-retention-secs`,
+    an hour at least, or `never`), or for an hour while the disk is short.
+    The use is the newest time of the database, its WAL and its sidecar. The
+    end of a use that wrote nothing moves the database's time, so nothing is
+    kept in memory and a restart changes nothing. The time decides when a
+    copy goes, never whether it may.
+
+    **Considered and dropped: a proof by the links**, for a copy older than
+    the record. Following each segment's parent from the head to the copy's
+    generation proves positions, not content, so a bucket put back defeats
+    it. Comparing the object's checksum as well mends that, but the links are
+    collected after an hour, and a copy waits for seven days. Such a copy
+    stays, until collection says what it collects (amendment 33, "Next").
+
+    **Cost.** For each copy old enough: one read of the record, remembered for
+    a day if the copy stays. One that goes: a listing and six small reads
+    more, and the first bytes of the plan's objects in an encrypted app. The
+    next wake on that node downloads the actor.

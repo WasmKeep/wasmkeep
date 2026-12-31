@@ -1418,3 +1418,60 @@ fn resident_floors_after_descriptor_budgeting() {
     file.apps[1].min_resident = Some(32);
     assert_eq!(budget(&file).unwrap().0.resident_actors, 63);
 }
+
+#[test]
+fn local_copy_retention_parses_seconds_or_never() {
+    let file = |value: &str| {
+        format!(
+            "[process]\nlocal-copy-retention-secs = {value}\n{LISTEN}{}",
+            app("t/shop", "shop-1", "")
+        )
+    };
+    let flag = |value: &str| serve(&["--local-copy-retention-secs", value]);
+    for bad in ["0", "3599", "-1", "false"] {
+        assert!(flag(bad).is_err());
+        assert!(err(&file(bad)).contains("local-copy-retention-secs"));
+    }
+    for (value, toml) in [("3600", "3_600"), ("never", "\"never\"")] {
+        flag(value).unwrap();
+        parse(&file(toml), at()).unwrap();
+    }
+}
+
+#[test]
+fn local_copy_retention_reaches_serving() {
+    let week = Some(std::time::Duration::from_secs(604800));
+    assert_eq!(serve(&[]).unwrap().local_copy_retention_secs.0, week);
+    for (value, toml, want) in [
+        ("3600", "3600", Some(std::time::Duration::from_secs(3600))),
+        ("never", "\"never\"", None),
+    ] {
+        let file = parse(
+            &format!(
+                "[process]\nlocal-copy-retention-secs = {toml}\n{LISTEN}{}",
+                app("t/shop", "shop-1", "")
+            ),
+            at(),
+        )
+        .unwrap();
+        assert_eq!(through_file(&file).local_copy_retention_secs.0, want);
+        let mut disabled = serve(&[
+            "--bucket",
+            "s3://b",
+            "--node-file",
+            "f",
+            "--local-copy-retention-secs",
+            "never",
+        ])
+        .unwrap();
+        file.apply_to(&mut disabled).unwrap();
+        assert_eq!(disabled.local_copy_retention_secs.0, None);
+        assert_eq!(
+            serve(&["--local-copy-retention-secs", value])
+                .unwrap()
+                .local_copy_retention_secs
+                .0,
+            want
+        );
+    }
+}
