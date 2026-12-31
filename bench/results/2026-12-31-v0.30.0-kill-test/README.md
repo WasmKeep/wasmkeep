@@ -15,7 +15,7 @@ not change. Two smaller cells that they name have [no result](#not-covered).
 | Starts | Six stops, three SIGKILLs | PASS ([verdict](verdict-starts.txt)) |
 | Six nodes, two on each server | One node killed, then both of one server at once | PASS ([verdict](verdict-six.txt)) |
 | Old tenures, short history | 115 minutes, six SIGKILLs, 300 s of history | PASS ([verdict](verdict-short.txt)) |
-| Beside it, new: copies that nobody uses | 60 actors, left alone while the nodes die | PASS ([verdict](verdict-unused.txt)) |
+| Beside it, new: copies that nobody uses | 60 actors, left alone while the nodes die | **Not tried**, though the [verdict](verdict-unused.txt) says PASS: [see below](#old-tenures-short-history) |
 
 [metrics.csv](metrics.csv) has the numbers of the verdicts, [soak.txt](soak.txt) those of the soak driver.
 
@@ -128,9 +128,13 @@ older than the 300 s that the bucket kept.
 - **Every one of the 249 actors** was opened by each node at the end.
 
 **Copies that nobody uses, new in this test.** A node of 0.30.0 removes the local copy of an actor that nobody used there for a
-time, here one hour. 60 actors got five writes each and were then left alone. The nodes removed eight such copies (2, 3 and 3),
-and all 300 writes were there in each of five readings: from the bucket twice and through each node. Eight copies are
-few: at most eight of the 60 actors were put to this test.
+time, here one hour. 60 actors got five writes each and were then left alone. All 300 writes were there in each of five
+readings: from the bucket twice and through each node.
+**But no copy of these 60 was ever removed, so this part has no result** (corrected on 2026-12-31, after publication: this page
+said PASS, and that at most eight of the 60 were tried). The nodes removed eight copies for want of use, and by their
+logs all eight were of other actors. A new node removes only copies written after its removal began, about ten
+minutes after its start, and our script wrote to the 60 in the first minute. The script now writes later, and calls the part void
+unless the logs show at least 30 of the 60 removed.
 
 ## Not covered
 
