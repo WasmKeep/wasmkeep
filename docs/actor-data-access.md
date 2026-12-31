@@ -79,6 +79,11 @@ write responses are not durability acknowledgements. The exported state is
 one complete segment boundary; it is not a locked, linearizable snapshot.
 A segment may contain several events under batching.
 
+The export has only what is in the bucket. A commit that a node still holds
+(a plain write of any class, and for a moment every write of a class with
+[gated](what-saved-means.md#opt-in-to-gated-writes) writes) is not yet in the
+bucket, and not in the export.
+
 The newest segment may also contain **unacknowledged writes**. A late upload
 can be overtaken by later history. The commands report the selected
 generation/txid, LTX capture time, listed head, and ownership-generation

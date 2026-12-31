@@ -24,5 +24,6 @@ ignored wasmkeep-server::fetch_langs blood the nightly's Blood job
 ignored wasmkeep-server::fetch_langs goose the nightly's Goose job
 ignored wasmkeep-cli::mixed_version mixed_version_cluster by hand after each release (docs/releasing.md, "The mixed-version check")
 ignored wasmkeep-storage snapshot_copy_* a measurement, by hand
+ignored wasmkeep-server::cluster measure_strict_against_gated a measurement, by hand (ADR 0067)
 ignored wasmkeep-server::cluster paired_sql_workload a measurement, by hand (bench/sql-pair/README.md)
 ignored wasmkeep-server a_disk_that_is_really_full_still_lands_and_seals by hand: a user namespace, which hosted runners may refuse; its twin without one runs

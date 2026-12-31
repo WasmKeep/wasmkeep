@@ -105,6 +105,9 @@ pub fn exec(sql: str, params: [Value]) -> u64 needs { Host } fails { Error } {
 // bucket, or fsynced on a single node. For what an answer promises. Inside a
 // transaction it takes only COMMIT (or END), which makes all of it durable. On
 // a failure, answer one: the write may not be safe.
+// In a class with gated writes it returns once the write is committed on this
+// node: the host holds back what leaves the actor until the bucket has the
+// write, and flush is the call that waits for the bucket.
 pub fn exec_durable(sql: str, params: [Value]) -> u64 needs { Host } fails { Error } {
     bind(params)
     let changed = Host.exec_durable(std.bytes.of_str(sql))

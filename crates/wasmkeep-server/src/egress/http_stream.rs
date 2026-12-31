@@ -395,6 +395,8 @@ macro_rules! impl_http_stream_host {
                     timeout_ms: u32,
                     limit: u32,
                 ) -> wasmtime::Result<Result<wit::Head, wit::Failure>> {
+                    self.leaving(wasmkeep_wit::ways_out::HTTP_STREAM, "open")
+                        .await?;
                     Ok(self
                         .egress
                         .stream_open(method, url, headers, body, timeout_ms, limit)
@@ -404,15 +406,21 @@ macro_rules! impl_http_stream_host {
                     &mut self,
                     handle: u64,
                 ) -> wasmtime::Result<Result<Option<Vec<u8>>, wit::Failure>> {
+                    self.leaving(wasmkeep_wit::ways_out::HTTP_STREAM, "read")
+                        .await?;
                     Ok(self.egress.stream_read(handle).await)
                 }
                 async fn events(
                     &mut self,
                     handle: u64,
                 ) -> wasmtime::Result<Result<Option<Vec<wit::ServerEvent>>, wit::Failure>> {
+                    self.leaving(wasmkeep_wit::ways_out::HTTP_STREAM, "events")
+                        .await?;
                     Ok(self.egress.stream_events(handle).await)
                 }
                 async fn close(&mut self, handle: u64) -> wasmtime::Result<()> {
+                    self.leaving(wasmkeep_wit::ways_out::HTTP_STREAM, "close")
+                        .await?;
                     self.egress.stream_close(handle);
                     Ok(())
                 }

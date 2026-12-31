@@ -270,7 +270,7 @@ page from the node's start, at 0: `wasmkeep_failover_waits_total`,
 `wasmkeep_websocket_owner_closes_total`,
 `wasmkeep_websocket_sweep_unreadable_total`,
 `wasmkeep_parked_releases_total`, `wasmkeep_plain_events_dropped_total`,
-`wasmkeep_batched_waits_total` and the front's two counters. The batched
+`wasmkeep_batched_waits_total`, `wasmkeep_gated_answers_unknown_total` and the front's two counters. The batched
 metrics (`wasmkeep_segment_events`, `wasmkeep_segment_bytes`, `wasmkeep_unsent_age_seconds`,
 `wasmkeep_flush_seconds`, `wasmkeep_upload_budget_bytes_in_use`) are on
 every node's page; they stay empty while no class is batched (strict is
@@ -449,6 +449,10 @@ its first request.
 | `wasmkeep_runtime_schedule_lag_seconds` | histogram | A task sleeps 100 ms in a loop and records how much later than that it woke: the delay before the node's async runtime ran a ready task. Near zero on a healthy node. See [reading scheduling lag](#reading-scheduling-lag). |
 | `wasmkeep_batched_waits_total{reason}` | counter | Times a batched actor's next event waited at the end of the one before (the event-start rule), by `reason`: `age` (a commit waited unsent past `--max-unsent-age`), `bytes` (the next segment was full, an event was over the cap, or the WAL asked for a checkpoint) and `budget` (the node's budget of segments in flight was full). |
 | `wasmkeep_flush_seconds` | histogram | How long a batched `storage.flush` (or `exec-durable`'s flush) took, answered `ok` or not. |
+| `wasmkeep_gated_answers` | gauge | Answers of [gated](what-saved-means.md#opt-in-to-gated-writes) actors that this node holds now, until the bucket has the writes they can speak of. It follows the load; a value that only grows means the bucket is slower than the callers. |
+| `wasmkeep_gated_answer_bytes` | gauge | Bytes of those answers: heads, and the parts of bodies read so far. The node holds at most 64 MiB, one actor 4 MiB and 1,024 answers; past that the actor's next event waits. |
+| `wasmkeep_gated_answer_wait_seconds` | histogram | How long an answer of a gated actor waited for the bucket before it was told: about one upload, two when it just missed one. Answers that became "unknown" and callers that left are not observed. |
+| `wasmkeep_gated_answers_unknown_total{reason}` | counter | Answers of gated actors told "unknown" (`503` with `x-wasmkeep-outcome: unknown`) in place of what the guest answered, and bodies that broke off, by `reason`: `hold_ended` (the node let the actor go before the bucket confirmed: a stop that ran out of time, a failed flush before a move, a delete), `upload_failed` (an upload was given up), `lease_lost` (the node lost the actor's lease), `capture_restarted` (the capture began again before the write was acknowledged). The write may or may not be kept; the caller decides whether to send it again. |
 | `wasmkeep_witness_bytes` | gauge | Bytes held for other nodes on this process's witness disks, including orphaned apps, for classes with `writes = "peer-held"` (ADR 0046). A node announces `witness`, and holds bytes, only with a cluster listener and without `--no-witness`. |
 | `wasmkeep_witness_orphan_bytes` | gauge | Held bytes for apps no longer served here. They stay charged to the disk budget; no sweep removes them (the sweep runs for each app this node serves). |
 | `wasmkeep_witness_no_room_total` | counter | Appends refused because the node or app share has no room, the tenure holds what one may (8 MiB or 8192 segments), the replay record is full, or the process is stopping. A node asked to drain refuses the append instead (`wasmkeep_witness_calls_total{call="append",answer="refused"}`), which ends the level for that tenure. |

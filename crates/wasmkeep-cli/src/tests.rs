@@ -652,6 +652,7 @@ fn a_move_target_that_cannot_take_it_gets_a_warning() {
         can_witness: false,
         can_wasi3: false,
         can_run_jobs: false,
+        can_gate: false,
         can_history_by_record: false,
         can_load_moves: false,
         can_sealed_state: false,
@@ -1440,8 +1441,8 @@ fn access_rules_must_name_a_served_class() {
     assert!(super::access_rules(&typo, &["monitor"]).is_err());
 }
 
-/// `deploy --writes CLASS=MODE` (ADR 0034, section 15): `strict` or
-/// `batched`, for a class; anything else is refused when parsed.
+/// `deploy --writes CLASS=MODE` (ADR 0034, section 15): a mode by its
+/// name, for a class; anything else is refused when parsed.
 #[test]
 fn writes_flag_parses_a_class_and_a_mode() {
     use super::{Cli, Command, parse_writes};
@@ -1454,7 +1455,11 @@ fn writes_flag_parses_a_class_and_a_mode() {
         parse_writes("rooms=strict").unwrap(),
         ("rooms".to_owned(), Writes::Strict)
     );
-    for bad in ["rooms", "rooms=gated", "=batched", "_front=batched"] {
+    assert_eq!(
+        parse_writes("rooms=gated").unwrap(),
+        ("rooms".to_owned(), Writes::Gated)
+    );
+    for bad in ["rooms", "rooms=held", "=batched", "_front=batched"] {
         assert!(parse_writes(bad).is_err(), "{bad}");
     }
     let args = <Cli as clap::Parser>::try_parse_from([
@@ -1487,8 +1492,10 @@ fn serve_writes_names_served_classes_only() {
         ("t".to_owned(), Writes::Strict),
         ("counter".to_owned(), Writes::Batched),
         ("counter".to_owned(), Writes::PeerHeld),
+        ("t".to_owned(), Writes::Gated),
     ];
-    let (batched, peer_held) = serve_writes(&given, &served, false).unwrap();
+    let [batched, peer_held, gated] = serve_writes(&given, &served, false).unwrap();
+    assert_eq!(gated.into_iter().collect::<Vec<_>>(), vec!["t".to_owned()]);
     assert_eq!(
         batched.into_iter().collect::<Vec<_>>(),
         vec!["rooms".to_owned()]
@@ -1500,8 +1507,8 @@ fn serve_writes_names_served_classes_only() {
     );
     assert!(serve_writes(&[("other".to_owned(), Writes::Batched)], &served, false).is_err());
     assert!(serve_writes(&given, &served, true).is_err(), "with --app");
-    let (batched, peer_held) = serve_writes(&[], &served, true).unwrap();
-    assert!(batched.is_empty() && peer_held.is_empty());
+    let [batched, peer_held, gated] = serve_writes(&[], &served, true).unwrap();
+    assert!(batched.is_empty() && peer_held.is_empty() && gated.is_empty());
 }
 
 // An operation handle must be accepted without selecting a new operation.

@@ -44,6 +44,7 @@ pub(super) async fn read(state: &State, permit: Permit) -> anyhow::Result<Value>
             current: Ok(None),
             front: None,
             manifest_format: None,
+            gated: Vec::new(),
             pool_totals: Vec::new(),
             listed_ms: None,
             jobs: None,

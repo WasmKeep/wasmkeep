@@ -434,7 +434,8 @@ async fn execute_in(
         };
         if let Some((class, name)) = asks
             && let Ok(at) = wasmkeep_runtime::ActorAddress::new(&tenant, class, name)
-            && let Ok(Some(Writes::Strict | Writes::Batched)) = app_ref.deployed_writes(class).await
+            && let Ok(Some(Writes::Strict | Writes::Batched | Writes::Gated)) =
+                app_ref.deployed_writes(class).await
         {
             let of = restore_guard::Directory::of;
             match read_at(&scratch, &store, &opener, &at, Point::Head, of).await {

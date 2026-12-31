@@ -835,6 +835,7 @@ mod tests {
             can_witness: false,
             can_wasi3: false,
             can_run_jobs: false,
+            can_gate: false,
             can_history_by_record: false,
             can_load_moves: false,
             can_sealed_state: false,

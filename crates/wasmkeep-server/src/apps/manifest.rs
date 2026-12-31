@@ -369,6 +369,9 @@ pub struct Version {
     /// The classes whose writes are acknowledged once a witness holds them
     /// (ADR 0046).
     pub peer_held: std::collections::BTreeSet<String>,
+    /// The classes whose answers wait for their write to be durable (ADR
+    /// 0067).
+    pub gated: std::collections::BTreeSet<String>,
     /// What the version asks of placement for its own class names (ADR
     /// 0043, section 2); empty, the built-in rules alone.
     pub placing: wasmkeep_cluster::placement::Asked,
@@ -493,6 +496,10 @@ pub struct Manifest {
     /// (`writes <class> peer-held`, ADR 0046): written in format 9 only,
     /// so a version without one keeps its format, bytes and id.
     pub peer_held: std::collections::BTreeSet<String>,
+    /// Classes whose answers wait for their write to be durable
+    /// (`writes <class> gated`, ADR 0067): written in format 12 only, so a
+    /// version without one keeps its format, bytes and id.
+    pub gated: std::collections::BTreeSet<String>,
     /// What the version asks of placement for its own class names (ADR
     /// 0043, section 2): `apart <class> <other>` (`-` for none) and
     /// `spread <class> on|off`, written in format 8 only. A class without
@@ -1059,6 +1066,8 @@ impl Manifest {
             Writes::Batched
         } else if self.peer_held.contains(class) {
             Writes::PeerHeld
+        } else if self.gated.contains(class) {
+            Writes::Gated
         } else {
             Writes::Strict
         }
@@ -1101,6 +1110,9 @@ impl Manifest {
         for class in &self.peer_held {
             out.push_str(&format!("writes {class} peer-held\n"));
         }
+        for class in &self.gated {
+            out.push_str(&format!("writes {class} gated\n"));
+        }
         for (name, policy) in &self.limits {
             out.push_str(&policy.line(name));
         }
@@ -1127,6 +1139,7 @@ impl Manifest {
         out
     }
 
+    /// 12 with a `gated` class (ADR 0067), whatever else it has;
     /// 11 with a scheduled job (ADR 0062),
     /// 10 with a connection (ADR 0032, section 3); 9 with a `peer-held`
     /// class (ADR 0046); 8 with a per-class placement
@@ -1139,7 +1152,9 @@ impl Manifest {
     /// ADR 0013, kept as the minimal one), else 2.
     #[must_use]
     pub fn format_number(&self) -> u8 {
-        if !self.jobs.is_empty() {
+        if !self.gated.is_empty() {
+            12
+        } else if !self.jobs.is_empty() {
             11
         } else if !self.connections.is_empty() {
             10
@@ -1182,9 +1197,14 @@ impl Manifest {
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         let text = std::str::from_utf8(bytes)
             .map_err(|e| super::jobs::utf8_error(&bytes[..e.valid_up_to()]))?;
-        if text.lines().next() == Some("wasmkeep-manifest 11") {
+        // Manifest 12 has every line of 11, its jobs included.
+        if let Some(number @ ("11" | "12")) = text
+            .lines()
+            .next()
+            .and_then(|l| l.strip_prefix("wasmkeep-manifest "))
+        {
             if bytes.len() > super::MAX_MANIFEST {
-                return Err("manifest 11 exceeds 1 MiB".into());
+                return Err(format!("manifest {number} exceeds 1 MiB"));
             }
             return super::jobs::parse(text);
         }
@@ -1205,6 +1225,7 @@ impl Manifest {
             "wasmkeep-manifest 9" => 9,
             "wasmkeep-manifest 10" => 10,
             "wasmkeep-manifest 11" => 11,
+            "wasmkeep-manifest 12" => 12,
             _ => return None,
         };
         let mut manifest = Self {
@@ -1221,6 +1242,7 @@ impl Manifest {
             expire: BTreeMap::new(),
             batched: std::collections::BTreeSet::new(),
             peer_held: std::collections::BTreeSet::new(),
+            gated: std::collections::BTreeSet::new(),
             placing: Default::default(),
             limits: Default::default(),
             connections: BTreeMap::new(),
@@ -1315,6 +1337,13 @@ impl Manifest {
                 {
                     manifest.peer_held.insert(n.to_owned());
                 }
+                // A class whose answers wait for their write (ADR 0067),
+                // once per class, in no other mode.
+                (Some("writes"), Some(n), Some("gated"), None)
+                    if format >= 12 && !manifest.gated.contains(n) =>
+                {
+                    manifest.gated.insert(n.to_owned());
+                }
                 // A class kept apart from another's actor of the same name
                 // (ADR 0043, section 2), once per class: a class, or `-`.
                 (Some("apart"), Some(n), Some(o), None)
@@ -1358,6 +1387,12 @@ impl Manifest {
                 .peer_held
                 .iter()
                 .any(|c| manifest.batched.contains(c))
+            // Format 12 says it for a `gated` class, which has one mode.
+            || format == 12 && manifest.gated.is_empty()
+            || manifest
+                .gated
+                .iter()
+                .any(|c| manifest.batched.contains(c) || manifest.peer_held.contains(c))
         {
             return None;
         }
@@ -1373,6 +1408,7 @@ impl Manifest {
             || !manifest.expire.keys().all(known)
             || !manifest.batched.iter().all(known)
             || !manifest.peer_held.iter().all(known)
+            || !manifest.gated.iter().all(known)
             || !manifest.config.keys().all(scoped)
             || !manifest.requires.keys().all(scoped)
             || !manifest

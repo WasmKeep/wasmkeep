@@ -254,6 +254,7 @@ fn manifest(previous: Option<String>) -> Manifest {
         expire: BTreeMap::new(),
         batched: Default::default(),
         peer_held: Default::default(),
+        gated: std::collections::BTreeSet::new(),
         placing: Default::default(),
         limits: Default::default(),
         connections: BTreeMap::new(),

@@ -181,6 +181,7 @@ fn a_heartbeat_under_another_key_cannot_pose_as_a_node() {
         can_witness: false,
         can_wasi3: false,
         can_run_jobs: false,
+        can_gate: false,
         can_history_by_record: false,
         can_load_moves: false,
         can_sealed_state: false,
@@ -237,6 +238,7 @@ fn tls_node() -> NodeInfo {
         can_witness: false,
         can_wasi3: false,
         can_run_jobs: false,
+        can_gate: false,
         can_history_by_record: false,
         can_load_moves: false,
         can_sealed_state: false,
@@ -472,6 +474,7 @@ fn decode_before_load(body: &[u8]) -> Option<NodeInfo> {
         can_witness: false,
         can_wasi3: false,
         can_run_jobs: false,
+        can_gate: false,
         can_history_by_record: false,
         can_load_moves: false,
         can_sealed_state: false,
@@ -591,6 +594,28 @@ fn a_node_says_that_it_goes_by_the_record_from_its_release_on() {
         let a = a.with_version(&version);
         let read = NodeInfo::decode(&a.info().encode()).unwrap();
         assert_eq!(read.announces(crate::ancestry::WORD), says, "{version}");
+    }
+}
+
+/// ADR 0067: the word `gated` is said from the mode's release on, and read back.
+#[test]
+fn a_node_says_that_it_gates_from_the_modes_release_on() {
+    let mem = Mem::default();
+    let t = Cell::new(0);
+    let release = crate::upgrade::GATED_RELEASE;
+    let before = release.previous().unwrap();
+    for (version, says) in [
+        (format!("{before}.9"), false),
+        (format!("{release}.0"), true),
+        (format!("{release}.0-rc1"), true),
+        (format!("{}.2", release.next()), true),
+        ("next".to_owned(), false),
+    ] {
+        let a = Membership::new(&mem, At(&t), "a", "http://x:1", 3_000, 0).unwrap();
+        let a = a.with_version(&version);
+        let read = NodeInfo::decode(&a.info().encode()).unwrap();
+        assert_eq!(read.announces(GATED_WORD), says, "{version}");
+        assert_eq!(read.can_gate, says, "{version}");
     }
 }
 
@@ -855,6 +880,7 @@ fn the_load_line_carries_the_rooms_and_older_readers_skip_them() {
         can_witness: false,
         can_wasi3: false,
         can_run_jobs: false,
+        can_gate: false,
         can_history_by_record: false,
         can_load_moves: false,
         can_sealed_state: false,

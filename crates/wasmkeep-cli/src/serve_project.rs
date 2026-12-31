@@ -52,9 +52,10 @@ fn check(project: &Project) -> anyhow::Result<()> {
 fn notes(project: &Project) -> Vec<String> {
     let mut notes = Vec::new();
     for (name, class) in &project.classes {
-        if class.writes == Writes::Batched {
+        if matches!(class.writes, Writes::Batched | Writes::Gated) {
             notes.push(format!(
-                "class {name}: writes = \"batched\" changes nothing without a bucket"
+                "class {name}: writes = \"{}\" changes nothing without a bucket",
+                class.writes.as_str()
             ));
         }
         if class.apart.is_some() || class.spread.is_some() {

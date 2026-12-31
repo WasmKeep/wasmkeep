@@ -349,6 +349,9 @@ pub(super) struct Shared {
     /// ([`Replica::count_marked`]): what a hold that ends counts as dropped,
     /// read without the replica's lock ([`Unacknowledged`]).
     marked: std::sync::atomic::AtomicU64,
+    /// The gate of a `gated` hold (ADR 0067). Kept by every hold that
+    /// shares uploads; only a gated one has anybody wait at it.
+    pub(super) gate: super::gate::Cell,
 }
 
 /// The events a batched hold committed and has not seen acknowledged, read
@@ -384,6 +387,7 @@ impl Shared {
             in_flight_bytes: std::sync::atomic::AtomicU64::new(0),
             turns: watch::Sender::new(0),
             marked: std::sync::atomic::AtomicU64::new(0),
+            gate: super::gate::Cell::new(),
         }
     }
 
@@ -424,10 +428,10 @@ struct Flight {
 
 /// Acknowledged prefixes for every capture session seen by this hold.
 #[derive(Debug, Clone, Default)]
-struct Acked {
-    prefixes: std::collections::BTreeMap<u64, u64>,
+pub(super) struct Acked {
+    pub(super) prefixes: std::collections::BTreeMap<u64, u64>,
     current: Option<u64>,
-    closed: std::collections::BTreeSet<u64>,
+    pub(super) closed: std::collections::BTreeSet<u64>,
 }
 impl Acked {
     fn covers(&self, boundary: WalBoundary) -> bool {
@@ -793,6 +797,15 @@ impl Replica {
             .saturating_add(std::time::Duration::from_secs(1).saturating_mul(megabytes))
     }
 
+    /// Why uploads stopped, if they did: the upload task says it before the mailbox applies
+    /// the outcome, which is when [`Replica::failed`] says it too.
+    pub(crate) fn uploads_stopped(&self) -> Option<String> {
+        let stop = self.batched.shared.failure.borrow();
+        stop.as_ref()
+            .filter(|stop| stop.batched)
+            .map(|stop| stop.reason.to_string())
+    }
+
     /// The failure flag (ADR 0034, section 8): set the moment a batched
     /// upload or capture fails, before the outcome is applied. Only this
     /// module marks batched stops; strict inline stops carry `batched: false`.
@@ -1033,21 +1046,75 @@ impl Replica {
         claim: &mut Claim,
         room: impl FnOnce(&str, u64) -> Option<BudgetPermit>,
     ) -> Option<NextCapture> {
+        self.capture_claimed(claim, room, false)
+    }
+
+    /// [`Self::capture_next`] for an answer whose body has filled its room
+    /// at the gate (ADR 0067, section 2): the guest waits in its write, so
+    /// its event does not end and the mailbox has no gap in which it would
+    /// capture. Asked by the task that carries the answer, again and again
+    /// while the body stands: a segment that landed and that nobody applied
+    /// is applied as the upload task does (the claim is to be kept until
+    /// the hand-off), and what is marked goes up, a periodic snapshot being
+    /// due or not (it starts in a gap of the mailbox, and there is none).
+    /// Nothing in it waits.
+    pub(crate) fn capture_waited(
+        &mut self,
+        room: impl FnOnce(&str, u64) -> Option<BudgetPermit>,
+    ) -> (Option<Claim>, Option<NextCapture>) {
+        if let Some(mut claim) = self.landing().claim() {
+            let next = self.capture_claimed(&mut claim, room, true);
+            return (Some(claim), next);
+        }
+        if !self.takes_captures() {
+            return (None, None);
+        }
+        (None, self.capture_marked(room, true))
+    }
+
+    /// Whether the hold is one whose commits still go up.
+    fn takes_captures(&self) -> bool {
+        self.failed.is_none()
+            && self.batched.shared.failure.borrow().is_none()
+            && self.lease.is_valid()
+            && self
+                .batched
+                .reader
+                .as_ref()
+                .is_some_and(CaptureReader::live)
+    }
+
+    fn capture_claimed(
+        &mut self,
+        claim: &mut Claim,
+        room: impl FnOnce(&str, u64) -> Option<BudgetPermit>,
+        waited: bool,
+    ) -> Option<NextCapture> {
         if !claim.restore() {
             return None;
         }
-        let reader = self.batched.reader.clone()?;
-        if self.failed.is_some()
-            || self.batched.shared.failure.borrow().is_some()
-            || !self.lease.is_valid()
-            || !reader.live()
-        {
+        if !self.takes_captures() {
             return None;
         }
         if !matches!(self.apply_in_memory(), Ok(Applied::Acknowledged(_))) {
             return None;
         }
-        if self.needs_snapshot || self.batched_snapshot_due() || self.in_flight.is_some() {
+        self.capture_marked(room, waited)
+    }
+
+    /// The boundaries marked, put in flight as one segment, if nothing is
+    /// in flight. `waited`: a periodic snapshot that is due does not keep
+    /// it back.
+    fn capture_marked(
+        &mut self,
+        room: impl FnOnce(&str, u64) -> Option<BudgetPermit>,
+        waited: bool,
+    ) -> Option<NextCapture> {
+        let reader = self.batched.reader.clone()?;
+        if self.needs_snapshot
+            || (!waited && self.batched_snapshot_due())
+            || self.in_flight.is_some()
+        {
             return None;
         }
         let plan = reader.try_next_bounded_capture()??;
@@ -1242,6 +1309,23 @@ impl Replica {
             true
         });
         self.fail(failure.to_string());
+    }
+
+    /// The hold's gate (ADR 0067).
+    pub(crate) fn gate(&self) -> super::gate::Gate {
+        super::gate::Gate::new(
+            Arc::clone(&self.batched.shared),
+            self.batched.acked.subscribe(),
+            self.lease.clone(),
+        )
+    }
+
+    /// The database stands at a boundary: the one just marked, or the last
+    /// one if nothing was committed since. Told to the gate with every
+    /// mark, so that what was taken from the guest meanwhile has its
+    /// position.
+    pub(crate) fn settle_gate(&mut self, marked: Option<WalBoundary>) {
+        self.batched.shared.gate.settled(marked);
     }
 
     /// Whether the acknowledged head covers the boundary `sequence`
@@ -1530,6 +1614,7 @@ impl Ticket {
             shared: Arc::clone(&self.shared),
             id,
             post_apply,
+            end: Some(self.plan.boundary),
             recorded: false,
         };
         self.shared
@@ -1604,6 +1689,9 @@ struct Outcome {
     shared: Arc<Shared>,
     id: SegmentId,
     post_apply: DbChecksum,
+    /// The last boundary the segment carries: where the gate opens to
+    /// when the bucket has it (ADR 0067, G2).
+    end: Option<WalBoundary>,
     recorded: bool,
 }
 
@@ -1612,6 +1700,12 @@ impl Outcome {
         self.recorded = true;
         match sent {
             Ok(()) => {
+                // The upload ended while the hold was valid (`sent` says
+                // so, ADR 0007): the gate opens here, by the task that saw
+                // it, whatever the mailbox does meanwhile.
+                if let Some(end) = self.end {
+                    self.shared.gate.opened(end);
+                }
                 self.shared.slot.send_replace(Slot::Landed {
                     id: self.id,
                     post_apply: self.post_apply,
@@ -1673,6 +1767,7 @@ mod tests {
             shared: Arc::clone(&shared),
             id,
             post_apply: DbChecksum::default(),
+            end: None,
             recorded: false,
         };
         shared.slot.send_replace(Slot::Uploading {

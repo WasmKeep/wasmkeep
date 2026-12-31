@@ -39,6 +39,8 @@ mod generated {
 
 pub use generated::*;
 
+pub mod ways_out;
+
 #[allow(
     missing_docs,
     missing_debug_implementations,

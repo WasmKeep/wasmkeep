@@ -138,6 +138,20 @@ impl WasiHttpView for FrontHost {
 }
 
 impl FrontHost {
+    /// A front holds no actor's state, so nothing of it waits for a write
+    /// (ADR 0067, section 2): the host functions it shares with an actor
+    /// ask here as they ask an actor's host.
+    #[expect(clippy::unused_async, reason = "the same call as an actor's host has")]
+    pub(crate) async fn leaving(
+        &mut self,
+        _: &'static str,
+        _: &'static str,
+    ) -> wasmtime::Result<()> {
+        Ok(())
+    }
+}
+
+impl FrontHost {
     /// When a call starting now must give up (ADR 0023): while the margin
     /// of the request's wall remains, or after the actors' call limit,
     /// whichever comes first. `None`: less than the margin is left, so a

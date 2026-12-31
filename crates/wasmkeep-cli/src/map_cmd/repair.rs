@@ -187,7 +187,8 @@ pub(super) async fn run(args: &RepairArgs) -> anyhow::Result<bool> {
             switching: Arc::clone(&switching),
         };
         let done = {
-            let mut all = std::pin::pin!(run.all(&maps));
+            // Boxed: it holds each deploy's manifest.
+            let mut all = Box::pin(run.all(&maps));
             let mut stop = std::pin::pin!(tokio::signal::ctrl_c());
             let mut asked_to = false;
             loop {

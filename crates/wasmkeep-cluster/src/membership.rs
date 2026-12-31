@@ -62,6 +62,11 @@ pub const FULL_LISTING_EVERY: u32 = 10;
 /// ([`crate::upgrade::too_old`]).
 pub const MULTI_APP: &str = "multi-app";
 
+/// The capability word of a node that runs a class with
+/// `writes = "gated"` (ADR 0067): a version with such a class (manifest 12)
+/// is deployed only while every live node of the app says it.
+pub const GATED_WORD: &str = "gated";
+
 /// What a node publishes about itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeInfo {
@@ -119,6 +124,10 @@ pub struct NodeInfo {
     /// The peer runs scheduled jobs (ADR 0062). Reading the manifest alone
     /// does not qualify a node.
     pub can_run_jobs: bool,
+    /// It runs a class whose answers wait for their write to be durable
+    /// (capability word [`GATED_WORD`], `writes = "gated"`, ADR 0067). Said by
+    /// every build that has the mode, from its release on.
+    pub can_gate: bool,
     /// It decides which history is an actor's by the ownership record too, and
     /// writes the record as the anchor of what it restored (capability word
     /// `history-by-record`, ADR 0068). Until every live node of an app says so,
@@ -457,6 +466,7 @@ impl NodeInfo {
             can_witness: words.can_witness,
             can_wasi3: words.can_wasi3,
             can_run_jobs: words.can_run_jobs,
+            can_gate: words.can_gate,
             can_history_by_record: words.can_history_by_record,
             pool_claims: words.pool_claims,
             witness_store: words.witness_store,
@@ -494,6 +504,7 @@ impl NodeInfo {
             (self.can_trace, "traces"),
             (self.can_wasi3, "wasi3"),
             (self.can_run_jobs, "jobs"),
+            (self.can_gate, GATED_WORD),
             (self.can_history_by_record, crate::ancestry::WORD),
             (self.can_load_moves, crate::rebalance::by_load::WORD),
             (self.can_sealed_state, crate::sealed_state::WORD),
@@ -534,6 +545,7 @@ impl NodeInfo {
             can_witness: words.contains(&"witness"),
             can_wasi3: words.contains(&"wasi3"),
             can_run_jobs: words.contains(&"jobs"),
+            can_gate: words.contains(&GATED_WORD),
             can_history_by_record: words.contains(&crate::ancestry::WORD),
             pool_claims: crate::pool_total::claims(words.iter().copied()),
             witness_store: words
@@ -1036,6 +1048,10 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             can_witness: self.witness_enabled(),
             can_wasi3: self.wasi3,
             can_run_jobs: self.jobs_source.get().is_some_and(|source| (source.0)()),
+            // ADR 0067: every build that has the mode says so, from its release on, as
+            // for the word below.
+            can_gate: crate::app_format::floor::Minor::of_node_version(&self.version)
+                .is_some_and(|this| this >= crate::upgrade::GATED_RELEASE),
             // Every build that has it says so, from its release on: what a node writes of
             // itself does not change before that. But for one whose app has just begun to
             // record heads, until it has let go of what it took without.

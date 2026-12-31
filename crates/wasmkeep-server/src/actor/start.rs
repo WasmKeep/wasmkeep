@@ -205,7 +205,8 @@ impl ActorService {
             );
             let rules = Arc::clone(&rules);
             let requires = Arc::new(config.requires.get(&name).cloned().unwrap_or_default());
-            let writes = writes_of(&config.batched, &config.peer_held, &name);
+            let writes = writes_of(&config.batched, &config.peer_held, &config.gated, &name);
+            let writes = super::classes::runnable_writes(&class, &name, writes);
             let apart = config.placing.companion(&names, &name);
             let spread = config.placing.spreads(&names, &name);
             map.insert(
@@ -478,6 +479,7 @@ impl ActorService {
                         alarms,
                         alarm_failures: 0,
                         starting: None,
+                        init_spoke: false,
                         delivered_alarm: None,
                         service,
                         sockets,

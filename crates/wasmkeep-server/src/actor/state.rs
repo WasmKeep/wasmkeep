@@ -180,6 +180,10 @@ pub(super) struct ActorState {
     /// Set while the actor is made ready ([`Self::ensure_ready`]): an event
     /// that ends meanwhile is a start that failed.
     pub(super) starting: Option<super::alarm_delivery::Start>,
+    /// Whether the last [`Self::ensure_ready`] failed with what `on-init`
+    /// said, not with a failure of the host before guest code ran: under a
+    /// gated hold those words wait for what `on-init` wrote (ADR 0067).
+    pub(super) init_spoke: bool,
     /// The latest alarm time this actor ran `on-alarm` for, with the lease
     /// generation of the hold that ran it (`None` on a single node): a
     /// local delivery of that time again, once the alarm moved, need not
@@ -1077,6 +1081,9 @@ impl ActorState {
             }
             return Ok(());
         };
+        if listed.is_none() {
+            self.give_up_stopped_hold().await;
+        }
         if listed.is_none() && self.held.as_ref().is_some_and(Held::is_valid) {
             // Held, but this node cannot open the app's current secrets:
             // never run the actor with an older set. The drain hands it
@@ -1388,7 +1395,21 @@ impl ActorState {
             } else {
                 Outcome::Failed(e)
             };
-            let _ = response_tx.send(outcome);
+            // `on-init` ran, and what it says of its failure can come from
+            // rows it wrote: under a gated hold that waits as an answer
+            // does (ADR 0067, section 2). What the host says itself, of a
+            // start that failed before guest code ran, goes at once.
+            let gate = self.held.as_ref().and_then(Held::gate);
+            match gate.filter(|_| self.init_spoke) {
+                Some(gate) => {
+                    let _ = super::gated::carry(gate, self.left(), response_tx)
+                        .answer
+                        .send(outcome);
+                }
+                None => {
+                    let _ = response_tx.send(outcome);
+                }
+            }
             return None;
         }
         self.install_call_context().await;
@@ -1404,6 +1425,17 @@ impl ActorState {
             }
             return None;
         }
+        // Under a gated hold what the event answers goes through the gate
+        // (ADR 0067, section 2): a task of its own carries it to the
+        // caller, piece by piece, and is told how the event ended if it
+        // answered nothing.
+        let (response_tx, carried) = match self.held.as_ref().and_then(Held::gate) {
+            Some(gate) => {
+                let carried = super::gated::carry(gate, self.left(), response_tx);
+                (carried.answer, Some(carried.ended))
+            }
+            None => (response_tx, None),
+        };
         let admission = self.job_guard(&req);
         let Some(live) = self.live.as_mut() else {
             let _ = response_tx.send(Outcome::Failed("actor not ready".into()));
@@ -1500,6 +1532,12 @@ impl ActorState {
             crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %crate::logging::text(e), "guest trapped; instance discarded");
         }
         self.finish_event(result.is_err()).await;
+        // The host's answer for an event that ran and set none is held as
+        // the guest's would be, behind the event's own writes.
+        if let Some(carried) = carried {
+            let _ = carried.send(ended);
+            return None;
+        }
         ended
     }
 
@@ -1552,23 +1590,7 @@ impl ActorState {
             chain: Arc::clone(&self.chain),
             deadline: tokio::time::Instant::now() + (wall - super::call_margin(wall)),
         };
-        // The gate follows the hold's mode at every event, including a
-        // redeploy which reused this instance. Never carry a batched gate
-        // into a strict event or miss it when the hold switches to batched.
-        let stop = if self
-            .held
-            .as_ref()
-            .is_some_and(|h| h.writes() == crate::apps::Writes::Batched)
-        {
-            match self.replica() {
-                Some(replica) => Some(replica.lock().await.failure_flag()),
-                None => None,
-            }
-        } else {
-            None
-        };
-        // A batched flush waits until the wall less one second at most
-        // (ADR 0034, section 4).
+        let (stop, batched) = self.batched_event().await;
         // A write of a file needs this node to hold the actor (ADR 0030,
         // section 3); alone, it always does.
         let gate = match (&self.cluster, &self.held) {
@@ -1576,11 +1598,6 @@ impl ActorState {
             (Some(_), Some(held)) => crate::blobs::host::Gate::Held(held.lease().view()),
             (Some(_), None) => crate::blobs::host::Gate::Unheld,
         };
-        crate::traces::attribute("write_batched", stop.is_some());
-        let batched = stop.is_some().then(|| BatchedEvent {
-            flush_until: tokio::time::Instant::now() + wall.saturating_sub(Duration::from_secs(1)),
-            completion: self.completion(),
-        });
         if let Some(live) = self.live.as_mut() {
             let host = live.store.data_mut();
             host.call = Some(ctx);
@@ -1589,6 +1606,63 @@ impl ActorState {
             host.batched = batched;
             host.blob.new_event(gate);
         }
+    }
+
+    /// What guest code that starts now runs under, if the hold shares
+    /// uploads: the flag of a replication that stopped, and the hold's
+    /// flush deadline, completion and gate. For an event, and for the
+    /// start functions of an instance (ADR 0067): they are guest code
+    /// too, and can read what an earlier event of the hold committed.
+    async fn batched_event(
+        &mut self,
+    ) -> (
+        Option<tokio::sync::watch::Receiver<Option<crate::replica::Stop>>>,
+        Option<BatchedEvent>,
+    ) {
+        let wall = self.limits.wall;
+        // The gate follows the hold's mode at every event, including a
+        // redeploy which reused this instance. Never carry a batched gate
+        // into a strict event or miss it when the hold switches to batched.
+        let stop = if self
+            .held
+            .as_ref()
+            .is_some_and(|h| h.writes().shares_uploads())
+        {
+            match self.replica() {
+                Some(replica) => {
+                    let replica = replica.lock().await;
+                    // ADR 0067, G8: what the hold restored may be told once
+                    // no earlier hold can change it. It is settled, or the
+                    // activation wrote the hold's record again before any
+                    // guest code ran (ADR 0068, section 3). Until then the
+                    // gate stays shut to it.
+                    if !replica.unanchored().1
+                        && let Some(gate) = self.held.as_ref().and_then(Held::gate)
+                    {
+                        gate.base_settled();
+                    }
+                    Some(replica.failure_flag())
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        // A batched flush waits until the wall less one second at most
+        // (ADR 0034, section 4).
+        crate::traces::attribute("write_batched", stop.is_some());
+        // Guest code starts with no transaction open: one that an event
+        // left open was rolled back at its end.
+        if let Some(gate) = self.held.as_ref().and_then(Held::gate) {
+            gate.transaction(false);
+        }
+        let batched = stop.is_some().then(|| BatchedEvent {
+            flush_until: tokio::time::Instant::now() + wall.saturating_sub(Duration::from_secs(1)),
+            completion: self.completion(),
+            gate: self.held.as_ref().and_then(Held::gate),
+            answer_set: false,
+        });
+        (stop, batched)
     }
 
     /// In a cluster, makes sure the database is being captured, and uploads
@@ -2128,6 +2202,14 @@ impl ActorState {
                 (old_incarnation, new_incarnation),
             )
             .await;
+        // ADR 0067: the reset is in the bucket, behind the flush above.
+        // The answers of a gated hold that waited for it may go, before
+        // anything below lets the hold go.
+        if recorded.is_ok()
+            && let Some(gate) = self.held.as_ref().and_then(Held::gate)
+        {
+            gate.reset_recorded();
+        }
         // A node without a bucket: the database names its incarnation, and
         // the next one draws another; the old files go now.
         if files_removed
@@ -2422,9 +2504,13 @@ impl ActorState {
         self.activation_interrupted = false;
         self.waiting = None;
         self.starting = Some(start);
+        self.init_spoke = false;
         let ready = match self.prepare().await {
             // `on-init`'s own outcome: its event is already finished.
-            Ok(outcome) => outcome,
+            Ok(outcome) => {
+                self.init_spoke = outcome.is_err();
+                outcome
+            }
             Err(e) => {
                 self.finish(false, true).await;
                 self.drop_instance().await;
@@ -2518,6 +2604,29 @@ impl ActorState {
                     return Err(format!("activation not anchored: {why}; retry"));
                 }
             };
+            // The start functions of a hold that shares uploads run as its
+            // events do: the database captures as the hold's does, and the
+            // flush deadline, the completion and the gate of a gated hold
+            // are in place before the instance is made. The hold can have
+            // commits that are not uploaded then, when the instance before
+            // this one trapped or a deploy replaced it. So `exec-durable`
+            // and `flush` in a start function are the hold's flush (ADR
+            // 0034, section 4): taken for a strict hold's, they found a
+            // database that captures in batches, failed, and stopped the
+            // hold's replication. And under a gated hold what a start
+            // function sends waits for the bucket (ADR 0067), with what an
+            // earlier event committed and what it wrote itself.
+            let shared = self.batched_replica().is_some();
+            let db = if shared {
+                self.db = Some(db);
+                if let Err(e) = self.ensure_batched_capture().await {
+                    self.abandon(&e);
+                    return Err(e);
+                }
+                self.db.take().ok_or("the actor's database is not here")?
+            } else {
+                db
+            };
             let mut host = ActorHost::new(
                 db,
                 Arc::clone(&self.sockets),
@@ -2531,6 +2640,12 @@ impl ActorState {
                 crate::logging::actor(&self.address).to_string(),
             );
             host.env = Arc::clone(&self.class.env);
+            if shared {
+                let (stop, batched) = self.batched_event().await;
+                host.replica_stop = stop.clone();
+                host.egress.replica_stop = stop;
+                host.batched = batched;
+            }
             // Its own namespace, at its incarnation (ADR 0030, slice B4);
             // writes wait for the event's hold.
             host.blob = crate::blobs::host::Caller::new(
@@ -2793,12 +2908,16 @@ impl ActorState {
                 _ => None,
             }
         };
+        let gated = self.held.as_ref().and_then(Held::gate).is_some();
         if delete {
             self.alarms.clear(self.address.clone());
             // Under `existing`, a deleted actor's sockets go with it (an
             // open class keeps them: the next message recreates the actor).
             // Their close events do not run: they would create it again.
-            if self.rule() != crate::access::Access::Open {
+            // Under a gated hold the close says that the actor is deleted,
+            // which is so once the reset is in the bucket (ADR 0067): a
+            // delete that is not durable yet closes them below.
+            if self.rule() != crate::access::Access::Open && !(gated && durable.is_none()) {
                 self.sockets
                     .close_deleted(&self.address, 1000, "actor deleted");
             }
@@ -2913,7 +3032,13 @@ impl ActorState {
                     }
                 }
                 None => match self.delete_recorded(stale, carried, false).await {
-                    Ok(()) => crate::metrics::deleted("self"),
+                    Ok(()) => {
+                        if gated && self.rule() != crate::access::Access::Open {
+                            self.sockets
+                                .close_deleted(&self.address, 1000, "actor deleted");
+                        }
+                        crate::metrics::deleted("self");
+                    }
                     Err(_) => crate::metrics::delete_failed("self"),
                 },
             }

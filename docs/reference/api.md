@@ -121,7 +121,8 @@ Runs a statement that returns no rows; returns the number of rows
 changed. Returns once the write is committed to the local database.
 Its upload follows: when the event ends in a class with strict writes
 (the default) or `peer-held` ones, behind later events in one with
-batched writes.
+batched or `gated` writes. In a class with `gated` writes nothing
+that leaves the actor is sent before that upload is in the bucket.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
@@ -135,6 +136,12 @@ exec-durable: func(sql: string, params: list<value>) -> result<u64, sql-error>;
 
 Like `exec`, but returns only once the write is durable: replicated to
 the bucket when the node has one, fsynced locally when it does not.
+Not so in a class with `gated` writes: there it returns once the
+write is committed on this node, as `exec` does, and the bucket may
+not have it yet. The host instead holds back everything that leaves
+the actor (its answer, a call, a request, a message, a file) until
+the bucket has the write. Code that must know that the bucket has it
+calls `flush`.
 Inside a transaction it takes only `COMMIT` (or `END`), and makes the
 whole transaction durable; any other statement there is refused with
 `not-allowed` before it runs. Outside one it does not take a
@@ -149,7 +156,9 @@ with `peer-held` writes it returns once another node of the cluster
 following; a tenure without a witness, or whose witness stopped
 answering, waits for the bucket as a strict class does. Such a write
 is lost only if this node and the witness are both lost before its
-upload lands.
+upload lands. In one with `gated` writes an upload that fails is not
+reported here, since the call returned before it: whoever waits for
+the event's answer is told that its outcome is unknown.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |
@@ -219,7 +228,9 @@ committed here, later events see them, and they usually become
 durable soon after. Any other `internal` means replication stopped:
 the actor's state is then whatever the bucket holds. Its meaning does
 not change in a class with `peer-held` writes: it waits for the
-bucket, which is how such a class asks for the bucket by name.
+bucket, which is how such a class asks for the bucket by name. Nor
+does it change in one with `gated` writes, where it is the call
+that waits for the bucket.
 
 | Rust | TypeScript | Python | Go | C | Zig |
 | --- | --- | --- | --- | --- | --- |

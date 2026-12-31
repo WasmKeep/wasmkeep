@@ -121,12 +121,13 @@ fn writes_is_a_class_key() {
         ("writes = \"strict\"\n", Writes::Strict),
         ("writes = \"batched\"\n", Writes::Batched),
         ("writes = \"peer-held\"\n", Writes::PeerHeld),
+        ("writes = \"gated\"\n", Writes::Gated),
     ] {
         let p = parse_ok(&format!("{base}{line}"));
         assert_eq!(p.classes["carts"].writes, want, "{line}");
     }
     for (bad, why) in [
-        ("writes = \"gated\"\n", "strict, batched, peer-held"),
+        ("writes = \"held\"\n", "strict, batched, peer-held, gated"),
         ("writes = true\n", "writes"),
     ] {
         let err = parse_err(&format!("{base}{bad}"));

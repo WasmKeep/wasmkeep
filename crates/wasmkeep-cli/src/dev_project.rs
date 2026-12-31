@@ -111,6 +111,10 @@ fn peer_held(project: &Project) -> std::collections::BTreeSet<String> {
     with_mode(project, wasmkeep_server::apps::Writes::PeerHeld)
 }
 
+fn gated(project: &Project) -> std::collections::BTreeSet<String> {
+    with_mode(project, wasmkeep_server::apps::Writes::Gated)
+}
+
 pub(crate) fn requires(project: &Project) -> BTreeMap<String, std::collections::BTreeSet<String>> {
     project
         .classes
@@ -281,6 +285,7 @@ pub(crate) fn run(mut project: Project, options: Options) -> anyhow::Result<()> 
     config.requires = requires(&project);
     config.batched = batched(&project);
     config.peer_held = peer_held(&project);
+    config.gated = gated(&project);
     config.limits = project.limits.clone();
     config.front = loaded.front.clone();
     config.local_assets = project

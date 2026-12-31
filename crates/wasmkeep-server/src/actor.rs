@@ -56,6 +56,7 @@ mod deploys;
 mod disk;
 mod drain;
 mod expiry;
+mod gated;
 mod old_files;
 pub(crate) use disk::{disk_is_low, disk_space};
 pub(crate) use expiry::DeletedRecords;
@@ -222,6 +223,9 @@ pub struct ActorConfig {
     /// The classes whose writes are acknowledged once a witness holds them
     /// (ADR 0046): the deployed version's.
     pub peer_held: std::collections::BTreeSet<String>,
+    /// The classes whose answers wait for their write to be durable (ADR
+    /// 0067): the deployed version's.
+    pub gated: std::collections::BTreeSet<String>,
     /// What the deployed version asks of placement for its own class names
     /// (ADR 0043, section 2); empty, the built-in rules alone.
     pub placing: wasmkeep_cluster::placement::Asked,
@@ -337,6 +341,7 @@ impl std::fmt::Debug for ActorConfig {
             expire_after_idle,
             batched,
             peer_held,
+            gated,
             placing,
             limits,
             app_limits,
@@ -397,6 +402,7 @@ impl std::fmt::Debug for ActorConfig {
             .field("expire_after_idle", expire_after_idle)
             .field("batched", batched)
             .field("peer_held", peer_held)
+            .field("gated", gated)
             .field("placing", placing)
             .field("limits", limits)
             .field("app_limits", app_limits)
@@ -455,6 +461,7 @@ impl ActorConfig {
             expire_after_idle: std::collections::BTreeMap::new(),
             batched: std::collections::BTreeSet::new(),
             peer_held: std::collections::BTreeSet::new(),
+            gated: std::collections::BTreeSet::new(),
             placing: Default::default(),
             limits: Default::default(),
             app_limits: Default::default(),
@@ -2097,6 +2104,10 @@ pub(crate) struct ActorHost {
     /// The running event's, when its hold is batched (ADR 0034): where
     /// `flush` stops waiting, and whom its uploads tell when they land.
     batched: Option<BatchedEvent>,
+    /// The bodies of the guest's own requests that it took and did not
+    /// finish (ADR 0067, section 2): while there is one, what the guest
+    /// commits is in the bucket before it runs on.
+    open_bodies: std::collections::BTreeSet<u32>,
     /// The actor's files (ADR 0030): its namespace, and its hold for writes.
     blob: crate::blobs::host::Caller,
     /// The running event's PostgreSQL transaction across calls (ADR 0032,
@@ -2114,6 +2125,13 @@ struct BatchedEvent {
     /// The event's wall less one second.
     flush_until: tokio::time::Instant,
     completion: uploads::Completion,
+    /// The hold's gate, if it is gated (ADR 0067): told when the guest's
+    /// database may have changed, and asked for the position of what the
+    /// event sends.
+    gate: Option<crate::replica::Gate>,
+    /// The guest set its answer in this event: each commit after it is a
+    /// boundary (ADR 0067, section 1).
+    answer_set: bool,
 }
 
 type ServiceSlot = Arc<std::sync::OnceLock<std::sync::Weak<ServiceInner>>>;
@@ -2204,6 +2222,8 @@ mod admission_tests;
 #[cfg(test)]
 mod batched_state_tests;
 #[cfg(test)]
+mod gate_tests;
+#[cfg(test)]
 mod idle_state_tests;
 #[cfg(test)]
 mod peer_state_tests;
@@ -2211,6 +2231,8 @@ mod peer_state_tests;
 mod start_tests;
 #[cfg(test)]
 mod upload_task_tests;
+#[cfg(test)]
+mod ways_out_tests;
 
 #[cfg(test)]
 mod scheduler_tests;

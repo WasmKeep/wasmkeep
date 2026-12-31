@@ -131,7 +131,10 @@ at 4 MiB. The page loads no outside resources.
 
 The SQL box uses the same verified, lease-free bucket export and constrained
 SQLite reader as [`actor sql`](actor-data-access.md). It neither wakes an
-actor nor writes to the bucket. Use bucket credentials restricted to LIST
+actor nor writes to the bucket. It shows the actor as the bucket has it: a
+write that a node has committed and not uploaded yet is not yet in the
+bucket, and not on the page. That is the usual case for a moment in a class
+with batched or [gated](what-saved-means.md#opt-in-to-gated-writes) writes. Use bucket credentials restricted to LIST
 and GET. SQL runs on a temporary local plaintext copy, removed when the
 query completes (a `0600` file in a `0700` directory). Interruption while a SQL worker owns the copy, or forcibly
 killing the process, can leave scratch files. Only one bucket operation runs

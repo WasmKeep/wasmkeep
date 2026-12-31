@@ -801,6 +801,28 @@ fn literals(src: &str, needle: &str) -> Vec<String> {
     out
 }
 
+/// ADR 0067: a gated class's series are on the page from the start, each
+/// reason of an "unknown" seeded at 0, and what is observed shows in them.
+#[test]
+fn the_gated_series_are_on_the_page() {
+    let m = Metrics::seeded();
+    m.gated_answer_wait_seconds
+        .observe(Duration::from_millis(30));
+    crate::metrics::inc(&m.gated_answers_unknown.get(&[("reason", "upload_failed")]));
+    let page = render_with(&m, Gauges::default(), &[Identity::default()]);
+    for want in [
+        "# TYPE wasmkeep_gated_answers gauge",
+        "# TYPE wasmkeep_gated_answer_bytes gauge",
+        "wasmkeep_gated_answer_wait_seconds_count 1",
+        "wasmkeep_gated_answers_unknown_total{reason=\"hold_ended\"} 0",
+        "wasmkeep_gated_answers_unknown_total{reason=\"upload_failed\"} 1",
+        "wasmkeep_gated_answers_unknown_total{reason=\"lease_lost\"} 0",
+        "wasmkeep_gated_answers_unknown_total{reason=\"capture_restarted\"} 0",
+    ] {
+        assert!(page.contains(want), "{want} is not on the page");
+    }
+}
+
 /// ADR 0034's section 16: the batched uploader's series are on the
 /// page from the start, the waits' reasons seeded at 0, and what is
 /// observed shows in them.

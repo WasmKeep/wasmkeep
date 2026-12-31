@@ -87,6 +87,10 @@ app has: an upload that a record leaves out writes nothing. An actor whose recor
 where its history ends is written as it is found, and looked at again by the next poll. If its history
 was another, that one is written then, as any later state. The poll says how many there were.
 
+The feed has only what is in the bucket. A write that a node has committed and not uploaded yet, as in a
+class with batched or [gated](what-saved-means.md#opt-in-to-gated-writes) writes for a moment, reaches the
+feed with a later poll.
+
 The shared backup/feed history grouper allows **32 MiB (33,554,432 bytes) per
 actor** of retained listing allocations: full key, ETag and version string
 capacities and metadata vector slots (including spare capacity). Object bodies

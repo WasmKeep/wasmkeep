@@ -87,6 +87,7 @@ pub(super) fn state(
         alarms: crate::alarm::spawn(|_, _, _| {}),
         alarm_failures: 0,
         starting: None,
+        init_spoke: false,
         delivered_alarm: None,
         service: Arc::default(),
         sockets: Arc::default(),
@@ -114,8 +115,17 @@ pub(super) fn state(
 /// Restores `s` under a batched hold of this node: its first snapshot
 /// uploaded, its database capturing in batched mode, nothing loaded.
 pub(super) async fn restored(s: &mut ActorState) {
+    restored_as(s, crate::apps::Writes::Batched).await;
+}
+
+/// [`restored`], under a hold of `writes`. A gated one finds that its app
+/// goes by its ownership records, as a hold must to gate (ADR 0067, G8).
+pub(super) async fn restored_as(s: &mut ActorState, writes: crate::apps::Writes) {
     let cluster = s.cluster.clone().unwrap();
     let hold = LeaseHold::acquire(&cluster, &s.address).await.unwrap();
+    if writes == crate::apps::Writes::Gated {
+        hold.view().goes_by_record();
+    }
     let (view, generation) = (hold.view(), hold.generation().unwrap());
     let path = s.storage.db_path(s.address.class(), s.address.name());
     let mut replica = Replica::restore(&cluster, &s.address, view, generation, path, 1 << 30)
@@ -133,7 +143,7 @@ pub(super) async fn restored(s: &mut ActorState) {
             .await
             .unwrap()
     );
-    let mut held = Held::new(hold, crate::apps::Writes::Batched);
+    let mut held = Held::new(hold, writes);
     held.restored(Arc::new(tokio::sync::Mutex::new(replica)), false);
     s.held = Some(held);
     s.db = Some(db);
@@ -1348,6 +1358,8 @@ async fn sql_queue_a_durable_wait_never_holds_the_replica_lock() {
                 host.batched = Some(BatchedEvent {
                     flush_until: tokio::time::Instant::now() + Duration::from_secs(10),
                     completion: s.completion(),
+                    gate: None,
+                    answer_set: false,
                 });
                 let busy = queue.acquire().await.unwrap();
                 let lock = replica.lock().await;

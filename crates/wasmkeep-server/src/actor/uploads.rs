@@ -331,6 +331,14 @@ impl Completion {
         let Some(next) = next else {
             return;
         };
+        self.hand_off(slot, next).await;
+        // The claim ends here: the waits of the mailbox look again.
+        drop(claim);
+    }
+
+    /// Captures the segment `next` put in flight and hands it to its
+    /// upload task, off the replica's lock, with a driver for its landing.
+    async fn hand_off(&self, slot: SharedReplica, next: crate::replica::NextCapture) {
         // Before the hand-off, as in `pump`.
         self.spawn(&slot, next.landing);
         drop(slot);
@@ -341,8 +349,57 @@ impl Completion {
                 .unsent_age_seconds
                 .observe(at.elapsed());
         }
-        // The claim ends here: the waits of the mailbox look again.
-        drop(claim);
+    }
+}
+
+/// The capture for an answer whose body has filled its room at the gate
+/// (ADR 0067, section 2): the guest waits in its write, so the event does
+/// not end, and the mailbox captures nothing. The task that carries the
+/// answer asks here instead, while the body stands. Holds no state of the
+/// actor.
+#[derive(Clone)]
+pub(super) struct Left {
+    completion: Completion,
+    slot: std::sync::Weak<tokio::sync::Mutex<crate::replica::Replica>>,
+    /// One at a time: a capture asked for while one runs is not begun.
+    busy: Arc<AtomicBool>,
+}
+
+impl Left {
+    /// The actor whose answer it is, for a log.
+    pub(super) fn address(&self) -> &ActorAddress {
+        &self.completion.address
+    }
+
+    /// Captures what is marked and not in flight, if that can be done now
+    /// ([`crate::replica::Replica::capture_waited`]), on a task of its
+    /// own: the one that asks may be dropped at any time.
+    pub(super) fn capture(&self) {
+        if self.busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let left = self.clone();
+        tokio::spawn(async move {
+            struct Done(Arc<AtomicBool>);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _done = Done(Arc::clone(&left.busy));
+            // A hold that ended dropped its replica: nothing to take.
+            let Some(slot) = left.slot.upgrade() else {
+                return;
+            };
+            let (claim, next) = slot.lock().await.capture_waited(|app, estimated| {
+                use futures_util::FutureExt as _;
+                reserve_upload(app, estimated).now_or_never()?.ok()
+            });
+            if let Some(next) = next {
+                left.completion.hand_off(slot, next).await;
+            }
+            drop(claim);
+        });
     }
 }
 
@@ -458,18 +515,24 @@ async fn mark(slot: &SharedReplica, db: &mut DbAt<'_>) -> Result<Option<WalBound
             // a segment ending there lists (ADR 0034, section 9).
             let marked = db.mark_boundary().map_err(|e| format!("boundary: {e}"))?;
             match marked {
-                Some(b) => Ok(Some((b, named_entry(db)?))),
-                None => Ok(None),
+                Some(b) => Ok(Some(Some((b, named_entry(db)?)))),
+                None => Ok(Some(None)),
             }
         })
         .await?
         .transpose()?
         .flatten();
+    // `None`: no database, or none that captures. Nothing says then where
+    // the database stands, so the gate of a gated hold is told nothing, and
+    // what waits for the next boundary goes on waiting (ADR 0067, G1).
+    let Some(marked) = marked else {
+        return Ok(None);
+    };
+    let mut replica = slot.lock().await;
     if let Some((boundary, named)) = &marked {
-        slot.lock()
-            .await
-            .note_named_boundary(*boundary, std::time::Instant::now(), named.clone());
+        replica.note_named_boundary(*boundary, std::time::Instant::now(), named.clone());
     }
+    replica.settle_gate(marked.as_ref().map(|(b, _)| *b));
     Ok(marked.map(|(b, _)| b))
 }
 
@@ -681,6 +744,59 @@ pub(super) async fn hold_at_event_end(
     }
 }
 
+/// The wait at the end of a gated hold's event while its gate is full (ADR
+/// 0067, section 5): 1,024 answers or 4 MiB of one actor, 64 MiB of the
+/// process. So a slow bucket ends in the actor's queue, not in memory.
+/// What the upload task leaves to the mailbox is captured here meanwhile,
+/// or nothing would free the room. Ends at a clean stop's deadline, and
+/// when nothing more opens (the step after gives the actor up).
+pub(super) async fn hold_for_gate_room(
+    slot: &SharedReplica,
+    db: &mut DbAt<'_>,
+    completion: &Completion,
+    gate: &crate::replica::Gate,
+    stop: Option<tokio::time::Instant>,
+) -> Result<(), String> {
+    loop {
+        // Before the look: nothing freed in between is missed.
+        let freed = gate.freed();
+        if gate.has_room()
+            || gate.is_stopped()
+            || stop.is_some_and(|at| tokio::time::Instant::now() >= at)
+        {
+            return Ok(());
+        }
+        pump(slot, db, Some(completion), stop).await?;
+        let moved = slot.lock().await.moved();
+        let stopping = async {
+            match stop {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = freed => {}
+            () = moved => {}
+            () = stopping => return Ok(()),
+        }
+    }
+}
+
+/// A boundary where the database stands, in the middle of an event of a
+/// gated hold (ADR 0067, section 1): where the guest sets its answer, at
+/// `exec-durable`, and at each commit after the answer. Its capture starts
+/// at once if nothing is in flight; otherwise the upload task takes it when
+/// the segment in flight lands. Never waits for an upload.
+pub(super) async fn boundary_here(
+    slot: &SharedReplica,
+    db: &mut DbAt<'_>,
+    completion: Option<&Completion>,
+    deadline: tokio::time::Instant,
+) -> Result<(), String> {
+    mark(slot, db).await?;
+    pump(slot, db, completion, Some(deadline)).await.map(|_| ())
+}
+
 /// Nothing is left to capture or on its way: that the database is then the
 /// acknowledged head's, as [`crate::replica::Replica::ship_captured`] asks of
 /// a strict one. A batched capture is handed over on the database's worker,
@@ -875,9 +991,20 @@ impl ActorState {
     /// restored under one.
     pub(super) fn batched_replica(&self) -> Option<SharedReplica> {
         let held = self.held.as_ref()?;
-        (held.writes() == crate::apps::Writes::Batched)
+        held.writes()
+            .shares_uploads()
             .then(|| held.replica().cloned())
             .flatten()
+    }
+
+    /// What the task that carries an answer of this hold asks for a
+    /// capture with, while a body stands full at the gate.
+    pub(super) fn left(&self) -> Option<Left> {
+        Some(Left {
+            completion: self.completion(),
+            slot: Arc::downgrade(&self.batched_replica()?),
+            busy: Arc::new(AtomicBool::new(false)),
+        })
     }
 
     pub(super) fn completion(&self) -> Completion {
@@ -921,6 +1048,20 @@ impl ActorState {
         let reason = "the database closed under its batched hold";
         self.abandon(reason);
         Err(format!("{REPLICATION_STOPPED}: {reason}"))
+    }
+
+    /// Before an event or a job starts on the hold it finds: gives the actor up if the hold's
+    /// uploads stopped, as [`Self::complete_uploads`] does when its turn in the mailbox comes.
+    /// What was queued before that turn would run on an instance whose writes are all
+    /// refused (ADR 0034, section 8: no queued event starts on that state).
+    pub(super) async fn give_up_stopped_hold(&mut self) {
+        let Some(slot) = self.batched_replica() else {
+            return;
+        };
+        let stopped = slot.lock().await.uploads_stopped();
+        if let Some(why) = stopped {
+            self.abandon(&why);
+        }
     }
 
     /// The actor's database, wherever it is now.
@@ -974,16 +1115,62 @@ impl ActorState {
             .event_start_rule_wait_seconds
             .get_in(&self.app_labels, &[("class", self.address.class())]);
         let started = std::time::Instant::now();
+        let gate = self.held.as_ref().and_then(Held::gate);
         let mut db = self.db_at();
         let done = async {
             mark(&slot, &mut db).await?;
             pump(&slot, &mut db, Some(&completion), stop).await?;
-            hold_at_event_end(&slot, &mut db, &completion, max_unsent, stop).await
+            hold_at_event_end(&slot, &mut db, &completion, max_unsent, stop).await?;
+            match &gate {
+                Some(gate) => hold_for_gate_room(&slot, &mut db, &completion, gate, stop).await,
+                None => Ok(()),
+            }
         }
         .await;
         timing.observe(started.elapsed());
         if let Err(e) = done {
             self.abandon(&e);
+        }
+    }
+
+    /// A wait in the mailbox, outside any event, until the hold's gate is
+    /// open to `position` (ADR 0067): what an event left to the mailbox is
+    /// captured here meanwhile, a periodic snapshot that is due included,
+    /// since nobody else can while the mailbox stands. Without that the
+    /// wait would never end, and a sleep, a drain and a move would queue
+    /// behind it. Ends at a clean stop's deadline, as the waits at an
+    /// event's end do. `Err`: what the position speaks of is not known to
+    /// be in the bucket.
+    pub(super) async fn wait_at_gate(
+        &mut self,
+        gate: &crate::replica::Gate,
+        position: crate::replica::GatePosition,
+    ) -> Result<(), String> {
+        let Some(slot) = self.batched_replica() else {
+            return gate.wait(position).await.map_err(|why| why.to_string());
+        };
+        let completion = self.completion();
+        let stop = self.stop_deadline();
+        let mut opened = std::pin::pin!(gate.wait(position));
+        loop {
+            let pumped = pump(&slot, &mut self.db_at(), Some(&completion), stop).await;
+            if let Err(e) = pumped {
+                self.abandon(&e);
+                return Err(e);
+            }
+            let moved = slot.lock().await.moved();
+            let stopping = async {
+                match stop {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                opened = &mut opened => return opened.map_err(|why| why.to_string()),
+                () = moved => {}
+                () = stopping => return Err("the node stops".into()),
+            }
         }
     }
 
@@ -1236,10 +1423,14 @@ impl ActorState {
         };
         // A tenure with a witness keeps its mode and its level until it
         // ends (ADR 0046): a batched class does not use the level.
+        let want = held.mode_for(want);
         if held.writes() == want || held.peer_held() {
             return Ok(());
         }
-        if want == crate::apps::Writes::Batched || held.writes() != crate::apps::Writes::Batched {
+        // Out of a mode that shares uploads, and between two of them
+        // (`exec-durable` means another thing in each, ADR 0067): a flush
+        // first. Into one from a strict shape: nothing is pending.
+        if !held.writes().shares_uploads() {
             held.switch_writes(want, Barrier::Flushed);
             tracing::info!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), writes = want.as_str(), "the hold now runs the class's new mode of writes");
             return Ok(());

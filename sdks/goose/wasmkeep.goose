@@ -64,6 +64,9 @@ fn exec(sql: const u8[:], a, b, c, d) -> i64 { bind(a); bind(b); bind(c); bind(d
 // transaction it takes only COMMIT (or END), which makes all of it durable.
 // After try_exec_durable gave -1, answer a failure: the write
 // may not be safe.
+// In a class with gated writes it returns once the write is committed on this
+// node: the host holds back what leaves the actor until the bucket has the
+// write, and flush is the call that waits for the bucket.
 fn try_exec_durable(sql: const u8[:]) -> i64 { return exec_durable_raw(sql); }
 fn exec_durable(sql: const u8[:]) -> i64 {
     let changed = exec_durable_raw(sql);

@@ -1197,6 +1197,33 @@ pub(super) fn render_page(
     );
     m.flush_seconds
         .render(&mut out, "wasmkeep_flush_seconds", "");
+    let (answers, bytes) = crate::replica::held_by_process();
+    gauge(
+        &mut out,
+        "wasmkeep_gated_answers",
+        "Answers of gated actors held on this node now, until the bucket has the writes they can speak of.",
+        answers,
+    );
+    gauge(
+        &mut out,
+        "wasmkeep_gated_answer_bytes",
+        "Bytes of the answers of gated actors held on this node now.",
+        usize::try_from(bytes).unwrap_or(usize::MAX),
+    );
+    head(
+        &mut out,
+        "wasmkeep_gated_answer_wait_seconds",
+        "histogram",
+        "How long an answer of a gated actor waited for the bucket before it was told.",
+    );
+    m.gated_answer_wait_seconds
+        .render(&mut out, "wasmkeep_gated_answer_wait_seconds", "");
+    family(
+        &mut out,
+        "wasmkeep_gated_answers_unknown_total",
+        "Answers of gated actors told \"unknown\" in place of what the guest answered, by reason (hold_ended, upload_failed, lease_lost, capture_restarted).",
+        &m.gated_answers_unknown,
+    );
     gauge(
         &mut out,
         "wasmkeep_upload_budget_bytes_in_use",

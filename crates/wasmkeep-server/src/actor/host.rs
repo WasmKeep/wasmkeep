@@ -30,6 +30,10 @@ impl std::fmt::Display for Cut {
     }
 }
 
+/// How long a boundary in the middle of a gated event waits to start its
+/// capture (ADR 0067, section 1).
+const BOUNDARY_WAIT: Duration = Duration::from_millis(100);
+
 /// Runs a guest call under the wall-clock limit and, in a cluster, only
 /// while this node holds the actor's lease. Dropping the call stops the
 /// guest; callers treat a cut like a trap and discard the instance.
@@ -45,7 +49,7 @@ pub(super) async fn limit<F: std::future::Future>(
             .as_ref()
             .is_none_or(crate::cluster::LeaseView::is_valid)
     };
-    let batched = held.filter(|h| h.writes() == crate::apps::Writes::Batched);
+    let batched = held.filter(|h| h.writes().shares_uploads());
     let flag = match batched {
         Some(h) => match h.replica() {
             Some(r) => Some(r.lock().await.failure_flag()),
@@ -269,6 +273,21 @@ impl ActorHost {
                 .await?;
             return Ok(r.map_err(from_db_error));
         };
+        // A gated hold: `exec`, and a boundary (ADR 0067, section 3). `ok`
+        // once committed on this node: nobody outside learns of it before
+        // the bucket has it, since all that leaves waits at the gate.
+        if self.gate().is_some() {
+            let changed = self
+                .with_guest_db(move |db| db.exec_commit(&sql, &params))
+                .await?;
+            self.gate_touched();
+            self.gate_transaction().await;
+            self.gate_boundary().await;
+            if !self.open_bodies.is_empty() {
+                self.gate_after_statement().await?;
+            }
+            return Ok(changed.map_err(from_db_error));
+        }
         // A batched hold: `exec` and then `flush` (ADR 0034, section 4).
         if let Some(slot) = self.batched_slot() {
             let changed = self
@@ -531,6 +550,159 @@ impl ActorHost {
         flushed.map_err(|e| e.to_sql())
     }
 
+    /// The gate of the running event's hold, if it is gated (ADR 0067).
+    pub(super) fn gate(&self) -> Option<&crate::replica::Gate> {
+        self.batched.as_ref()?.gate.as_ref()
+    }
+
+    /// The guest's database may have changed, or a transaction may be open
+    /// (ADR 0067, section 1): what the host takes from the guest from now
+    /// on has the next boundary as its position.
+    pub(super) fn gate_touched(&self) {
+        if let Some(gate) = self.gate() {
+            gate.touched();
+        }
+    }
+
+    /// Tells the gate whether the guest's connection is inside an open
+    /// transaction now: a body that fills its room behind one cannot go
+    /// before the commit, and is refused (ADR 0067, section 2).
+    async fn gate_transaction(&mut self) {
+        let Some(gate) = self.gate().cloned() else {
+            return;
+        };
+        if self.drain_db().await.is_ok()
+            && let Some(db) = self.db.as_ref()
+        {
+            gate.transaction(db.in_transaction());
+        }
+    }
+
+    /// A boundary where the database stands, under a gated hold, and its
+    /// upload begun if none is under way. Nothing inside an open
+    /// transaction: no boundary can be marked there, and what is taken
+    /// meanwhile waits for the next one. A failure stops replication, and
+    /// that cuts the event.
+    pub(super) async fn gate_boundary(&mut self) {
+        let Some(batched) = &self.batched else {
+            return;
+        };
+        if batched.gate.is_none() {
+            return;
+        }
+        let (until, completion) = (batched.flush_until, batched.completion.clone());
+        let Some(slot) = self.replica.clone() else {
+            return;
+        };
+        if self.drain_db().await.is_err() || self.db.as_ref().is_none_or(|db| db.in_transaction()) {
+            return;
+        }
+        // The guest waits here for no upload, and for room in the node's
+        // budget only a moment: without room the capture is the upload
+        // task's when the segment in flight lands, or the event's end's.
+        let until = until.min(tokio::time::Instant::now() + BOUNDARY_WAIT);
+        let mut db = uploads::DbAt::Host(self);
+        let _ = uploads::boundary_here(&slot, &mut db, Some(&completion), until).await;
+    }
+
+    /// After a statement of the guest, or a host function that writes its
+    /// database, under a gated hold: the database may have changed. While
+    /// something that the guest can still write into is open, the commit
+    /// is in the bucket before the guest runs on; else, once the guest has
+    /// set its answer, each commit is a boundary.
+    pub(super) async fn gate_after_statement(&mut self) -> wasmtime::Result<()> {
+        self.gate_touched();
+        self.gate_transaction().await;
+        if self.gate().is_some() && !self.open_bodies.is_empty() {
+            return self
+                .flush_in_place(
+                    "a statement while the body of a request is still open",
+                    "Finish the body before the transaction, or commit before you take the body.",
+                )
+                .await;
+        }
+        if self.batched.as_ref().is_some_and(|b| b.answer_set) {
+            self.gate_boundary().await;
+        }
+        Ok(())
+    }
+
+    /// ADR 0067, section 2: `function` of `interface` is about to take
+    /// something out of the actor. Under a gated hold the bucket has every
+    /// commit of the actor before that, or nothing leaves and the event
+    /// ends here: inside an open transaction, where nothing can be
+    /// flushed, and when the flush fails. Under every other hold this does
+    /// nothing. The first thing that a host function on the waiting side
+    /// of [`wasmkeep_wit::ways_out::TABLE`] does.
+    pub(crate) async fn leaving(
+        &mut self,
+        interface: &'static str,
+        function: &'static str,
+    ) -> wasmtime::Result<()> {
+        use wasmkeep_wit::ways_out::{self, Way};
+        let way = ways_out::way(interface, function);
+        debug_assert!(
+            way.is_some_and(Way::waits),
+            "{interface} {function} is not on the waiting side"
+        );
+        if self.gate().is_none() {
+            return Ok(());
+        }
+        let call = format!("`{}`", ways_out::spoken(interface, function));
+        self.flush_in_place(&call, "Commit or roll back before you call out.")
+            .await
+    }
+
+    /// The body of a request of the guest's own was taken: it can be
+    /// written into from now on, through `wasi:io/streams`, until it is
+    /// finished.
+    pub(super) fn body_opened(&mut self, body: u32) {
+        self.open_bodies.insert(body);
+    }
+
+    /// A body ended. One that is dropped without that stays counted, until
+    /// the instance goes or a later body of its number ends.
+    pub(super) fn body_finished(&mut self, body: u32) {
+        self.open_bodies.remove(&body);
+    }
+
+    /// Every commit so far in the bucket, under a gated hold, or the event
+    /// ends: `what` could not go on.
+    async fn flush_in_place(&mut self, what: &str, advice: &str) -> wasmtime::Result<()> {
+        // The actor was deleted in this event, durably: nothing is left
+        // that is not in the bucket.
+        if self.deleted.is_some() {
+            return Ok(());
+        }
+        let Some(slot) = self.batched_slot() else {
+            return Ok(());
+        };
+        self.drain_db().await?;
+        if self.db.as_ref().is_none_or(|db| db.in_transaction()) {
+            wasmtime::bail!(
+                "{what} inside an open transaction: this class holds back what leaves the \
+                 actor until its writes are durable (writes = \"gated\"), and an open \
+                 transaction cannot be made durable. {advice} Nothing was sent."
+            );
+        }
+        self.flush_batched(slot).await.map_err(|e| {
+            wasmtime::format_err!(
+                "{what}: the writes before it are not durable ({}); nothing was sent",
+                e.message
+            )
+        })
+    }
+
+    /// The guest sets its answer (ADR 0067, section 1): a boundary here,
+    /// so that the answer waits for the commits before it and for no
+    /// later one.
+    pub(super) async fn answer_set(&mut self) {
+        if let Some(batched) = self.batched.as_mut() {
+            batched.answer_set = true;
+        }
+        self.gate_boundary().await;
+    }
+
     /// The batched hold's replica, if the running event's hold is batched.
     fn batched_slot(&self) -> Option<SharedReplica> {
         self.batched.as_ref()?;
@@ -566,6 +738,7 @@ impl ActorHost {
             replica_stop: None,
             alarm_index: None,
             batched: None,
+            open_bodies: std::collections::BTreeSet::new(),
             egress,
             env: Arc::default(),
             blob: crate::blobs::host::Caller::new(
@@ -989,6 +1162,7 @@ impl storage::Host for ActorHost {
         }
         let params = params.into_iter().map(to_db).collect::<Vec<_>>();
         let r = self.with_guest_db(move |db| db.exec(&sql, &params)).await?;
+        self.gate_after_statement().await?;
         Ok(r.map_err(from_db_error))
     }
 
@@ -1028,6 +1202,8 @@ impl storage::Host for ActorHost {
         let r = self
             .with_guest_db(move |db| db.query(&sql, &params))
             .await?;
+        // A statement given to `query` may write.
+        self.gate_after_statement().await?;
         Ok(r.map(|rows| Rows {
             columns: rows.columns,
             values: rows
@@ -1042,6 +1218,11 @@ impl storage::Host for ActorHost {
     async fn delete_self(&mut self) -> wasmtime::Result<()> {
         self.check_replication()?;
         self.delete_requested = true;
+        // ADR 0067: what the event answers from now on speaks of the
+        // delete, and waits until the reset is recorded.
+        if let Some(gate) = self.gate() {
+            gate.deleting();
+        }
         Ok(())
     }
 
@@ -1078,7 +1259,9 @@ impl alarms::Host for ActorHost {
             db.set_meta(ALARM_FAILURES_KEY, "0")
         })
         .await?
-        .map_err(|e| wasmtime::format_err!("set-alarm: {e}"))
+        .map_err(|e| wasmtime::format_err!("set-alarm: {e}"))?;
+        self.gate_after_statement().await?;
+        Ok(())
     }
 
     async fn get_alarm(&mut self) -> wasmtime::Result<Option<u64>> {
@@ -1114,7 +1297,9 @@ impl alarms::Host for ActorHost {
             db.set_meta(ALARM_FAILURES_KEY, "0")
         })
         .await?
-        .map_err(|e| wasmtime::format_err!("clear-alarm: {e}"))
+        .map_err(|e| wasmtime::format_err!("clear-alarm: {e}"))?;
+        self.gate_after_statement().await?;
+        Ok(())
     }
 }
 
@@ -1125,6 +1310,7 @@ impl actors::Host for ActorHost {
         request: CallRequest,
     ) -> wasmtime::Result<Result<CallResponse, CallError>> {
         self.check_replication()?;
+        self.leaving(wasmkeep_wit::ways_out::ACTORS, "call").await?;
         let Some(ctx) = self.call.clone() else {
             return Ok(Err(CallError::Failed("no call context".into())));
         };
@@ -1179,6 +1365,8 @@ impl calls::Host for ActorHost {
         calls: Vec<(String, CallRequest)>,
     ) -> wasmtime::Result<Vec<Result<CallResponse, CallError>>> {
         self.check_replication()?;
+        self.leaving(wasmkeep_wit::ways_out::CALLS, "call-many")
+            .await?;
         if let Some(refused) = refuse_batch(&calls) {
             return Ok(refused);
         }
@@ -1351,6 +1539,8 @@ impl wit_redis::Host for ActorHost {
         args: Vec<Vec<u8>>,
         options: wit_redis::Options,
     ) -> wasmtime::Result<Result<wit_redis::Reply, wit_redis::Error>> {
+        self.leaving(wasmkeep_wit::ways_out::REDIS, "command")
+            .await?;
         let work = crate::connect::pool::Work::Command(args);
         Ok(self
             .connect_redis(&binding, work, &options)
@@ -1370,6 +1560,8 @@ impl wit_redis::Host for ActorHost {
             wasmkeep_wit::wasmkeep::connect::types::ConnectError,
         >,
     > {
+        self.leaving(wasmkeep_wit::ways_out::REDIS, "pipeline")
+            .await?;
         let work = crate::connect::pool::Work::Pipeline(commands);
         Ok(self
             .connect_redis(&binding, work, &options)
@@ -1389,6 +1581,8 @@ impl wit_redis::Host for ActorHost {
             wasmkeep_wit::wasmkeep::connect::types::ConnectError,
         >,
     > {
+        self.leaving(wasmkeep_wit::ways_out::REDIS, "atomic")
+            .await?;
         let work = crate::connect::pool::Work::Atomic(commands);
         Ok(self
             .connect_redis(&binding, work, &options)
@@ -1439,6 +1633,7 @@ impl wit_mysql::Host for ActorHost {
         params: Vec<wit_mysql::Value>,
         options: wit_mysql::Options,
     ) -> wasmtime::Result<Result<wit_mysql::Rows, wit_mysql::Error>> {
+        self.leaving(wasmkeep_wit::ways_out::MYSQL, "query").await?;
         let call = crate::connect::mysql::Call::Query(wit_mysql::Statement {
             sql,
             params,
@@ -1457,6 +1652,7 @@ impl wit_mysql::Host for ActorHost {
         params: Vec<wit_mysql::Value>,
         options: wit_mysql::Options,
     ) -> wasmtime::Result<Result<wit_mysql::Changed, wit_mysql::Error>> {
+        self.leaving(wasmkeep_wit::ways_out::MYSQL, "exec").await?;
         let call = crate::connect::mysql::Call::Exec(wit_mysql::Statement {
             sql,
             params,
@@ -1474,6 +1670,7 @@ impl wit_mysql::Host for ActorHost {
         statements: Vec<wit_mysql::Statement>,
         options: wit_mysql::Options,
     ) -> wasmtime::Result<Result<Vec<wit_mysql::Outcome>, wit_mysql::Error>> {
+        self.leaving(wasmkeep_wit::ways_out::MYSQL, "batch").await?;
         let call = crate::connect::mysql::Call::Batch(statements);
         Ok(self
             .connect_mysql(&binding, call, &options)
@@ -1565,6 +1762,8 @@ impl wit_nats::Host for ActorHost {
         payload: Vec<u8>,
         options: wit_nats::PublishOptions,
     ) -> wasmtime::Result<Result<Option<wit_nats::Ack>, wit_nats::Error>> {
+        self.leaving(wasmkeep_wit::ways_out::NATS, "publish")
+            .await?;
         let call = crate::connect::nats::Call::Publish {
             message: nats_message(subject, headers, payload),
             jetstream: options.jetstream,
@@ -1583,6 +1782,8 @@ impl wit_nats::Host for ActorHost {
         payload: Vec<u8>,
         options: wit_nats::RequestOptions,
     ) -> wasmtime::Result<Result<wit_nats::Reply, wit_nats::Error>> {
+        self.leaving(wasmkeep_wit::ways_out::NATS, "request")
+            .await?;
         let call = crate::connect::nats::Call::Request(nats_message(subject, headers, payload));
         Ok(self
             .connect_nats(&binding, call, options.timeout_ms)
@@ -1601,6 +1802,8 @@ impl pg::Host for ActorHost {
         params: Vec<pg::Value>,
         options: pg::Options,
     ) -> wasmtime::Result<Result<pg::Rows, pg::Error>> {
+        self.leaving(wasmkeep_wit::ways_out::POSTGRES, "query")
+            .await?;
         let work = crate::connect::pool::Work::Query(crate::connect::statement(sql, params, true));
         Ok(self
             .connect(&binding, work, &options)
@@ -1615,6 +1818,8 @@ impl pg::Host for ActorHost {
         params: Vec<pg::Value>,
         options: pg::Options,
     ) -> wasmtime::Result<Result<u64, pg::Error>> {
+        self.leaving(wasmkeep_wit::ways_out::POSTGRES, "exec")
+            .await?;
         let work = crate::connect::pool::Work::Exec(crate::connect::statement(sql, params, false));
         Ok(self
             .connect(&binding, work, &options)
@@ -1628,6 +1833,8 @@ impl pg::Host for ActorHost {
         statements: Vec<pg::Statement>,
         options: pg::Options,
     ) -> wasmtime::Result<Result<Vec<pg::Outcome>, pg::Error>> {
+        self.leaving(wasmkeep_wit::ways_out::POSTGRES, "batch")
+            .await?;
         let work = crate::connect::pool::Work::Batch(statements);
         Ok(self
             .connect(&binding, work, &options)
@@ -1642,6 +1849,8 @@ impl websockets::Host for ActorHost {
         conn: u64,
         msg: WsMessageWit,
     ) -> wasmtime::Result<Result<(), WsSendError>> {
+        self.leaving(wasmkeep_wit::ways_out::WEBSOCKETS, "send")
+            .await?;
         self.check_replication()?;
         let Some(me) = self.call.as_ref().map(|c| c.me.clone()) else {
             return Ok(Err(WsSendError::UnknownConnection));
@@ -1660,6 +1869,8 @@ impl websockets::Host for ActorHost {
     }
 
     async fn close(&mut self, conn: u64, code: u16, reason: String) -> wasmtime::Result<()> {
+        self.leaving(wasmkeep_wit::ways_out::WEBSOCKETS, "close")
+            .await?;
         self.check_replication()?;
         if let Some(me) = self.call.as_ref().map(|c| c.me.clone()) {
             self.sockets.close(&me, conn, code, truncate_reason(reason));

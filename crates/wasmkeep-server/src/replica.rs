@@ -33,12 +33,18 @@ use crate::cluster::{Cluster, LeaseView};
 
 mod batched;
 mod bucket;
+mod gate;
 pub(crate) use batched::{
-    AlarmIndex, BudgetPermit, Landing, NODE_UPLOAD_BYTES, Stop, Unacknowledged, UploadBudget,
-    stopped,
+    AlarmIndex, BudgetPermit, Landing, NODE_UPLOAD_BYTES, NextCapture, Stop, Unacknowledged,
+    UploadBudget, stopped,
 };
 #[cfg(test)]
 pub(crate) use batched::{Applied, UploadFailure};
+#[cfg(test)]
+pub(crate) use gate::{ACTOR_ANSWERS, ACTOR_BYTES};
+pub(crate) use gate::{
+    BODY_BYTES, Gate, HeldBytes, Position as GatePosition, SHUT_REASONS, Shut, held_by_process,
+};
 mod collect;
 mod early;
 mod peer;

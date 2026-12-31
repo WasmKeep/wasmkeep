@@ -66,7 +66,7 @@ after `npm ci` in `sdks/typescript`).
 | | |
 | --- | --- |
 | `storage.exec(sql, ...params)` | run a statement, return rows changed; a safe integer binds as an integer, any other number as a real (as `db.Client` binds it), a `bigint` as an integer |
-| `storage.execDurable(sql, ...params)` | same, returns once the write is durable (replicated in a cluster) |
+| `storage.execDurable(sql, ...params)` | same, returns once the write is durable (replicated in a cluster). In a class with `gated` writes it returns once committed on this node, and what leaves the actor waits for the bucket ([what saved means](../../docs/what-saved-means.md#opt-in-to-gated-writes)) |
 | `storage.query(sql, ...params)` | rows as objects (every column an own field, `__proto__` too); integers beyond 2^53 come back as `bigint` |
 | `storage.deleteSelf()` | delete this actor when the event ends |
 | `storage.deleteSelfDurable()` | delete this actor now; returns once the delete is durable (throws `SqlError`) |

@@ -676,6 +676,16 @@ impl AppRef {
         readers
             .gate(format)
             .map_err(|blocked| DeployError::Refused(format!("{app}: {blocked}")))?;
+        // Manifest 12 says `gated` for its class. Its jobs, if it has some,
+        // still need what manifest 11 asks.
+        if number == 12
+            && !manifest.jobs.is_empty()
+            && let Some(eleven) = upgrade::manifest_format(11)
+        {
+            readers
+                .gate(eleven)
+                .map_err(|blocked| DeployError::Refused(format!("{app}: {blocked}")))?;
+        }
         // No heartbeat can speak for the writer on an offline restore.
         manifest
             .require_support()
@@ -851,11 +861,14 @@ impl AppRef {
     /// read from the bucket every time: each is refused if it imports a
     /// `wasmkeep:*` interface this build does not link ([`super::unlinked`],
     /// ADR 0052, section 9). One that targets WASI 0.3 is refused while a live
-    /// node lacks `wasi3` (ADR 0048, amendment, section 6).
+    /// node lacks `wasi3` (ADR 0048, amendment, section 6), and always in a
+    /// class of `gated`: its answer takes a path in the host that has no gate
+    /// yet (ADR 0067, "Beside 0.26").
     pub(super) async fn check_imports(
         &self,
         given: &[(String, StorageImports)],
         kept: &[(String, String)],
+        gated: &std::collections::BTreeSet<String>,
     ) -> Result<(), DeployError> {
         // What the version keeps or brings back, whatever the words: a
         // component this build cannot judge is refused (ADR 0052, section
@@ -888,6 +901,15 @@ impl AppRef {
                 .filter(|(_, bytes)| wasmkeep_runtime::wasi_0_3_name(bytes).is_some())
                 .map(|(c, _)| c.as_str()),
         );
+        if let Some(class) = wasi3.iter().find(|c| gated.contains(**c)) {
+            return Err(DeployError::Refused(format!(
+                "{}: class {class} is built for WASI 0.3 and has `writes = \"gated\"`: a gated \
+                 class needs a component of WASI 0.2 in this version (its answers are held by a \
+                 path that WASI 0.3 does not take). Build it for WASI 0.2, or use another mode \
+                 of writes",
+                self.name()
+            )));
+        }
         if !wasi3.is_empty() {
             let readers = self.readers_now().await?;
             let without = readers.without(&["wasi3"]).join(", ");

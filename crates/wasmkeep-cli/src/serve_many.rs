@@ -375,6 +375,7 @@ async fn start_runtime(
     config.requires = deployed.requires;
     config.batched = deployed.batched;
     config.peer_held = deployed.peer_held;
+    config.gated = deployed.gated;
     config.placing = deployed.placing;
     config.limits = deployed.limits;
     config.assets = deployed.assets;

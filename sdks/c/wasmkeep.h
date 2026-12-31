@@ -106,7 +106,10 @@ int64_t wk_exec_v(const char *sql, const wk_value *params, size_t n) WK_ACTOR_ON
 
 /* Like wk_exec, but returns only once the write is durable (replicated to
  * the cluster's bucket, or fsynced on a single node). Inside a transaction it
- * takes only COMMIT (or END), which makes the whole transaction durable. */
+ * takes only COMMIT (or END), which makes the whole transaction durable.
+ * In a class with gated writes it returns once the write is committed on this
+ * node: the host holds back what leaves the actor until the bucket has the
+ * write, and flush is the call that waits for the bucket. */
 int64_t wk_exec_durable_v(const char *sql, const wk_value *params, size_t n) WK_ACTOR_ONLY;
 #define wk_exec_durable(sql, ...) wk_exec_durable_v((sql), WK_PARAMS(__VA_ARGS__))
 

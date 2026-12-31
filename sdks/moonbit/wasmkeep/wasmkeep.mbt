@@ -231,6 +231,9 @@ pub fn exec(sql : String, params? : Array[Value] = []) -> Int64 raise {
 /// `exec`, returning only once the write is durable: replicated to the
 /// bucket when the node has one, fsynced locally when it does not. Inside
 /// a transaction it takes only COMMIT (or END).
+/// In a class with gated writes it returns once the write is committed on this
+/// node: the host holds back what leaves the actor until the bucket has the
+/// write, and flush is the call that waits for the bucket.
 pub fn exec_durable(sql : String, params? : Array[Value] = []) -> Int64 raise {
   match @storage.exec_durable(sql, params) {
     Ok(n) => n.reinterpret_as_int64()

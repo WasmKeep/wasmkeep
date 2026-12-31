@@ -102,6 +102,7 @@ fn deploy(svc: &ActorService, version: &Version, name: &str) -> Result<(), (Stri
         &Default::default(),
         &Default::default(),
         &Default::default(),
+        &Default::default(),
         None,
         &Default::default(),
         None,
