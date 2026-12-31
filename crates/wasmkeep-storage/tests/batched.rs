@@ -1548,7 +1548,7 @@ mod under_a_capture {
     }
 
     #[test]
-    fn closing_the_database_waits_for_a_capture_that_runs() {
+    fn closing_the_database_waits_for_a_capture_only_under_its_hold() {
         for hold_lives in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let (mut db, hold) = actor(dir.path(), 1 << 30);
@@ -1562,12 +1562,25 @@ mod under_a_capture {
             };
             wait_held();
             let hold = hold_lives.then_some(hold);
+            // What a hold being given up asks before the close: no wait.
+            assert!(db.try_has_unmarked_commits().is_none());
             let released = release_after(Duration::from_millis(300));
+            let closing = Instant::now();
             drop(db);
-            assert!(
-                Instant::now() >= released.join().unwrap(),
-                "the database closed under the capture (hold lives: {hold_lives})"
-            );
+            if hold_lives {
+                assert!(
+                    Instant::now() >= released.join().unwrap(),
+                    "the database closed under the capture of a hold that lives"
+                );
+            } else {
+                // A hold that is over gets nothing from the capture: the
+                // close does not wait for its read.
+                assert!(
+                    closing.elapsed() < Duration::from_millis(200),
+                    "the close waited for the capture of a hold that is over"
+                );
+                released.join().unwrap();
+            }
             let got = capturing.join().unwrap();
             if hold_lives {
                 // The capture ended before the close, under its hold: it is whole.

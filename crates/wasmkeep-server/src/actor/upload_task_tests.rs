@@ -542,3 +542,63 @@ async fn an_event_over_the_cap_is_waited_for_when_the_upload_task_takes_it() {
         .unwrap();
     f.mailboxes.hibernate(&address);
 }
+
+/// A hold given up at a stop does not wait for the upload task's read of
+/// the log, nor does the close of the database that follows: a capture
+/// stalled on the disk would keep the lease, and a thread of the runtime,
+/// for as long. What it cannot ask then counts as one event more, and the
+/// stalled capture uploads nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_surrender_does_not_wait_for_a_capture_stalled_on_the_disk() {
+    const POINT: &str = "capture_read";
+    let f = fixture().await;
+    let address = ActorAddress::new("t", "c", "stalled").unwrap();
+    let gated = Arc::clone(&f.gated);
+    f.mailboxes
+        .submit(&address, move |s: &mut ActorState| {
+            Box::pin(async move {
+                restored(s).await;
+                gated.open.send_replace(false);
+                write(s).await;
+                capture(s).await;
+                gated.upload_at_the_gate().await;
+                write(s).await;
+                // The first segment lands; the task's capture of the second
+                // stalls in its read, with the capture locked.
+                wasmkeep_storage::faults::hold_next(POINT);
+                gated.passes.send_replace(1);
+                let started = std::time::Instant::now();
+                while !wasmkeep_storage::faults::held(POINT) {
+                    assert!(started.elapsed() < Duration::from_secs(10));
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert_eq!(
+                    s.unmarked_commits(),
+                    None,
+                    "it cannot tell, and does not wait"
+                );
+                let started = std::time::Instant::now();
+                s.give_up_at_stop();
+                assert!(s.held.is_none());
+                drop(s.db.take());
+                assert!(
+                    started.elapsed() < Duration::from_secs(2),
+                    "the surrender waited {:?} for the capture",
+                    started.elapsed()
+                );
+                assert!(wasmkeep_storage::faults::held(POINT));
+                let before = gated.segments("stalled").await;
+                wasmkeep_storage::faults::release(POINT);
+                gated.open.send_replace(true);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert_eq!(
+                    gated.segments("stalled").await,
+                    before,
+                    "the stalled capture went up after the hold ended"
+                );
+            })
+        })
+        .await
+        .unwrap();
+    f.mailboxes.hibernate(&address);
+}

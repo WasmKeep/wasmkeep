@@ -485,15 +485,24 @@ impl Drop for ActorDb {
         // after it freed what the hook owns: without this, it would call
         // the hook on freed memory.
         let _ = self.conn.rollback_hook(None::<fn()>);
-        // Before the connection closes: a capture that runs ends first, and none begins.
-        let clean = !self
+        let held = self
             .batch_hold
             .as_ref()
-            .is_some_and(|h| h.strong_count() != 0)
+            .is_some_and(|h| h.strong_count() != 0);
+        // Before the connection closes under a hold that lives: a capture
+        // that runs ends first, and none begins.
+        let clean = !held
             || self
                 .locked()
                 .is_none_or(|c| matches!(c.has_uncaptured_commits(), Ok(false)));
-        if let Some(mut capture) = self.locked() {
+        if held {
+            if let Some(mut capture) = self.locked() {
+                capture.end_reader();
+            }
+        } else if let Some(mut capture) = self.capture.as_ref().and_then(try_lock) {
+            // The hold is over: a capture that still reads gets nothing from it
+            // (it looks at the hold once more after its last read), so a close
+            // on a thread of the runtime does not wait for its disk.
             capture.end_reader();
         }
         // Do not double-panic during unwinding. NO_CKPT_ON_CLOSE still keeps
@@ -513,6 +522,15 @@ fn lock(capture: &Arc<Mutex<WalCapture>>) -> MutexGuard<'_, WalCapture> {
     capture
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// [`lock`], without waiting: `None` while another thread has the capture.
+fn try_lock(capture: &Arc<Mutex<WalCapture>>) -> Option<MutexGuard<'_, WalCapture>> {
+    match capture.try_lock() {
+        Ok(capture) => Some(capture),
+        Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 /// Refuses a statement that may write while the WAL is full. Transaction
@@ -1341,6 +1359,18 @@ impl ActorDb {
             Some(c) => c.has_unmarked_commits(),
             None => Ok(false),
         }
+    }
+
+    /// [`Self::has_unmarked_commits`] without waiting for a reader that
+    /// captures now: `None` while one does, however long its read takes. For
+    /// a hold that is being given up, which must not wait for the disk.
+    pub fn try_has_unmarked_commits(&self) -> Option<Result<bool, CaptureError>> {
+        let Some(shared) = self.capture.as_ref() else {
+            return Some(Ok(false));
+        };
+        let mut capture = try_lock(shared)?;
+        capture.set_limit(self.log_limit());
+        Some(capture.has_unmarked_commits())
     }
 
     /// Configure the conservative encoded-byte cap (default 1 MiB). Even a
