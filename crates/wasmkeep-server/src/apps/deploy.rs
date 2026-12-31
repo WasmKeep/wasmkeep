@@ -48,6 +48,20 @@ struct Contents<'a> {
     assets_of: Option<&'a str>,
 }
 
+/// A read-only rollback proposal. Both manifests and the conditional
+/// write token stay with the read that supplied the displayed changes.
+#[derive(Debug, PartialEq)]
+pub struct RollbackPlan {
+    pub current: Current,
+    pub previous: String,
+    pub diff: Diff,
+    app: String,
+    read: UpdateVersion,
+    manifest: Manifest,
+    back: Manifest,
+    lifted: Vec<(String, Vec<u8>)>,
+}
+
 impl AppRef {
     /// Points `current` at `version`, conditionally on what was read.
     pub(super) async fn swap_current(
@@ -1365,6 +1379,35 @@ impl AppRef {
         allow_reopen: bool,
         lift_hold: &std::collections::BTreeSet<String>,
     ) -> Result<Deployed, DeployError> {
+        let plan = self.rollback_plan(allow_reopen, lift_hold).await?;
+        self.apply_rollback(plan, None).await
+    }
+
+    /// Show one step without even writing a clock probe. Writer and
+    /// component checks still run on acceptance.
+    pub async fn preview_rollback(&self) -> Result<RollbackPlan, DeployError> {
+        self.rollback_plan(false, &Default::default()).await
+    }
+
+    /// Accept exactly the reviewed step. Use the ETag from the matching
+    /// read all the way through publish, including after copying the files.
+    pub async fn rollback_if(&self, expected: &RollbackPlan) -> Result<Deployed, DeployError> {
+        let plan = self.preview_rollback().await?;
+        if &plan != expected {
+            return Err(DeployError::Conflict);
+        }
+        // The reader gates write a clock probe. Record intent first.
+        let version = self
+            .propose(Some(&plan.current), false, Some(&plan.previous))
+            .await?;
+        self.apply_rollback(plan, Some(version)).await
+    }
+
+    async fn rollback_plan(
+        &self,
+        allow_reopen: bool,
+        lift_hold: &std::collections::BTreeSet<String>,
+    ) -> Result<RollbackPlan, DeployError> {
         self.check_not_deleted().await?;
         let (current, read) = self
             .read_current()
@@ -1409,6 +1452,33 @@ impl AppRef {
         if !allow_reopen && !diff.reopened.is_empty() {
             return Err(DeployError::Reopens(diff.reopened.join(", ")));
         }
+        Ok(RollbackPlan {
+            current,
+            previous,
+            diff,
+            app: self.name(),
+            read,
+            manifest,
+            back,
+            lifted,
+        })
+    }
+
+    async fn apply_rollback(
+        &self,
+        plan: RollbackPlan,
+        proposed: Option<String>,
+    ) -> Result<Deployed, DeployError> {
+        let RollbackPlan {
+            current,
+            previous,
+            diff,
+            read,
+            manifest,
+            back,
+            lifted,
+            ..
+        } = plan;
         // Back to a version with a front: its readers are checked as a
         // deploy writing it checks them, and its components' imports too.
         self.check_readers(&back).await?;
@@ -1431,7 +1501,10 @@ impl AppRef {
                 .map(|class| (previous.clone(), format!("{class}.config"))),
         );
         let contents = Contents {
-            version: self.propose(Some(&current), false, Some(&previous)).await?,
+            version: match proposed {
+                Some(version) => version,
+                None => self.propose(Some(&current), false, Some(&previous)).await?,
+            },
             manifest: &back,
             uploads: &lifted,
             copies: &copies,

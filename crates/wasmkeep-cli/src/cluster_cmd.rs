@@ -204,24 +204,20 @@ pub(super) fn cluster_drain(args: &DrainArgs, drain: bool) -> anyhow::Result<()>
         }
         (None, None) => anyhow::bail!("give a node id, or --process ID"),
     };
-    let op = if drain {
-        Operation::ClusterDrain(ids.clone())
-    } else {
-        Operation::ClusterUndrain(ids.clone())
-    };
     let history = if drain {
         wasmkeep_cli::open_bucket_once(&args.bucket)?
     } else {
         store
     };
-    let change = args.record.recording().change(&history, &prefix, None, op);
-    change.run_blocking(&rt, || {
+    let change = drain_change(&args.record, &history, &prefix, &ids, drain);
+    rt.block_on(change.run(async {
         for id in &ids {
-            drain_node(&rt, &keys, id, drain, args.force)?;
+            check_drain(&keys, id, drain, args.force).await?;
+            drain_node(&keys, id, drain, &change).await?;
         }
-        announce_intent(&rt, &keys);
+        announce_intent_async(&keys).await;
         Ok(())
-    })?;
+    }))?;
     for id in &ids {
         if drain {
             println!("{}", drain_asked(id));
@@ -232,17 +228,28 @@ pub(super) fn cluster_drain(args: &DrainArgs, drain: bool) -> anyhow::Result<()>
     Ok(())
 }
 
-/// [`cluster_drain`] for node `id`: the request written or withdrawn.
-pub(super) fn drain_node(
-    rt: &tokio::runtime::Runtime,
+pub(super) fn drain_change(
+    record: &RecordArgs,
+    history: &std::sync::Arc<dyn object_store::ObjectStore>,
+    prefix: &str,
+    ids: &[String],
+    drain: bool,
+) -> std::sync::Arc<wasmkeep_cli::changes::Change> {
+    let op = if drain {
+        Operation::ClusterDrain(ids.to_vec())
+    } else {
+        Operation::ClusterUndrain(ids.to_vec())
+    };
+    record.recording().change(history, prefix, None, op)
+}
+
+async fn check_drain(
     keys: &wasmkeep_cluster::object_store::ObjectStoreBucket,
     id: &str,
     drain: bool,
     force: bool,
 ) -> anyhow::Result<()> {
-    use wasmkeep_cluster::control::{self, Keys as _};
-    let key = control::drain_key(id)?;
-    if !force && rt.block_on(live_node(keys, id))?.is_none() {
+    if !force && live_node(keys, id).await?.is_none() {
         if drain {
             anyhow::bail!(
                 "no live node has the id {id} (see `wasmkeep cluster status`): a drain request \
@@ -250,8 +257,8 @@ pub(super) fn drain_node(
                  Pass --force to write it anyway"
             );
         }
-        let requested = rt
-            .block_on(control::read(keys, None, status::now_ms()))
+        let requested = wasmkeep_cluster::control::read(keys, None, status::now_ms())
+            .await
             .map_err(|e| anyhow::anyhow!("reading the drain requests: {e}"))?
             .draining
             .contains(id);
@@ -261,10 +268,36 @@ pub(super) fn drain_node(
              (see `wasmkeep cluster status`). Pass --force to delete the request key anyway"
         );
     }
-    if drain {
-        rt.block_on(keys.put_empty(&key))?;
+    Ok(())
+}
+
+/// A lost reply is not a reason to repeat a PUT or DELETE. Report the
+/// marker as observed, without claiming which writer left it there. What
+/// the bucket said is the error's cause: a command prints it, the page of
+/// `inspect --manage` leaves it out.
+pub(super) async fn drain_node(
+    keys: &wasmkeep_cluster::object_store::ObjectStoreBucket,
+    id: &str,
+    drain: bool,
+    change: &wasmkeep_cli::changes::Change,
+) -> anyhow::Result<()> {
+    use wasmkeep_cluster::control::{self, Keys as _};
+    let key = control::drain_key(id)?;
+    let result = if drain {
+        keys.put_empty(&key).await
     } else {
-        rt.block_on(keys.delete(&key))?;
+        keys.delete(&key).await
+    };
+    if let Err(e) = result {
+        let said = match keys.get_body(&key).await {
+            Ok(now) if now.is_some() == drain => return Ok(()),
+            Ok(_) => format!("Request not in effect for {id} on readback. Check cluster status."),
+            Err(_) => {
+                change.outcome_unknown();
+                format!("Request outcome unknown for {id}. Check cluster status before acting.")
+            }
+        };
+        return Err(anyhow::Error::from(e).context(said));
     }
     Ok(())
 }

@@ -14,6 +14,9 @@
 - `wasmkeep cluster status` shows each hostname whose certificate the nodes order: when it ends, the last try, and why it
   failed. `wasmkeep certificate retry` has them try again at once. Two metrics and an alert,
   `WasmKeepCertificateNotOrdered`, tell of it too.
+- **Drain a node or roll back a deploy from the local page.** `wasmkeep inspect --manage` shows what a change would do,
+  and makes it once you type the name in your terminal ([the inspector](../inspector.md#make-changes-from-the-page)).
+  Without `--manage` the page only reads, as before.
 
 ### Changed
 

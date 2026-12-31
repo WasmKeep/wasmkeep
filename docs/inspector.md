@@ -12,8 +12,9 @@ is refused. Stop the command with Ctrl-C.
 
 ## Read the first page
 
-Use credentials with LIST and GET only. The page reads the bucket every
-five seconds while visible. It skips a turn if a read is still running.
+For a read-only session, use credentials with LIST and GET only. The page
+reads the bucket every five seconds while visible. It skips a turn if a
+read is still running.
 A failed read leaves the last values on screen with their age. A warning
 names a partial read and gives the age of any values kept from before.
 
@@ -49,6 +50,66 @@ with a replay limit of 16 MiB per job. It checks the app, deploy
 sequence and job definition. A missing or different copy leaves the
 result unknown. For encrypted jobs, supply the key for the selected
 app with `--secrets-key FILE`. Refreshes can incur bucket read charges.
+
+## Make changes from the page
+
+Start the inspector in a terminal.
+
+```bash
+wasmkeep inspect --manage --app acme/shop --bucket s3://BUCKET/PREFIX --operator Lee
+```
+
+Open the launch link within one minute. The session ends after ten idle
+minutes. Automatic refreshes do not extend it. Actor browsing and SQL
+are off. Start a separate read-only session to use them.
+
+Choose **Drain** or **Undrain** on a node, or **Roll back** on the
+selected app. Read the preview. Press **Confirm** within a minute.
+Check the same words in the terminal. Type the node ID or the full app
+name, such as `acme/shop`, and press Enter within a minute. Any other
+answer cancels the change. Only one change runs at a time.
+
+A [drain](cluster-operations.md#draining-a-node) affects one node ID.
+Each ID serves one app, even when a process runs several nodes.
+The preview lists the other live nodes taking actors for that app.
+At least two must remain. A pending drain excludes a peer even before
+its heartbeat changes. Undrain needs no peers. Both actions require the
+same node instance to be live at confirmation. The preview uses the
+local clock. The final check uses the bucket clock. Heartbeats and drain
+requests are separate objects. A peer can still stop after the check.
+
+**Requested** means the marker is in the bucket. Watch the heartbeat for
+`draining`, then `drained`. If nothing moves, check the node log.
+Check for [witness copies](cluster-operations.md#an-actor-that-waits-for-its-witness)
+before stopping the node.
+
+A [rollback](cluster-deploying.md) copies the previous version into a
+new deploy. Check the deploy number, classes, access rules and front.
+A concurrent deploy stops the switch. If the outcome is unknown, check
+`wasmkeep cluster status` and the recorded changes. **Do not repeat a
+rollback.** It could take the app back another version.
+
+Each change needs a saved [intent](deploy/changes.md). The operator
+defaults to `WASMKEEP_OPERATOR`, then the login name. Use the command
+line for an override such as `--force`, `--allow-reopen` or
+`--allow-unrecorded`.
+
+### Bucket permissions
+
+Keep LIST and GET for the overview and the objects below. Paths are
+relative to the bucket prefix. Grant only the writes you need.
+
+| Action | Additional rights |
+| --- | --- |
+| Any change | PUT and GET under `probe/clock/` for the bucket clock. Allow conditional PUT under the history path for that action. |
+| Drain | PUT on `control/drain/NODE` and `control/changed`. History uses `changes/_cluster/`. |
+| Undrain | DELETE on `control/drain/NODE` and PUT on `control/changed`. History uses `changes/_cluster/`. |
+| Roll back | GET on the previous version for the copy. PUT on new version objects, `current` with If-Match and `changed` under `apps/TENANT/APP/`. History uses `changes/TENANT/APP/`. |
+
+History writes use `If-None-Match: *`. DELETE under `probe/clock/` lets
+the inspector remove its probes. DELETE on the history path allows
+cleanup of old records. A failed cleanup does not undo the change.
+The inspector leaves old version cleanup to the next deploy.
 
 ## Classes and actors
 

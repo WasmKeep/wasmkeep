@@ -3161,6 +3161,8 @@ fn every_cli_command_has_a_history_decision() {
         "secrets reset",
         "secrets rotate-key",
         "certificate retry",
+        // With `--manage` alone.
+        "inspect",
         "state seal",
         "state rotate-key",
         "state try-copy",
@@ -3185,7 +3187,6 @@ fn every_cli_command_has_a_history_decision() {
     ];
     const EXCLUDED: &[&str] = &[
         "logs",
-        "inspect",
         "feed",
         "feed compact",
         "serve",

@@ -3567,3 +3567,29 @@ async fn a_deploy_taken_before_the_node_serves_has_its_secrets() {
     assert_eq!(r.status, 200, "{}", r.body);
     assert!(r.body.starts_with("open"), "{}", r.body);
 }
+
+#[tokio::test]
+async fn rollback_only_from_the_previewed_deploy() {
+    use wasmkeep_server::apps::DeployError;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let app = AppRef::new(store.clone(), "", "default", "shop");
+    let rt = deploy_runtime();
+    for class in ["original", "second"] {
+        app.deploy(&rt, vec![(class.into(), counter_wasm().to_vec())])
+            .await
+            .unwrap();
+    }
+    let plan = app.preview_rollback().await.unwrap();
+    assert_eq!(plan.current.seq, 2);
+    let third = app
+        .deploy(&rt, vec![("third".into(), counter_wasm().to_vec())])
+        .await
+        .unwrap();
+    let before = bucket_keys(&store).await;
+    assert!(matches!(
+        app.rollback_if(&plan).await,
+        Err(DeployError::Conflict)
+    ));
+    assert_eq!(app.current().await.unwrap(), Some(third));
+    assert_eq!(bucket_keys(&store).await, before);
+}
