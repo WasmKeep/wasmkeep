@@ -313,6 +313,46 @@ mod unused {
         read(&a, "3").await;
     }
 
+    /// An actor that ended has a record until its removal. A look at its copy
+    /// before that is repeated within the hour, not a day later; and a copy
+    /// too young to go is not read whole at every pass while the disk is short.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_that_waits_for_its_removal_is_looked_at_again_in_an_hour() {
+        let store = bucket().await;
+        let dir = tempfile::tempdir().unwrap();
+        let a = start("a", dir.path(), &store, |_| {}).await;
+        sleep_here(&store, &a, "a").await;
+        let hours = |n: u64| Duration::from_secs(n * 3600);
+        let waits = async |ahead, low| a.service.reclaim_for_tests(ahead, low).await;
+        // The app's floor covers it, as once actors of it were removed.
+        let root = wasmkeep_cluster::state_root::StateRoot::new("", "default", "default");
+        let floor = wasmkeep_cluster::generation_floor::GenerationFloor {
+            generation: 1_000,
+            markers: wasmkeep_cluster::generation_floor::Markers::None,
+        };
+        let key = Key::from(wasmkeep_cluster::generation_floor::key(&root));
+        store.put(&key, floor.encode().into()).await.unwrap();
+        assert_eq!(
+            waits(hours(48), false).await,
+            [Some(6)],
+            "its record is there"
+        );
+        // Removed, and the disk short: a day old at least, or it stays.
+        let all: Vec<_> = futures_util::TryStreamExt::try_collect(store.list(None))
+            .await
+            .unwrap();
+        for meta in all {
+            let key = meta.location.as_ref();
+            if key.ends_with("t/x") || key.contains("t/x/") {
+                store.delete(&meta.location).await.unwrap();
+            }
+        }
+        assert_eq!(waits(hours(2), true).await, [Some(6)], "too young");
+        assert!(files(dir.path()).db().exists());
+        assert_eq!(waits(hours(48), true).await, []);
+        assert!(!files(dir.path()).db().exists());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn asleep_here_age_and_disk_pressure() {
         let store = bucket().await;

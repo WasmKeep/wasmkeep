@@ -585,7 +585,7 @@ Each actor's database follows it from node to node (ADR 0007):
 After an actor sleeps or moves, its database stays on the node, so that
 the next wake there needs no download. A node removes such a copy once
 nobody has used it for seven days. A wake that only reads counts as a
-use, and a restart of the node changes nothing.
+use once the actor sleeps again, and a restart of the node changes nothing.
 
 Set the time with `--local-copy-retention-secs`, or
 `[process] local-copy-retention-secs` in the
@@ -616,8 +616,8 @@ In any doubt the file stays. So these copies stay on the disk:
 ([Local copies not in use](monitoring.md#local-copies-not-in-use)).
 
 Every ten minutes a node looks at up to 1,000 files of each app. One that
-is old enough costs a read of its ownership record, once a day while it
-stays. One that goes also costs a listing of the actor's history and six
+is old enough costs a read of its ownership record, at most once a day while
+it stays. One that goes also costs a listing of the actor's history and six
 small reads, and in an encrypted app a read of the first bytes of each
 object that a restore would need. No history is downloaded.
 

@@ -5,8 +5,8 @@
 //! if it is what the bucket says the actor is now: its ownership record
 //! names the copy's exact position with the copy's checksum, and the listed
 //! history makes a whole plan that ends there, with nothing left out (ADR
-//! 0035, ADR 0068). That compares content, as a restore does before it
-//! removes a file (amendment 33). A bucket put back to an earlier point
+//! 0035, ADR 0068). The record's checksum is what compares the content
+//! (amendment 33); no object of the history is read for it. A bucket put back to an earlier point
 //! counts its generations over the same numbers, but not over the same
 //! checksums. A write only a witness held, or one that was given up, is not
 //! what the record names. A copy of an actor that was written elsewhere
@@ -29,7 +29,7 @@
 //! Every expiry period the pass examines up to FILES_PER_PASS entries.
 //! It remembers a refusal that only the file can change until the file
 //! changes, one that the bucket can change for an hour, and one of an actor
-//! that exists for a day. Each job runs in the actor's mailbox and acquires
+//! that exists for a day, or until the walk comes round again. Each job runs in the actor's mailbox and acquires
 //! nothing. An absent record still needs an empty history and a positive
 //! generation floor covering the copy (amendment 25). A live record must
 //! name neither a witness nor a tail (ADR 0046). In either case the exact
@@ -109,6 +109,15 @@ struct Pass {
     low: bool,
 }
 
+impl Pass {
+    /// The cutoff of an actor whose record is gone, if the copy is old enough
+    /// and the app's generation floor covers it.
+    fn takes_removed(&self, at: sidecar::Sidecar, stamp: Stamp) -> Option<SystemTime> {
+        self.removed
+            .filter(|t| at.generation <= self.bounds.floor && stamp.old(*t))
+    }
+}
+
 impl ActorState {
     async fn reclaim_local(&mut self, pass: Pass, at: sidecar::Sidecar, stamp: Stamp) -> Reclaimed {
         let Some(cluster) = self.cluster.clone() else {
@@ -166,8 +175,7 @@ impl ActorState {
                 // ADR 0054, amendment 25. Only removal raises the floor
                 // before deleting the record. A live actor can be the
                 // first one in the app, with the floor still zero.
-                let Some(cutoff) = pass.removed.filter(|_| at.generation <= pass.bounds.floor)
-                else {
+                let Some(cutoff) = pass.takes_removed(at, stamp) else {
                     return Reclaimed::Kept("record");
                 };
                 match removal::history_keys(&cluster, &self.address).await {
@@ -178,10 +186,13 @@ impl ActorState {
                 ("removed", cutoff)
             }
             Some((_, Some(record))) => {
-                let (Some(cutoff), Some(floor)) = (
-                    pass.unused.filter(|_| !record.carries()),
-                    Requirement::of_record(record),
-                ) else {
+                // Too young for an actor that lives: it may be one that ended,
+                // whose record is about to go.
+                let Some(cutoff) = pass.unused else {
+                    return Reclaimed::Kept("record");
+                };
+                let Some(floor) = Requirement::of_record(record).filter(|_| !record.carries())
+                else {
                     return Reclaimed::Kept("live record");
                 };
                 if !names(&floor, at) {
@@ -662,13 +673,16 @@ pub(super) async fn reclaim_loop(service: std::sync::Weak<ServiceInner>, cluster
 impl ActorService {
     /// Run a fresh pass with the reclaim clock advanced, independently of leases.
     #[doc(hidden)]
-    pub async fn reclaim_for_tests(&self, ahead: Duration, low: bool) {
+    pub async fn reclaim_for_tests(&self, ahead: Duration, low: bool) -> Vec<Option<u64>> {
+        let mut sweep = Sweep::default();
         if let (Some(m), Some(c)) = (&self.inner.local_copies, &self.inner.cluster) {
             m.ahead
                 .store(ahead.as_secs(), std::sync::atomic::Ordering::Release);
             m.low.store(low, std::sync::atomic::Ordering::Release);
-            run_pass(&self.inner, c, &mut Sweep::default()).await;
+            run_pass(&self.inner, c, &mut sweep).await;
         }
+        let waits = |k: &Kept| k.until.map(|until| until - sweep.passes);
+        sweep.kept.values().map(waits).collect()
     }
 }
 
@@ -1044,8 +1058,7 @@ fn candidates(
             }
             let files = ActorFiles::new(&entry.db);
             let at = sidecar::read(&files)?;
-            let removed =
-                at.generation <= pass.bounds.floor && pass.removed.is_some_and(|t| stamp.old(t));
+            let removed = pass.takes_removed(at, stamp).is_some();
             let unused = pass.unused.is_some_and(|t| stamp.old(t));
             if !(removed || unused) || !written_after(&files.with(SIDECAR), pass.bounds.since_ms) {
                 return None;
