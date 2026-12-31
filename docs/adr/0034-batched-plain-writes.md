@@ -389,7 +389,11 @@ trip at the time and `e` the longest event:
   starts just before the age bound commits for `e` more, its commits
   then wait for the segment in flight. The node does not cut it short;
   a class with long events and a tight loss bound flushes inside them
-  (section 4);
+  (section 4). (Amended 2026-12-30, [ADR 0067](0067-answers-held-until-their-write-is-durable.md#as-built):
+  the `e` is now the rest of the write's own event only. Once an event
+  has ended, its commits go up when the segment in flight lands,
+  whatever event runs then, because the task that uploads captures
+  them itself);
 - at worst, under a bucket that stalls, the writes committed from
   about `r` before the stall began (the segment then in flight) to
   `--max-unsent-age + 2e` after it: rule 1 counts from the oldest

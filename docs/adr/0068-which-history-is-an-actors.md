@@ -236,6 +236,11 @@ Each step is one commit with its test. The model's `decide`, `is_settled` and `c
 | 9 | Born with it, restored with it, switched while running; the idle pass proves and stamps every sleeping actor that is provisional | The switch under writes on three nodes, one killed mid-way; a pass that stamps beside a wake; the model of both first | A version 1 writer is still refused over a version 2 record |
 | 10 | The docs: what saved means, hand-over, upgrade (a hold taken before the gate opened is not anchored, so a read can be taken back once more, as in 0.27), backup | The docs build | |
 
+The gate of step 2 in the simulations (added 2026-12-30): `sim/tests/madsim_history_gate.rs` runs fault 1 on three nodes that each
+read the gate at their own time, from an answer that can be 10 s old, so two nodes can differ while it opens. What a restore told by
+the record is never lost there. A node that keeps a "shut" it read before the record's question is caught (1,105 of 20,000 seeds).
+Before, the restores of the simulations answered the gate with a constant.
+
 ADR 0067's gate, when it is built, opens to what was restored if 2 says settled, and waits for the anchor otherwise.
 
 ## The model

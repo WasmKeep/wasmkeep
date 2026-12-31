@@ -271,8 +271,10 @@ What each call means in a batched class:
   broadcast state that a new owner never sees, reads can go backwards
   after a failover, and locally allocated sequence numbers can be handed
   out again. A node's death loses the segment in flight plus the
-  commits not yet captured: about two upload round trips plus one event
-  with a healthy bucket, up to `--max-unsent-age` (500 ms by default) plus
+  commits not yet captured: about two upload round trips after the end
+  of the event that wrote, with a healthy bucket (an event that runs
+  long keeps its own writes local until it ends or flushes, and no
+  longer those of the events before it), up to `--max-unsent-age` (500 ms by default) plus
   two events after a bucket stalls. In the soak's 2 h and 39 kills, 785 of
   1,237,008 acknowledged plain writes were lost in aggregate (evidence, not
   a proof of that bound), and no durable write
