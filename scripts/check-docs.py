@@ -23,6 +23,8 @@ pages = {pathlib.Path('docs/SUMMARY.md')}
 if summary.exists():
     pages.update(pathlib.Path('docs') / p for p in re.findall(r'\]\(([^)#]+\.md)\)', summary.read_text()))
 pages.update(p for p in changed if p.suffix == '.md' and (root / p).is_file())
+# The READMEs that people open on GitHub: their relative links too.
+pages.update(p.relative_to(root) for p in [root / 'README.md', *root.glob('examples/README.md'), *root.glob('examples/*/README.md')] if p.is_file())
 for path in sorted(changed):
     source = root / path
     if path.parts[0] not in scanner['SCOPES'] or not source.is_file():

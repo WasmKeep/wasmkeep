@@ -5,7 +5,7 @@ tells you of each message. You read and delete the messages on a page of your ow
 
 ## Run it
 
-You need [`wasmkeep`](../../docs/start/first-actor.md#1-install-and-verify) and
+You need [`wasmkeep`](../../docs/start/install.md) and
 Node.js 22 or later. The token opens the owner's page:
 
 ```bash
