@@ -844,8 +844,9 @@ impl ActorHost {
     /// whether [`limit`], given the same, has run by then or not.
     pub(super) fn begins(&mut self, ends: Ends) {
         if let Some(db) = self.db.as_mut() {
-            let now = tokio::time::Instant::now();
-            db.event_ends_in(ends.at.saturating_duration_since(now));
+            // The one instant for both: the same clock, unless a test paused
+            // Tokio's, and then the event's cut alone ends it.
+            db.event_ends_at(ends.at.into_std());
         }
     }
 

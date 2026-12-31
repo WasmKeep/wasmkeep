@@ -281,11 +281,11 @@ async fn with_highest(bucket: &Bucket<'_>, mut map: Map) -> anyhow::Result<Map> 
 /// The one text that `query` finds in a table that this SDK's tables have.
 fn text_in(db: &mut ActorDb, table: &str, column: &str) -> anyhow::Result<Option<String>> {
     let named = "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1";
-    let there = db.query(named, &[SqlValue::Text(table.to_owned())])?;
+    let there = db.host_query(named, &[SqlValue::Text(table.to_owned())])?;
     if there.values.is_empty() {
         return Ok(None);
     }
-    let rows = db.query(&format!("SELECT {column} FROM {table} LIMIT 1"), &[])?;
+    let rows = db.host_query(&format!("SELECT {column} FROM {table} LIMIT 1"), &[])?;
     let found = rows.values.into_iter().flatten().next();
     Ok(match found {
         Some(SqlValue::Text(text)) => Some(text),

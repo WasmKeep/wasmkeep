@@ -554,7 +554,7 @@ fn deleted(db: &mut ActorDb) -> anyhow::Result<Option<i64>> {
 
 /// The number that `sql` gives, if it does.
 fn number_of(db: &mut ActorDb, sql: &str) -> Option<i64> {
-    let rows = db.query(sql, &[]).ok()?;
+    let rows = db.host_query(sql, &[]).ok()?;
     match rows.values.first()?.first()? {
         SqlValue::Integer(n) => Some(*n),
         _ => None,
@@ -563,7 +563,7 @@ fn number_of(db: &mut ActorDb, sql: &str) -> Option<i64> {
 
 /// `CLASS/NAME` of the directory, as the keeper wrote it.
 fn directory_of(db: &mut ActorDb) -> Option<String> {
-    let rows = db.query("SELECT directory FROM wasmkeep_shard_keeper", &[]);
+    let rows = db.host_query("SELECT directory FROM wasmkeep_shard_keeper", &[]);
     match rows.ok()?.values.first()?.first()? {
         SqlValue::Text(at) => Some(at.clone()),
         _ => None,
@@ -584,14 +584,14 @@ fn version_in(answer: &[u8]) -> Option<i64> {
 /// map's once it took the change; a repair's move is no change of the map, and
 /// has none. A split or a merge that ended without one: [`Took::Perhaps`].
 fn moved(db: &mut ActorDb) -> Option<Vec<Moved>> {
-    let next = db.query("SELECT next_op FROM wasmkeep_shard_keeper", &[]);
+    let next = db.host_query("SELECT next_op FROM wasmkeep_shard_keeper", &[]);
     let next = next
         .ok()
         .and_then(|rows| match rows.values.first()?.first()? {
             SqlValue::Integer(op) => Some(*op),
             _ => None,
         });
-    let rows = db.query(
+    let rows = db.host_query(
         "SELECT begun, ended, caller, target, change IS NULL, op, version IS NULL, answer \
          FROM wasmkeep_shard_grants WHERE op IS NOT NULL ORDER BY op",
         &[],
@@ -641,14 +641,14 @@ fn moved(db: &mut ActorDb) -> Option<Vec<Moved>> {
 
 /// What `sql` gives, or nothing if `table` is not there.
 fn rows(db: &mut ActorDb, table: &str, sql: &str) -> anyhow::Result<Vec<Vec<SqlValue>>> {
-    let there = db.query(
+    let there = db.host_query(
         "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1",
         &[SqlValue::Text(table.into())],
     )?;
     Ok(if there.values.is_empty() {
         Vec::new()
     } else {
-        db.query(sql, &[])?.values
+        db.host_query(sql, &[])?.values
     })
 }
 
@@ -671,7 +671,7 @@ pub(crate) fn follows(db: &mut ActorDb) -> anyhow::Result<bool> {
 pub(crate) fn takes_notes(db: &mut ActorDb) -> anyhow::Result<bool> {
     let table =
         "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'wasmkeep_directory_note'";
-    Ok(!db.query(table, &[])?.values.is_empty())
+    Ok(!db.host_query(table, &[])?.values.is_empty())
 }
 
 /// `MAP.<n>`, `n` written without a leading zero.
@@ -739,7 +739,7 @@ fn shard(db: &mut ActorDb, class: &str, name: &str) -> anyhow::Result<Option<Mem
         "SELECT 1 FROM wasmkeep_shard_change LIMIT 1",
     )?;
     // Where this does not read, the change counts as any other.
-    let ending = db.query(
+    let ending = db.host_query(
         "SELECT op FROM wasmkeep_shard_change \
          WHERE role = 'source' AND step IN ('finishing', 'cancelling')",
         &[],

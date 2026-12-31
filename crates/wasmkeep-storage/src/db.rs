@@ -1896,12 +1896,11 @@ impl ActorDb {
         self.sql_cpu_used >= crate::turns::LONG_AFTER
     }
 
-    /// An event begins that may take `wall`. From then on its calls
-    /// ([`Self::statement_cut`]) are as cut, though whoever cuts them may not
-    /// have run yet.
-    pub fn event_ends_in(&mut self, wall: Duration) {
-        let wall = u64::try_from(wall.as_millis()).unwrap_or(u64::MAX);
-        let ends = clock_ms().saturating_add(wall);
+    /// An event begins that is over `at` that instant, the same for whoever
+    /// cuts it. From then on its calls ([`Self::statement_cut`]) are as cut,
+    /// though that may not have run yet.
+    pub fn event_ends_at(&mut self, at: Instant) {
+        let ends = clock_ns_at(at);
         self.guest_stops.ends.store(ends, Ordering::Relaxed);
     }
 
@@ -1910,10 +1909,9 @@ impl ActorDb {
         crate::guest_functions::EventSql(Arc::clone(&self.guest_stops))
     }
 
-    /// Whether the event's time ([`Self::event_ends_in`]) is over.
+    /// Whether the event's time ([`Self::event_ends_at`]) is over.
     pub fn event_is_over(&self) -> bool {
-        let ends = self.guest_stops.ends.load(Ordering::Relaxed);
-        ends != 0 && clock_ms() >= ends
+        self.guest_stops.is_over()
     }
 
     /// For the guest call about to run its statements: dropped before
@@ -2256,9 +2254,28 @@ impl ActorDb {
         }
     }
 
-    /// Runs one statement and returns its rows. A write (`RETURNING`) whose
-    /// rows are more than the result may hold writes nothing: inside the
-    /// guest's transaction, that statement alone is undone.
+    /// Reads the guest's tables for the host, which has the guest's SQL and no
+    /// more rights. It is none of an event's: it takes no turn, a cut or an
+    /// event's end does not stop it, and it has a budget of its own, whatever
+    /// the event used. Not [`Self::query`], which is for a guest's call.
+    pub fn host_query(&mut self, sql: &str, params: &[SqlValue]) -> Result<Rows, SqlError> {
+        let stops = Arc::clone(&self.guest_stops);
+        let call = stops.call.swap(0, Ordering::Relaxed);
+        let began = stops.began.load(Ordering::Relaxed);
+        let used = std::mem::take(&mut self.sql_cpu_used);
+        let aborted = std::mem::take(&mut self.transaction_aborted);
+        let rows = self.query(sql, params);
+        self.transaction_aborted |= aborted;
+        self.sql_cpu_used = used;
+        stops.began.store(began, Ordering::Relaxed);
+        stops.call.store(call, Ordering::Relaxed);
+        rows
+    }
+
+    /// Runs one statement of a guest's call ([`Self::statement_cut`]) and
+    /// returns its rows. A write (`RETURNING`) whose rows are more than the
+    /// result may hold writes nothing: inside the guest's transaction, that
+    /// statement alone is undone. The host's own reads: [`Self::host_query`].
     pub fn query(&mut self, sql: &str, params: &[SqlValue]) -> Result<Rows, SqlError> {
         self.check_call(sql, params)?;
         let max = self.max_result_bytes;
@@ -2616,9 +2633,13 @@ pub struct StatementCut {
 }
 
 impl StatementCut {
-    /// The call ended by itself: nothing to stop.
+    /// The call ended by itself: nothing to stop, and what runs until the
+    /// next call is the host's.
     pub fn finished(mut self) {
-        self.call = 0;
+        let call = std::mem::take(&mut self.call);
+        let running = &self.stops.call;
+        // Not that of a call after this one.
+        let _ = running.compare_exchange(call, 0, Ordering::Relaxed, Ordering::Relaxed);
     }
 }
 
@@ -2784,12 +2805,22 @@ pub(crate) fn thread_cpu_ns() -> u64 {
     u64::try_from(START.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
-pub(crate) fn clock_ms() -> u64 {
+/// What [`clock_ms`] and [`clock_ns_at`] count from.
+fn clock_start() -> Instant {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    let start = START.get_or_init(Instant::now);
-    u64::try_from(start.elapsed().as_millis())
+    *START.get_or_init(Instant::now)
+}
+
+pub(crate) fn clock_ms() -> u64 {
+    u64::try_from(clock_start().elapsed().as_millis())
         .unwrap_or(u64::MAX)
         .saturating_add(1)
+}
+
+/// `at` as a number, for an atomic: exact, and never 0.
+pub(crate) fn clock_ns_at(at: Instant) -> u64 {
+    let ns = at.saturating_duration_since(clock_start()).as_nanos();
+    u64::try_from(ns).unwrap_or(u64::MAX).max(1)
 }
 
 fn table_name<'a>(action: &AuthAction<'a>) -> Option<&'a str> {
@@ -3517,6 +3548,9 @@ mod tests {
             // The host's, for an event that is long.
             db.sql_cpu_used = crate::turns::LONG_AFTER;
             db.set_meta("k", "v").unwrap();
+            // Outside a guest's call, its own way to read or not.
+            db.host_query("SELECT 1", &[]).unwrap();
+            db.query("SELECT 1", &[]).unwrap();
             assert!(db.take_changes().unwrap().is_some());
             db.end_event().unwrap();
             db.query("SELECT 1", &[]).unwrap();
@@ -3543,6 +3577,7 @@ mod tests {
                 if long {
                     db.sql_cpu_used = crate::turns::LONG_AFTER;
                 }
+                let call = db.statement_cut();
                 let (answer, mut db) = std::thread::scope(|s| {
                     let ran = s.spawn(move || (db.query(&sql, &[]), db));
                     waiting(&turns, 1);
@@ -3552,6 +3587,7 @@ mod tests {
                     ran.join().unwrap()
                 });
                 answer.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                call.finished();
                 assert!(db.sql_cpu_used < Duration::from_secs(1), "{name}");
                 // It keeps the turn for its next statement; its end gives it back.
                 assert!(db.guest_stops.turn.lock().unwrap().is_some(), "{name}");
@@ -3612,15 +3648,16 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let (mut db, _turns, taken) = without_a_turn(&dir);
                 let taken = waits.then_some(taken);
-                db.event_ends_in(Duration::from_millis(100));
-                let cut = db.statement_cut();
                 let started = Instant::now();
+                let ends = started + Duration::from_millis(100);
+                db.event_ends_at(ends);
+                let cut = db.statement_cut();
                 let err = db.query(&count_to(30_000_000), &[]).unwrap_err();
                 assert!(
                     err.message.contains("event was ended"),
                     "waits: {waits}: {err:?}"
                 );
-                assert!(started.elapsed() >= Duration::from_millis(99));
+                assert!(Instant::now() >= ends, "not before");
                 assert!(started.elapsed() < Duration::from_millis(900), "{waits}");
                 assert!(db.event_is_over());
                 cut.finished();
@@ -3632,6 +3669,59 @@ mod tests {
                 cut.finished();
                 drop(taken);
             }
+        });
+    }
+
+    /// The end is the instant that was given, to less than a millisecond: the
+    /// event is not over before it, and is from then on.
+    #[test]
+    fn an_event_is_over_at_the_instant_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(crate::StorageConfig::new(dir.path()));
+        for us in (100..5_000).step_by(170) {
+            let ends = Instant::now() + Duration::from_micros(us);
+            db.event_ends_at(ends);
+            loop {
+                let before = Instant::now();
+                let over = db.event_is_over();
+                let after = Instant::now();
+                assert!(!over || after >= ends, "early");
+                assert!(over || before < ends, "late");
+                if over {
+                    break;
+                }
+            }
+        }
+        // One that is over already is no event without an end.
+        db.event_ends_at(Instant::now());
+        assert!(db.event_is_over());
+        db.end_event().unwrap();
+        assert!(!db.event_is_over());
+    }
+
+    /// What the host reads in the guest's tables is none of the event's: with
+    /// no turn free, the event long, its budget used, its time over, its
+    /// transaction lost and its call cut, it is answered at once, and all that
+    /// is as before.
+    #[test]
+    fn a_host_read_is_none_of_the_events() {
+        bounded(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut db, turns, _taken) = without_a_turn(&dir);
+            db.event_ends_at(Instant::now());
+            drop(db.statement_cut());
+            db.query("SELECT 1", &[]).unwrap_err();
+            for used in [crate::turns::LONG_AFTER, db.max_sql_cpu * 2] {
+                db.sql_cpu_used = used;
+                db.transaction_aborted = true;
+                // Long itself, too.
+                db.host_query(&count_to(300_000), &[]).unwrap();
+                assert_eq!(db.sql_cpu_used, used);
+                assert!(db.transaction_aborted && db.guest_stops.is_cut());
+                assert_eq!(db.guest_stops.began.load(Ordering::Relaxed), 0);
+            }
+            assert_eq!(turns.waiting(), 0);
+            assert!(db.guest_stops.turn.lock().unwrap().is_none());
         });
     }
 
@@ -3687,6 +3777,7 @@ mod tests {
             let (mut db, turns, taken) = without_a_turn(&dir);
             drop(taken);
             db.sql_cpu_used = crate::turns::LONG_AFTER;
+            let _call = db.statement_cut();
             let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _ = db.guest::<()>(|_| panic!("in the call"));
             }));

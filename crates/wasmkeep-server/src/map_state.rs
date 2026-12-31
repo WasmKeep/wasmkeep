@@ -55,7 +55,7 @@ pub fn of(db: &mut ActorDb) -> Result<String, SqlError> {
     let mut word = String::new();
     for (part, tables) in PARTS {
         for (table, columns) in tables {
-            let there = db.query(
+            let there = db.host_query(
                 "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1",
                 &[SqlValue::Text((*table).into())],
             )?;
@@ -63,7 +63,7 @@ pub fn of(db: &mut ActorDb) -> Result<String, SqlError> {
                 continue;
             }
             // A table from before one of the columns came has it not.
-            let rows = db.query(&format!("SELECT * FROM {table} LIMIT 1"), &[])?;
+            let rows = db.host_query(&format!("SELECT * FROM {table} LIMIT 1"), &[])?;
             let Some(row) = rows.values.first() else {
                 continue;
             };

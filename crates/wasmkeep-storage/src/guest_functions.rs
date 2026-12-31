@@ -32,11 +32,12 @@ pub(crate) struct GuestStops {
     pub(crate) cpu_deadline: AtomicU64,
     /// Guest calls counted so far ([`crate::StatementCut`]).
     pub(crate) calls: AtomicU64,
-    /// The call whose statements run; 0: one that nothing cuts.
+    /// The guest's call whose statements run; 0: none does, what runs is the
+    /// host's: nothing cuts it, and it takes no turn.
     pub(crate) call: AtomicU64,
     /// The last call that was cut.
     pub(crate) cut: AtomicU64,
-    /// When the event ends (`clock_ms`), cut or not yet; 0: when it is cut.
+    /// When the event ends (`clock_ns_at`), cut or not yet; 0: when it is cut.
     pub(crate) ends: AtomicU64,
     /// The host runs a statement of its own inside a guest's call: nothing
     /// stops it.
@@ -152,9 +153,19 @@ impl GuestStops {
         self.turn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether a guest's call runs its statements. All that is about turns asks
+    /// this: a statement of the host's, in whatever way it was run, would wait
+    /// with nothing to end the wait, maybe on a thread that others need.
+    fn in_call(&self) -> bool {
+        self.call.load(Ordering::Relaxed) != 0
+    }
+
     /// Has a long event wait for its turn, if it has none. False: it was cut,
     /// and must not go on. Its wall clock ends the wait: nothing else does.
     pub(crate) fn take_turn(&self) -> bool {
+        if !self.in_call() {
+            return true;
+        }
         let began = self.began.load(Ordering::Relaxed);
         self.turns.take(&mut self.turn(), began, || self.is_cut())
     }
@@ -162,6 +173,9 @@ impl GuestStops {
     /// The end of a statement: the event keeps its turn for the next one, for
     /// what is left of its slice.
     pub(crate) fn pause_turn(&self) {
+        if !self.in_call() {
+            return;
+        }
         self.turns.pause(self.turn().as_ref());
     }
 
@@ -177,8 +191,13 @@ impl GuestStops {
         if call == 0 {
             return false;
         }
+        self.cut.load(Ordering::Relaxed) == call || self.is_over()
+    }
+
+    /// Whether the event's time is over.
+    pub(crate) fn is_over(&self) -> bool {
         let ends = self.ends.load(Ordering::Relaxed);
-        self.cut.load(Ordering::Relaxed) == call || (ends != 0 && crate::db::clock_ms() >= ends)
+        ends != 0 && crate::db::clock_ns_at(std::time::Instant::now()) >= ends
     }
 }
 
@@ -219,8 +238,10 @@ impl Budget {
 
     fn has_turn(&self) -> bool {
         let guest = &self.guest;
-        // The host's statements have no CPU deadline, and need no turn.
+        // The host's statements need no turn: most have no CPU deadline, and
+        // none is in a guest's call.
         if guest.cpu_deadline.load(Ordering::Relaxed) == 0
+            || !guest.in_call()
             || crate::db::thread_cpu_ns() < guest.long_from.load(Ordering::Relaxed)
             || crate::LongTurns::has(guest.turn().as_ref())
         {

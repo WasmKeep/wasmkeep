@@ -32,14 +32,14 @@ const TABLES: [(&str, &str); 7] = [
 /// The database does not answer.
 pub(super) fn what(db: &mut ActorDb) -> Result<Option<&'static str>, SqlError> {
     for (table, whole) in TABLES {
-        let there = db.query(
+        let there = db.host_query(
             "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1",
             &[SqlValue::Text(table.into())],
         )?;
         if there.values.is_empty() {
             continue;
         }
-        let row = db.query(&format!("SELECT 1 FROM {table} LIMIT 1"), &[])?;
+        let row = db.host_query(&format!("SELECT 1 FROM {table} LIMIT 1"), &[])?;
         if !row.values.is_empty() {
             return Ok(Some(whole));
         }
