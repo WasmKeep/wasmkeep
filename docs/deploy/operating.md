@@ -16,7 +16,7 @@ that stopped half-way is
 
 ## 1. A rolling upgrade
 
-[Upgrading WasmKeep](../cluster-upgrades.md#from-029-to-030) is the rule, with
+[Upgrading WasmKeep](../cluster-upgrades.md#from-030-to-031) is the rule, with
 what must be true before you start. This is one pass through it, one node at a
 time, from 0.30.0 to 0.31.0. It starts with every app finalized at 0.30 and a backup in hand.
 
