@@ -102,6 +102,13 @@ for source in sorted(p for p in outside if p.is_file()):
                 errors.append(f'{source.relative_to(root)}:{n}: no page {name}')
             elif anchor and anchor not in anchors(page):
                 errors.append(f'{source.relative_to(root)}:{n}: no heading "#{anchor}" in {name}')
+# Every example is on the list; a folder with nothing but build output is no example.
+index = root / 'examples/README.md'
+if index.is_file():
+    listed = set(re.findall(r'\]\(([\w-]+)(?:/[\w/-]*)?\)', index.read_text()))
+    for example in sorted(p.name for p in (root / 'examples').iterdir() if p.is_dir() and not p.name.startswith('.')):
+        if example not in listed and any((root / 'examples' / example).glob('[!nt]*')):
+            errors.append(f'examples/README.md: does not list {example}')
 for error in errors:
     print(error, file=sys.stderr)
 print(f'Light documentation checks: {len(pages)} pages, {len(errors)} problems.')

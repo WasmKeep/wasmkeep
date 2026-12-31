@@ -12,7 +12,7 @@ you choose.
 
 [Documentation](https://docs.wasmkeep.dev) ·
 [Install](#install) ·
-[Examples](examples) ·
+[Examples](examples/README.md) ·
 [Changelog](CHANGELOG.md)
 
 | | |
@@ -44,7 +44,8 @@ each needs one place that decides.
 | An API, a webhook receiver, a website | none needed | [Hello](examples/hello), [static site](docs/build/static-site.md) |
 
 You get this without a cache, a queue, a cron server or a lock service.
-[Real examples, step by step](docs/start/use-cases.md#four-apps-step-by-step).
+[All examples](examples/README.md), in every language, and [four apps step by
+step](docs/start/use-cases.md#four-apps-step-by-step).
 
 ## Install
 

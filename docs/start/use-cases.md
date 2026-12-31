@@ -2,7 +2,8 @@
 
 WasmKeep fits when your app has many small things that each keep their own data:
 a room, a user, a device, an API key. Each one becomes an actor. Pick what is
-closest to your app, and start from its example.
+closest to your app, and start from its example. [All
+examples](../../examples/README.md) are listed by app and by language.
 
 | You build | One actor for each | It uses | Example |
 | --- | --- | --- | --- |
