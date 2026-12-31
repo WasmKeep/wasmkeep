@@ -12,7 +12,7 @@
 # They use the pages' ports as written, and fail if one is taken. On Linux, a
 # network of their own avoids that (needs nothing to download):
 #
-#   unshare -rn sh -c 'ip link set lo up && ./scripts/test-tutorials.sh first-actor'
+#   unshare -rn sh -c 'ip link set lo up && ./scripts/test-tutorials.sh quickstart'
 #
 # A test whose tools are missing (the local S3 store, a Rust target) is
 # skipped and listed; with WASMKEEP_TUTORIALS_NO_SKIP=1 (the nightly CI) a

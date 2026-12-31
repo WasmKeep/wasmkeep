@@ -187,8 +187,8 @@ To call several actors at once, use `calls::call_many` (Rust), `actors.callMany`
 
 ## Rust
 
-Build with `cargo build --release --target wasm32-wasip2`. Start with [Your
-first actor](../start/first-actor.md), then the [SDK's
+Build with `cargo build --release --target wasm32-wasip2`. Start with the
+[Quickstart](../start/quickstart.md), then the [SDK's
 README](../../crates/wasmkeep-sdk/README.md). Rust is also the only language
 with [WASI 0.3](wasi-0-3.md), which is experimental.
 

@@ -62,7 +62,7 @@ wasmkeep new hits --lang rust && cd hits
 wasmkeep dev --listen 0.0.0.0:8080
 ```
 
-Then go on with [your first actor](../start/first-actor.md). Only one of these
+Then go on with the [Quickstart](../start/quickstart.md). Only one of these
 can use port 8080 at a time. You deploy to a Linux server, as from Linux. We
 have not run this on a Mac.
 

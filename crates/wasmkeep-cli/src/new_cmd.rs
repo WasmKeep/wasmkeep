@@ -9,7 +9,7 @@
 //! writes a project its registries can build. A `wasmkeep` built from a
 //! checkout writes its version too; until that version is on the
 //! registries, build such a project against the checkout's SDK
-//! (docs/start/first-actor.md says how).
+//! (docs/start/quickstart.md says how).
 
 use std::path::{Path, PathBuf};
 

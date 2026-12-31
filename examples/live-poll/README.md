@@ -5,7 +5,7 @@ vote. The poll closes itself at its time.
 
 ## Run it
 
-You need [`wasmkeep`](../../docs/start/first-actor.md#1-install-and-verify) and
+You need [`wasmkeep`](../../docs/start/install.md) and
 Node.js 22 or later.
 
 ```bash

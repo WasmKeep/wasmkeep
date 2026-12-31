@@ -59,19 +59,19 @@ step 'WIT copies'
 python3 -I scripts/sync-wit.py --check
 step 'embedded scheduler inputs'
 python3 -I scripts/build-scheduler.py inputs
-# A tag's release text is its version's page, docs/changelog/X.Y.Z.md
-# (release.yml): a version bump adds the page in the same change.
+# A tag's release text is its version's part of docs/changelog/X.Y.md
+# (release.yml): a version bump writes it in the same change.
 step 'release notes'
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 [ -n "$(./scripts/release-notes.sh "$version")" ] || {
-  echo "docs/changelog/$version.md has no notes for the workspace version" >&2; exit 1;
+  echo "docs/changelog/${version%.*}.md has no notes of $version, the workspace version" >&2; exit 1;
 }
-# Reminders, never a failure: a long page may not open in the GitHub mobile
-# app, and docs/about/releasing.md says how long the notes of a change are.
-page_limit=$(sed -n 's/^PAGE_LIMIT = //p' scripts/release_bump.py)
-for page in CHANGELOG.md docs/changelog/*.md; do
-  max=$page_limit
-  [ "$page" != docs/changelog/unreleased.md ] || max=8000
+# Reminders, never a failure: the index is read on GitHub, whose mobile app may
+# not open a long page, and docs/about/releasing.md says how long the notes of a
+# change are. A minor version's page has every patch and no limit.
+for page in CHANGELOG.md docs/changelog/unreleased.md; do
+  max=14000
+  [ "$page" = CHANGELOG.md ] || max=8000
   size=$(wc -c < "$page")
   [ "$size" -le "$max" ] || echo "warning: $page is $size bytes, over $max: see \"The changelog\" in docs/about/releasing.md"
 done

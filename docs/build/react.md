@@ -10,7 +10,7 @@ background. The finished app is
 
 ## 1. Before you start
 
-You need [`wasmkeep`](../../README.md#install), Node.js 22.12 or later with npm,
+You need [`wasmkeep`](../start/install.md), Node.js 22.12 or later with npm,
 `curl`, and [uv](https://docs.astral.sh/uv/) or `pip`.
 
 <!-- test: tools -->

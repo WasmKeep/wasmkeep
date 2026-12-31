@@ -5,7 +5,7 @@ and you see the clicks of each day. A link can end by itself.
 
 ## Run it
 
-You need [`wasmkeep`](../../docs/start/first-actor.md#1-install-and-verify) and
+You need [`wasmkeep`](../../docs/start/install.md) and
 Node.js 22 or later. The token is for who makes links:
 
 ```bash

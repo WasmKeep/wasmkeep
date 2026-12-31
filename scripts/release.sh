@@ -150,14 +150,14 @@ prepare() {
         || die "scheduler provenance failed after the bump; nothing committed"
     fi
     python3 -I scripts/check-versions.py || die "scripts/check-versions.py failed after the bump"
-    [ -n "$(scripts/release-notes.sh "$version")" ] || die "docs/changelog/$version.md has no text"
+    [ -n "$(scripts/release-notes.sh "$version")" ] || die "docs/changelog/${version%.*}.md has no notes of $version"
     git add -A
-    git commit --quiet -m "$title" -m "The version, every lockfile's WasmKeep packages, the embedded scheduler artifact and provenance when present, the SDK manifests, the release-pinned links in the docs, and the changelog: the unreleased notes become docs/changelog/$version.md, with their entry in CHANGELOG.md."
+    git commit --quiet -m "$title" -m "The version, every lockfile's WasmKeep packages, the embedded scheduler artifact and provenance when present, the SDK manifests, the release-pinned links in the docs, and the changelog: the unreleased notes and their points go to docs/changelog/${version%.*}.md, and the points to CHANGELOG.md."
     [ "$(git log -1 --format=%G?)" = G ] || die "the commit is not signed with a good signature (git log --format=%G? says $(git log -1 --format=%G?)): check git's signing configuration"
     git push --quiet -u origin "$branch"
   fi
   pr=$(gh pr create --repo "$REPO" --base "$base" --head "$branch" --title "$title" \
-    --body "Release $version: the version bump of \`scripts/release.sh prepare\`. \`docs/changelog/$version.md\` is the release text. Once this is merged, \`scripts/release.sh tag $version\` waits for CI on the merge commit (scripts/ci-gate.sh).") \
+    --body "Release $version: the version bump of \`scripts/release.sh prepare\`. Its notes in \`docs/changelog/${version%.*}.md\` are the release text. Once this is merged, \`scripts/release.sh tag $version\` waits for CI on the merge commit (scripts/ci-gate.sh).") \
     || die "cannot open the pull request"
   say "opened $pr: merge it once its checks pass, then scripts/release.sh tag $version"
 }

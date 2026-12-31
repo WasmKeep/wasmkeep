@@ -2,7 +2,8 @@
 
 How actors behave: their addresses, their life, their data and how they talk to
 each other. Read [What is WasmKeep?](../overview.md) first if you are new.
-Signatures are in the [API reference](../reference/api.md).
+The examples are in TypeScript; every SDK has the same calls. Signatures are in
+the [API reference](../reference/api.md).
 
 | I want to | Read |
 | --- | --- |
@@ -124,6 +125,28 @@ first event ─▶ on-init ─▶ in memory ──idle 30 s──▶ asleep
 
 Each actor has one SQLite database. Nothing else can read or write it.
 
+This one sells the seats of a show, and never sells one twice:
+
+```ts
+import { defineActor, storage } from "@wasmkeep/sdk";
+
+// One actor for each show. It sells each seat once.
+export default defineActor({
+  init() {
+    storage.exec("CREATE TABLE IF NOT EXISTS seats (seat TEXT PRIMARY KEY, who TEXT)");
+  },
+
+  fetch(req) {
+    const { seat, who } = req.json() as { seat: string; who: string };
+    // Nothing else runs in this actor between the check and the write.
+    const [taken] = storage.query("SELECT who FROM seats WHERE seat = ?", seat);
+    if (taken && taken.who !== who) return { status: 409, body: "taken\n" };
+    storage.execDurable("INSERT OR IGNORE INTO seats (seat, who) VALUES (?, ?)", seat, who);
+    return "yours\n";
+  },
+});
+```
+
 | Call | What it does |
 | --- | --- |
 | `query` | Returns rows. Use it for `INSERT ... RETURNING` too |
@@ -163,6 +186,31 @@ event fails.
 
 Each actor has **one** alarm. `set-alarm(at)` replaces it. When it is due,
 `on-alarm` runs as an event.
+
+```ts
+import { alarms, defineActor, storage } from "@wasmkeep/sdk";
+
+// One actor for each reminder.
+export default defineActor({
+  init() {
+    storage.exec("CREATE TABLE IF NOT EXISTS reminder (text TEXT, sent INTEGER DEFAULT 0)");
+  },
+
+  fetch(req) {
+    storage.exec("INSERT INTO reminder (text) VALUES (?)", req.text());
+    alarms.set(Date.now() + 60_000); // in one minute
+    storage.flush(); // the row and the alarm are safe
+    return "I will remind you\n";
+  },
+
+  alarm() {
+    for (const row of storage.query("SELECT text FROM reminder WHERE sent = 0")) {
+      console.log(`reminder: ${row.text}`); // here you would call an email API
+    }
+    storage.exec("UPDATE reminder SET sent = 1");
+  },
+});
+```
 
 - **An alarm fires at least once.** It can run twice after a crash, so [make it
   safe to repeat](what-saved-means.md#make-alarms-safe-to-repeat).
@@ -239,6 +287,7 @@ before it runs.
 
 A client opens a WebSocket on the actor's path. The node holds it, not your
 code, so it stays open while the actor sleeps. The next message wakes the actor.
+The [chat server](../overview.md#a-chat-server-complete) is a whole example.
 
 - **`on-websocket-open`** can refuse a client. The socket then closes with code
   1008 and your reason. No broadcast reaches a socket before you accept it.
@@ -300,6 +349,32 @@ front keeps nothing. It calls actors for that.
 Write one in Rust, TypeScript, Python, Go, C or Zig ([which
 one](languages.md#which-language-for-a-front)). [Your first
 app](../start/first-app.md) has a complete one.
+
+This one sells the seats of the show [above](#storage):
+
+```ts
+import { actors, defineFront, unavailable } from "@wasmkeep/sdk/front";
+
+// POST /book/A1 with a name asks the actor of tonight's show for that seat.
+export default defineFront({
+  fetch(req) {
+    const [, page, seat] = req.path.split("/");
+    const known = page === "book" && /^[A-Z][0-9]{1,2}$/.test(seat ?? "");
+    if (req.method !== "POST" || !known) return { status: 404, body: "not found\n" };
+    const who = req.text(); // a real app takes it from the session
+    try {
+      const answer = actors.call("show/tonight", {
+        method: "POST",
+        path: "/",
+        body: JSON.stringify({ seat, who }),
+      });
+      return { status: answer.status, body: answer.text() };
+    } catch (error) {
+      return unavailable(error); // 503: try again
+    }
+  },
+});
+```
 
 - **It can call `internal` classes.** So close your classes and let the front
   decide. Actors see it as `<tenant>/_front/main`. Nothing can call the front

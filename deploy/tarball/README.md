@@ -50,7 +50,7 @@ Each name is its own actor, with its own database under `.wasmkeep/data/`.
 
 - [The README](https://github.com/WasmKeep/wasmkeep/blob/@REF@/README.md):
   what WasmKeep is, and what works today.
-- [Your first hour, from a new project to a restored backup](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/start/first-actor.md)
+- [Quickstart](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/start/quickstart.md)
 - [Languages](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/build/languages.md)
 - [One server](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/deploy/single-node.md),
   [a cluster](https://github.com/WasmKeep/wasmkeep/blob/@REF@/docs/operate/cluster.md)

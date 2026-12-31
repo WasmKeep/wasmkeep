@@ -307,11 +307,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-      - name: The changelog has a page for the workspace version
+      - name: The changelog has the notes of the workspace version
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           [ -n "$(./scripts/release-notes.sh "$version")" ] \
-            || { echo "::error::docs/changelog/$version.md has no notes"; exit 1; }
+            || { echo "::error::docs/changelog/${version%.*}.md has no notes of $version"; exit 1; }
       - name: Every SDK manifest carries the workspace version
         run: python3 -I scripts/check-versions.py
       - name: Every SDK reads the shared vectors, or an issue says why not

@@ -10,7 +10,7 @@ You need:
   Ubuntu 20.04, RHEL 8 or later), and `sudo`;
 - a domain name that points to it, with ports 80 and 443 open;
 - an app with a `wasmkeep.toml`. The examples use `my-team/hits` from
-  [your first actor](../start/first-actor.md).
+  the [Quickstart](../start/quickstart.md).
 
 Keep a [backup](../operate/backup-and-restore.md) of any data you care about.
 

@@ -6,7 +6,7 @@ data.
 
 You need Linux, `curl`, and:
 
-- `wasmkeep` ([install it](../start/first-actor.md));
+- `wasmkeep` ([install it](../start/install.md));
 - [rustup](https://rustup.rs) with the `wasm32-wasip2` target, and a C linker
   (`cc`);
 - [uv](https://docs.astral.sh/uv/) or `pip`, for the local bucket.

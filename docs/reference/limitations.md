@@ -3,7 +3,7 @@
 The numbers that your app can meet, how to change them, and what WasmKeep does
 not do yet.
 
-[Where WasmKeep stands](../../README.md#where-it-stands) says what it is ready
+[Where WasmKeep stands](../../README.md#status) says what it is ready
 for today. It has not run under heavy production traffic yet, and its clusters
 are not tested on AWS S3. Run code that you trust: see the [security
 model](security.md).

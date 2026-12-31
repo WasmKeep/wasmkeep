@@ -8,7 +8,7 @@ it runs, and in which languages.
 | --- | --- |
 | You want your own servers and your own bucket | You want a managed network, close to users worldwide |
 | You write Rust, Go, C, Zig or Python | You write JavaScript, and want npm packages |
-| One region per cluster is enough | You need a product with years of production behind it. WasmKeep is young, and [alpha](../../README.md#where-it-stands) |
+| One region per cluster is enough | You need a product with years of production behind it. WasmKeep is young, and [alpha](../../README.md#status) |
 | You trust all the code that you run | You run code from people who do not trust each other |
 
 An app built around one actor per room, user or document keeps its design on

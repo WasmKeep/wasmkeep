@@ -6,7 +6,7 @@ two parts:
 - a **front**: a page and an API that sign users in;
 - a class **`todos`**: one actor for each user, which clients cannot reach.
 
-Do [Your first actor](first-actor.md) first. To start your own app of this
+Do the [Quickstart](quickstart.md) first. To start your own app of this
 shape, run `wasmkeep new todo --lang rust --front`.
 
 The commands assume Linux and one terminal. What you start runs in its
@@ -14,7 +14,7 @@ background.
 
 ## 1. Get the code
 
-You need [`wasmkeep`](first-actor.md#1-install-and-verify),
+You need [`wasmkeep`](install.md),
 [rustup](https://rustup.rs) with the `wasm32-wasip2` target, a C linker (`cc`),
 `curl`, `openssl`, and [uv](https://docs.astral.sh/uv/) or `pip`.
 
