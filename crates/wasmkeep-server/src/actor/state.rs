@@ -2601,14 +2601,20 @@ impl ActorState {
                     return Err(format!("activation not anchored: {why}; retry"));
                 }
             };
-            // A gated hold's start functions run as its events do (ADR
-            // 0067): the database captures as the hold's does, and the
-            // gate is in place, so that what a start function sends waits
-            // for the bucket, with what an earlier event of this hold
-            // committed and what it wrote itself. The hold can have such
-            // commits when the instance before this one trapped.
-            let gated = self.held.as_ref().and_then(Held::gate).is_some();
-            let db = if gated {
+            // The start functions of a hold that shares uploads run as its
+            // events do: the database captures as the hold's does, and the
+            // flush deadline, the completion and the gate of a gated hold
+            // are in place before the instance is made. The hold can have
+            // commits that are not uploaded then, when the instance before
+            // this one trapped or a deploy replaced it. So `exec-durable`
+            // and `flush` in a start function are the hold's flush (ADR
+            // 0034, section 4): taken for a strict hold's, they found a
+            // database that captures in batches, failed, and stopped the
+            // hold's replication. And under a gated hold what a start
+            // function sends waits for the bucket (ADR 0067), with what an
+            // earlier event committed and what it wrote itself.
+            let shared = self.batched_replica().is_some();
+            let db = if shared {
                 self.db = Some(db);
                 if let Err(e) = self.ensure_batched_capture().await {
                     self.abandon(&e);
@@ -2631,7 +2637,7 @@ impl ActorState {
                 crate::logging::actor(&self.address).to_string(),
             );
             host.env = Arc::clone(&self.class.env);
-            if gated {
+            if shared {
                 let (stop, batched) = self.batched_event().await;
                 host.replica_stop = stop.clone();
                 host.egress.replica_stop = stop;

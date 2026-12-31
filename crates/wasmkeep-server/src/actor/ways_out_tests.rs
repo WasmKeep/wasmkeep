@@ -730,3 +730,90 @@ async fn a_body_that_fills_its_room_inside_a_transaction_is_refused() {
     })
     .await;
 }
+
+/// A batched hold's start functions run as its events do: the hold's
+/// database captures in batches already (an earlier event committed, and
+/// the instance after it went, as after a trap), and the next instance's
+/// start function calls `exec-durable`. It is a flush of the hold, as in an
+/// event: it succeeds once the bucket has the commits, and replication
+/// goes on. Taken for a strict hold's, it could not capture, failed, and
+/// stopped the hold's replication.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_function_of_a_batched_hold_writes_durably_as_an_event_does() {
+    use std::sync::Mutex;
+    let f = fixture().await;
+    let gated = Arc::clone(&f.gated);
+    let address = ActorAddress::new("t", "c", "batched-start").unwrap();
+    f.mailboxes
+        .submit(&address, move |s: &mut ActorState| {
+            Box::pin(async move {
+                super::batched_state_tests::restored_as(s, crate::apps::Writes::Batched).await;
+                let component = s
+                    .runtime
+                    .compile(
+                        &wat::parse_str(
+                            r#"
+        (component
+          (import "out" (func $out))
+          (core func $out (canon lower (func $out)))
+          (core module $m
+            (import "" "out" (func $out))
+            (func $start call $out)
+            (start $start))
+          (core instance (instantiate $m
+            (with "" (instance (export "out" (func $out)))))))
+    "#,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                let said = Arc::new(Mutex::new(None));
+                let mut linker = super::classes::actor_linker(&s.runtime).unwrap();
+                let said_in = Arc::clone(&said);
+                linker
+                    .root()
+                    .func_wrap_async("out", move |mut store, (): ()| {
+                        let said = Arc::clone(&said_in);
+                        Box::new(async move {
+                            let host: &mut ActorHost = store.data_mut();
+                            let wrote = storage::Host::exec_durable(
+                                host,
+                                "INSERT INTO t VALUES (2)".into(),
+                                vec![],
+                            )
+                            .await?;
+                            *said.lock().unwrap() = Some(wrote.map_err(|e| e.message));
+                            Ok(())
+                        })
+                    })
+                    .unwrap();
+                let mut class = (*s.class).clone();
+                class.pre = linker.instantiate_pre(&component).unwrap();
+                class.writes = crate::apps::Writes::Batched;
+                s.class = Arc::new(class);
+
+                // The earlier event: a plain commit, not uploaded.
+                s.db.as_mut()
+                    .unwrap()
+                    .exec("INSERT INTO t VALUES (1)", &[])
+                    .unwrap();
+                // The component is no actor: it has no events. Its start
+                // function ran to its end all the same.
+                let _ = s.ensure_ready().await;
+                assert_eq!(
+                    said.lock().unwrap().take(),
+                    Some(Ok(1)),
+                    "`exec-durable` in a start function of a batched hold"
+                );
+                assert!(
+                    s.batched_replica().unwrap().lock().await.failed().is_none(),
+                    "the hold's replication stopped"
+                );
+                // Both rows are in the bucket when it returned.
+                assert!(!gated.segments("batched-start").await.is_empty());
+            })
+        })
+        .await
+        .unwrap();
+    f.mailboxes.hibernate(&address);
+}
