@@ -720,7 +720,8 @@ Each time runs from the kill to one actor's first acknowledged write.
 Both survivors had to be running the final version. We counted only actors
 whose fence, takeover, restore and answer matched within the observation windows.
 The median was **17.6 s for ledgers** (slowest 21.1 s) and **18.9 s for rooms**
-(slowest 21.6 s).
+(slowest 21.6 s). Other tests ran on the same servers for most of that time. With nothing beside it
+the median of two later runs was [14.5 s and 13.9 s](../bench/results/2026-12-30-v0.29.0-kill-test/pause-by-turns.txt), as with 0.28.0.
 
 The test killed processes and left the machines powered on. During the
 upgrade from 0.28.0, each node restarted on the new version after its first kill. The test did not cover rollback, network partitions,

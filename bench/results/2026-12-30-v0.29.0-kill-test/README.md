@@ -30,7 +30,18 @@ start.
 **What a read answered stands.** 12 actors were only read, 16,956 times over two hours, each time through the next node. No
 answer ever changed.
 
-(the pause after a kill: written once the comparison by turns has ended)
+**After a kill an actor answered again in 17.6 s** (median of 837 recoveries; 21.1 s at most), a chat room in 18.9 s.
+That was 1.4 s and 1.4 s later than in the [test of 0.28.0](../2026-12-30-v0.28.0-kill-test/README.md) ([both side by
+side](pause.txt)), and [our gates](gates.md) expected it sooner. This time three other cells ran on the same servers for most of the two hours, and
+the bucket answered more slowly. So we ran both versions again by turns with nothing beside them:
+
+| | 0.28.0 | 0.29.0 |
+| --- | ---: | ---: |
+| Two runs each, median of the ledgers | 14.4 s and 13.5 s | 14.5 s and 13.9 s |
+| Mean of 14 kills | 14.17 s | 14.14 s |
+
+**No difference shows:** −0.03 s, and one of more than 0.45 s either way is unlikely ([numbers](pause-by-turns.txt)). So
+0.29.0 is not faster here either. About 14 of these seconds are the lease of the dead node, which has to run out first.
 
 ## Six nodes, two on each server
 
