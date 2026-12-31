@@ -19,6 +19,8 @@ struct Bucket {
     refuse_all: bool,
     refuse_history: bool,
     race: bool,
+    /// What another does right before this drain is written.
+    meanwhile: Option<&'static str>,
     lose: bool,
     blind: AtomicBool,
     lose_read: bool,
@@ -61,6 +63,13 @@ impl ObjectStore for Bucket {
         }
         if key.as_ref() == DRAIN && self.reject {
             return Err(lost());
+        }
+        if key.as_ref() == DRAIN {
+            match self.meanwhile {
+                Some("drains b") => self.seed("p/control/drain/b", "").await,
+                Some("restarts a") => self.beat("a", "feed", "t/a", "serving").await,
+                _ => {}
+            }
         }
         let result = self.inner.put_opts(key, body, opts).await?;
         if self.lose && matches!(key.as_ref(), CURRENT | DRAIN) {
@@ -487,6 +496,34 @@ async fn drain_rechecks_incarnation_app_and_two_serving_peers() {
                 "{why}"
             );
         }
+    }
+}
+
+/// Two operators drain a node each at the same moment, and both looks came before either
+/// request: whoever writes last is told. So is who drains a node that just started again.
+#[tokio::test]
+async fn a_drain_looks_once_more_after_its_request() {
+    for (meanwhile, says) in [
+        (
+            Some("drains b"),
+            "Only 1 other live node takes actors of t/a now: c.",
+        ),
+        (Some("restarts a"), "a started again meanwhile"),
+        (None, ""),
+    ] {
+        let bucket = Arc::new(Bucket {
+            meanwhile,
+            ..Default::default()
+        });
+        bucket.fixtures().await;
+        let state = session(bucket.clone(), Some(answering("a\n")));
+        let confirm = preview(&state, drain()).await;
+        let reply = call(&state, CONFIRM, &confirm).await;
+        let said = reply["message"].as_str().unwrap();
+        assert!(said.starts_with("Drain requested for a."), "{said}");
+        assert!(said.contains(says), "{said}");
+        assert_eq!(said.contains("Undrain"), meanwhile.is_some(), "{said}");
+        assert!(bucket.inner.head(&DRAIN.into()).await.is_ok());
     }
 }
 

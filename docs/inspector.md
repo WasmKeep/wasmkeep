@@ -76,7 +76,12 @@ At least two must remain. A pending drain excludes a peer even before
 its heartbeat changes. Undrain needs no peers. Both actions require the
 same node instance to be live at confirmation. The preview uses the
 local clock. The final check uses the bucket clock. Heartbeats and drain
-requests are separate objects. A peer can still stop after the check.
+requests are separate objects. A peer can still stop after the check,
+and somebody else can drain another node at the same moment. So the page
+looks once more after its request, and says when fewer than two other
+nodes serve the app, or when the node has started again. It does not take
+the request back. It cannot see a node that stops later: check
+`wasmkeep cluster status` before you stop the machine.
 
 **Requested** means the marker is in the bucket. Watch the heartbeat for
 `draining`, then `drained`. If nothing moves, check the node log.
