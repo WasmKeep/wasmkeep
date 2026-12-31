@@ -128,7 +128,7 @@ impl Bucket {
             .unwrap();
     }
     async fn beat(&self, id: &str, instance: &str, app: &str, state: &str) {
-        self.seed(&format!("p/nodes/{id}"),&format!("wasmkeep-node 3\nlive {instance}\n{}\n{id}\nhttp://node\n0.29.0\n{app}\n\n\n{state}\n\ntake multi-app process=one\n",crate::status::now_ms())).await;
+        self.seed(&format!("p/nodes/{id}"),&format!("wasmkeep-node 3\nlive {instance}\n{}\n{id}\nhttp://node\n{}\n{app}\n\n\n{state}\n\ntake multi-app process=one\n",crate::status::now_ms(),wasmkeep_cluster::VERSION)).await;
     }
     async fn fixtures(&self) {
         for id in ["a", "b", "c"] {
