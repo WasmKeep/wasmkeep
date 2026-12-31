@@ -2104,6 +2104,10 @@ pub(crate) struct ActorHost {
     /// The running event's, when its hold is batched (ADR 0034): where
     /// `flush` stops waiting, and whom its uploads tell when they land.
     batched: Option<BatchedEvent>,
+    /// The bodies of the guest's own requests that it took and did not
+    /// finish (ADR 0067, section 2): while there is one, what the guest
+    /// commits is in the bucket before it runs on.
+    open_bodies: std::collections::BTreeSet<u32>,
     /// The actor's files (ADR 0030): its namespace, and its hold for writes.
     blob: crate::blobs::host::Caller,
     /// The running event's PostgreSQL transaction across calls (ADR 0032,
@@ -2227,6 +2231,8 @@ mod peer_state_tests;
 mod start_tests;
 #[cfg(test)]
 mod upload_task_tests;
+#[cfg(test)]
+mod ways_out_tests;
 
 #[cfg(test)]
 mod scheduler_tests;

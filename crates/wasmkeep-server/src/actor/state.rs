@@ -2160,6 +2160,14 @@ impl ActorState {
                 (old_incarnation, new_incarnation),
             )
             .await;
+        // ADR 0067: the reset is in the bucket, behind the flush above.
+        // The answers of a gated hold that waited for it may go, before
+        // anything below lets the hold go.
+        if recorded.is_ok()
+            && let Some(gate) = self.held.as_ref().and_then(Held::gate)
+        {
+            gate.reset_recorded();
+        }
         // A node without a bucket: the database names its incarnation, and
         // the next one draws another; the old files go now.
         if files_removed

@@ -96,6 +96,9 @@ impl ActorState {
                 }
                 self.ensure_ready().await.map_err(OpenFailure::NotNow)?;
                 self.install_call_context().await;
+                // The gate of the hold that the event runs under, if it is
+                // gated: what the event says is told behind it.
+                let gate = self.held.as_ref().and_then(Held::gate);
                 let live = self.live.as_mut().ok_or("actor not ready")?;
                 live.start_event("websocket");
                 // During its own open event the guest may send to the new socket
@@ -118,6 +121,19 @@ impl ActorState {
                     self.sockets.accept(conn);
                 }
                 self.finish_event(trapped).await;
+                // ADR 0067, section 2: whether the socket is accepted, and
+                // a refusal's words, leave the actor. Under a gated hold
+                // the bucket has what the event wrote before the client
+                // is told, and the actor waits here for that. What it
+                // sent to the socket meanwhile waits in the socket's
+                // queue.
+                if let Some(gate) = gate
+                    && let Err(why) = gate.wait(gate.position()).await
+                {
+                    return Err(OpenFailure::NotNow(format!(
+                        "on-websocket-open ran, and what it wrote is not durable ({why})"
+                    )));
+                }
                 match run {
                     Ok(Ok(accepted)) => Ok(accepted),
                     Ok(Err(trap)) => {

@@ -993,6 +993,11 @@ macro_rules! impl_pg_transactions_host {
                     wasmkeep_wit::wasmkeep::connect::postgres::Error,
                 >,
             > {
+                self.leaving(
+                    wasmkeep_wit::ways_out::POSTGRES_TRANSACTIONS,
+                    "[method]transaction.query",
+                )
+                .await?;
                 let statement = $crate::connect::statement(sql, params, true);
                 Ok(
                     $crate::connect::pg_tx::host_run(self, &tx, statement, options.timeout_ms)
@@ -1011,6 +1016,11 @@ macro_rules! impl_pg_transactions_host {
                 options: wasmkeep_wit::wasmkeep::connect::postgres::Options,
             ) -> wasmtime::Result<Result<u64, wasmkeep_wit::wasmkeep::connect::postgres::Error>>
             {
+                self.leaving(
+                    wasmkeep_wit::ways_out::POSTGRES_TRANSACTIONS,
+                    "[method]transaction.exec",
+                )
+                .await?;
                 let statement = $crate::connect::statement(sql, params, false);
                 Ok(
                     $crate::connect::pg_tx::host_run(self, &tx, statement, options.timeout_ms)
@@ -1026,6 +1036,11 @@ macro_rules! impl_pg_transactions_host {
                 >,
             ) -> wasmtime::Result<Result<(), wasmkeep_wit::wasmkeep::connect::postgres::Error>>
             {
+                self.leaving(
+                    wasmkeep_wit::ways_out::POSTGRES_TRANSACTIONS,
+                    "[method]transaction.commit",
+                )
+                .await?;
                 $crate::connect::pg_tx::host_commit(self, &tx).await
             }
 
@@ -1036,6 +1051,11 @@ macro_rules! impl_pg_transactions_host {
                 >,
             ) -> wasmtime::Result<Result<(), wasmkeep_wit::wasmkeep::connect::postgres::Error>>
             {
+                self.leaving(
+                    wasmkeep_wit::ways_out::POSTGRES_TRANSACTIONS,
+                    "[method]transaction.rollback",
+                )
+                .await?;
                 $crate::connect::pg_tx::host_rollback(self, &tx).await
             }
 
@@ -1062,6 +1082,8 @@ macro_rules! impl_pg_transactions_host {
                     wasmkeep_wit::wasmkeep::connect::postgres::Error,
                 >,
             > {
+                self.leaving(wasmkeep_wit::ways_out::POSTGRES_TRANSACTIONS, "begin")
+                    .await?;
                 $crate::connect::pg_tx::host_begin(self, binding, options.timeout_ms).await
             }
         }

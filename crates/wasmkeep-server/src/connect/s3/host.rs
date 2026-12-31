@@ -43,6 +43,7 @@ macro_rules! methods {
                 key: String,
                 options: wit::Options,
             ) -> wasmtime::Result<Result<Option<wit::Info>, wit::Error>> {
+                self.leaving(wasmkeep_wit::ways_out::S3, "head").await?;
                 Ok(self
                     .connect_s3(&binding, Call::Head(key), options.timeout_ms)
                     .await
@@ -57,6 +58,7 @@ macro_rules! methods {
                 key: String,
                 options: wit::GetOptions,
             ) -> wasmtime::Result<Result<Option<wit::Object>, wit::Error>> {
+                self.leaving(wasmkeep_wit::ways_out::S3, "get").await?;
                 let timeout = options.timeout_ms;
                 Ok(self
                     .connect_s3(&binding, Call::Get(key, options), timeout)
@@ -73,6 +75,7 @@ macro_rules! methods {
                 body: Vec<u8>,
                 options: wit::PutOptions,
             ) -> wasmtime::Result<Result<Option<String>, wit::Error>> {
+                self.leaving(wasmkeep_wit::ways_out::S3, "put").await?;
                 let timeout = options.timeout_ms;
                 Ok(self
                     .connect_s3(&binding, Call::Put(key, body.into(), options), timeout)
@@ -88,6 +91,7 @@ macro_rules! methods {
                 key: String,
                 options: wit::Options,
             ) -> wasmtime::Result<Result<(), wit::Error>> {
+                self.leaving(wasmkeep_wit::ways_out::S3, "delete").await?;
                 Ok(self
                     .connect_s3(&binding, Call::Delete(key), options.timeout_ms)
                     .await
@@ -102,6 +106,7 @@ macro_rules! methods {
                 prefix: String,
                 options: wit::ListOptions,
             ) -> wasmtime::Result<Result<wit::Page, wit::Error>> {
+                self.leaving(wasmkeep_wit::ways_out::S3, "list").await?;
                 let timeout = options.timeout_ms;
                 Ok(self
                     .connect_s3(&binding, Call::List(prefix, options), timeout)
@@ -117,6 +122,8 @@ macro_rules! methods {
                 key: String,
                 options: wit::DownloadOptions,
             ) -> wasmtime::Result<Result<String, wit::Error>> {
+                self.leaving(wasmkeep_wit::ways_out::S3, "link-download")
+                    .await?;
                 let timeout = options.timeout_ms;
                 Ok(self
                     .connect_s3(&binding, Call::Download(key, options), timeout)
@@ -129,6 +136,8 @@ macro_rules! methods {
                 key: String,
                 options: wit::UploadOptions,
             ) -> wasmtime::Result<Result<String, wit::Error>> {
+                self.leaving(wasmkeep_wit::ways_out::S3, "link-upload")
+                    .await?;
                 let timeout = options.timeout_ms;
                 Ok(self
                     .connect_s3(&binding, Call::Upload(key, options), timeout)

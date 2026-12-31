@@ -384,6 +384,48 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// A POST to `url` with `wasi:http` alone whose body is written after the
+/// request was sent: `one`, then `between` (a commit), then `two`. The
+/// status that came back.
+fn stream_out(url: &str, between: &dyn Fn()) -> Result<String, String> {
+    use wasmkeep_sdk::wasi::http::{outgoing_handler, types};
+    let (_, rest) = url.split_once("://").ok_or("no scheme")?;
+    let (authority, path) = rest.find('/').map_or((rest, "/"), |i| rest.split_at(i));
+    let request = types::OutgoingRequest::new(types::Fields::new());
+    request
+        .set_method(&types::Method::Post)
+        .map_err(|()| "method")?;
+    request
+        .set_scheme(Some(&types::Scheme::Http))
+        .map_err(|()| "scheme")?;
+    request
+        .set_authority(Some(authority))
+        .map_err(|()| "authority")?;
+    request
+        .set_path_with_query(Some(path))
+        .map_err(|()| "path")?;
+    let body = request.body().map_err(|()| "body")?;
+    let pending = outgoing_handler::handle(request, None).map_err(|e| format!("{e:?}"))?;
+    {
+        let stream = body.write().map_err(|()| "write")?;
+        stream
+            .blocking_write_and_flush(b"one\n")
+            .map_err(|e| format!("{e:?}"))?;
+        between();
+        stream
+            .blocking_write_and_flush(b"two\n")
+            .map_err(|e| format!("{e:?}"))?;
+    }
+    types::OutgoingBody::finish(body, None).map_err(|e| format!("{e:?}"))?;
+    pending.subscribe().block();
+    let response = pending
+        .get()
+        .ok_or("no answer")?
+        .map_err(|()| "taken")?
+        .map_err(|e| format!("{e:?}"))?;
+    Ok(response.status().to_string())
+}
+
 /// A GET of `url` with `wasi:http` alone, as `/fetch-raw` words it.
 fn fetch_raw(url: &str) -> Result<String, String> {
     use wasmkeep_sdk::wasi::http::{outgoing_handler, types};
@@ -521,6 +563,54 @@ impl http::Guest for TestActor {
             let ns = u64::try_from(num("ms")).unwrap_or(0) * 1_000_000;
             wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(ns).block();
             add();
+            return;
+        }
+        // A write, and then something that leaves the actor (`do`), towards
+        // `to`: another actor, or a URL.
+        if path == "/out" {
+            let add = || {
+                let _ = storage::exec(
+                    "INSERT INTO config (key, value) VALUES ('plain', 1)
+                     ON CONFLICT (key) DO UPDATE SET value = value + 1",
+                    &[],
+                );
+            };
+            let what = query_param(&full, "do").unwrap_or_default();
+            let to = query_param(&full, "to")
+                .map(|t| percent_decode(&t))
+                .unwrap_or_default();
+            if what == "tx-call" {
+                let _ = storage::exec("BEGIN", &[]);
+            }
+            add();
+            let call = || {
+                let request = actors::Request {
+                    method: "POST".into(),
+                    path: "/fired".into(),
+                    headers: vec![],
+                    body: vec![],
+                };
+                answer(actors::call(&to, &request))
+            };
+            let said = match what.as_str() {
+                "call" | "tx-call" => call(),
+                "fetch" => fetch_raw(&to).unwrap_or_else(|e| format!("error: {e}")),
+                "stream" => stream_out(&to, &add).unwrap_or_else(|e| format!("error: {e}")),
+                "send" => {
+                    let text = get("plain").to_string();
+                    let conns = wasmkeep_sdk::websockets::connections();
+                    for c in &conns {
+                        let _ = wasmkeep_sdk::websockets::send(
+                            *c,
+                            &wasmkeep_sdk::Message::Text(text.clone()),
+                        );
+                    }
+                    conns.len().to_string()
+                }
+                "trap" => panic!("trap requested after a write"),
+                _ => "?".to_owned(),
+            };
+            http::respond(out, 200, "text/plain", format!("{said}\n").as_bytes());
             return;
         }
         // Relay a binary frame without trimming or decoding its reply.

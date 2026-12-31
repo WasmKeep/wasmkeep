@@ -8,7 +8,7 @@
 use super::*;
 
 /// a (gated, behind `flaky`) and b (strict, the bucket as it is).
-async fn gated_pair(wall: Duration, adjust: impl FnOnce(&mut ActorConfig)) -> Pair {
+pub(super) async fn gated_pair(wall: Duration, adjust: impl FnOnce(&mut ActorConfig)) -> Pair {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("wasmkeep_server=info")
         .with_test_writer()
@@ -56,13 +56,13 @@ async fn gated_pair(wall: Duration, adjust: impl FnOnce(&mut ActorConfig)) -> Pa
 }
 
 /// The first event, its first snapshot and segment up.
-async fn warmed(p: &Pair) {
+pub(super) async fn warmed(p: &Pair) {
     let r = send(p.a.addr, "POST", "/actor/t/x/plain", "").await;
     assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
 }
 
 /// History segments in the bucket now.
-async fn segments(p: &Pair) -> usize {
+pub(super) async fn segments(p: &Pair) -> usize {
     let store: Arc<dyn ObjectStore> = p.flaky.clone();
     bucket_keys(&store)
         .await
@@ -72,7 +72,7 @@ async fn segments(p: &Pair) -> usize {
 }
 
 /// a cut off from the bucket; b restores the actor and answers `path`.
-async fn b_answers(p: &Pair, path: &str) -> Reply {
+pub(super) async fn b_answers(p: &Pair, path: &str) -> Reply {
     p.flaky.down.store(true, Ordering::SeqCst);
     let started = std::time::Instant::now();
     loop {
@@ -84,7 +84,7 @@ async fn b_answers(p: &Pair, path: &str) -> Reply {
     }
 }
 
-fn spawn_send(
+pub(super) fn spawn_send(
     addr: SocketAddr,
     method: &'static str,
     path: &'static str,

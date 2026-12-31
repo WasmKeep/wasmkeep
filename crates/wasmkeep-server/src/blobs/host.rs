@@ -429,6 +429,8 @@ macro_rules! impl_blobs_host {
                     wasmkeep_wit::wasmkeep::actor::blobs::BlobError,
                 >,
             > {
+                self.leaving(wasmkeep_wit::ways_out::BLOBS, "[method]upload.body")
+                    .await?;
                 self.blob.body(&mut self.table, &upload)
             }
 
@@ -441,6 +443,8 @@ macro_rules! impl_blobs_host {
                     wasmkeep_wit::wasmkeep::actor::blobs::BlobError,
                 >,
             > {
+                self.leaving(wasmkeep_wit::ways_out::BLOBS, "[static]upload.finish")
+                    .await?;
                 self.blob.finish(&mut self.table, upload).await
             }
 
@@ -462,6 +466,7 @@ macro_rules! impl_blobs_host {
                     wasmkeep_wit::wasmkeep::actor::blobs::BlobError,
                 >,
             > {
+                self.leaving(wasmkeep_wit::ways_out::BLOBS, "head").await?;
                 Ok(self.blob.head(key).await)
             }
 
@@ -474,6 +479,7 @@ macro_rules! impl_blobs_host {
                     wasmkeep_wit::wasmkeep::actor::blobs::BlobError,
                 >,
             > {
+                self.leaving(wasmkeep_wit::ways_out::BLOBS, "get").await?;
                 Ok(self.blob.get(key).await)
             }
 
@@ -488,6 +494,7 @@ macro_rules! impl_blobs_host {
                     wasmkeep_wit::wasmkeep::actor::blobs::BlobError,
                 >,
             > {
+                self.leaving(wasmkeep_wit::ways_out::BLOBS, "put").await?;
                 Ok(self.blob.put(key, body, options).await)
             }
 
@@ -504,6 +511,8 @@ macro_rules! impl_blobs_host {
                     wasmkeep_wit::wasmkeep::actor::blobs::BlobError,
                 >,
             > {
+                self.leaving(wasmkeep_wit::ways_out::BLOBS, "open-read")
+                    .await?;
                 self.blob.open_read(&mut self.table, key, range).await
             }
 
@@ -517,6 +526,8 @@ macro_rules! impl_blobs_host {
                     wasmkeep_wit::wasmkeep::actor::blobs::BlobError,
                 >,
             > {
+                self.leaving(wasmkeep_wit::ways_out::BLOBS, "open-write")
+                    .await?;
                 self.blob.open_write(&mut self.table, key, options).await
             }
 
@@ -524,6 +535,8 @@ macro_rules! impl_blobs_host {
                 &mut self,
                 key: String,
             ) -> wasmtime::Result<Result<(), wasmkeep_wit::wasmkeep::actor::blobs::BlobError>> {
+                self.leaving(wasmkeep_wit::ways_out::BLOBS, "delete")
+                    .await?;
                 Ok(self.blob.delete(key).await)
             }
 
@@ -538,6 +551,7 @@ macro_rules! impl_blobs_host {
                     wasmkeep_wit::wasmkeep::actor::blobs::BlobError,
                 >,
             > {
+                self.leaving(wasmkeep_wit::ways_out::BLOBS, "list").await?;
                 Ok(self.blob.list(prefix, after, limit).await)
             }
 
@@ -547,6 +561,8 @@ macro_rules! impl_blobs_host {
                 options: wasmkeep_wit::wasmkeep::actor::blobs::DownloadOptions,
             ) -> wasmtime::Result<Result<String, wasmkeep_wit::wasmkeep::actor::blobs::BlobError>>
             {
+                self.leaving(wasmkeep_wit::ways_out::BLOBS, "link-download")
+                    .await?;
                 Ok(self.blob.link_download(key, options).await)
             }
 
@@ -560,6 +576,8 @@ macro_rules! impl_blobs_host {
                     wasmkeep_wit::wasmkeep::actor::blobs::BlobError,
                 >,
             > {
+                self.leaving(wasmkeep_wit::ways_out::BLOBS, "link-upload")
+                    .await?;
                 Ok(self.blob.link_upload(key, options).await)
             }
         }

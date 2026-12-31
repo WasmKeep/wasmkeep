@@ -156,45 +156,12 @@ fn unset_values_hint(class: &str) -> String {
     )
 }
 
-/// The interface whose `response-outparam.set` the host links itself, by
-/// the name the WASI HTTP library links it under. A component built for an
-/// earlier 0.2 release is linked to the same function.
-const WASI_HTTP_TYPES: &str = "wasi:http/types@0.2.12";
-
 /// The linker every actor class is linked against.
 pub(super) fn actor_linker(runtime: &Runtime) -> Result<Linker<ActorHost>, Error> {
     let mut linker = Linker::<ActorHost>::new(runtime.engine());
     wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(Error::linker)?;
     wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker).map_err(Error::linker)?;
-    // ADR 0067, section 1: the host's own function where the guest sets its
-    // answer, over the library's. Under a gated hold it marks a boundary
-    // there, so the answer waits for the commits before it and for no later
-    // one; then, as under every hold, it hands the answer on. Without it a
-    // gated answer would still be held, until the next boundary.
-    {
-        use wasmtime::component::Resource;
-        use wasmtime_wasi_http::p2::bindings::http::types::{ErrorCode, HostResponseOutparam as _};
-        use wasmtime_wasi_http::p2::types::{HostOutgoingResponse, HostResponseOutparam};
-        type Set = (
-            Resource<HostResponseOutparam>,
-            Result<Resource<HostOutgoingResponse>, ErrorCode>,
-        );
-        linker.allow_shadowing(true);
-        linker
-            .instance(WASI_HTTP_TYPES)
-            .map_err(Error::linker)?
-            .func_wrap_async(
-                "[static]response-outparam.set",
-                |mut store: wasmtime::StoreContextMut<'_, ActorHost>, (out, response): Set| {
-                    Box::new(async move {
-                        store.data_mut().answer_set().await;
-                        store.data_mut().http().set(out, response)
-                    })
-                },
-            )
-            .map_err(Error::linker)?;
-        linker.allow_shadowing(false);
-    }
+    own_http(&mut linker).map_err(Error::linker)?;
     // Interface by interface: the world's own `add_to_linker` would define
     // `wasi:io` again, which `blobs` uses and WASI already linked above.
     {
@@ -269,6 +236,101 @@ pub(super) fn actor_linker(runtime: &Runtime) -> Result<Linker<ActorHost>, Error
         .map_err(Error::linker)?;
     }
     Ok(linker)
+}
+
+/// The functions of WASI HTTP that the host links itself, over the
+/// library's, by the names that the library links them under (ADR 0067).
+/// A component built for an earlier 0.2 release is linked to the same
+/// functions. Each does its part and then hands on to the library's.
+///
+/// - Where the guest sets its answer (section 1): under a gated hold a
+///   boundary is marked there, so the answer waits for the commits before
+///   it and for no later one. Without it a gated answer would still be
+///   held, until the next boundary.
+/// - Where the guest sends a request of its own (section 2): the actor's
+///   commits are in the bucket first.
+/// - Where it takes that request's body, and where a body ends: while a
+///   body is open the guest can write into it through `wasi:io/streams`,
+///   which waits for nothing, so each commit is in the bucket before the
+///   guest runs on.
+fn own_http(linker: &mut Linker<ActorHost>) -> wasmtime::Result<()> {
+    use wasmkeep_wit::ways_out::{
+        ANSWER_SET, BODY_FINISH, HANDLE, REQUEST_BODY, WASI_HTTP_OUTGOING, WASI_HTTP_TYPES,
+    };
+    use wasmtime::StoreContextMut;
+    use wasmtime::component::Resource;
+    use wasmtime_wasi_http::p2::bindings::http::outgoing_handler::Host as _;
+    use wasmtime_wasi_http::p2::bindings::http::types::{
+        ErrorCode, HostOutgoingBody as _, HostOutgoingRequest as _, HostResponseOutparam as _,
+        RequestOptions, Trailers,
+    };
+    use wasmtime_wasi_http::p2::body::HostOutgoingBody;
+    use wasmtime_wasi_http::p2::types::{
+        HostFutureIncomingResponse, HostOutgoingRequest, HostOutgoingResponse, HostResponseOutparam,
+    };
+    type Set = (
+        Resource<HostResponseOutparam>,
+        Result<Resource<HostOutgoingResponse>, ErrorCode>,
+    );
+    type Handle = (
+        Resource<HostOutgoingRequest>,
+        Option<Resource<RequestOptions>>,
+    );
+    type Finish = (Resource<HostOutgoingBody>, Option<Resource<Trailers>>);
+    linker.allow_shadowing(true);
+    let mut types = linker.instance(WASI_HTTP_TYPES)?;
+    types.func_wrap_async(
+        ANSWER_SET,
+        |mut store: StoreContextMut<'_, ActorHost>, (out, response): Set| {
+            Box::new(async move {
+                store.data_mut().answer_set().await;
+                store.data_mut().http().set(out, response)
+            })
+        },
+    )?;
+    types.func_wrap_async(
+        REQUEST_BODY,
+        |mut store: StoreContextMut<'_, ActorHost>,
+         (request,): (Resource<HostOutgoingRequest>,)| {
+            Box::new(async move {
+                let host = store.data_mut();
+                host.leaving(WASI_HTTP_TYPES, REQUEST_BODY).await?;
+                let body = host.http().body(request)?;
+                if let Ok(body) = &body {
+                    host.body_opened(body.rep());
+                }
+                Ok((body,))
+            })
+        },
+    )?;
+    types.func_wrap(
+        BODY_FINISH,
+        |mut store: StoreContextMut<'_, ActorHost>, (body, trailers): Finish| {
+            let host = store.data_mut();
+            host.body_finished(body.rep());
+            let mut http = host.http();
+            Ok((match http.finish(body, trailers) {
+                Ok(()) => Ok(()),
+                Err(e) => Err(e.downcast()?),
+            },))
+        },
+    )?;
+    linker.instance(WASI_HTTP_OUTGOING)?.func_wrap_async(
+        HANDLE,
+        |mut store: StoreContextMut<'_, ActorHost>, (request, options): Handle| {
+            Box::new(async move {
+                let host = store.data_mut();
+                host.leaving(WASI_HTTP_OUTGOING, HANDLE).await?;
+                let mut http = host.http();
+                Ok((match http.handle(request, options) {
+                    Ok(response) => Ok::<Resource<HostFutureIncomingResponse>, ErrorCode>(response),
+                    Err(e) => Err(e.downcast()?),
+                },))
+            })
+        },
+    )?;
+    linker.allow_shadowing(false);
+    Ok(())
 }
 
 pub(super) type Classes = Arc<std::sync::RwLock<HashMap<String, Arc<ActorClass>>>>;

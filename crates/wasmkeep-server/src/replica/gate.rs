@@ -74,6 +74,10 @@ struct Marks {
     settled: u64,
     /// The guest's database may hold what `last` does not cover.
     dirty: bool,
+    /// The event asked for the actor's delete: what is taken from now on
+    /// speaks of it, and waits until the reset is in the bucket
+    /// ([`Gate::reset_recorded`]), past the boundaries settled meanwhile.
+    deleting: bool,
 }
 
 /// Why a wait at the gate failed: for a log and a metric, never for the
@@ -135,6 +139,9 @@ impl Cell {
         self.marks.send_modify(|m| {
             if let Some(b) = marked {
                 m.last = Some((b.session, b.sequence));
+            }
+            if m.deleting {
+                return;
             }
             m.settled += 1;
             m.dirty = false;
@@ -198,6 +205,29 @@ impl Gate {
         self.cell().marks.send_if_modified(|m| {
             let was = std::mem::replace(&mut m.dirty, true);
             !was
+        });
+    }
+
+    /// The running event asked for the actor's delete (`delete-self`):
+    /// what is taken from now on waits for the reset, which is recorded
+    /// after the event's last boundary.
+    pub(crate) fn deleting(&self) {
+        self.cell().marks.send_modify(|m| {
+            m.dirty = true;
+            m.deleting = true;
+        });
+    }
+
+    /// The reset of the actor is in the bucket, written under this hold
+    /// after a flush of all before it: the database is empty, and that is
+    /// what the hold stands on from now on, as on what it restored.
+    pub(crate) fn reset_recorded(&self) {
+        self.base_settled();
+        self.cell().marks.send_modify(|m| {
+            m.last = None;
+            m.settled += 1;
+            m.dirty = false;
+            m.deleting = false;
         });
     }
 

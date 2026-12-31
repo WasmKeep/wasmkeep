@@ -25,7 +25,7 @@ use crate::replica::{Gate, GatePosition as Position};
 type NoBody = http_body_util::Empty<Bytes>;
 
 /// Runs `job` on a gated hold's state, in its mailbox.
-async fn on_gated<F>(f: &Fixture, name: &str, job: F)
+pub(super) async fn on_gated<F>(f: &Fixture, name: &str, job: F)
 where
     F: for<'a> FnOnce(&'a mut ActorState, Gate) -> futures_util::future::BoxFuture<'a, ()>
         + Send
@@ -47,7 +47,7 @@ where
 
 /// Whether `wait` is still waiting after a moment in which everything that
 /// could wake it has run.
-async fn waits<T>(wait: &mut (impl Future<Output = T> + Unpin)) -> bool {
+pub(super) async fn waits<T>(wait: &mut (impl Future<Output = T> + Unpin)) -> bool {
     tokio::time::timeout(Duration::from_millis(150), wait)
         .await
         .is_err()
@@ -214,6 +214,42 @@ async fn a_hold_that_ends_shuts_its_gate_and_what_the_bucket_has_still_goes() {
             assert!(gate.wait(second).await.is_err());
             assert!(gate.is_stopped());
             s.db = None;
+        })
+    })
+    .await;
+}
+
+/// A change of mode (the class was deployed strict): the hold flushes to
+/// its barrier first, so what it held goes out, and only then it runs the
+/// new mode, with no gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_of_mode_lets_what_is_held_go_before_the_hold_runs_strict() {
+    let f = fixture().await;
+    let gated = Arc::clone(&f.gated);
+    on_gated(&f, "mode", move |s, gate| {
+        Box::pin(async move {
+            gated.open.send_replace(false);
+            let held = write_settled(s).await;
+            capture(s).await;
+            let mut answer = Box::pin(gate.wait(held));
+            assert!(waits(&mut answer).await);
+            let mut class = (*s.class).clone();
+            class.writes = Writes::Strict;
+            s.class = Arc::new(class);
+            {
+                let mut switch = Box::pin(s.switch_writes());
+                assert!(
+                    waits(&mut switch).await,
+                    "the mode changed with a write not in the bucket"
+                );
+                gated.open.send_replace(true);
+                switch.await.unwrap();
+            }
+            answer.await.unwrap();
+            let hold = s.held.as_ref().unwrap();
+            assert_eq!(hold.writes(), Writes::Strict);
+            assert!(hold.gate().is_none());
+            assert_eq!(gated.segments("mode").await.len(), 1);
         })
     })
     .await;

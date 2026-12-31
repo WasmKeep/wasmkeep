@@ -1,10 +1,11 @@
 # 0067. Answers held until their write is durable
 
 - Status: proposed, 2026-12-29. **Its first step is built** (2026-12-30): the capture by the upload task of
-  [section 4](#4-a-capture-does-not-wait-for-the-running-event), for `batched` classes, [as written below](#as-built). The mode
-  `gated`, its gate and the held answers are built too, as a preview, [as written below](#as-built-the-mode-and-the-gate);
-  the flush in front of every other way out is not, so **a gated class is not safe to use yet**. There is a model of it,
-  `sim/tests/madsim_gated.rs`, and it [changed the design](#what-the-model-changed).
+  [section 4](#4-a-capture-does-not-wait-for-the-running-event), for `batched` classes, [as written below](#as-built).
+  **Its second step is built as a preview** (2026-12-31), for 0.31: the mode `gated`, its gate and the held answers
+  ([as built](#as-built-the-mode-and-the-gate)), the flush in front of [every other way out](#as-built-the-other-ways-out),
+  and [how a hold ends](#as-built-how-a-hold-ends). Its metrics and its pages in the guide are not written yet. There is
+  a model of it, `sim/tests/madsim_gated.rs`, and it [changed the design](#what-the-model-changed).
 - Issue: [#816](https://github.com/WasmKeep/wasmkeep/issues/816)
 - Follows: [ADR 0007](0007-replication-protocol.md) (the acknowledgement rule),
   [ADR 0034](0034-batched-plain-writes.md) (one segment in flight; it reserved the name
@@ -446,15 +447,96 @@ readers of one actor, each sending its next request when it has its answer, for 
 reads a second, each after 824 ms. `gated` 40.2 writes a second, each after 203 ms, and 22.2 reads a second, each after
 203 ms. The table of "What it gives" says 40 writes a second and 200 ms for eight callers at 100 ms.
 
-**Not built yet,** and decided for when it is:
+## As built: the other ways out
 
-- The flush in front of each other way out, and the closed list.
-- **Amended:** a way out *inside an open transaction* is refused, and the event traps. No boundary can be marked there, so
-  the commits before the transaction cannot be flushed. A guest commits before it calls out.
-- **Amended:** *once an event has used a way out, each of its later commits flushes in place.* A request body, a stream
-  or a transaction of a connector stays open after the call that opened it, and what the guest writes into it later would
-  leave without a flush of its own.
-- The metrics, the guide, and the text of `exec-durable` in the interface and in every SDK.
+Built on 2026-12-30. Every way out but the answer waits in place: the event stands until the bucket has every commit
+of the actor, and then the call goes on (`ActorHost::leaving`, a flush as `storage.flush` does it).
+
+**The closed list** is one table, `wasmkeep_wit::ways_out::TABLE`. It names each function that the `actor` world imports
+and gives it one of five words. A test reads the world and fails for a function that the table does not have, and for a
+row that names nothing. Only an interface of WASI may be given as a whole; its functions are fixed by its version.
+
+| Word | What the host does | Which |
+| --- | --- | --- |
+| inside | Nothing | `exec`, `exec-durable`, `query`, `flush`, both deletes, the alarms, `self-address`, `websockets.connections`, `env.get`, `webhook.verify`; of WASI the clocks, random numbers, `wasi:io`, and all of `wasi:http/types` but the two below |
+| log | Goes out at once | `wasi:cli/stdout` and `stderr` |
+| held | The gate | `response-outparam.set` |
+| leaves | A flush in front | Every other function of the host's own interfaces: calls, sockets, `http-stream`, files, each connector; `wasi:http/outgoing-handler.handle` |
+| leaves and stays open | A flush in front; then each commit is flushed before the guest runs on, until it is closed | `outgoing-request.body` of `wasi:http` |
+
+A second test calls each function of the last two rows on a gated host inside an open transaction, and fails if one goes
+on, or is refused under another name than its own. So a function that is added to the waiting side and does not ask is
+found. Tests on two nodes show the three functions of WASI HTTP that the host links over the library's (`handle`,
+`outgoing-request.body`, `outgoing-body.finish`): without them a request arrives before its write is in the bucket.
+
+- **Amended: what reads, waits too.** `blobs.get`, a `query` of a connector, `http-stream.read`: none is on the short
+  list of section 2, and what an actor asks for can say what it wrote. After a call that waited, the next one waits for
+  nothing if nothing was committed in between.
+- **Amended: a way out inside an open transaction ends the event.** No boundary can be marked there, so the commits
+  before the transaction cannot be flushed, and nothing may leave. The guest traps before anything was sent. The text
+  names the call and says "Commit or roll back before you call out." An actor that called reads it in its `call-error`;
+  a client outside gets the host's answer for an event that failed, and the node's log has the text. A class that came
+  from `batched` meets this at run time only, so the guide says it where the mode is described.
+- **Amended: a flush that fails ends the event** the same way, with "the writes before it are not durable". Nothing
+  was sent.
+- **Amended: the one thing that stays open.** The body of a request of the guest's own is written through
+  `wasi:io/streams`, which waits for nothing. From `outgoing-request.body` until `outgoing-body.finish`, each statement
+  of the guest is followed by a flush in place, so no piece of the body can speak of a commit that the bucket does not
+  have. A statement that leaves a transaction open meanwhile ends the event: finish the body first, or commit before
+  taking it. A body that is dropped without `finish` stays counted until its instance goes. A request whose body is
+  finished costs nothing more: the commits after it wait for nobody.
+- **Not open:** an upload of a file is staged and seen by nobody before `finish`, which waits. Each call on a
+  transaction of a connector waits itself. The body of `http-stream.open` is whole in the call.
+- **Amended: the outcome of `on-websocket-open`** is told once the bucket has what the event wrote, and the actor waits
+  for that after the event. If the hold is lost meanwhile the client is refused, and may try again.
+- **Dropping** a transaction, an upload or a body does not wait. It takes back, and carries nothing that the actor
+  read.
+- **Beside the world.** The host links more of WASI than the world names (`wasi:filesystem` without a directory,
+  `wasi:sockets` with every connection refused). Those are not in the table. The test goes by the world.
+- **Host jobs that answer from the local database:** none was found that gives rows to somebody outside the actor
+  without an event. Whether an actor exists is asked of the local file by the access rule `existing`; what follows is an
+  event, and its answer is held.
+
+## As built: how a hold ends
+
+Built on 2026-12-31. Each line of the table under "What must hold" has a test on two nodes
+(`tests/cluster/gated_ends.rs`), but for the three that are named below.
+
+| What happens | As built | Its test |
+| --- | --- | --- |
+| Sleep, drain, move | The barrier of a batched hold, not changed: all answers go out, then the hold is let go | One each |
+| A change of mode | The same barrier, then the hold runs the new mode without a gate | On one node's state (`gate_tests`): a gated class cannot be deployed in a test before the tree reports 0.31 |
+| A restore of one actor | The same barrier | None of its own |
+| A clean stop | All go out within the stop. Behind a bucket that is too slow, what is left fails as "unknown" | Two |
+| A cut event | Its commit stays and goes up; the host's answer for it waits for that | A trap after a write |
+| A failed upload | Every answer above it is "unknown" | `gated.rs` |
+| `delete-self` | **Amended:** what the event answers *after it asked for the delete* waits until the reset is in the bucket. An answer that was set before speaks of no delete, and may be gone. | One |
+| `delete-self-durable` | A flush, then the reset, in the call | One |
+| The app is deleted | The holds end, and each gate shuts with its hold | That of a hold that ends (`gate_tests`); none with an app |
+| The caller leaves | Its answer is dropped, the write stays | One |
+| The process dies | No caller is told "saved" for a write that is lost | A node that is cut off and stopped with its upload lost on the way: a test cannot kill its own process |
+| The lease is lost | All that is held fails as "unknown" within the lease's time; the node that takes over never had it | One |
+
+A forward hands the owner's "unknown" on as it is. An actor that called reads the `503` and never "not run" (G7).
+`flush` waits for the bucket and no other event runs meanwhile; what was held before it is free when it returns.
+
+## What a user of the mode must know
+
+The code does not hold these for the app:
+
+- **`ok` from `exec-durable` no longer means "in the bucket".** It means committed here, and told to nobody before it
+  is durable. Code that hands a row to somebody by a way that the host does not see must call `flush` first.
+- **A line in the log goes out at once.** A log, a trace or a metric of the guest can name a write that is then lost.
+- **Commit before calling out.** A call, a request, a message, a file or a connector inside an open transaction ends the
+  event. So does a transaction that is opened while the body of a request of the app's own is still open.
+- **An answer that fails is "unknown", not "not run".** A caller that sends the write again must make it safe to run
+  twice, as after any `503` of an owner that ran.
+- **An answer set before `delete-self`** in the same event may be out before the delete is recorded.
+- **Calling out costs a round trip to the bucket** each time something was committed since the last one. An event that
+  calls out in each run gains nothing over `strict`.
+- **Time and order outside the actor.** What is read from a clock, or decided by a random number, is not held back:
+  only what leaves is. Two answers of one actor leave in the order of their positions, not of their events' ends.
+- **A component of WASI 0.3** is refused in such a class.
 
 ## The model, before the code
 
