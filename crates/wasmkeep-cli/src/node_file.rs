@@ -1259,10 +1259,7 @@ impl NodeFile {
         if self.process.idle_compaction == Some(false) {
             args.no_idle_compaction = true;
         }
-        // A "never" in either place wins, as for the off switches.
-        if args.local_copy_retention_secs.0.is_some()
-            && let Some(keep) = self.process.local_copy_retention_secs
-        {
+        if let Some(keep) = self.process.local_copy_retention_secs {
             args.local_copy_retention_secs = keep;
         }
         // The removal of released node leases, the same way.
