@@ -156,6 +156,8 @@ async fn three(
     for id in ["a", "b", "c"] {
         wait_drain_line(store, id, "serving").await;
     }
+    // Where the pusher wakes is chosen among the nodes that a sees.
+    eventually("every node sees the others", async || all_seen()).await;
     settle().await;
     let a = &nodes[0];
     let r = send_reachable(a.addr, "GET", "/actor/room/lobby/fired", "").await;
