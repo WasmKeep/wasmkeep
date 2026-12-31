@@ -345,6 +345,21 @@ pub(super) struct Shared {
     /// or uncaptured may have changed without an outcome to apply, and a
     /// wait at an event's end or in a flush looks again ([`Replica::moved`]).
     turns: watch::Sender<u64>,
+    /// The length of the marked queue, kept beside it
+    /// ([`Replica::count_marked`]): what a hold that ends counts as dropped,
+    /// read without the replica's lock ([`Unacknowledged`]).
+    marked: std::sync::atomic::AtomicU64,
+}
+
+/// The events a batched hold committed and has not seen acknowledged, read
+/// without the replica's lock: a hold ends while the upload task has it.
+#[derive(Debug, Clone)]
+pub(crate) struct Unacknowledged(Arc<Shared>);
+
+impl Unacknowledged {
+    pub(crate) fn events(&self) -> u64 {
+        self.0.marked.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 /// One stop notification for waiters and the batched cut signal.
@@ -368,6 +383,7 @@ impl Shared {
             failure: watch::Sender::new(None),
             in_flight_bytes: std::sync::atomic::AtomicU64::new(0),
             turns: watch::Sender::new(0),
+            marked: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -599,6 +615,7 @@ impl Replica {
         });
         self.batched.captured = None;
         self.batched.marked.clear();
+        self.count_marked();
         self.batched.names.clear();
         Ok(())
     }
@@ -633,6 +650,7 @@ impl Replica {
             });
         if !known && !self.acknowledged_covers(boundary) {
             self.batched.marked.push_back((boundary, at));
+            self.count_marked();
         }
     }
 
@@ -693,6 +711,7 @@ impl Replica {
     /// nothing left to capture (its own count is the one that holds).
     pub(crate) fn forget_marked(&mut self) {
         self.batched.marked.clear();
+        self.count_marked();
         self.batched.names.clear();
     }
 
@@ -740,6 +759,20 @@ impl Replica {
     /// without a flush drops (ADR 0034, section 10).
     pub(crate) fn unacknowledged_events(&self) -> u64 {
         u64::try_from(self.batched.marked.len()).unwrap_or(u64::MAX)
+    }
+
+    /// [`Self::unacknowledged_events`] for who cannot wait for this replica.
+    pub(crate) fn unacknowledged(&self) -> Unacknowledged {
+        Unacknowledged(Arc::clone(&self.batched.shared))
+    }
+
+    /// After every change of the marked queue: its length, for
+    /// [`Unacknowledged`].
+    fn count_marked(&self) {
+        self.batched.shared.marked.store(
+            self.unacknowledged_events(),
+            std::sync::atomic::Ordering::Release,
+        );
     }
 
     /// Whether this hold is at its `Flushed` barrier as far as the replica
@@ -897,6 +930,7 @@ impl Replica {
         // leaves them uncaptured. Only another capture session's go.
         let session = plan.boundary.session;
         self.batched.marked.retain(|(b, _)| b.session == session);
+        self.count_marked();
         self.batched.names.retain(|(s, _), _| *s == session);
         self.batched.flight_named = named;
         self.in_flight = Some(segment.id);
@@ -1099,6 +1133,7 @@ impl Replica {
                 self.batched.marked.retain(|(b, _)| {
                     b.session != flight.sequence.session || b.sequence > flight.sequence.sequence
                 });
+                self.count_marked();
                 let end = (flight.sequence.session, flight.sequence.sequence);
                 self.batched
                     .names

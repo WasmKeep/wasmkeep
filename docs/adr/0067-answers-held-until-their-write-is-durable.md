@@ -207,9 +207,11 @@ interface. `strict` and `peer-held` classes never reach this code.
   over the cap is waited for whichever of the two captured it.
 - **A hold that is given up waits for no capture.** Whether commits follow the last mark is asked
   without waiting for the task's read; while it reads, the answer is "cannot tell", counted as one
-  event more.
+  event more. The count of events not acknowledged is kept beside the marks and read without the
+  replica's lock.
 - **The checkpoint** holds that lock from its look for uncaptured commits to the new log, and so does
-  the close of the database under a hold that lives; once the hold is over the close does not wait. It is refused while any commit is not captured, marked or not: stricter
+  the close of the database under a hold that lives; once the hold is over the close does not wait.
+  It is refused while any commit is not captured, marked or not: stricter
   than the sentence above, and as before. After its reads a capture checks that the log is still the
   one that was marked.
 - **A reader is of one hold.** It captures nothing once the hold's token is dropped (which every end of
