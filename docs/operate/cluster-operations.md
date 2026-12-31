@@ -96,7 +96,7 @@ them can be read. It never writes, and is safe while the cluster runs.
 
 ```bash
 wasmkeep cluster verify --bucket s3://wasmkeep-demo
-wasmkeep cluster verify --bucket s3://wasmkeep-demo --deep           # read every history object too
+wasmkeep cluster verify --bucket s3://wasmkeep-demo --deep           # read the contents too
 wasmkeep cluster verify --bucket s3://wasmkeep-demo --app acme/shop  # one app
 wasmkeep cluster verify --bucket s3://wasmkeep-demo --app acme/shop --actor room/lobby --deep
 wasmkeep cluster verify --bucket s3://wasmkeep-demo --sample 100 --deep
@@ -117,9 +117,9 @@ The bucket is whole.
 
 | Exit code | Meaning | Do |
 | --- | --- | --- |
-| 0 | The bucket is whole, and everything was read | Nothing |
+| 0 | The bucket is whole, as far as [this run looks](#what-it-does-not-check) | Nothing |
 | 1 | Something is broken, or an actor waits for a node that is gone | Read each `problem:` line, which names the object. For a `waiting:` line see [below](#an-actor-that-waits-for-its-witness). |
-| 2 | Nothing broken was found, but something was not read | Read the `not read:` lines. Fix the access, or wait, and run it again. A mistyped prefix or app also gives 2. |
+| 2 | Nothing broken was found, but something was not read | Read the `not read:` lines. Fix the access, or wait, and run it again. For `listing memory budget exceeded`, check that actor alone with `--actor`. A mistyped prefix or app also gives 2. |
 | 3 | The bucket is whole, but the last writes of an actor may be on the disk of a live node only | **Keep the data directory of every node.** Run it again until it exits with 0. |
 
 - **A `problem:` with one actor:** look closer with `--actor` and `--deep`. If
@@ -165,7 +165,8 @@ you get no verdict (2). The credentials need GET and LIST on
 If an app's data keys are gone, a run without `--secrets-key` can miss it.
 
 **What it costs:** without `--deep`, about one small read per actor, plus the
-listings. With it, the history of every actor. `--sample N` reads N actors of
+listings. With it, the history of every actor, old versions and static files. An
+encrypted app adds a small read for each object. `--sample N` reads N actors of
 each app, chosen at random. On storage that moves unused objects to a cheaper
 tier, `--deep` moves them back. An object in an archive tier is `not read`.
 
@@ -227,7 +228,8 @@ s. After a kill the actors wait 15 to about 16 s, and
 
 One node at a time:
 
-1. Drain it, and wait for `drained`.
+1. Drain it, and wait for `drained`. If its log warns of copies that no other
+   node has, [bring them in first](#an-actor-that-waits-for-its-witness).
 2. Stop it, change what you need, and start it.
 3. Undrain it, and wait for `serving`.
 4. Wait 6 s more. If your app has big rooms, then wait until `REBALANCE` is
@@ -253,13 +255,15 @@ actors answer `503`.
 4. Nothing else is needed: the live nodes remove its lease after a day. To
    remove it now, see [below](#fencing-and-forgetting-a-node).
 
-Restarting or upgrading a drained node with its data directory is always safe.
+You can restart or upgrade a drained node with its data directory at any time,
+unless its log warns of
+[copies that no other node has](#an-actor-that-waits-for-its-witness).
 
 ## Fencing and forgetting a node
 
 | Command | When | Refuses |
 | --- | --- | --- |
-| `cluster fence <node>` | A node is gone, cut off, or must be shut out. It ends the node's lease. | A lease that has already ended |
+| `cluster fence <node>` | A node is gone, cut off, or must be shut out. It ends the node's lease. | A lease that it cannot read. One that has already ended is only reported. |
 | `cluster forget <node>` | A node stopped cleanly and will not come back. It removes the lease. | A live or fenced node, one that stopped less than 41 s ago, one that an actor's record still names |
 
 **A fence stops a running node.** Its process exits at its next heartbeat, and
@@ -268,8 +272,8 @@ missing, it takes 55 s. Before you fence a node that looks dead to finish an
 upgrade, make sure that its process has ended.
 
 ```bash
-wasmkeep cluster fence node-b --bucket s3://wasmkeep-demo
-wasmkeep cluster forget node-b --bucket s3://wasmkeep-demo
+wasmkeep cluster fence node-b --bucket s3://wasmkeep-demo    # it is lost
+wasmkeep cluster forget node-c --bucket s3://wasmkeep-demo   # it stopped cleanly
 ```
 
 **To shut a machine out,** also stop and disable its service, or its supervisor
@@ -341,8 +345,10 @@ wasmkeep actor delete --app acme/shop cart/u-1842 --bucket s3://acme-wasmkeep/pr
 
 It waits up to 60 s (`--wait SECS`, or `--no-wait`) and prints `Deleted` once
 the delete is in the bucket. Otherwise it exits with an error, and the cluster
-goes on trying for an hour. Running it again is safe. You can also
-[resume it](#resuming-an-interrupted-delete-or-restore).
+goes on trying for an hour. **To see how it ended,
+[resume it](#resuming-an-interrupted-delete-or-restore).** Do not run it anew: a
+second delete can remove an actor created since. With `--no-wait` it exits with
+0 before anything is deleted.
 
 - The actor's sockets close with code 1000, `actor deleted`. Events that were
   queued still run.
@@ -397,14 +403,15 @@ than they ever wait. Parts that you no longer use stay: delete them with
 `actor delete`, the shards of a map before its keeper and its directory.
 
 **It can be late, never early.** One node of the app does the work, every 10
-minutes, for up to 1,000 actors each time. In a class with a million actors a
-full round takes about 17 hours. After that node restarts, some actors can stay
-for one more limit. Watch `wasmkeep_expiry_due`,
-`wasmkeep_expiry_candidates_total`, `wasmkeep_expiry_kept_total{reason}` and
+minutes. Each time it looks at up to 10,000 actors of a class and deletes up to
+1,000 in all. So it takes about 17 hours to look at a million actors, and a week
+to delete them. After that node restarts, some actors can stay for one more
+limit. Watch `wasmkeep_expiry_due`, `wasmkeep_expiry_candidates_total`,
+`wasmkeep_expiry_kept_total{reason}` and
 `wasmkeep_actor_deletes_total{how="expired"}`
-([metrics](../reference/metrics.md)). The log line
-`idle expiry: a pass took longer than its period` means that the bucket is slow.
-The rules are in [ADR 0028](../adr/0028-actors-that-end.md#4-idle-expiry).
+([metrics](../reference/metrics.md)). The log line `idle expiry: a pass took
+longer than its period` means that the bucket is slow. The rules are in [ADR
+0028](../adr/0028-actors-that-end.md#4-idle-expiry).
 
 ## Deleting an app
 
@@ -418,12 +425,16 @@ wasmkeep app delete --app acme/legacy --bucket s3://acme-wasmkeep/prod
 
 1. The command marks the app as deleted. From then on, deploys and changes are
    refused. Within about 3 s its nodes close its sockets with 1001,
-   `app deleted`, remove its local files, and `serve` exits with an error.
+   `app deleted`, remove its local files, and `serve` exits with an error. With
+   several apps in the process, the others go on.
 2. It waits up to 60 s (`--wait SECS`) until no node of the app is live. If one
    still is, it stops and nothing was removed yet. Stop that node and run the
    command again.
 3. It removes the app's data, and looks again until nothing is left. If it is
-   interrupted, run it again or [resume it](#resuming-an-interrupted-delete-or-restore).
+   interrupted, [resume it](#resuming-an-interrupted-delete-or-restore).
+4. **If the app gave out upload links, run it twice more**, an hour and 25 hours
+   later, with the command that it prints. A file can still arrive through such
+   a link.
 
 **Do not use `--force` before you ran
 [`cluster fence`](#fencing-and-forgetting-a-node) for each node still listed.**
@@ -461,7 +472,7 @@ disk. It answers `503` until then.
 1. Ask which actors wait:
    `wasmkeep cluster verify --bucket s3://acme-wasmkeep/prod`. Ask again some
    minutes later.
-2. **None waits:** nothing was lost. Go to step 5.
+2. **None waits, and no line says `not read`:** nothing was lost. Go to step 5.
 3. **Some wait, and the right disk or a later copy exists:** stop the node, put
    back that data directory **as a whole**, and start the node. The writes then
    reach the bucket by themselves.
@@ -474,9 +485,10 @@ disk. It answers `503` until then.
 
 **If the disk that you know to be right is set aside too,** an app of the node
 started more than 20 s after the others, which had already used the older copy.
-Neither disk then has everything. [Accept the loss](#accepting-the-loss) of the
-waiting actors of the app that the log names. With the node stopped, run
-`wasmkeep cluster forget` for its node id, put the right disk back and start.
+Neither disk may then have everything. Check first that the actors' own nodes
+are gone. Then [accept the loss](#accepting-the-loss) of the waiting actors of
+the app that the log names. With the node stopped, run `wasmkeep cluster forget`
+for its node id, put the right disk back and start.
 
 **Be careful:**
 
@@ -512,9 +524,9 @@ wasmkeep cluster verify --bucket s3://acme-wasmkeep/prod                        
 **What to do,** in this order:
 
 1. **Does the actor's own node still run? Do not restart or drain it.** It keeps
-   the writes in memory for an hour. Once the bucket answers, it brings them in
-   by itself, within a minute or so. Wait until `wasmkeep_owner_tails_bytes` is
-   0 on it.
+   the writes in memory for up to an hour, 64 MiB in all. Once the bucket
+   answers, it brings them in by itself, within a minute or so. Wait until
+   `wasmkeep_owner_tails_bytes` is 0 on it, then check that the actor answers.
 2. **Start the witness's node again, with its data directory.** It then brings
    the writes into the bucket by itself, also for an actor that nobody calls.
    Its log says
@@ -713,7 +725,7 @@ It follows the operation that you started. It never starts a second one.
 | Done | The operation ended. You can ask again, until its ID is forgotten. |
 | `no such actor`, for an `actor delete` | The node found nothing to delete. |
 | `superseded`, for an `actor delete` | The actor was restored, or deleted in another way, after you asked. Your delete did nothing. |
-| `expired`, for an `actor delete` | No node took it within an hour. Look at the actor, and delete it again if it is still there. |
+| `expired`, for an `actor delete` | A node came to it more than an hour later. Another may have done it before. Look at the actor, and delete it again if it is still there. |
 | The ID is unknown | **It does not say that the operation succeeded.** Nothing is started. Look at the actor or app itself. |
 
 An ID becomes unknown:

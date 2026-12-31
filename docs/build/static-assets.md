@@ -67,9 +67,9 @@ it is one that accepts `text/html` and has no dot in the last part of its path.
 - **Use `immutable` only for names with a content hash.** A deploy refuses new
   content under a name that was immutable before, even if you dropped the prefix
   since. Give new content a new name. This memory holds 20,000 names.
-  `--no-assets` and a rollback clear it.
+  `--no-assets` clears it. A rollback brings back that of the older version.
 - After a deploy, browsers that still have the old page can load its old
-  immutable files.
+  immutable files, until the next deploy.
 - A page found without its `.html` is always checked again.
 
 Files have an `ETag`, and support 304, HEAD and one byte range (206 or 416).
@@ -145,8 +145,9 @@ status = 308
 ## On your machine
 
 `wasmkeep dev` serves the folder live. It runs the build at start and when a
-`watch` path changes. `wasmkeep serve --project .` serves it the same way on one
-server. Both differ from a deploy:
+`watch` path changes. `wasmkeep serve --project .` serves it on one server, but
+does not build: build first, and restart it after each build. Both differ from a
+deploy:
 
 - no compressed copies;
 - a changed immutable file is not refused;

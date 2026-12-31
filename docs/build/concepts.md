@@ -53,8 +53,9 @@ unless you open it. With `serve --actor`, it is open. Set `access` in
 | `internal` | reach nothing. Only actors, alarms and the front can | `403` |
 
 Paths under `/actor/` always go to actors. `/_wasmkeep/` is for the node itself,
-such as `/_wasmkeep/ready`. All other paths go to [the front](#the-front), if
-the app has one.
+such as `/_wasmkeep/ready`. All other paths get a [static
+file](static-assets.md#which-file-is-served) if there is one, then go to [the
+front](#the-front).
 
 ## Events
 
@@ -94,7 +95,7 @@ first event ─▶ on-init ─▶ in memory ──idle 30 s──▶ asleep
                         delete-self ─▶ gone (the next event starts a new actor)
 ```
 
-- **`on-init`** runs before the first event, and again after each deploy. Create
+- **`on-init`** runs before the first event, and again after new code. Create
   and change your tables here. Use `CREATE TABLE IF NOT EXISTS`, and keep a
   schema version in a table to guard `ALTER TABLE`. If it fails, the event
   fails, and it runs again with the next one.
@@ -112,8 +113,8 @@ first event ─▶ on-init ─▶ in memory ──idle 30 s──▶ asleep
   event are refused.
 - **`expire-after-idle = "7d"`** in `wasmkeep.toml` deletes actors that had no
   event for that long, and that have no alarm and no open WebSocket. It works
-  only with a bucket. A download through a [file](files.md) link is not an
-  event, and the actor's files are deleted with it. See [Idle
+  only in a cluster, even with one node. A download through a [file](files.md)
+  link is not an event, and the actor's files are deleted with it. See [Idle
   expiry](../operate/cluster-operations.md#idle-expiry).
 - **An operator** can delete [one
   actor](../operate/cluster-operations.md#deleting-one-actor) or [a whole
@@ -189,8 +190,9 @@ same app and waits for the answer. The caller handles no other event meanwhile.
 - **Timeout:** the call gives up with `timeout` when 5 seconds of the caller's
   30 remain. The caller can still answer. The other actor may have done the
   work.
-- **No deadlock:** if A calls B and B calls A, the second call fails with
-  `reentrant`.
+- **No calls in a circle:** if A calls B and B then calls A, the second call
+  fails with `reentrant`. If both call each other at the same moment, they wait
+  until `timeout`.
 - **Several at once:** `calls::call_many` in Rust, or `actors.callMany` in
   TypeScript, sends up to 16 calls together. You get one result for each, in the
   same order. Do not let two of them call each other: they wait until the
@@ -291,8 +293,9 @@ way](../adr/0050-channels-several-actors-over-one-websocket.md)
 ## The front
 
 The front is the app's door: a page, an API, sign-in. It gets every path outside
-`/actor/` and `/_wasmkeep/`. Each request runs in a new instance, so a front
-keeps nothing. It calls actors for that.
+`/actor/` and `/_wasmkeep/` that is not a static file. **So sign-in in the front
+does not protect your static files.** Each request runs in a new instance, so a
+front keeps nothing. It calls actors for that.
 
 Write one in Rust, TypeScript, Python, Go, C or Zig ([which
 one](languages.md#which-language-for-a-front)). [Your first
@@ -310,7 +313,7 @@ app](../start/first-app.md) has a complete one.
   (`handOff`, `HandOff`, `wk_hand_off`). Test for `is_websocket` first. The
   class can stay `internal`. A refusal reaches the client as an HTTP error.
 - **`unavailable(err)`** answers `503` with `Retry-After: 1` when a call failed
-  or timed out.
+  or timed out. The call may still have run.
 - **`x-wasmkeep-` headers belong to WasmKeep.** Those that a client sends, or
   that your front sets on its answer, are removed.
 
@@ -361,8 +364,9 @@ ADMIN_TOKEN=change-me
 WEBHOOK_URL="https://hooks.slack.com/services/..."
 ```
 
-`#` starts a comment, and one pair of quotes around a value is removed. `$VAR`
-and escapes are not interpreted.
+A line that starts with `#` is a comment; a `#` later in a line is part of the
+value. One pair of quotes around a value is removed. `$VAR` and escapes are not
+interpreted.
 
 ## What an actor cannot do
 
@@ -378,7 +382,7 @@ them. To call another actor, use `actors.call`, not your public URL.
 
 | You see | Why | The operator can allow it with |
 | --- | --- | --- |
-| `destination-ip-prohibited`, or a name that does not resolve | The address is not public. The node's log says which | `serve --allow-outbound 10.1.0.0/16` |
+| `destination-ip-prohibited`, or a name that does not resolve | The address is not public. Look at what the name resolves to | `serve --allow-outbound 10.1.0.0/16` |
 | `HTTP-request-denied` | The port belongs to another protocol, such as mail (25, 465, 587) or SSH (22) | `serve --allow-outbound-port 587` |
 | A certificate error | The certificate is not from a public authority | `serve --outbound-ca ca.pem`, for every actor of the node |
 

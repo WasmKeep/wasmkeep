@@ -389,7 +389,7 @@ curl -fsSL https://wasmkeep.dev/install.sh | sh
 ```
 
 [The script](../../scripts/install.sh) checks the checksum, and the signature if
-you have cosign. For one fixed version:
+you have cosign 3. For one fixed version:
 
 ```bash
 v=0.31.0

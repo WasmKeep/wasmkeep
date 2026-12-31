@@ -194,7 +194,7 @@ Alertmanager. If several clusters share a job, give each a `cluster` label.
 | `WasmKeepCertificateNotOrdered` | Every order for a hostname failed for a day | `wasmkeep cluster status` says why. [What to do](../deploy/https.md#when-it-does-not-work) |
 | `WasmKeepStateKeysDenied` | A node could not read an app's encryption keys for 3 minutes | Give it GET and LIST on `formats/TENANT/APP/state-keys/` |
 | `WasmKeepResealStuck` | Encrypting old history was stuck for 10 minutes | Read the log. Some data may still be in plain text |
-| `WasmKeepBackupStale` | The last verified backup is too old, or its time is missing | Check the backup service and the clock |
+| `WasmKeepBackupStale` | The last verified backup is too old, or its time is missing. A backup that never reported to Prometheus does not fire it | Check the backup service and the clock |
 
 After you edit the rules, check them from the root of the repository:
 
@@ -394,8 +394,9 @@ c unreachable, partial
 WasmKeep refuses unknown hosts.
 
 On each node, make an account for this alone, without a password login. It must
-be able to read the system journal. Let only an administrator change its files
-and the `wasmkeep` program. Put this on one line in its `authorized_keys`:
+be able to read the system journal. Let only an administrator change its files,
+its `PATH` and the `wasmkeep` program, and give it no other key. Put this on one
+line in its `authorized_keys`, with the `unit` that `ops.toml` has for this node:
 
 ```text
 restrict,command="/usr/local/bin/wasmkeep logs --read-journal --app acme/shop --unit wasmkeep.service" ssh-ed25519 PUBLIC_KEY
@@ -409,7 +410,7 @@ Good to know:
 
 - Times are UTC. With `--follow`, late lines can appear out of order.
 - `--level` is a minimum. What actors print is `info`, stderr included.
-- `unsupported`: that node does not log JSON.
+- `unsupported`: no JSON log was found in that node's unit.
 - If a node cannot be read, the others go on. The command then warns on stderr
   and exits with an error. It also warns when the journal has lost lines.
 

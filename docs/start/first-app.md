@@ -359,8 +359,8 @@ curl -s -H "Authorization: Bearer $token" localhost:8080/api/todos
 [{"id":1,"text":"ship it"}]
 ```
 
-A deploy replaces the code. Each actor keeps its data. If nothing changed, a
-deploy does nothing:
+A deploy replaces the code. Each actor keeps its data. If the build gives the
+same files, the version stays:
 
 <!-- test: no-op -->
 ```bash

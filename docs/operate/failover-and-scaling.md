@@ -9,9 +9,9 @@ adding nodes. The numbers are for the default settings.
 | A node dies | Mostly 15 to about 16 s after its last heartbeat | A slow answer, or a `503` to retry ([details](#what-callers-see)) |
 | The bucket does not answer for 8 s | On the same nodes, once it answers again | A `503` to retry. Sockets close. |
 
-Actors on the other nodes, actors that sleep and components without state are
-not interrupted. There is no leader and no quorum: the nodes that are left go
-on, down to one.
+Actors on the other nodes, actors that sleep without open sockets and components
+without state are not interrupted. There is no leader and no quorum: the nodes
+that are left go on, down to one.
 
 **What you should do:** make clients send a request again on `503` with
 `Retry-After`, after a random wait and with a limit. Make them open a socket
@@ -46,7 +46,7 @@ For an actor that was in memory on the dead node, until it runs again:
 
 | The node's `503` or `504` has | Did it run? | Do |
 | --- | --- | --- |
-| `Retry-After` | No | Send it again after that many seconds, a write too |
+| `Retry-After` | No. Only the open handler of a new WebSocket may have run. | Send it again after that many seconds, a write too |
 | `x-wasmkeep-outcome: unknown` | Perhaps | Read the result first, or make the write [safe to repeat](../build/what-saved-means.md#make-retries-safe) |
 | Neither | It is the answer of your actor or of a proxy | See [What saved means](../build/what-saved-means.md) |
 
@@ -83,7 +83,8 @@ late, for a caller that gave up.
 
 | Write | When a node dies |
 | --- | --- |
-| `exec-durable` or `flush`, once it returned | Never lost: it is in the bucket. In a [`peer-held`](../build/what-saved-means.md#peer-held-writes) class it may be on a second node only, and both nodes lost together can lose it. In a [`gated`](../build/what-saved-means.md#gated-writes) class it returns before the bucket has the write: safe there is a write whose answer the caller received. |
+| `flush`, once it returned | Never lost: all writes before it are in the bucket |
+| `exec-durable`, once it returned | Never lost: it is in the bucket. In a [`peer-held`](../build/what-saved-means.md#peer-held-writes) class it may be on a second node only, and both nodes lost together can lose it. In a [`gated`](../build/what-saved-means.md#gated-writes) class it returns before the bucket has the write: safe there is a write whose answer the caller received. |
 | Plain `exec`, the default (`strict`) | What the last event wrote, if its upload had not ended |
 | Plain `exec` in a [`batched`](../build/what-saved-means.md#batched-writes) class | The last events: about two uploads and one event. With a bucket that stalls, up to 500 ms (`--max-unsent-age`) and two events. |
 
@@ -126,9 +127,10 @@ That is about 31 s. Rooms that sleep with open sockets can add 3 s, and
 `peer-held` classes 10 s. **Give the service manager a longer stop timeout**: 35
 s, or 50 s with `peer-held` classes
 ([how](../deploy/three-nodes.md#give-a-node-35-seconds-to-stop)). If it kills
-the node earlier, that counts as a crash: safe, but slower.
+the node earlier, that counts as a crash: it takes longer, and plain writes can
+be lost.
 
-To cut nothing, [drain the node](cluster-operations.md#draining-a-node) first.
+To cut no event, [drain the node](cluster-operations.md#draining-a-node) first.
 
 An actor can answer `503` for a few seconds after it moved, on a bucket that is
 slow to list new objects. The next node waits until it sees the latest write,
@@ -160,10 +162,10 @@ node.
 
 ### Placement at wake-up
 
-A sleeping actor (30 s without an event) belongs to no node. When it wakes, the
-node that got its request keeps it, unless that node is clearly fuller than
-another one. Then the lighter node takes it
-([ADR 0041](../adr/0041-placement-at-wake-up.md)).
+A sleeping actor (30 s without an event) belongs to no node, unless it has open
+sockets. When it wakes, the node that got its request keeps it, unless that node
+is clearly fuller than another one. Then the lighter node takes it ([ADR
+0041](../adr/0041-placement-at-wake-up.md)).
 
 - "Clearly fuller" means at least 20% full, and more than 25% fuller than the
   other.

@@ -760,12 +760,11 @@ until curl -sf -o /dev/null 127.0.0.1:5173/; do sleep 1; done
 ... serving todos at http://127.0.0.1:8080/actor/todos/<name>/ (access open)
 ```
 
-Open <http://127.0.0.1:5173/> in two windows. Add an item in one, and it shows
-in the other. Change `App.tsx`, and the page updates without a reload. The built
-page is at
-<http://localhost:8080/>.
+Open the list `demo`, <http://127.0.0.1:5173/l/demo>, in two windows. Add an
+item in one, and it shows in the other. Change `App.tsx`, and the page updates
+without a reload. The built page is at <http://localhost:8080/>.
 
-Check both from the terminal:
+Check both from the terminal, with the list `main`, still empty:
 
 <!-- test: pages -->
 ```bash
@@ -914,7 +913,9 @@ cache-control: public, max-age=31536000, immutable
 ```
 
 Browsers check the page each time, so a deploy shows at the next load. The ID is
-`1` again: the node has its own data, not that of `dev`. Open
+`1` again: the node has its own data, not that of `dev`. It is in the directory
+`node`, not in the bucket. To keep data in the bucket, [start the node as a
+cluster](../deploy/single-node.md#5-start-with-a-bucket). Open
 <http://localhost:8080/> to use it.
 
 ## 10. Clean up

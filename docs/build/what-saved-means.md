@@ -17,10 +17,13 @@ and leave the class in its default mode, `strict`.
 
 **Safe** means:
 
-- **on one server without a bucket:** on disk (after an fsync). If you lose the
+- **on one server without a cluster:** on disk (after an fsync). If you lose the
   disk, you lose the data. Keep [backups](../operate/backup-and-restore.md).
-- **with a bucket:** in the bucket. This is also true with a single node. Always
-  restart the node on the same bucket and prefix.
+- **in a cluster, even with one node:** in the bucket. Always restart the node
+  on the same bucket and prefix.
+
+`serve --bucket` without `--node-id` is not a cluster: only the code comes from
+the bucket, and the data stays on the server's disk.
 
 Two [write modes](#choose-a-write-mode) change this for a class: `peer-held` and
 `gated`.
@@ -50,7 +53,7 @@ component = "orders.wasm"
 writes = "batched"
 ```
 
-Without a bucket, `batched` and `gated` change nothing. `peer-held` needs a
+Outside a cluster, `batched` and `gated` change nothing. `peer-held` needs a
 cluster.
 
 In `strict` mode, a plain `exec` returns at once and your answer can leave
@@ -135,13 +138,12 @@ Python, `wasmkeep.Flush()` in Go, `wk_flush()` in C, `wk.flush()` in Zig, and
 | It failed before the commit | Nothing was written. Earlier commits stay |
 | The node died after a plain write | The write can be lost, even if the client got an answer |
 | A durable call failed, or the connection broke | **You do not know.** The write may be safe |
-| The durable call succeeded, but the answer was lost | The write is safe. The client does not know it |
+| The durable call succeeded, but the answer was lost | The write is safe (in `gated` mode, maybe not yet). The client does not know it |
 
 Never catch a storage `internal` error and answer "saved". Do not retry the
 write in the same event. An `internal` error that starts with
 `not durable: still uploading` means that the wait ended but the upload goes on.
-The write can still become safe. Any other `internal` means that the bucket
-upload stopped: fail the request.
+The write can still become safe. After any other `internal`, fail the request.
 
 The caller can tell two cases apart when WasmKeep itself answers:
 
@@ -297,10 +299,10 @@ back what the witness holds.
 
 ### What peer-held writes can lose
 
-- **Both nodes lost together.** Writes that are not uploaded yet are lost: at
-  most 4 MiB and 2 seconds for each actor. The actor then answers `503` until
-  the witness comes back with its data directory. An operator can also [give
-  those writes
+- **Both nodes lost together.** If their disks are gone too, you lose the writes
+  that are not uploaded yet: at most 4 MiB and 2 seconds for each actor. The
+  actor answers `503` until the witness comes back with its data directory, or
+  until an operator [gives those writes
   up](../operate/cluster-operations.md#an-actor-that-waits-for-its-witness).
 - **Two nodes on one machine count as one.** WasmKeep does not know that they
   share it. **Run one node of an app on each machine.**

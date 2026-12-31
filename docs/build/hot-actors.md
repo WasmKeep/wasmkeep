@@ -38,7 +38,7 @@ writes in ten requests wait ten times. Ten writes in one transaction wait once.
   ([example](what-saved-means.md#save-before-answering)).
 - **Changes come one at a time:** let your client send the first one now, and
   collect the others while it waits. Then send those together, in order. Set a
-  maximum for how many can wait.
+  maximum for how many can wait. They are not saved until the answer comes.
 - **Many separate callers write to one actor:** look at the [`gated` and
   `batched` modes](what-saved-means.md#choose-a-write-mode). They let the actor
   go on while an upload runs.

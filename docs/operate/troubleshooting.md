@@ -28,12 +28,12 @@ Find what you see, then the cause and what to do.
 
 | The answer has | It means | Do |
 | --- | --- | --- |
-| `Retry-After: N` | WasmKeep did not run the request | Send it again after N seconds, plus a random wait, and with a limit |
+| `Retry-After: N` | WasmKeep did not run the request. Only the open handler of a new WebSocket may have run. | Send it again after N seconds, plus a random wait, and with a limit |
 | `x-wasmkeep-outcome: unknown` | It may have run | Repeat it only if it is [safe to repeat](../build/what-saved-means.md#make-retries-safe) |
 | Neither | Your actor or a proxy answered, or a retry does not help | Look at the body |
 
-`Retry-After` is 5 for a WebSocket over a socket limit, the seconds left for a
-rate limit or a restored actor, and 1 for most others.
+`Retry-After` is 5 for `too many connections`, the seconds left for a rate limit
+or a restored actor, and 1 for most others.
 
 ## 503 Service Unavailable
 
@@ -45,7 +45,7 @@ rate limit or a restored actor, and 1 for most others.
 | `this node cannot run the actor now; retry` | A value is missing (`--requires`), the bucket does not answer, the app's secrets cannot be opened, the actor already ran a newer version, or the call waited over 30 s | The log has the same words, with the actor and the cause. `wasmkeep_admission_unavailable_total{cause}` counts them. A create right after a delete of the same name: retry. |
 | `actor unavailable` | The same, before the actor was looked at | See the warning `event not run` in the log, and `wasmkeep_admission_refused_total{reason="unavailable"}` |
 | `actor capacity unavailable` | `--max-instances` instances are live. See `wasmkeep_admission_refused_total{reason="capacity"}`. | Raise it if you have the memory, or add a node. See `wasmkeep_actors_resident`. |
-| `actor restore pending` | The actor is being restored from the bucket | Retry. If it lasts, the bucket is slow: `wasmkeep_restore_read_seconds`, `wasmkeep_restore_failures_total`. |
+| `actor restore pending` | A new WebSocket, while [`actor restore`](actor-data-access.md) puts back an older state | Retry |
 | `actor restored; it waits before it runs again; retry` | You restored the actor. It runs again after about 31 s. | [Wait](actor-data-access.md#while-a-restored-actor-waits). `wasmkeep_restored_actors_waiting` counts them. The wait begins again if the actor changes nodes. |
 | `actor moving; reconnect`, `node draining; reconnect`, `actor ownership is changing; retry` | The actor goes to another node | Retry |
 | `this node cannot serve the app now; retry` | The front misses a value (`--front-requires`), or the app's secrets cannot be opened | Set the value or give the key. See `wasmkeep_front_requests_total{outcome="unconfigured"}`. |
@@ -195,7 +195,7 @@ by Kubernetes or Docker Swarm,
 | Message | Cause | Do |
 | --- | --- | --- |
 | `other users can open it`, `its group can write it`, `its group can read it ... and it is the server's own file` | The mode of an `--env`, `--front-env` or `--connection` file. For a link, the mode of its target counts. A pipe or a file that is too large is refused too. | Change the mode |
-| `<file> is readable by its group or others; it holds the secrets key` | The mode of the `--secrets-key` file | `chmod 600` |
+| `<file> is readable by its group or others; it holds the secrets key` | The mode of the `--secrets-key` file | `chmod 600`. If root owns it and the server is not root: `0640`, with the server's group. |
 | `<file>: not a secrets key (64 hex characters expected)` | A wrong or cut file | Use the file of `wasmkeep secrets new-key` |
 | `<tenant>/<app> has secrets in the bucket: give --secrets-key FILE, or --no-secrets to run with --env only` | The app has secrets, and the node has no key | Give the key |
 | `sealed with key <id>, which this node does not hold` | The wrong key | Give the right one, or both [during a key change](../deploy/deploying.md#change-the-secrets-key) |
@@ -229,8 +229,10 @@ the bucket. No WasmKeep command does that. X is not touched and goes on.
 
 **Do:**
 
-1. Remove the copied objects under Y's prefix in the bucket.
-2. Wait until Y sleeps, or drain its node. Y then starts again, empty.
+1. Move the copied objects out of Y's prefix in the bucket. Leave Y's own, if it
+   had any.
+2. Wait until Y sleeps, or drain its node. Y then starts again with its own
+   history, or empty. Check it with `cluster verify --actor`.
 3. **Look into the files `Y.db.replaced*` on the node before you delete them.**
    They may hold data that is nowhere else.
 

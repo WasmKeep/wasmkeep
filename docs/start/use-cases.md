@@ -94,8 +94,8 @@ For thousands of people in one room, read [Busy actors](../build/hot-actors.md).
 ## Rate limits and quotas
 
 One actor for each key holds the current window and its count. The count is
-exact, with no shared counter. An alarm closes the window. An idle key deletes
-itself, so unused keys cost nothing.
+exact, with no shared counter. An alarm closes the window. It can also delete
+the actor of an idle key, so unused keys cost nothing.
 
 ## Reminders, monitors and workflows
 
@@ -118,8 +118,8 @@ change](../build/what-saved-means.md#make-retries-safe).
 ## AI agents
 
 An agent keeps a conversation and waits a lot: for a model, a tool or a person.
-One actor for each conversation does this well. While it waits, it uses disk and
-not memory. Two messages to one conversation are handled in order.
+One actor for each conversation does this well. Between messages, it uses disk
+and not memory. Two messages to one conversation are handled in order.
 
 - **History and memory** are in the actor's SQLite database.
 - **Models and tools** are called over HTTP. Only public addresses are allowed
@@ -127,8 +127,8 @@ not memory. Two messages to one conversation are handled in order.
   `--allow-outbound`, and trust its private CA with `--outbound-ca`.
 - **Answers** go to the user over a WebSocket.
 - **Reminders and retries** are alarms.
-- **Agents that work together** use `actors.call`. A cycle of calls is refused,
-  so it cannot deadlock.
+- **Agents that work together** use `actors.call`. A cycle of calls ends with an
+  error, so no agent hangs forever.
 - **Spending limits** are a counter actor for each user or key.
 
 Know these limits:

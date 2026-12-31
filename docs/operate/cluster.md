@@ -95,7 +95,7 @@ so everyone in a room meets in one actor.
   it adds a snapshot of the whole database.
 - **A plain write can be lost** if the node dies before the upload ends. A
   durable write (`exec-durable`) returns once the bucket has it, and survives
-  the node. A class can choose other modes. See
+  the node. In a `peer-held` or `gated` class it can return earlier: see
   [What saved means](../build/what-saved-means.md).
 - **The bucket is the durable copy.** The local file is not synced to disk for
   each write. Start a node again on the same bucket and prefix: after a crash
@@ -148,7 +148,7 @@ variables.
 | `--ended-record-age-secs` | 86400 | How long the record of a deleted actor stays; 7200 at least |
 | `--local-copy-retention-secs` | 604800 | How long [unused local copies](#unused-local-copies) stay; 3600 at least, or `never` |
 | `--no-placement`, `--no-rebalance`, `--rebalance-by-load` | placement on, by load off | [Where actors run](failover-and-scaling.md#placement-at-wake-up) |
-| `--no-idle-compaction`, `--no-idle-sweep` | both run | Do not [compact the history](#history-in-the-bucket) of actors at rest |
+| `--no-idle-compaction`, `--no-idle-sweep` | both run | Do not [compact the history](#history-in-the-bucket) of actors at rest, or skip only the sweep for those that were missed |
 | `--no-lease-removal` | removed | Keep the leases of stopped nodes. By default the live nodes remove them after a day. |
 | `--no-witness` | on | Hold no writes for [other nodes](cluster-operations.md#the-witness-word) |
 | `--no-alarms` | alarms fire | Fire no alarms here. For a node on a [restored copy](backup-and-restore.md#try-a-change-on-a-copy). |
@@ -232,8 +232,8 @@ node id, lease and state. See
 
 ## History in the bucket
 
-Every write becomes an object in the bucket. The nodes delete what no restore
-needs, in the background:
+Every upload is an object in the bucket. The nodes delete what no restore needs,
+in the background:
 
 - **After a snapshot**, the history before it goes, once it is older than
   `--history-retention-secs` (one hour). Until then you can
@@ -245,8 +245,10 @@ needs, in the background:
   30 minutes finds most of these actors, and the others are cleaned after their
   next write and rest.
 - **When an actor is deleted**, its history goes at once, whatever the
-  retention. Two small objects and its record stay for a day
-  (`--ended-record-age-secs`). Then the name is unknown again.
+  retention. If that fails, some is left: [look for
+  copies](delete-a-persons-data.md#2-look-for-copies). Two small objects and its
+  record stay for a day (`--ended-record-age-secs`). Then the name is unknown
+  again.
 
 A node whose clock runs ahead keeps history for that much less.
 
@@ -315,13 +317,13 @@ find "$DATA_DIR/state" -type f -regextype posix-extended \
   awk '{ n++; b += $1 } END { print n+0, "files,", b+0, "bytes" }'
 ```
 
-Delete those last written more than 30 days ago. This is safe while the node
-runs. Do not use a plain `*.db.replaced*`: it could match the live database of
-an actor with such a name.
+Delete those set aside more than 30 days ago. Leave out `-delete` to look first.
+This is safe while the node runs. Do not use a plain `*.db.replaced*`: it could
+match the live database of an actor with such a name.
 
 ```bash
 find "$DATA_DIR/state" -type f -regextype posix-extended \
-  -regex '.*\.db\.replaced(\.[0-9]+)?(-wal|-shm)?' -mtime +30 -print -delete
+  -regex '.*\.db\.replaced(\.[0-9]+)?(-wal|-shm)?' -ctime +30 -print -delete
 ```
 
 ### Data written without a cluster

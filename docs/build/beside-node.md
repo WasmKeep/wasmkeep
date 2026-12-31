@@ -80,9 +80,9 @@ All your customers share it, because they all come from Node's address.
 
 ## Keep the actors private
 
-**Anyone who can reach this port can use another customer's allowance.** The
-example has `access = "open"`, which Node needs. With `internal`, Node gets a
-`403` too.
+**Anyone who can reach this port can use another customer's allowance, or choose
+its limit.** The example has `access = "open"`, which Node needs. With
+`internal`, Node gets a `403` too.
 
 - Let Node check the session, and use its customer ID as the actor name. Never
   take the name or the limit from the browser.

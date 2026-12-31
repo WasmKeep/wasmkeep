@@ -49,7 +49,7 @@ Always deploy the four room classes together, with one `config` file:
 
 | Setting | Meaning |
 | --- | --- |
-| `CONFIRM` | `true`: a message goes out only when it is safe. Default `false`: it goes out faster, but the last one or two uploads' worth can be lost if the node dies. Neither tells you that a client received the message |
+| `CONFIRM` | `true`: a message goes out only when it is safe. Default `false`: it goes out faster, but the last one or two uploads' worth can be lost if the node dies. The answer to a publish never means that the message is safe, or that a client has it |
 | `CAPACITY` | Sockets for each edge: 1 to 500, default 500 |
 | `HYSTERESIS_MS` | How long an edge stays empty before it is removed. Default 60000 |
 | `DIRECTORY` | The room's map, with `{name}` in it. Default `directory/bg:{name}`. Give the front's `join` the same one |
@@ -59,6 +59,9 @@ Always deploy the four room classes together, with one `config` file:
 A wrong value gives a `500` that names it. **A wrong setting name is not
 reported.** After a deploy, look at `GET /stats` of the pusher: it shows the
 settings in use. Two rooms with different settings need two sets of classes.
+
+`room.serve`, below, works only with the default `DIRECTORY`, no `EDGES`, and
+classes named `room` and `pusher`.
 
 ## Write the front
 
@@ -96,8 +99,9 @@ It is `room.serve` in Python, `room.Serve` in Go, `wk_rooms_serve` in C and
   creates the room. If every name is allowed, anybody can fill your bucket.
 - **Take the author from the session,** in `message`, never from what the page
   sent.
-- **`who` answers `401`, `403`, or a name.** Anything else is logged and gives a
-  `500`. It is not `async`: `actors.call` answers at once.
+- **`who` answers `401`, `403`, or `{ name }`,** with `write: true` to let them
+  publish. Anything else is logged and gives a `500`. It is not `async`:
+  `actors.call` answers at once.
 - **Other sites are refused.** With `origins` (`origin` in Rust) you can allow
   one. **A page of that site then acts as your user** in every room that `who`
   allows. Only add a site that you trust as your own, and never `null`. Your
@@ -105,8 +109,9 @@ It is `room.serve` in Python, `room.Serve` in Go, `wk_rooms_serve` in C and
 - **Your proxy must pass `Host` on.** If it cannot, name your own site in
   `origins`. With `X-Forwarded-Proto: https`, a page over `http` is another
   site.
-- **In a [channel](concepts.md#channels-several-actors-over-one-socket),** the
-  cookie is as old as the connection. Check that the session is still valid.
+- **In a [channel](concepts.md#channels-several-actors-over-one-socket),** name
+  `cookie` in the headers to keep. It is as old as the connection, so check that
+  the session is still valid.
 - A client publishes over HTTP, through the front. The socket only receives. A
   publish must have `content-type: application/json`. The SDK's client does this.
 
@@ -122,9 +127,9 @@ import { live } from "@wasmkeep/sdk/browser";
 const page = live("/rooms/lobby", async () => show(await load()));   // yours; page.close() ends it
 ```
 
-All pages load within 250 ms of a change. With thousands of pages, spread them
-more: `{ spread: 5000 }`. A load that fails is tried again, after at most 30
-seconds.
+All pages start to load within 250 ms of a change. With thousands of pages,
+spread them more: `{ spread: 5000 }`. A load that fails is tried again, after at
+most 30 seconds.
 
 **To show the messages,** for a chat or a feed:
 
@@ -220,8 +225,8 @@ and `wasmkeep_batched_waits_total{reason="age"}`
 ## When some clients cannot join, or hear nothing
 
 This can happen after you restored or deleted a pusher, an edge or the
-directory, and sometimes after you restored a whole app. No message is lost: the
-history has them all. The room repairs itself, in seconds after you restored the
+directory, and sometimes after you restored a whole app. The messages are still
+in the room's history. The room repairs itself, in seconds after you restored the
 pusher or the whole app, and in about a minute and a half otherwise.
 
 **To restore a room, restore only the room.** Leave its pusher, edges, relays

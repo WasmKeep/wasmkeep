@@ -43,9 +43,10 @@ version at a time with the guide in the Git tag of each release.
    wasmkeep cluster upgrade status --bucket s3://BUCKET/PREFIX
    ```
 
-3. **Move one node at a time**, also nodes that were offline. Wait for
-   `serving`, and check [every app](../deploy/several-apps.md), before you take
-   the next one.
+3. **Move one node at a time.** A node that is already stopped needs no drain:
+   install the new binary before you start it. Before you take the next one,
+   wait for `serving` on 0.31 and for a `200` from `/_wasmkeep/ready`, for
+   [every app](../deploy/several-apps.md).
 
    ```sh
    wasmkeep cluster drain node-b --bucket s3://BUCKET/PREFIX
@@ -183,14 +184,15 @@ wasmkeep cluster upgrade finalize --bucket s3://wasmkeep-demo --yes
 ### `cluster upgrade status`
 
 It shows the floor, each node's version, what blocks a finalize, and whether a
-node of the version that you ask with would start.
+node of the version that you ask with would start. The exit code is that of the
+worst app, and 1 if such a node would not start.
 
 | State | Meaning | Exit code |
 | --- | --- | --- |
 | `one version` | Nothing to do | 0 |
 | `mixed` | An upgrade is under way | 3 |
 | `finalize pending` | Every live node runs the new version. The floor is still the old one. | 3 |
-| `no live node` | Every node is stopped | 3 |
+| `no live node` | No node is live. One that shows `stale` may still run. | 3 |
 | `node below the floor` | An older node is live, which should not be. Stop it. | 1 |
 | `refused` | The floor cannot be read, or is not supported | 1 |
 
@@ -214,7 +216,7 @@ Before you fence a node, **make sure that its process has ended**.
 | `no node of this app is live or registered under this prefix ...` | Start a node of the app, then finalize |
 | `live nodes run a newer version than this ...` | Finalize with that version's `wasmkeep` |
 | After the wait, with exit code 1: `objects under nodes/ do not decode at the listing after the write ...` | Find what writes each object and stop it, then remove the object as above. The floor stays. |
-| After the wait, with exit code 1: `nodes older than the floor 0.31 are live ...` | A 0.30 node started meanwhile. Stop it. The floor stays. |
+| After the wait, with exit code 1: `nodes older than the floor 0.31 are live ...` | A 0.30 node started meanwhile. Stop it, or fence it if it is gone. The floor stays. |
 
 ### Commands and the floor
 

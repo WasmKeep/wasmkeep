@@ -13,6 +13,8 @@ of your [`wasmkeep.toml`](../reference/project-file.md).
 
 ## Write a test
 
+These tests are for the app in [`examples/orders`](../../examples/orders).
+
 **Rust:**
 
 ```toml
@@ -26,79 +28,90 @@ use wasmkeep_sdk::test_kit::{After, TestApp, every_death};
 #[test]
 fn an_order_sent_again_is_kept_once() {
     let app = TestApp::start("wasmkeep.toml");
-    let order = || app.post("/orders").header("idempotency-key", "k1").body("tea").send();
+    let order = || app.post("/actor/orders/main").header("idempotency-key", "k1").body("tea").send();
     app.node_dies(After::Save("orders/main")); // at its next durable write, once
     assert!(order().is_err());                  // no answer: it may have happened
     assert_eq!(order().unwrap().status(), 200); // on a new node, with an empty disk
-    assert_eq!(app.get("/orders").send().unwrap().text(), "tea\n");
+    assert_eq!(app.get("/actor/orders/main").send().unwrap().text(), "tea\n");
 }
 ```
 
-**TypeScript**, with any test runner:
+**TypeScript**, with any test runner, here Node's:
 
 ```ts
+import assert from "node:assert/strict";
+import { test } from "node:test";
 import { TestApp, everyDeath } from "@wasmkeep/sdk/test-kit";
 
 test("an order sent again is kept once", async () => {
   await using app = await TestApp.start("wasmkeep.toml");
   const order = () =>
-    app.fetch("/orders", { method: "POST", headers: { "idempotency-key": "k1" }, body: "tea" });
+    app.fetch("/actor/orders/main", { method: "POST", headers: { "idempotency-key": "k1" }, body: "tea" });
   await app.nodeDies({ after: "save", actor: "orders/main" });
   await assert.rejects(order());
   assert.equal((await order()).status, 200);
-  assert.equal(await (await app.fetch("/orders")).text(), "tea\n");
+  assert.equal(await (await app.fetch("/actor/orders/main")).text(), "tea\n");
 });
 ```
 
-**Python**, with any test runner:
+**Python**, with any test runner, here pytest:
 
 ```python
+import pytest
 from wasmkeep.test_kit import NoAnswer, TestApp
 
 def test_an_order_sent_again_is_kept_once():
     with TestApp("wasmkeep.toml") as app:
-        order = lambda: app.post("/orders", "tea", {"idempotency-key": "k1"})
+        order = lambda: app.post("/actor/orders/main", "tea", {"idempotency-key": "k1"})
         app.node_dies(after="save", actor="orders/main")
         with pytest.raises(NoAnswer):
             order()
         assert order().status == 200
-        assert app.get("/orders").text() == "tea\n"
+        assert app.get("/actor/orders/main").text() == "tea\n"
 ```
 
 **Go**, with `go test`:
 
 ```go
-import "github.com/wasmkeep/wasmkeep/sdks/go/testkit"
+package orders_test
+
+import (
+	"testing"
+
+	"github.com/wasmkeep/wasmkeep/sdks/go/testkit"
+)
 
 func TestAnOrderSentAgainIsKeptOnce(t *testing.T) {
 	app := testkit.Start(t, "wasmkeep.toml")
-	order := testkit.Request{Method: "POST", Path: "/orders", Body: "tea",
+	order := testkit.Request{Method: "POST", Path: "/actor/orders/main", Body: "tea",
 		Header: map[string]string{"idempotency-key": "k1"}}
 	app.NodeDies(testkit.AfterSave, "orders/main")
 	if _, err := app.Send(order); err == nil {
 		t.Fatal("an answer")
 	}
 	app.SendUntilAnswered(order)
-	if all := app.SendUntilAnswered(testkit.Request{Path: "/orders"}).Text(); all != "tea\n" {
+	if all := app.SendUntilAnswered(testkit.Request{Path: "/actor/orders/main"}).Text(); all != "tea\n" {
 		t.Fatal(all)
 	}
 }
 ```
 
-**Zig**, with `zig test` and `--dep test_kit -Mtest_kit=PATH/test_kit.zig`:
+**Zig**, with
+`zig test --dep test_kit -Mroot=orders.zig -Mtest_kit=PATH/test_kit.zig`:
 
 ```zig
+const std = @import("std");
 const kit = @import("test_kit");
 const key = [_]std.http.Header{.{ .name = "idempotency-key", .value = "k1" }};
 
 test "an order sent again is kept once" {
     try kit.withApp("wasmkeep.toml", .{}, {}, struct {
         fn run(_: void, app: *kit.App) !void {
-            const order: kit.Request = .{ .method = .POST, .path = "/orders", .headers = &key, .body = "tea" };
+            const order: kit.Request = .{ .method = .POST, .path = "/actor/orders/main", .headers = &key, .body = "tea" };
             try app.nodeDies(.after_save, "orders/main");
             try std.testing.expectError(error.NoAnswer, app.send(order));
             _ = try app.sendUntilAnswered(order);
-            const all = try app.sendUntilAnswered(.{ .path = "/orders" });
+            const all = try app.sendUntilAnswered(.{ .path = "/actor/orders/main" });
             try std.testing.expectEqualStrings("tea\n", all.body);
         }
     }.run);
@@ -109,18 +122,19 @@ test "an order sent again is kept once" {
 returns 0 when all is well.
 
 ```c
+#include <string.h>
 #include "wasmkeep_test_kit.h"
 
 static int an_order_sent_again_is_kept_once(wk_test_app *app, void *data) {
   (void)data;
   wk_test_request order = {
-      .method = "POST", .path = "/orders", .headers = "idempotency-key: k1\r\n", .body = "tea"};
+      .method = "POST", .path = "/actor/orders/main", .headers = "idempotency-key: k1\r\n", .body = "tea"};
   wk_test_response r;
   wk_test_node_dies(app, WK_AFTER_SAVE, "orders/main");
   if (wk_test_send(app, &order, &r) == 0) return 1; /* no answer: it may have happened */
   if (wk_test_send_until_answered(app, &order, &r) != 0) return 1;
   wk_test_response_free(&r);
-  if (wk_test_get_until_answered(app, "/orders", &r) != 0) return 1;
+  if (wk_test_get_until_answered(app, "/actor/orders/main", &r) != 0) return 1;
   int wrong = strcmp(r.body, "tea\n") != 0;
   wk_test_response_free(&r);
   return wrong;
@@ -158,17 +172,17 @@ each write, once with a death before it and once after:
 
 ```rust
 every_death("wasmkeep.toml", |app| {
-    let order = app.post("/orders").header("idempotency-key", "k1").body("tea");
+    let order = app.post("/actor/orders/main").header("idempotency-key", "k1").body("tea");
     assert_eq!(order.send_until_answered().status(), 200); // as a client does
-    assert_eq!(app.get("/orders").send_until_answered().text(), "tea\n");
+    assert_eq!(app.get("/actor/orders/main").send_until_answered().text(), "tea\n");
 });
 ```
 
 ```ts
 await everyDeath("wasmkeep.toml", async (app) => {
   const order = { method: "POST", headers: { "idempotency-key": "k1" }, body: "tea" };
-  assert.equal((await app.fetchUntilAnswered("/orders", order)).status, 200); // as a client does
-  assert.equal(await (await app.fetchUntilAnswered("/orders")).text(), "tea\n");
+  assert.equal((await app.fetchUntilAnswered("/actor/orders/main", order)).status, 200); // as a client does
+  assert.equal(await (await app.fetchUntilAnswered("/actor/orders/main")).text(), "tea\n");
 });
 ```
 
@@ -176,8 +190,9 @@ A failure says where:
 `the node died after save 1 of 1 was in the bucket, one of orders/main`. Each
 run takes about 3 seconds, so a test with ten writes takes a minute.
 
-**The test must save the same things each time.** Do not use random numbers of
-requests, or an alarm that may or may not come. Otherwise it fails and says so.
+**Each actor must save the same number of times in each run.** Do not use random
+numbers of requests, or an alarm that may or may not come. Otherwise the test
+fails and says so.
 
 For a class with [`writes = "batched"`](what-saved-means.md#batched-writes), use
 `TestApp` and one death at a time. A `peer-held` class behaves as `strict` here,
@@ -189,7 +204,8 @@ shows what goes wrong without the ID.
 ## An app with a front, or with secrets
 
 Requests go to the front, as a client's do. Name the actor as the front calls
-it, such as `todos/alice`. Values come from `.env.local`, or from the test:
+it, such as `todos/alice`. Values come from `.env.local`, or from the test,
+which wins:
 
 ```rust
 let shop = Project::at("..").value("TOKENS", "alice:0123456789abcdef0123456789abcdef");

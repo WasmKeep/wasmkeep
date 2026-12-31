@@ -29,8 +29,9 @@ Open <http://127.0.0.1:8080/>. Stop with Ctrl-C.
 
 To put it online, you need an [S3-compatible bucket](../deploy/buckets.md) and
 [your provider's
-variables](../deploy/buckets.md#connection-settings-by-provider). Use your
-bucket's name, check the list of files, and type `y`:
+variables](../deploy/buckets.md#connection-settings-by-provider). Give a new site
+its own `name`: a deploy replaces the app that has it. Use your bucket's name,
+check the list of files, and type `y`:
 
 ```bash
 wasmkeep deploy --bucket s3://my-bucket/wasmkeep
@@ -131,8 +132,8 @@ For your own code on some paths, add a [front](../start/first-app.md) and
    `--app acme/site`, and the same bucket and prefix as in the deploy.
 2. Add HTTPS, with a proxy or [in WasmKeep](../deploy/https.md).
 
-Without a bucket, `wasmkeep serve --project .` serves the folder as `dev` does,
-without compression.
+Without a bucket, build the site, then run `wasmkeep serve --project .`. It
+serves the folder without compression. Restart it after each build.
 
 To [deploy from GitHub Actions](../deploy/from-github.md), package
 `wasmkeep.toml` and the built folder, and set `yes: 'true'` on the action.
