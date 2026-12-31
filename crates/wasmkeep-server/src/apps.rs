@@ -211,6 +211,14 @@ impl Writes {
         }
     }
 
+    /// Whether the class's commits share uploads behind its events (ADR
+    /// 0034): a `batched` class, and a `gated` one (ADR 0067), which is a
+    /// batched hold with a gate in front of what leaves the actor.
+    #[must_use]
+    pub fn shares_uploads(self) -> bool {
+        matches!(self, Self::Batched | Self::Gated)
+    }
+
     /// `strict`, `batched`, `peer-held` or `gated`.
     ///
     /// # Errors

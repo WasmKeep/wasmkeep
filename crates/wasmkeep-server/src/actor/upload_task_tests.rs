@@ -21,11 +21,11 @@ use super::*;
 /// A bucket whose segment uploads wait while the gate is shut, but for the
 /// ones let through one by one.
 #[derive(Debug)]
-struct Gated {
+pub(super) struct Gated {
     inner: object_store::memory::InMemory,
-    open: tokio::sync::watch::Sender<bool>,
+    pub(super) open: tokio::sync::watch::Sender<bool>,
     /// Uploads that may pass a shut gate.
-    passes: tokio::sync::watch::Sender<usize>,
+    pub(super) passes: tokio::sync::watch::Sender<usize>,
 }
 
 impl std::fmt::Display for Gated {
@@ -111,13 +111,13 @@ impl ObjectStore for Gated {
     }
 }
 
-struct Fixture {
-    gated: Arc<Gated>,
-    mailboxes: Mailboxes<ActorState>,
+pub(super) struct Fixture {
+    pub(super) gated: Arc<Gated>,
+    pub(super) mailboxes: Mailboxes<ActorState>,
     _dir: tempfile::TempDir,
 }
 
-async fn fixture() -> Fixture {
+pub(super) async fn fixture() -> Fixture {
     let gated = Arc::new(Gated {
         inner: object_store::memory::InMemory::new(),
         open: tokio::sync::watch::Sender::new(true),
@@ -148,7 +148,7 @@ async fn fixture() -> Fixture {
 
 impl Gated {
     /// The transaction ids of `name`'s segments in the bucket.
-    async fn segments(&self, name: &str) -> Vec<u64> {
+    pub(super) async fn segments(&self, name: &str) -> Vec<u64> {
         let mut found: Vec<u64> = self
             .inner
             .list(None)
@@ -166,7 +166,7 @@ impl Gated {
     }
 
     /// Waits for an upload to reach the shut gate.
-    async fn upload_at_the_gate(&self) {
+    pub(super) async fn upload_at_the_gate(&self) {
         let started = std::time::Instant::now();
         while self.open.receiver_count() == 0 {
             assert!(
@@ -179,7 +179,7 @@ impl Gated {
 }
 
 /// An event's write and its end: a row, its boundary, the replica told.
-async fn write(s: &mut ActorState) -> WalBoundary {
+pub(super) async fn write(s: &mut ActorState) -> WalBoundary {
     let db = s.db.as_mut().unwrap();
     db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
     let b = db.mark_boundary().unwrap().unwrap();
@@ -192,7 +192,7 @@ async fn write(s: &mut ActorState) -> WalBoundary {
 }
 
 /// The mailbox's capture at an event's end, with the driver of its segment.
-async fn capture(s: &mut ActorState) {
+pub(super) async fn capture(s: &mut ActorState) {
     let (slot, completion) = (s.batched_replica().unwrap(), s.completion());
     let db = s.db.as_mut().unwrap();
     assert!(

@@ -30,6 +30,10 @@ impl std::fmt::Display for Cut {
     }
 }
 
+/// How long a boundary in the middle of a gated event waits to start its
+/// capture (ADR 0067, section 1).
+const BOUNDARY_WAIT: Duration = Duration::from_millis(100);
+
 /// Runs a guest call under the wall-clock limit and, in a cluster, only
 /// while this node holds the actor's lease. Dropping the call stops the
 /// guest; callers treat a cut like a trap and discard the instance.
@@ -45,7 +49,7 @@ pub(super) async fn limit<F: std::future::Future>(
             .as_ref()
             .is_none_or(crate::cluster::LeaseView::is_valid)
     };
-    let batched = held.filter(|h| h.writes() == crate::apps::Writes::Batched);
+    let batched = held.filter(|h| h.writes().shares_uploads());
     let flag = match batched {
         Some(h) => match h.replica() {
             Some(r) => Some(r.lock().await.failure_flag()),
@@ -269,6 +273,17 @@ impl ActorHost {
                 .await?;
             return Ok(r.map_err(from_db_error));
         };
+        // A gated hold: `exec`, and a boundary (ADR 0067, section 3). `ok`
+        // once committed on this node: nobody outside learns of it before
+        // the bucket has it, since all that leaves waits at the gate.
+        if self.gate().is_some() {
+            let changed = self
+                .with_guest_db(move |db| db.exec_commit(&sql, &params))
+                .await?;
+            self.gate_touched();
+            self.gate_boundary().await;
+            return Ok(changed.map_err(from_db_error));
+        }
         // A batched hold: `exec` and then `flush` (ADR 0034, section 4).
         if let Some(slot) = self.batched_slot() {
             let changed = self
@@ -529,6 +544,67 @@ impl ActorHost {
             .flush_seconds
             .observe(started.elapsed());
         flushed.map_err(|e| e.to_sql())
+    }
+
+    /// The gate of the running event's hold, if it is gated (ADR 0067).
+    pub(super) fn gate(&self) -> Option<&crate::replica::Gate> {
+        self.batched.as_ref()?.gate.as_ref()
+    }
+
+    /// The guest's database may have changed, or a transaction may be open
+    /// (ADR 0067, section 1): what the host takes from the guest from now
+    /// on has the next boundary as its position.
+    pub(super) fn gate_touched(&self) {
+        if let Some(gate) = self.gate() {
+            gate.touched();
+        }
+    }
+
+    /// A boundary where the database stands, under a gated hold, and its
+    /// upload begun if none is under way. Nothing inside an open
+    /// transaction: no boundary can be marked there, and what is taken
+    /// meanwhile waits for the next one. A failure stops replication, and
+    /// that cuts the event.
+    pub(super) async fn gate_boundary(&mut self) {
+        let Some(batched) = &self.batched else {
+            return;
+        };
+        if batched.gate.is_none() {
+            return;
+        }
+        let (until, completion) = (batched.flush_until, batched.completion.clone());
+        let Some(slot) = self.replica.clone() else {
+            return;
+        };
+        if self.drain_db().await.is_err() || self.db.as_ref().is_none_or(|db| db.in_transaction()) {
+            return;
+        }
+        // The guest waits here for no upload, and for room in the node's
+        // budget only a moment: without room the capture is the upload
+        // task's when the segment in flight lands, or the event's end's.
+        let until = until.min(tokio::time::Instant::now() + BOUNDARY_WAIT);
+        let mut db = uploads::DbAt::Host(self);
+        let _ = uploads::boundary_here(&slot, &mut db, Some(&completion), until).await;
+    }
+
+    /// After a statement of the guest, or a host function that writes its
+    /// database, under a gated hold: the database may have changed, and
+    /// once the guest has set its answer each commit is a boundary.
+    pub(super) async fn gate_after_statement(&mut self) {
+        self.gate_touched();
+        if self.batched.as_ref().is_some_and(|b| b.answer_set) {
+            self.gate_boundary().await;
+        }
+    }
+
+    /// The guest sets its answer (ADR 0067, section 1): a boundary here,
+    /// so that the answer waits for the commits before it and for no
+    /// later one.
+    pub(super) async fn answer_set(&mut self) {
+        if let Some(batched) = self.batched.as_mut() {
+            batched.answer_set = true;
+        }
+        self.gate_boundary().await;
     }
 
     /// The batched hold's replica, if the running event's hold is batched.
@@ -989,6 +1065,7 @@ impl storage::Host for ActorHost {
         }
         let params = params.into_iter().map(to_db).collect::<Vec<_>>();
         let r = self.with_guest_db(move |db| db.exec(&sql, &params)).await?;
+        self.gate_after_statement().await;
         Ok(r.map_err(from_db_error))
     }
 
@@ -1028,6 +1105,8 @@ impl storage::Host for ActorHost {
         let r = self
             .with_guest_db(move |db| db.query(&sql, &params))
             .await?;
+        // A statement given to `query` may write.
+        self.gate_after_statement().await;
         Ok(r.map(|rows| Rows {
             columns: rows.columns,
             values: rows
@@ -1078,7 +1157,9 @@ impl alarms::Host for ActorHost {
             db.set_meta(ALARM_FAILURES_KEY, "0")
         })
         .await?
-        .map_err(|e| wasmtime::format_err!("set-alarm: {e}"))
+        .map_err(|e| wasmtime::format_err!("set-alarm: {e}"))?;
+        self.gate_after_statement().await;
+        Ok(())
     }
 
     async fn get_alarm(&mut self) -> wasmtime::Result<Option<u64>> {
@@ -1114,7 +1195,9 @@ impl alarms::Host for ActorHost {
             db.set_meta(ALARM_FAILURES_KEY, "0")
         })
         .await?
-        .map_err(|e| wasmtime::format_err!("clear-alarm: {e}"))
+        .map_err(|e| wasmtime::format_err!("clear-alarm: {e}"))?;
+        self.gate_after_statement().await;
+        Ok(())
     }
 }
 

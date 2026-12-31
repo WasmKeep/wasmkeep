@@ -56,6 +56,7 @@ mod deploys;
 mod disk;
 mod drain;
 mod expiry;
+mod gated;
 mod old_files;
 pub(crate) use disk::{disk_is_low, disk_space};
 pub(crate) use expiry::DeletedRecords;
@@ -2120,6 +2121,13 @@ struct BatchedEvent {
     /// The event's wall less one second.
     flush_until: tokio::time::Instant,
     completion: uploads::Completion,
+    /// The hold's gate, if it is gated (ADR 0067): told when the guest's
+    /// database may have changed, and asked for the position of what the
+    /// event sends.
+    gate: Option<crate::replica::Gate>,
+    /// The guest set its answer in this event: each commit after it is a
+    /// boundary (ADR 0067, section 1).
+    answer_set: bool,
 }
 
 type ServiceSlot = Arc<std::sync::OnceLock<std::sync::Weak<ServiceInner>>>;
@@ -2209,6 +2217,8 @@ mod tests;
 mod admission_tests;
 #[cfg(test)]
 mod batched_state_tests;
+#[cfg(test)]
+mod gate_tests;
 #[cfg(test)]
 mod idle_state_tests;
 #[cfg(test)]

@@ -2,8 +2,9 @@
 
 - Status: proposed, 2026-12-29. **Its first step is built** (2026-12-30): the capture by the upload task of
   [section 4](#4-a-capture-does-not-wait-for-the-running-event), for `batched` classes, [as written below](#as-built). The mode
-  `gated` and the held answers are not built. There is a model of it, `sim/tests/madsim_gated.rs`, and it
-  [changed the design](#what-the-model-changed).
+  `gated`, its gate and the held answers are built too, as a preview, [as written below](#as-built-the-mode-and-the-gate);
+  the flush in front of every other way out is not, so **a gated class is not safe to use yet**. There is a model of it,
+  `sim/tests/madsim_gated.rs`, and it [changed the design](#what-the-model-changed).
 - Issue: [#816](https://github.com/WasmKeep/wasmkeep/issues/816)
 - Follows: [ADR 0007](0007-replication-protocol.md) (the acknowledgement rule),
   [ADR 0034](0034-batched-plain-writes.md) (one segment in flight; it reserved the name
@@ -387,6 +388,72 @@ tried on the server's code, and works. The host links its own `[static]response-
 there, and hands the answer on. A guest built for an older 0.2 release gets it too. An answer set between two commits of one event got
 the position between them. The mark took some tenths of a millisecond at most in a debug build, and the cluster tests that were run passed with it in place.
 One case is left, an answer set inside a transaction: section 1 has the rule for it.
+
+## As built: the mode and the gate
+
+Built on 2026-12-30, for classes whose component is of WASI 0.2. Where the text above was silent or turned out wrong, the
+safe side was taken, and it is said here (**amended**).
+
+**The name.** `writes = "gated"` in the project file, `--writes CLASS=gated` at a deploy and at `serve`. A version with
+such a class is a manifest 12 (`writes <class> gated`), from 0.30: refused below that floor, and while a live node does not
+say the word `gated`, which a node says from 0.30 on. With jobs it needs what manifest 11 needs too. A component of WASI 0.3
+is refused in such a class by the deploy; given to a node itself (`serve --actor`) it runs strict, and the node says so.
+
+**The gate** is the replica's, so one hold's (G5). It keeps the boundaries of the hold and what the bucket has of them.
+
+- *Where it opens.* The upload task opens it with the outcome that it records, when the PUT ended while the hold was
+  valid (G2). **Amended:** not when the sidecar is written, which waits for the mailbox: the sidecar says what the local
+  file is, and no answer rests on it. What the mailbox acknowledges itself (a flush, a snapshot) opens it as well.
+- *Positions.* The gate knows the last boundary, and whether the guest's database may hold more than that boundary
+  covers. **Amended:** it may after *any* statement of the guest, a `query` too (a statement given to it may write), and
+  after `set-alarm` and `clear-alarm`. What the host takes from the guest then has the next boundary as its position, as
+  section 1 says for an open transaction. So the rule does not rest on knowing which statement committed.
+- *Boundaries inside an event:* where the guest sets its answer (the host links its own `response-outparam.set` over the
+  library's), at `exec-durable`, and after each statement once the answer is set, unless a transaction is open. Each
+  starts its upload at once if none is under way. Without the host's own function an answer would still be held, until
+  the event's end.
+- *What was restored* (G8). **Amended:** a hold gates only if it found that its app goes by its ownership records
+  ([ADR 0068](0068-which-history-is-an-actors.md), section 6). Then what it restored is settled, or the activation wrote
+  the record once more before any guest code, and the gate opens to it at the first event. A hold that did not find so
+  cannot tell when a restored row may be told: it runs **strict** for as long as it lives, which holds every answer behind
+  its upload too, and says so in the log. An app at the floor of 0.30 goes by its records but for the moment after its
+  upgrade.
+- *When nothing more opens:* the hold ended (its gate shuts before the release is sent, G4), an upload failed, the
+  capture started again before the boundary was acknowledged, or the lease ran out. A wait looks at the lease four times
+  a second, since a hold that lapsed with nothing in flight has no upload left to fail. What the bucket has still goes.
+
+**The answers.** A task of its own carries each answer from the event to its caller: the head, then each frame, each
+once the gate is open to its position, in order (G9). The caller's sender is used once (G3).
+
+- The body is read on while its head waits, up to 1 MiB. A frame's position is taken when it is read, which is at or after
+  the moment when the guest wrote it.
+- **Amended:** an error that the guest sets in place of a response is held like a head. So is the host's answer for an
+  event that ran and set none (a trap, a cut): it waits for the event's last boundary. What the host answers before guest
+  code ran goes at once.
+- A failed answer is the host's `503` with `x-wasmkeep-outcome: unknown` (G7). A body that had begun breaks off after
+  the frames that went.
+- The bounds of section 5 count an answer from the moment when the host takes it until its body has ended, with its header
+  bytes and 256 bytes more, and the frames that wait. While they are reached the event waits at its end, and captures what
+  the upload task left to the mailbox.
+
+**`exec-durable`** commits, marks a boundary and starts its upload. `flush` is not changed. **A change of mode** between
+`batched` and `gated` waits for a flushed barrier, as one to `strict` does.
+
+**Measured,** on two nodes in one process with 100 ms added to each upload, eight writers (`exec-durable`) and four
+readers of one actor, each sending its next request when it has its answer, for four seconds
+(`measure_strict_against_gated`, a debug build): `strict` 11.2 writes a second, each after 824 ms at the median, and 5.2
+reads a second, each after 824 ms. `gated` 40.2 writes a second, each after 203 ms, and 22.2 reads a second, each after
+203 ms. The table of "What it gives" says 40 writes a second and 200 ms for eight callers at 100 ms.
+
+**Not built yet,** and decided for when it is:
+
+- The flush in front of each other way out, and the closed list.
+- **Amended:** a way out *inside an open transaction* is refused, and the event traps. No boundary can be marked there, so
+  the commits before the transaction cannot be flushed. A guest commits before it calls out.
+- **Amended:** *once an event has used a way out, each of its later commits flushes in place.* A request body, a stream
+  or a transaction of a connector stays open after the call that opened it, and what the guest writes into it later would
+  leave without a flush of its own.
+- The metrics, the guide, and the text of `exec-durable` in the interface and in every SDK.
 
 ## The model, before the code
 

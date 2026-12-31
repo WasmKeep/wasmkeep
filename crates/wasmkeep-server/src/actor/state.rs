@@ -1404,6 +1404,17 @@ impl ActorState {
             }
             return None;
         }
+        // Under a gated hold what the event answers goes through the gate
+        // (ADR 0067, section 2): a task of its own carries it to the
+        // caller, piece by piece, and is told how the event ended if it
+        // answered nothing.
+        let (response_tx, carried) = match self.held.as_ref().and_then(Held::gate) {
+            Some(gate) => {
+                let carried = super::gated::carry(gate, response_tx);
+                (carried.answer, Some(carried.ended))
+            }
+            None => (response_tx, None),
+        };
         let admission = self.job_guard(&req);
         let Some(live) = self.live.as_mut() else {
             let _ = response_tx.send(Outcome::Failed("actor not ready".into()));
@@ -1500,6 +1511,12 @@ impl ActorState {
             crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %crate::logging::text(e), "guest trapped; instance discarded");
         }
         self.finish_event(result.is_err()).await;
+        // The host's answer for an event that ran and set none is held as
+        // the guest's would be, behind the event's own writes.
+        if let Some(carried) = carried {
+            let _ = carried.send(ended);
+            return None;
+        }
         ended
     }
 
@@ -1558,10 +1575,23 @@ impl ActorState {
         let stop = if self
             .held
             .as_ref()
-            .is_some_and(|h| h.writes() == crate::apps::Writes::Batched)
+            .is_some_and(|h| h.writes().shares_uploads())
         {
             match self.replica() {
-                Some(replica) => Some(replica.lock().await.failure_flag()),
+                Some(replica) => {
+                    let replica = replica.lock().await;
+                    // ADR 0067, G8: what the hold restored may be told once
+                    // no earlier hold can change it. It is settled, or the
+                    // activation wrote the hold's record again before any
+                    // guest code ran (ADR 0068, section 3). Until then the
+                    // gate stays shut to it.
+                    if !replica.unanchored().1
+                        && let Some(gate) = self.held.as_ref().and_then(Held::gate)
+                    {
+                        gate.base_settled();
+                    }
+                    Some(replica.failure_flag())
+                }
                 None => None,
             }
         } else {
@@ -1580,6 +1610,8 @@ impl ActorState {
         let batched = stop.is_some().then(|| BatchedEvent {
             flush_until: tokio::time::Instant::now() + wall.saturating_sub(Duration::from_secs(1)),
             completion: self.completion(),
+            gate: self.held.as_ref().and_then(Held::gate),
+            answer_set: false,
         });
         if let Some(live) = self.live.as_mut() {
             let host = live.store.data_mut();

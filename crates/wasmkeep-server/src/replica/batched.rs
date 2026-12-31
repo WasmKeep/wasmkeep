@@ -349,6 +349,9 @@ pub(super) struct Shared {
     /// ([`Replica::count_marked`]): what a hold that ends counts as dropped,
     /// read without the replica's lock ([`Unacknowledged`]).
     marked: std::sync::atomic::AtomicU64,
+    /// The gate of a `gated` hold (ADR 0067). Kept by every hold that
+    /// shares uploads; only a gated one has anybody wait at it.
+    pub(super) gate: super::gate::Cell,
 }
 
 /// The events a batched hold committed and has not seen acknowledged, read
@@ -384,6 +387,7 @@ impl Shared {
             in_flight_bytes: std::sync::atomic::AtomicU64::new(0),
             turns: watch::Sender::new(0),
             marked: std::sync::atomic::AtomicU64::new(0),
+            gate: super::gate::Cell::new(),
         }
     }
 
@@ -424,10 +428,10 @@ struct Flight {
 
 /// Acknowledged prefixes for every capture session seen by this hold.
 #[derive(Debug, Clone, Default)]
-struct Acked {
-    prefixes: std::collections::BTreeMap<u64, u64>,
+pub(super) struct Acked {
+    pub(super) prefixes: std::collections::BTreeMap<u64, u64>,
     current: Option<u64>,
-    closed: std::collections::BTreeSet<u64>,
+    pub(super) closed: std::collections::BTreeSet<u64>,
 }
 impl Acked {
     fn covers(&self, boundary: WalBoundary) -> bool {
@@ -1244,6 +1248,23 @@ impl Replica {
         self.fail(failure.to_string());
     }
 
+    /// The hold's gate (ADR 0067).
+    pub(crate) fn gate(&self) -> super::gate::Gate {
+        super::gate::Gate::new(
+            Arc::clone(&self.batched.shared),
+            self.batched.acked.subscribe(),
+            self.lease.clone(),
+        )
+    }
+
+    /// The database stands at a boundary: the one just marked, or the last
+    /// one if nothing was committed since. Told to the gate with every
+    /// mark, so that what was taken from the guest meanwhile has its
+    /// position.
+    pub(crate) fn settle_gate(&mut self, marked: Option<WalBoundary>) {
+        self.batched.shared.gate.settled(marked);
+    }
+
     /// Whether the acknowledged head covers the boundary `sequence`
     /// (`WalBoundary::sequence`): every commit up to it is in the bucket,
     /// uploaded while this hold was valid, and the sidecar says so.
@@ -1530,6 +1551,7 @@ impl Ticket {
             shared: Arc::clone(&self.shared),
             id,
             post_apply,
+            end: Some(self.plan.boundary),
             recorded: false,
         };
         self.shared
@@ -1604,6 +1626,9 @@ struct Outcome {
     shared: Arc<Shared>,
     id: SegmentId,
     post_apply: DbChecksum,
+    /// The last boundary the segment carries: where the gate opens to
+    /// when the bucket has it (ADR 0067, G2).
+    end: Option<WalBoundary>,
     recorded: bool,
 }
 
@@ -1612,6 +1637,12 @@ impl Outcome {
         self.recorded = true;
         match sent {
             Ok(()) => {
+                // The upload ended while the hold was valid (`sent` says
+                // so, ADR 0007): the gate opens here, by the task that saw
+                // it, whatever the mailbox does meanwhile.
+                if let Some(end) = self.end {
+                    self.shared.gate.opened(end);
+                }
                 self.shared.slot.send_replace(Slot::Landed {
                     id: self.id,
                     post_apply: self.post_apply,
@@ -1673,6 +1704,7 @@ mod tests {
             shared: Arc::clone(&shared),
             id,
             post_apply: DbChecksum::default(),
+            end: None,
             recorded: false,
         };
         shared.slot.send_replace(Slot::Uploading {

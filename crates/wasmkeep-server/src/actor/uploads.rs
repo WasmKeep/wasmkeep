@@ -458,18 +458,24 @@ async fn mark(slot: &SharedReplica, db: &mut DbAt<'_>) -> Result<Option<WalBound
             // a segment ending there lists (ADR 0034, section 9).
             let marked = db.mark_boundary().map_err(|e| format!("boundary: {e}"))?;
             match marked {
-                Some(b) => Ok(Some((b, named_entry(db)?))),
-                None => Ok(None),
+                Some(b) => Ok(Some(Some((b, named_entry(db)?)))),
+                None => Ok(Some(None)),
             }
         })
         .await?
         .transpose()?
         .flatten();
+    // `None`: no database, or none that captures. Nothing says then where
+    // the database stands, so the gate of a gated hold is told nothing, and
+    // what waits for the next boundary goes on waiting (ADR 0067, G1).
+    let Some(marked) = marked else {
+        return Ok(None);
+    };
+    let mut replica = slot.lock().await;
     if let Some((boundary, named)) = &marked {
-        slot.lock()
-            .await
-            .note_named_boundary(*boundary, std::time::Instant::now(), named.clone());
+        replica.note_named_boundary(*boundary, std::time::Instant::now(), named.clone());
     }
+    replica.settle_gate(marked.as_ref().map(|(b, _)| *b));
     Ok(marked.map(|(b, _)| b))
 }
 
@@ -681,6 +687,59 @@ pub(super) async fn hold_at_event_end(
     }
 }
 
+/// The wait at the end of a gated hold's event while its gate is full (ADR
+/// 0067, section 5): 1,024 answers or 4 MiB of one actor, 64 MiB of the
+/// process. So a slow bucket ends in the actor's queue, not in memory.
+/// What the upload task leaves to the mailbox is captured here meanwhile,
+/// or nothing would free the room. Ends at a clean stop's deadline, and
+/// when nothing more opens (the step after gives the actor up).
+pub(super) async fn hold_for_gate_room(
+    slot: &SharedReplica,
+    db: &mut DbAt<'_>,
+    completion: &Completion,
+    gate: &crate::replica::Gate,
+    stop: Option<tokio::time::Instant>,
+) -> Result<(), String> {
+    loop {
+        // Before the look: nothing freed in between is missed.
+        let freed = gate.freed();
+        if gate.has_room()
+            || gate.is_stopped()
+            || stop.is_some_and(|at| tokio::time::Instant::now() >= at)
+        {
+            return Ok(());
+        }
+        pump(slot, db, Some(completion), stop).await?;
+        let moved = slot.lock().await.moved();
+        let stopping = async {
+            match stop {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = freed => {}
+            () = moved => {}
+            () = stopping => return Ok(()),
+        }
+    }
+}
+
+/// A boundary where the database stands, in the middle of an event of a
+/// gated hold (ADR 0067, section 1): where the guest sets its answer, at
+/// `exec-durable`, and at each commit after the answer. Its capture starts
+/// at once if nothing is in flight; otherwise the upload task takes it when
+/// the segment in flight lands. Never waits for an upload.
+pub(super) async fn boundary_here(
+    slot: &SharedReplica,
+    db: &mut DbAt<'_>,
+    completion: Option<&Completion>,
+    deadline: tokio::time::Instant,
+) -> Result<(), String> {
+    mark(slot, db).await?;
+    pump(slot, db, completion, Some(deadline)).await.map(|_| ())
+}
+
 /// Nothing is left to capture or on its way: that the database is then the
 /// acknowledged head's, as [`crate::replica::Replica::ship_captured`] asks of
 /// a strict one. A batched capture is handed over on the database's worker,
@@ -875,7 +934,8 @@ impl ActorState {
     /// restored under one.
     pub(super) fn batched_replica(&self) -> Option<SharedReplica> {
         let held = self.held.as_ref()?;
-        (held.writes() == crate::apps::Writes::Batched)
+        held.writes()
+            .shares_uploads()
             .then(|| held.replica().cloned())
             .flatten()
     }
@@ -974,11 +1034,16 @@ impl ActorState {
             .event_start_rule_wait_seconds
             .get_in(&self.app_labels, &[("class", self.address.class())]);
         let started = std::time::Instant::now();
+        let gate = self.held.as_ref().and_then(Held::gate);
         let mut db = self.db_at();
         let done = async {
             mark(&slot, &mut db).await?;
             pump(&slot, &mut db, Some(&completion), stop).await?;
-            hold_at_event_end(&slot, &mut db, &completion, max_unsent, stop).await
+            hold_at_event_end(&slot, &mut db, &completion, max_unsent, stop).await?;
+            match &gate {
+                Some(gate) => hold_for_gate_room(&slot, &mut db, &completion, gate, stop).await,
+                None => Ok(()),
+            }
         }
         .await;
         timing.observe(started.elapsed());
@@ -1236,10 +1301,14 @@ impl ActorState {
         };
         // A tenure with a witness keeps its mode and its level until it
         // ends (ADR 0046): a batched class does not use the level.
+        let want = held.mode_for(want);
         if held.writes() == want || held.peer_held() {
             return Ok(());
         }
-        if want == crate::apps::Writes::Batched || held.writes() != crate::apps::Writes::Batched {
+        // Out of a mode that shares uploads, and between two of them
+        // (`exec-durable` means another thing in each, ADR 0067): a flush
+        // first. Into one from a strict shape: nothing is pending.
+        if !held.writes().shares_uploads() {
             held.switch_writes(want, Barrier::Flushed);
             tracing::info!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), writes = want.as_str(), "the hold now runs the class's new mode of writes");
             return Ok(());

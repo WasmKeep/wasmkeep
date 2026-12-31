@@ -506,6 +506,23 @@ impl http::Guest for TestActor {
                 .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(0)
         };
+        // Answers, then works on: a write, the answer that shows it, a wait,
+        // and a second write after the answer.
+        if path == "/answer-then-work" {
+            let add = || {
+                let _ = storage::exec(
+                    "INSERT INTO config (key, value) VALUES ('plain', 1)
+                     ON CONFLICT (key) DO UPDATE SET value = value + 1",
+                    &[],
+                );
+            };
+            add();
+            http::respond(out, 200, "text/plain", format!("{}\n", get("plain")).as_bytes());
+            let ns = u64::try_from(num("ms")).unwrap_or(0) * 1_000_000;
+            wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(ns).block();
+            add();
+            return;
+        }
         // Relay a binary frame without trimming or decoding its reply.
         if let Some(route) = path.strip_prefix("/relay/") {
             let to = query_param(&full, "to").unwrap_or_default();

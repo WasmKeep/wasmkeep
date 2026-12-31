@@ -91,6 +91,24 @@ pub(super) struct Held {
     /// The replica's count of events not acknowledged, read without its
     /// lock: the upload task has the replica oftener than the mailbox.
     marked: Option<crate::replica::Unacknowledged>,
+    /// The hold's gate (ADR 0067), once restored: shut when the hold
+    /// ends, whichever way, before its release is sent (G4).
+    gate: Option<GateEnd>,
+    /// Whether the hold may run gated: it found that the app goes by its
+    /// ownership records (ADR 0068), so what it restored is settled, or
+    /// anchored before any guest code runs (ADR 0067, G8). Without that
+    /// nothing says when a restored row may be told, and the hold runs
+    /// strict.
+    can_gate: bool,
+}
+
+/// A hold's gate, shut when this is dropped: with the hold.
+struct GateEnd(crate::replica::Gate);
+
+impl Drop for GateEnd {
+    fn drop(&mut self) {
+        self.0.shut("the hold ended");
+    }
 }
 
 impl Held {
@@ -105,7 +123,29 @@ impl Held {
             peer_held: false,
             tenure: None,
             marked: None,
+            gate: None,
+            can_gate: false,
         }
+    }
+
+    /// The mode this hold runs a class of `writes` with: `gated` only if
+    /// it may ([`Self::can_gate`]), strict otherwise, which holds every
+    /// answer behind its upload too.
+    pub(super) fn mode_for(&self, writes: Writes) -> Writes {
+        if writes == Writes::Gated && !self.can_gate {
+            Writes::Strict
+        } else {
+            writes
+        }
+    }
+
+    /// The gate of a `gated` hold (ADR 0067): what leaves the actor under
+    /// it waits there. `None` under every other mode, and before the
+    /// actor is restored.
+    pub(super) fn gate(&self) -> Option<crate::replica::Gate> {
+        (self.writes == Writes::Gated)
+            .then(|| self.gate.as_ref().map(|g| g.0.clone()))
+            .flatten()
     }
 
     /// The capture token the database's batched capture is enabled under,
@@ -140,6 +180,7 @@ impl Held {
         if barrier != Barrier::Flushed {
             return false;
         }
+        let writes = self.mode_for(writes);
         self.writes = writes;
         if let Some(tenure) = &self.tenure {
             tenure.set_peer_held(writes == Writes::PeerHeld);
@@ -157,7 +198,18 @@ impl Held {
     /// acknowledging on a witness if `peer_held` (ADR 0046).
     pub(super) fn restored(&mut self, replica: SharedReplica, peer_held: bool) {
         debug_assert!(self.replica.is_none(), "a hold restored twice");
-        self.marked = replica.try_lock().ok().map(|r| r.unacknowledged());
+        if let Ok(r) = replica.try_lock() {
+            self.marked = Some(r.unacknowledged());
+            self.gate = Some(GateEnd(r.gate()));
+        }
+        // Read after the restore, which is where the hold finds it out.
+        self.can_gate = self.gate.is_some() && self.lease.view().by_record();
+        if self.writes == Writes::Gated && !self.can_gate {
+            tracing::warn!(
+                "a class of writes = \"gated\" runs strict under this hold: the app does not go by its ownership records yet, so nothing says when a restored row may be told"
+            );
+            self.writes = Writes::Strict;
+        }
         self.replica = Some(replica);
         self.peer_held = peer_held;
     }
@@ -171,7 +223,7 @@ impl Held {
     /// are: a strict class's, or a `peer-held` one's (ADR 0046), which
     /// differs only in where its waits for a write end.
     fn strict_shaped(&self) -> bool {
-        self.writes != Writes::Batched
+        !self.writes.shares_uploads()
     }
 
     /// Whether every write of this hold is in the bucket once its event

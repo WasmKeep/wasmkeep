@@ -156,11 +156,45 @@ fn unset_values_hint(class: &str) -> String {
     )
 }
 
+/// The interface whose `response-outparam.set` the host links itself, by
+/// the name the WASI HTTP library links it under. A component built for an
+/// earlier 0.2 release is linked to the same function.
+const WASI_HTTP_TYPES: &str = "wasi:http/types@0.2.12";
+
 /// The linker every actor class is linked against.
 pub(super) fn actor_linker(runtime: &Runtime) -> Result<Linker<ActorHost>, Error> {
     let mut linker = Linker::<ActorHost>::new(runtime.engine());
     wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(Error::linker)?;
     wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker).map_err(Error::linker)?;
+    // ADR 0067, section 1: the host's own function where the guest sets its
+    // answer, over the library's. Under a gated hold it marks a boundary
+    // there, so the answer waits for the commits before it and for no later
+    // one; then, as under every hold, it hands the answer on. Without it a
+    // gated answer would still be held, until the next boundary.
+    {
+        use wasmtime::component::Resource;
+        use wasmtime_wasi_http::p2::bindings::http::types::{ErrorCode, HostResponseOutparam as _};
+        use wasmtime_wasi_http::p2::types::{HostOutgoingResponse, HostResponseOutparam};
+        type Set = (
+            Resource<HostResponseOutparam>,
+            Result<Resource<HostOutgoingResponse>, ErrorCode>,
+        );
+        linker.allow_shadowing(true);
+        linker
+            .instance(WASI_HTTP_TYPES)
+            .map_err(Error::linker)?
+            .func_wrap_async(
+                "[static]response-outparam.set",
+                |mut store: wasmtime::StoreContextMut<'_, ActorHost>, (out, response): Set| {
+                    Box::new(async move {
+                        store.data_mut().answer_set().await;
+                        store.data_mut().http().set(out, response)
+                    })
+                },
+            )
+            .map_err(Error::linker)?;
+        linker.allow_shadowing(false);
+    }
     // Interface by interface: the world's own `add_to_linker` would define
     // `wasi:io` again, which `blobs` uses and WASI already linked above.
     {
