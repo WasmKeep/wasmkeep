@@ -243,12 +243,10 @@ impl Certificates {
         self.in_bucket(host).is_some() && !self.covers(host)
     }
 
-    /// What an authority is answered that asks `host` for `token` from the address `from`;
-    /// `None`: no certificate is ordered here for that name.
-    pub(crate) async fn answer(&self, host: &str, token: &str, from: IpAddr) -> Option<Answer> {
+    /// What an authority is answered that asks `host` for `token`; `None`: no certificate is ordered here for that name.
+    pub(crate) async fn answer(&self, host: &str, token: &str) -> Option<Answer> {
         let of = self.in_bucket(host)?;
-        let answer = self.challenges.answer(&of.store, host, token, from);
-        Some(answer.await)
+        Some(self.challenges.answer(&of.store, host, token).await)
     }
 
     fn in_bucket(&self, host: &str) -> Option<&Followed> {

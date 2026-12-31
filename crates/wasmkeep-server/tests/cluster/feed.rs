@@ -1455,7 +1455,7 @@ async fn actor_copies_after_delete_collection_and_reuse() {
             &root,
             who,
             Some((&backups, "")),
-            Some(&out),
+            Some(("s3://local", &out)),
             Some(da.path()),
         )
         .await

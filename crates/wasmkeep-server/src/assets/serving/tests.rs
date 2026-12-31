@@ -1409,6 +1409,34 @@ async fn site_extension_uses_the_actual_file_after_exact_and_directory() {
     assert_eq!(response(&state, "GET", "/about", &[]).await.status(), 404);
 }
 
+/// A name without `.html` can be another file's in a later version, which the check of an
+/// immutable folder does not see: no browser may keep what was found that way for a year. The
+/// address of a folder is always that of its `index.html`, whose bytes that check holds.
+#[tokio::test]
+async fn only_a_file_asked_for_by_its_own_name_is_immutable() {
+    let (_dir, mut state) = site("404", "html-extension true\n").await;
+    let current = state.current.as_mut().unwrap();
+    let mut index = (*current.index).clone();
+    for name in ["docs/about.html", "docs/index.html", "docs/dir/index.html"] {
+        index
+            .files
+            .insert(name.into(), index.files["index.html"].clone());
+    }
+    index.immutable.insert("docs/".into());
+    current.index = Arc::new(index);
+    let year = "public, max-age=31536000, immutable";
+    for (path, status, cache) in [
+        ("/docs/about.html", 200, year),
+        ("/docs/about", 200, "public, max-age=0, must-revalidate"),
+        ("/docs/", 200, year),
+        ("/docs/dir", 308, "no-cache"),
+    ] {
+        let res = response(&state, "GET", path, &[]).await;
+        assert_eq!(res.status(), status, "{path}");
+        assert_eq!(res.headers()["cache-control"], cache, "{path}");
+    }
+}
+
 #[tokio::test]
 async fn legacy_assets_keep_their_bytes_and_answers() {
     let (_dir, mut state) = fixture("404").await;

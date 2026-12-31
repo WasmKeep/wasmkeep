@@ -79,7 +79,7 @@ else
 fi
 
 cargo nextest run --no-fail-fast --build-jobs 4 --test-threads "$threads" -p wasmkeep-cluster --test s3 --locked
-cargo nextest run --no-fail-fast --build-jobs 4 --test-threads "$threads" -p wasmkeep-cli --locked --no-capture \
+cargo nextest run --no-fail-fast --build-jobs 4 --test-threads "$threads" -p wasmkeep-cli --locked \
   --test failover --test cluster_tls --test cluster_status --test deploy_config --test cluster_diagnose \
   --test actor_list --test state_keys --test sealed_readers --test sealed_backup --test serve_project \
   --test recreate_encrypted --test https

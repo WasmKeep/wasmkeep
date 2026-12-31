@@ -151,6 +151,23 @@ pub struct Storage {
     state: StateDir,
     /// Open connections per database file.
     open: Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>>,
+    /// The files that a scan reads or a removal takes away ([`Self::alone`]).
+    alone: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+}
+
+/// Keeps the start's scan for alarms and the removal of a local copy apart, on one database
+/// file, until dropped ([`Storage::alone`]).
+#[derive(Debug)]
+pub struct Alone {
+    path: PathBuf,
+    held: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+}
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+        held.remove(&self.path);
+    }
 }
 
 /// Counts one open connection to a database file until dropped.
@@ -186,6 +203,7 @@ impl Storage {
             config,
             state,
             open: Arc::default(),
+            alone: Arc::default(),
             sql_ns: None,
         }
     }
@@ -211,6 +229,23 @@ impl Storage {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .contains_key(path)
+    }
+
+    /// Takes the database file `path` for the start's scan for alarms, or for the removal of
+    /// a copy that nobody needs; `None`: the other has it.
+    ///
+    /// The scan opens a file that no actor has open, and SQLite goes by names: it opens the
+    /// WAL and the shared memory by theirs after the database, and removes them by theirs as
+    /// it closes. It looks first whether the database was moved away, which leaves a moment.
+    /// Were the file removed and restored in one, the names would be those of a database that
+    /// an actor writes to.
+    #[must_use]
+    pub fn alone(&self, path: &Path) -> Option<Alone> {
+        let mut held = self.alone.lock().unwrap_or_else(|p| p.into_inner());
+        held.insert(path.to_owned()).then(|| Alone {
+            path: path.to_owned(),
+            held: Arc::clone(&self.alone),
+        })
     }
 
     /// Scratch space under the data directory.
@@ -295,6 +330,13 @@ impl Storage {
         let mut skipped = Vec::new();
         let root = self.config.data_dir.join(&self.state.dir);
         for file in db_files(&root)? {
+            // A removal takes a few file operations.
+            let _alone = loop {
+                match self.alone(&file) {
+                    Some(alone) => break alone,
+                    None => std::thread::sleep(Duration::from_millis(2)),
+                }
+            };
             match Self::alarm_of(&file, &self.config) {
                 Ok(Some(alarm)) => found.push(alarm),
                 Ok(None) => {}
@@ -3115,6 +3157,33 @@ mod tests {
         let config = StorageConfig::new(tmp.path());
         assert_eq!(Storage::alarm_of(&file, &config).unwrap(), None);
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    /// Nor does it open one that is being removed: it waits for the end of that.
+    #[test]
+    fn the_alarm_scan_waits_for_a_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = StateDir {
+            dir: "state".into(),
+            scratch: "scratch".into(),
+            tenant: "acme".into(),
+        };
+        let storage = Storage::new(StorageConfig::new(tmp.path()), state);
+        drop(storage.open("room", "a").unwrap());
+        let path = storage.db_path("room", "a");
+        let removal = storage.alone(&path).unwrap();
+        assert!(storage.alone(&path).is_none());
+        let scan = std::thread::spawn({
+            let storage = storage.clone();
+            move || storage.pending_alarms().unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!scan.is_finished());
+        std::fs::remove_file(&path).unwrap();
+        drop(removal);
+        let scan = scan.join().unwrap();
+        assert!(scan.found.is_empty() && scan.skipped.is_empty());
+        assert!(!path.exists() && storage.alone(&path).is_some());
     }
 
     #[test]

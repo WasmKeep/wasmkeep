@@ -336,6 +336,31 @@ async fn lock_identity_and_lost_state() {
     assert_eq!(before, files(out.path()));
 }
 
+/// Two buckets may hold an app of the same name at the same prefix: what a feed of the one
+/// lacks says nothing about the other.
+#[tokio::test]
+async fn copies_are_not_looked_for_in_a_feed_of_another_bucket() {
+    let store = fixture().await;
+    let out = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let args = args(out.path(), state.path());
+    assert_eq!(poll(&args, &store, "").await.unwrap(), 0);
+    let root = wasmkeep_cluster::state_root::StateRoot::new("", "t", "a");
+    let look = async |bucket: &str| {
+        let actor = wasmkeep_runtime::ActorAddress::new("t", "c", "nobody").unwrap();
+        let feed = Some((bucket, out.path()));
+        let report = crate::actor_copies::inspect(&store, &root, &actor, None, feed, None).await;
+        report.json()["kinds"]["feed"].clone()
+    };
+    for same in ["s3://local", "s3://local/"] {
+        assert_eq!(look(same).await["verdict"], "gone", "{same}");
+    }
+    let other = look("s3://another").await;
+    assert_eq!(other["verdict"], "not_known", "{other:#}");
+    let note = other["note"].as_str().unwrap();
+    assert!(note.contains("bucket local, not of another"), "{note}");
+}
+
 #[tokio::test]
 async fn recorded_types_advance_with_heads() {
     let dir = tempfile::tempdir().unwrap();

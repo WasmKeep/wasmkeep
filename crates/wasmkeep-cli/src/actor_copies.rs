@@ -13,6 +13,7 @@ use std::{
 };
 use wasmkeep_cluster::{
     alarm_index, control, expiry, membership,
+    node_lease::OwnerRecord,
     object_store::ObjectStoreBucket,
     removal,
     replication::{self, Listing},
@@ -217,7 +218,7 @@ impl Args {
             &root,
             &actor,
             archive.as_ref().map(|a| (&a.store, a.prefix.as_str())),
-            self.feed.as_deref(),
+            self.feed.as_deref().map(|out| (self.bucket.as_str(), out)),
             self.data_dir.as_deref(),
         )
         .await;
@@ -232,13 +233,14 @@ impl Args {
     }
 }
 
-/// Read the same stores as the command, including in a cluster test.
+/// Read the same stores as the command, including in a cluster test. `feed`: the live
+/// bucket's URL and the output of a feed of it.
 pub async fn inspect(
     store: &Store,
     root: &StateRoot,
     actor: &ActorAddress,
     archive: Option<(&Store, &str)>,
-    feed: Option<&Path>,
+    feed: Option<(&str, &Path)>,
     data: Option<&Path>,
 ) -> Report {
     let mut report = Report {
@@ -297,17 +299,9 @@ pub async fn inspect(
         }
     }
     let ended = root.whole(&removal::ended_actor(root, class, &encode_segment(name)));
-    let ended = under(store, &Key::from(ended), |_| true).await;
     report.record(
         "ended_index",
-        ended.map(|mut f| {
-            if f.count > 0 {
-                f.note = "Deleted. By default a node removes what is left in the live bucket \
-                          a day after the last write."
-                    .into();
-            }
-            f
-        }),
+        ended_index(store, &Key::from(ended), &owner).await,
         retry,
     );
     for (kind, family, ttl) in [
@@ -351,7 +345,7 @@ pub async fn inspect(
     report.record(
         "feed",
         match feed {
-            Some(dir) => crate::feed::copies(dir, root, actor),
+            Some((bucket, dir)) => crate::feed::copies(dir, bucket, root, actor),
             None => Ok(Found::unknown("Give --out DIR.")),
         },
         "Check the feed output and state paths and retry between polls.",
@@ -367,6 +361,54 @@ pub async fn inspect(
         );
     }
     report
+}
+
+/// The entries of the actor's ends, and whether the last is still true. One stays for a
+/// while when the actor is used again; what its record at `owner` says is read after them.
+async fn ended_index(store: &Store, folder: &Key, owner: &Key) -> Result<Found> {
+    let mut last = None;
+    let mut f = under(store, folder, |generation| {
+        let entry = format!("-/{generation}");
+        let entry = removal::parse_entry(&entry);
+        last = last.max(entry.map(|(_, generation)| generation));
+        true
+    })
+    .await?;
+    if f.count == 0 {
+        return Ok(f);
+    }
+    // `None`: the bucket does not say.
+    let used_since = match store.get(owner).await {
+        // Removed once it had ended, and nobody began again.
+        Err(object_store::Error::NotFound { .. }) => Some(false),
+        Err(e) => return Err(e.into()),
+        Ok(record) => {
+            let body = record.bytes().await?;
+            let record = OwnerRecord::decode(&body);
+            match (record, last) {
+                _ if removal::Mark::decode(&body).is_some() => Some(false),
+                (Some(r), Some(last)) if r.holder.is_some() || r.generation > last => Some(true),
+                (Some(r), Some(last)) if r.generation == last => Some(false),
+                _ => None,
+            }
+        }
+    };
+    f.note = match used_since {
+        Some(false) => {
+            "Deleted, or nothing was ever stored. By default a node removes what is left in the \
+             live bucket a day after the last write."
+        }
+        Some(true) => {
+            "An entry of an earlier end is still there: the actor has been used since. Look at \
+             its history and its files."
+        }
+        None => {
+            "The actor ended once. Whether it has been used since is not known: its ownership \
+             record does not say."
+        }
+    }
+    .into();
+    Ok(f)
 }
 
 async fn one(store: &Store, key: &Key) -> Result<Found> {

@@ -43,7 +43,7 @@ impl App {
             chain: chain.clone(),
             key: PrivateKey::new(Zeroizing::new(key.secret_pkcs8_der().to_vec())),
         };
-        let added = self.ours.add_certificate(&self.key, host, &certificate);
+        let added = self.ours.add_certificate(&self.key, host, &certificate, 0);
         added.await.unwrap()
     }
 
@@ -324,6 +324,50 @@ async fn a_new_one_is_followed_within_a_minute() {
     // A look that hangs ends by itself, and the next is a minute later.
     later(91).await;
     assert_eq!(given(&node, Some(HOST)), print_of(&last));
+}
+
+/// The node ordered a new one and looked for it at once, while a look that began before was
+/// still at the one before: that one ends last, and changes nothing. One that begins later
+/// goes back, if that is what the bucket names.
+#[tokio::test(start_paused = true)]
+async fn a_slow_look_brings_no_older_certificate_back() {
+    use super::hooked_bucket::{Op, Shared, When};
+    let bucket = Shared::new(0);
+    let app = App::on(bucket.plain());
+    let (first, next) = (good(HOST), good(HOST));
+    let seq = app.publish(HOST, &first).await;
+
+    let (reached, go) = <(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>::default();
+    let held = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let of = (Arc::clone(&reached), Arc::clone(&go));
+    let slow = bucket.hooked(move |op, at, when| {
+        let its = op == Op::Get && when == When::After && at.contains("/cert/");
+        let waits = its && held.swap(false, std::sync::atomic::Ordering::SeqCst);
+        let (reached, go) = of.clone();
+        Box::pin(async move {
+            if waits {
+                reached.notify_one();
+                go.notified().await;
+            }
+            Ok(())
+        })
+    });
+    let node = app.node_on(&slow, &[], &[HOST]);
+    let slow = tokio::spawn({
+        let node = Arc::clone(&node);
+        async move { node.look_in_bucket().await }
+    });
+    reached.notified().await;
+    app.publish(HOST, &next).await;
+    node.look_for(HOST).await;
+    assert_eq!(given(&node, Some(HOST)), print_of(&next));
+    go.notify_one();
+    slow.await.unwrap();
+    assert_eq!(given(&node, Some(HOST)), print_of(&next));
+
+    app.make_current(HOST, seq).await;
+    node.look_in_bucket().await;
+    assert_eq!(given(&node, Some(HOST)), print_of(&first));
 }
 
 /// A port opens with what the bucket has, and opens all the same when that does not answer.

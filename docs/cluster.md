@@ -589,7 +589,8 @@ use once the actor sleeps again, and a restart of the node changes nothing.
 
 Set the time with `--local-copy-retention-secs`, or
 `[process] local-copy-retention-secs` in the
-[node file](reference/node-file.md): 3600 seconds at least, or `never`.
+[node file](reference/node-file.md) if you use one: 3600 seconds at least,
+or `never`.
 When free space falls below the readiness limit (1 GiB or 5% of the disk,
 whichever is less), the node keeps unused copies for one hour, except
 with `never`.

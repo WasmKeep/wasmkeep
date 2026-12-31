@@ -565,7 +565,8 @@ async fn start_runtime(
         app_ref.follow(service.clone(), DEPLOY_CHECK_EVERY),
     ));
     let of = service.clone();
-    if let Some(keeping) = shared.edge.keep(i, &node_id, move || of.has_the_turn()) {
+    let turn = move || of.has_the_turn();
+    if let Some(keeping) = shared.edge.keep(i, &node_id, service.is_trial(), turn) {
         tasks.push(tokio::spawn(keeping));
     }
     let front = HttpComponent::deployed(&service)

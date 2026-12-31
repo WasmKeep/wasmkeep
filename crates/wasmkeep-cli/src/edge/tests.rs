@@ -142,8 +142,8 @@ async fn a_start_is_refused_with_what_to_do() {
     assert_eq!(asked(), 2);
     assert!(bound.edge.https.is_some() && bound.edge.http.is_some());
     assert_eq!(bound.apps[0].as_ref().unwrap().hosts, hosts);
-    assert!(bound.keep(0, "n1", || true).is_some());
-    assert!(bound.keep(1, "n1", || true).is_none());
+    assert!(bound.keep(0, "n1", false, || true).is_some());
+    assert!(bound.keep(1, "n1", false, || true).is_none());
 }
 
 /// A certificate from a file is used for its names, and nothing is ordered for them, nor
@@ -172,7 +172,7 @@ async fn a_certificate_from_a_file_wins() {
     let brought = ordering(&["a.example.com", "intranet"], None);
     let bound = bind(&edge, vec![], vec![brought]).await.unwrap();
     assert!(bound.edge.https.is_some());
-    assert!(bound.keep(0, "n1", || true).is_none());
+    assert!(bound.keep(0, "n1", false, || true).is_none());
     // Of two names one is not on it.
     let key = SecretsKey::generate().unwrap();
     let other = ordering(&["a.example.com", "b.example.com"], Some(&key));

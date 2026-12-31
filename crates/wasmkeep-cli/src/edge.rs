@@ -108,17 +108,19 @@ pub(crate) struct Bound {
 
 impl Bound {
     /// Keeps the certificates of app `i` for as long as it is polled, if it has any ordered.
-    /// `node`: this node's id. `turn`: whether it is this node's to look more often.
+    /// `node`: this node's id. `trial`: the app is served as one, and has none ordered.
+    /// `turn`: whether it is this node's to look more often.
     pub(crate) fn keep(
         &self,
         i: usize,
         node: &str,
+        trial: bool,
         turn: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Option<BoxFuture<'static, ()>> {
         let (keeper, certificates) = self.keeping.clone()?;
         let app = self.apps.get(i)?.clone()?;
         let node = node.to_owned();
-        Some(keeper.keep(certificates, app, node, turn).boxed())
+        Some(keeper.keep(certificates, app, node, trial, turn).boxed())
     }
 }
 

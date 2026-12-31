@@ -83,6 +83,75 @@ async fn membership_snapshot(
     ))
 }
 
+fn horizon_ms() -> u64 {
+    // No setting changes these: every node of a cluster has them.
+    wasmkeep_server::heartbeat_horizon_ms(
+        wasmkeep_server::DEFAULT_HEARTBEAT,
+        &wasmkeep_server::LeaseConfig::default_safe(),
+    )
+}
+
+/// The other live nodes that take actors of `app`.
+fn peers(
+    nodes: &[NodeInfo],
+    requests: &std::collections::BTreeSet<String>,
+    (id, app): (&str, &str),
+    now: u64,
+) -> Vec<String> {
+    nodes
+        .iter()
+        .filter(|n| {
+            n.id != id
+                && membership::is_live(n, now, horizon_ms())
+                && n.app == app
+                && n.drain == Some(DrainState::Serving)
+                && !requests.contains(&n.id)
+                && !n.sealed_state.as_ref().is_some_and(|s| s.refused.is_some())
+        })
+        .map(|n| n.id.clone())
+        .collect()
+}
+
+/// What an operator is to know before a node is stopped, looked at once the drain is
+/// written. Two who drain a node each at the same moment may both have been let: whoever
+/// wrote last sees both requests here. A request names a node's id, not its process.
+async fn after_drain(state: &State, plan: &Plan, now: u64) -> String {
+    let id = safe(&plan.id);
+    let Ok((nodes, requests)) = membership_snapshot(state).await else {
+        return format!(
+            " Cannot check the other nodes again. Check wasmkeep cluster status before you \
+             stop {id}."
+        );
+    };
+    let mut said = String::new();
+    let left = peers(&nodes, &requests, (&plan.id, &plan.app), now);
+    if left.len() < 2 {
+        let (who, take) = match left.len() {
+            1 => ("node", "takes"),
+            _ => ("nodes", "take"),
+        };
+        let names = match left.is_empty() {
+            true => String::new(),
+            false => format!(": {}", safe(&left.join(", "))),
+        };
+        said = format!(
+            " Only {} other live {who} {take} actors of {} now{names}. Another node was drained \
+             or stopped at the same moment. Use Undrain on one of them, or start a node, before \
+             you stop {id}.",
+            left.len(),
+            safe(&plan.app),
+        );
+    }
+    let restarted = |n: &NodeInfo| n.id == plan.id && n.instance.as_ref() != Some(&plan.instance);
+    if nodes.iter().any(restarted) {
+        said.push_str(&format!(
+            " {id} started again meanwhile, and its new process drains. Use Undrain if you do \
+             not want that."
+        ));
+    }
+    said
+}
+
 pub(super) async fn read(
     state: &State,
     id: &str,
@@ -93,11 +162,7 @@ pub(super) async fn read(
         .await
         .map_err(|_| anyhow::anyhow!("Cannot read heartbeats or drain requests."))?;
     let now = clock.map_or_else(status::now_ms, |c| c.latest_ms());
-    let horizon = wasmkeep_server::heartbeat_horizon_ms(
-        wasmkeep_server::DEFAULT_HEARTBEAT,
-        &wasmkeep_server::LeaseConfig::default_safe(),
-    );
-    let live = |n: &NodeInfo| membership::is_live(n, now, horizon);
+    let live = |n: &NodeInfo| membership::is_live(n, now, horizon_ms());
     let op = if drain { "drain" } else { "undrain" };
     let target = nodes
         .iter()
@@ -118,18 +183,7 @@ pub(super) async fn read(
         !drain || !target.app.is_empty(),
         "App unknown. Use wasmkeep cluster drain NODE --bucket BUCKET."
     );
-    let peers: Vec<_> = nodes
-        .iter()
-        .filter(|n| {
-            n.id != id
-                && live(n)
-                && n.app == target.app
-                && n.drain == Some(DrainState::Serving)
-                && !requests.contains(&n.id)
-                && !n.sealed_state.as_ref().is_some_and(|s| s.refused.is_some())
-        })
-        .map(|n| n.id.clone())
-        .collect();
+    let peers = peers(&nodes, &requests, (id, &target.app), now);
     ensure!(
         !drain || peers.len() >= 2,
         "{} needs two other live nodes taking actors. Found {}. To proceed deliberately use wasmkeep cluster drain {} --bucket BUCKET.",
@@ -179,18 +233,22 @@ pub(super) async fn apply(
             "Node, process, app or peers changed. Preview again."
         );
         cluster_cmd::drain_node(&keys, id, drain, &change).await?;
-        Ok(crate::announce_with_retry(&keys, crate::ANNOUNCE_RETRY)
-            .await
-            .is_ok())
+        let announced = crate::announce_with_retry(&keys, crate::ANNOUNCE_RETRY).await;
+        let noted = match drain {
+            true => after_drain(state, &plan, clock.latest_ms()).await,
+            false => String::new(),
+        };
+        Ok((announced.is_ok(), noted))
     }
     .await;
     change.finish(&result).await;
-    let announced = result?;
+    let (announced, noted) = result?;
     let mut message = if drain {
         format!("Drain requested for {id}.")
     } else {
         format!("Drain withdrawn for {id}.")
     };
+    message.push_str(&noted);
     if !announced {
         message.push_str(" Notification failed. Allow a minute for nodes to notice.");
     }

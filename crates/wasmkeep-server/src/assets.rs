@@ -125,6 +125,20 @@ impl Default for Index {
         }
     }
 }
+/// `2 added, 1 changed`, of the entries of two maps; nothing if they are the same.
+fn counts<K: Ord, V: PartialEq>(old: &BTreeMap<K, V>, new: &BTreeMap<K, V>) -> Option<String> {
+    let added = new.keys().filter(|k| !old.contains_key(*k)).count();
+    let removed = old.keys().filter(|k| !new.contains_key(*k)).count();
+    let same = |(k, v): &(&K, &V)| new.get(*k).is_none_or(|n| n == *v);
+    let changed = old.len() - old.iter().filter(same).count();
+    let said: Vec<_> = [(added, "added"), (changed, "changed"), (removed, "removed")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+    (!said.is_empty()).then(|| said.join(", "))
+}
+
 fn protected_line(name: &str, p: &Protected) -> String {
     format!("protected {} {} {}\n", p.seq, encode(name), p.digest)
 }
@@ -265,6 +279,28 @@ impl Index {
         index.validate().ok()?;
         (index.bytes() == bytes).then_some(index)
     }
+    /// What is another in this index than in `old`, a line each: counts and the names of
+    /// rules, never a value. What a deploy carries for itself is not among it.
+    pub(crate) fn changes_from(&self, old: &Self) -> Vec<String> {
+        let mut out = Vec::new();
+        out.extend(counts(&old.files, &self.files).map(|n| format!("files: {n}")));
+        let none = Site::new(false);
+        let site = |index: &Self| index.site.as_deref().unwrap_or(&none).clone();
+        out.extend(site(self).changes_from(&site(old)));
+        let rules: Vec<_> = [
+            ("not-found", old.not_found != self.not_found),
+            ("front-first", old.front_first != self.front_first),
+            ("immutable", old.immutable != self.immutable),
+        ]
+        .into_iter()
+        .filter_map(|(name, other)| other.then_some(name))
+        .collect();
+        if !rules.is_empty() {
+            out.push(format!("rules: {} changed", rules.join(", ")));
+        }
+        out
+    }
+
     pub fn html_extension(&self) -> bool {
         self.site.as_ref().is_some_and(|site| site.html_extension)
     }

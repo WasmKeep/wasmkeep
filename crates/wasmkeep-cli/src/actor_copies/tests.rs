@@ -101,7 +101,7 @@ async fn omitted_sources_are_unknown_and_errors_are_distinct() {
         &root,
         &actor,
         Some((&store, "archive")),
-        Some(&missing),
+        Some(("s3://live", &missing)),
         Some(&missing),
     )
     .await
@@ -171,6 +171,59 @@ async fn escaped_names_stages_alarms_and_operator_intents() {
         .json();
     assert_eq!(other["overall"], "not_known");
     assert_eq!(other["kinds"]["changes"]["count"], 0);
+}
+
+/// An entry of the ended index stays for a while when its actor is used again: only the
+/// ownership record says whether it is still true.
+#[tokio::test]
+async fn an_actor_that_was_created_again_is_not_told_as_deleted() {
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    let root = StateRoot::new("p", "t", "app");
+    let actor = ActorAddress::new("t", "c", "u").unwrap();
+    let owner = root.key(Family::Owners, &history::actor_tail("c", "u"));
+    let record = |generation, holder: Option<&str>| {
+        let holder = holder.map(|id| (id.to_owned(), "instance".to_owned()));
+        let record = OwnerRecord {
+            holder,
+            generation,
+            recorded: None,
+        };
+        Some(record.encode())
+    };
+    let mark = removal::Mark {
+        generation: 5,
+        at_ms: 1,
+    };
+    let (deleted, used, unknown) = ("Deleted", "an earlier end", "is not known");
+    for (body, says) in [
+        (None, deleted),
+        (record(4, None), deleted),
+        (Some(mark.encode()), deleted),
+        (record(5, Some("a")), used),
+        (record(4, Some("a")), used),
+        (record(6, None), used),
+        (record(3, None), unknown),
+        (Some(b"wasmkeep-owner 99\n".to_vec()), unknown),
+    ] {
+        let store: Store = Arc::new(object_store::memory::InMemory::new());
+        for generation in [2, 4] {
+            let key = removal::ended_key(&root, "c", "u", generation);
+            let key = Key::from(root.whole(&key));
+            store.put(&key, "".into()).await.unwrap();
+        }
+        let shown = format!("{:?}", body.as_deref().map(String::from_utf8_lossy));
+        if let Some(body) = body {
+            let key = Key::from(root.whole(&owner));
+            store.put(&key, body.into()).await.unwrap();
+        }
+        let report = inspect(&store, &root, &actor, None, None, None).await;
+        let note = &report.kinds["ended_index"].note;
+        for word in [deleted, used, unknown] {
+            assert_eq!(note.contains(word), word == says, "{shown}: {note}");
+        }
+        assert_eq!(note.contains("a day after"), says == deleted, "{note}");
+        assert_eq!(report.kinds["ended_index"].count, 2);
+    }
 }
 
 #[test]

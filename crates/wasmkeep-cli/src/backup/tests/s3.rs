@@ -35,6 +35,8 @@ struct Log {
     now: usize,
     /// The next deletion is answered 503.
     slow_delete: bool,
+    /// The next write or deletion of this key is done, and answered 500.
+    lost: Option<String>,
     ages: HashMap<String, i64>,
     /// The next PUT under this prefix takes 3 s.
     slow_put: Option<String>,
@@ -222,6 +224,11 @@ impl S3 {
         self.log.lock().unwrap().slow_delete = true;
     }
 
+    /// Does the next write or deletion of `key`, and answers 500, once.
+    pub fn lose_next_answer(&self, key: &str) {
+        self.log.lock().unwrap().lost = Some(key.to_owned());
+    }
+
     /// The next listing over the keys under `prefix`, and more, ends its first page with
     /// them. Its second page waits for [`Self::next_page`].
     pub fn page_after(&self, prefix: &str) {
@@ -395,6 +402,9 @@ impl S3 {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         let landing = key.clone();
+        let named = format!("<Key>{}</Key>", self.lost_key().unwrap_or_default());
+        let lost = method != "GET" && self.lost_key() == key
+            || query.starts_with("delete") && String::from_utf8_lossy(&body).contains(&named);
         let (status, extra, reply) = match key {
             _ if most == Some(true) => error("503 Slow Down", "SlowDown"),
             Some(key) if signed && !failing => {
@@ -403,6 +413,12 @@ impl S3 {
                     .await
             }
             _ => error("403 Forbidden", "AccessDenied"),
+        };
+        let (status, extra, reply) = if lost {
+            self.log.lock().unwrap().lost = None;
+            error("500 Internal Server Error", "InternalError")
+        } else {
+            (status, extra, reply)
         };
         self.log.lock().unwrap().now -= 1;
         self.landed_and_waits(&method, landing.as_deref()).await;
@@ -416,6 +432,10 @@ impl S3 {
             out.extend_from_slice(&reply);
         }
         let _ = sock.write_all(&out).await;
+    }
+
+    fn lost_key(&self) -> Option<String> {
+        self.log.lock().unwrap().lost.clone()
     }
 
     /// Waits while the answer to a PUT of `key` is held.

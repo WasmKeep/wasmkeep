@@ -264,10 +264,36 @@ impl World {
         Some((seq, good))
     }
 
+    /// How many certificates of [`HOST`] there are up to the one that was ordered. Their
+    /// numbers follow the clock.
+    async fn place(&self, outcome: Outcome) -> usize {
+        self.place_of(HOST, outcome).await
+    }
+
+    async fn place_of(&self, host: &str, outcome: Outcome) -> usize {
+        let Outcome::Ordered(seq) = outcome else {
+            panic!("{outcome:?}");
+        };
+        let last = format!("cert/{seq:016x}");
+        let names = self.names_of(host).await;
+        assert!(names.contains(&last), "{last} of {names:?}");
+        let certs = names.iter().filter(|n| n.starts_with("cert/"));
+        certs.filter(|n| **n <= last).count()
+    }
+
+    async fn served_place(&self) -> usize {
+        let (seq, _) = self.served().await.unwrap();
+        self.place(Outcome::Ordered(seq)).await
+    }
+
     async fn names(&self) -> Vec<String> {
+        self.names_of(HOST).await
+    }
+
+    async fn names_of(&self, host: &str) -> Vec<String> {
         use futures_util::TryStreamExt as _;
         let store = self.bucket.plain();
-        let under = StorePath::from("p/apps/acme/shop/tls/shop.test");
+        let under = StorePath::from(format!("p/apps/acme/shop/tls/{host}"));
         let all: Vec<_> = store.list(Some(&under)).try_collect().await.unwrap();
         let name = |m: &object_store::ObjectMeta| {
             let name = m.location.as_ref().strip_prefix(under.as_ref()).unwrap();
@@ -340,7 +366,7 @@ async fn a_certificate_is_ordered_kept_and_served() {
     let world = World::new();
     let node = world.node("a");
     let look = node.look().await;
-    assert_eq!(look.outcome, Outcome::Ordered(1));
+    assert_eq!(world.place(look.outcome).await, 1);
     world.is_well("first").await;
     for step in Step::ALL {
         let most = match step {
@@ -431,7 +457,10 @@ async fn two_nodes_at_once_order_one() {
     let (a, b) = (node("a"), node("b"));
     let (a, b) = tokio::join!(a.look(), b.look());
     let outcomes = [a.outcome, b.outcome];
-    assert!(outcomes.contains(&Outcome::Ordered(1)), "{outcomes:?}");
+    assert!(
+        outcomes.iter().any(|o| matches!(o, Outcome::Ordered(_))),
+        "{outcomes:?}"
+    );
     assert!(outcomes.contains(&Outcome::Held), "{outcomes:?}");
     assert_eq!(world.at.orders(), 1);
     world.is_well("two").await;
@@ -451,7 +480,7 @@ async fn whoever_goes_on_after_a_crash_gets_the_same_certificate() {
             () = gate.reached.notified() => None,
         };
         if let Some(look) = ended {
-            assert_eq!(look.outcome, Outcome::Ordered(1));
+            assert_eq!(world.place(look.outcome).await, 1);
             break;
         }
         cuts += 1;
@@ -555,7 +584,7 @@ async fn a_claim_has_the_buckets_time_after_the_machine_stood_still() {
         }
     };
     assert!(claim.at_ms.abs_diff(now) < 60_000, "{}", now - claim.at_ms);
-    assert_eq!(look.await.outcome, Outcome::Ordered(1));
+    assert_eq!(world.place(look.await.outcome).await, 1);
 }
 
 /// Each reply of the authority is lost, or never comes, or is an error of its own.
@@ -713,7 +742,7 @@ async fn bad_certificates_are_not_taken_nor_asked_for_again_and_again() {
         let mut n = 0;
         while world.bucket.now() < begun + 19 * DAY {
             let again = world.node(&format!("node-{n}")).look().await.again;
-            assert_eq!(world.served().await.unwrap().0, 1, "{issues:?}");
+            assert_eq!(world.served_place().await, 1, "{issues:?}");
             n += 1;
             tokio::time::sleep(again).await;
         }
@@ -744,7 +773,7 @@ async fn another_authority_begins_anew_and_the_old_certificate_is_served_on() {
         key: key.clone(),
     };
     let seq = store
-        .add_certificate(&world.key, HOST, &certificate)
+        .add_certificate(&world.key, HOST, &certificate, 0)
         .await
         .unwrap();
     store.make_current(HOST, seq, None).await.unwrap().unwrap();
@@ -788,14 +817,19 @@ async fn another_authority_begins_anew_and_the_old_certificate_is_served_on() {
         look = &mut look => panic!("{look:?}"),
         () = gate.reached.notified() => {}
     }
-    assert_eq!(world.served().await.unwrap().0, 1);
+    assert_eq!(world.served_place().await, 1);
     gate.go.notify_one();
-    assert_eq!(look.await.outcome, Outcome::Ordered(2));
-    assert_eq!(world.served().await.unwrap().0, 2);
+    assert_eq!(world.place(look.await.outcome).await, 2);
+    assert_eq!(world.served_place().await, 2);
     let (account, _) = world.store().account().await.unwrap().unwrap();
     assert_eq!(account.directory, directory());
     assert_eq!(
-        world.store().certificate(HOST, 2).await.unwrap().directory,
+        world
+            .store()
+            .certificate(HOST, world.served().await.unwrap().0)
+            .await
+            .unwrap()
+            .directory,
         directory()
     );
     assert_eq!(world.at.issued()[0].replaces, None);
@@ -840,7 +874,7 @@ async fn two_nodes_told_of_two_authorities_come_to_an_end() {
     }
 }
 
-/// A node set to try things out leaves a real certificate as it is, also when that is due;
+/// A node set to try things out leaves a real certificate as it is, also when that has ended;
 /// and says so once, with what to do. Set to another real one, it renews there, in time.
 #[tokio::test(start_paused = true)]
 async fn a_real_certificate_is_not_replaced_by_one_of_a_trial() {
@@ -850,7 +884,7 @@ async fn a_real_certificate_is_not_replaced_by_one_of_a_trial() {
     looks_until_served(&world, &world.node("a"), "real").await;
     let trial = world.another(STAGING);
     let node = world.node_of("b", &trial, STAGING);
-    for look in looks_for(&node, 88 * DAY).await {
+    for look in looks_for(&node, 120 * DAY).await {
         assert_eq!(look.outcome, Outcome::NotDue);
     }
     assert_eq!(trial.asked(Step::Directory), 0);
@@ -992,7 +1026,7 @@ async fn a_refusal_of_what_was_done_ends_nothing() {
         let world = World::new();
         world.at.fail(step, Fault::DoneAndRefused("malformed"));
         let look = world.node("a").look().await;
-        assert_eq!(look.outcome, Outcome::Ordered(1), "{step:?}");
+        assert_eq!(world.place(look.outcome).await, 1, "{step:?}");
         world.is_well("refused what was done").await;
     }
     // Refused, and not done.
@@ -1014,7 +1048,7 @@ async fn an_error_without_a_type_is_not_a_refusal() {
         world.at.behave(|b| b.processing = 1);
         world.at.fail(step, Fault::Untyped(403));
         let look = world.node("a").look().await;
-        assert_eq!(look.outcome, Outcome::Ordered(1), "{step:?}");
+        assert_eq!(world.place(look.outcome).await, 1, "{step:?}");
     }
 }
 
@@ -1265,7 +1299,7 @@ async fn what_this_node_cannot_read_is_left_alone() {
             let other = SecretsKey::generate().unwrap();
             let seq = world
                 .store()
-                .add_certificate(&other, HOST, &theirs)
+                .add_certificate(&other, HOST, &theirs, 0)
                 .await
                 .unwrap();
             world
@@ -1319,7 +1353,7 @@ async fn a_node_that_does_not_reach_itself_orders_all_the_same() {
     for ask in asks {
         let world = World::new();
         let node = world.asking_by("a", &world.bucket.plain(), &Arc::default(), ask);
-        assert_eq!(node.look().await.outcome, Outcome::Ordered(1));
+        assert_eq!(world.place(node.look().await.outcome).await, 1);
         world.is_well("not reached").await;
     }
 }
@@ -1340,7 +1374,7 @@ async fn only_what_nobody_needs_again_is_deleted() {
     };
     for _ in 0..6 {
         store
-            .add_certificate(&world.key, HOST, &certificate)
+            .add_certificate(&world.key, HOST, &certificate, 0)
             .await
             .unwrap();
     }
@@ -1411,8 +1445,33 @@ async fn only_what_nobody_needs_again_is_deleted() {
         ]
     );
     // The next number is one that was never given.
-    let next = store.add_certificate(&world.key, HOST, &certificate).await;
+    let next = store
+        .add_certificate(&world.key, HOST, &certificate, 0)
+        .await;
     assert_eq!(next.unwrap(), 7);
+}
+
+/// An app was deleted with all it had, and one of the same name was made: a DELETE of the
+/// first one's certificate that comes late finds no certificate of the second, and a node that
+/// serves one never takes the other for the same.
+#[tokio::test(start_paused = true)]
+async fn an_app_made_again_gives_no_number_a_second_time() {
+    let world = World::new();
+    let mut last = 0;
+    for _ in 0..3 {
+        let look = world.node("a").look().await;
+        let Outcome::Ordered(seq) = look.outcome else {
+            panic!("{look:?}");
+        };
+        assert!(seq > last, "{seq} after {last}");
+        last = seq;
+        let store = world.bucket.plain();
+        for name in world.names().await {
+            let name = format!("p/apps/acme/shop/tls/shop.test/{name}");
+            store.delete(&StorePath::from(name)).await.unwrap();
+        }
+        seconds(MINUTE).await;
+    }
 }
 
 /// `secret` in `text` as code writes bytes: as they are, in hex, as a list, or in base64 of

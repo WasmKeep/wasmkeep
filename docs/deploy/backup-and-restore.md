@@ -703,6 +703,7 @@ wasmkeep deploy --app acme/shop --bucket s3://scratch/t42 --actor cart=cart.wasm
 
 Actor calls stay inside this app. Its files work. Guest HTTP, connectors
 and PostgreSQL feed export are blocked, even with test credentials.
+The node orders no [certificate](https.md) for a trial, whatever its settings say.
 Alarms and schedules stay pending. There is no manual alarm trigger and
 `app jobs run` is refused. A browser can still follow links or run scripts
 from the copy. Use a separate browser profile and isolate its network.

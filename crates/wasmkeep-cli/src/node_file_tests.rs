@@ -639,6 +639,8 @@ fn the_node_file_flag_refuses_the_flags_it_replaces() {
         &["--no-alarms"],
         &["--otlp-endpoint", "http://collector:4318"],
         &["--trace-sample", "0.25"],
+        &["--local-copy-retention-secs", "7200"],
+        &["--local-copy-retention-secs", "never"],
         &["--trace-trust-incoming"],
         &["--actor", "c=c.wasm"],
     ] {
@@ -1455,17 +1457,6 @@ fn local_copy_retention_reaches_serving() {
         )
         .unwrap();
         assert_eq!(through_file(&file).local_copy_retention_secs.0, want);
-        let mut disabled = serve(&[
-            "--bucket",
-            "s3://b",
-            "--node-file",
-            "f",
-            "--local-copy-retention-secs",
-            "never",
-        ])
-        .unwrap();
-        file.apply_to(&mut disabled).unwrap();
-        assert_eq!(disabled.local_copy_retention_secs.0, None);
         assert_eq!(
             serve(&["--local-copy-retention-secs", value])
                 .unwrap()

@@ -37,11 +37,14 @@ and the Parquet output directory. The command also checks the state directory
 named by that output. Run between polls. Repeat for each archive, feed and
 node disk, including volumes of retired nodes. The bucket only knows nodes
 whose heartbeats it still has. No node needs to be running.
+A feed of another bucket is refused. The command compares bucket names, not
+endpoints: with two S3 services, take the feed of the right one.
 
 - **there** includes names and metadata. Check the counts, bytes and newest
   time. A reset can be there with no user rows. A later write may be a
   new actor or a fence. The first write time, when shown, is when the
   first snapshot or segment reached the bucket. Older history can be missing.
+  If the actor was used again after a delete, the line `ended index` says so.
 - **gone** means the check found nothing of that kind at this address.
 - **expected gone by** gives the expiry time. Running app nodes clear
   expired requests and outcomes on control passes. Check again after that.

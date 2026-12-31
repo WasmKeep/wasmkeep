@@ -79,7 +79,10 @@ For a missing file, `not-found` selects:
 
 Ordinary files use `public, max-age=0, must-revalidate`. Files under
 `immutable` prefixes use `public, max-age=31536000, immutable`: use
-content-hashed filenames there. Deploy refuses changed bytes at a name
+content-hashed filenames there. A page found without its `.html` is not
+kept that way: `about` may be another file in your next version. So it is
+revalidated, also in such a folder, while `about.html` is kept.
+Deploy refuses changed bytes at a name
 that the preceding version declared immutable, or that any earlier version
 served immutable, even after a deploy that dropped the prefix or removed
 the name: the deploy carries those names in the assets index (the

@@ -66,6 +66,9 @@ ExecStart=/usr/local/bin/wasmkeep serve --bucket s3://my-bucket/prod \
   --node-file /etc/wasmkeep/wasmkeep-node.toml
 ```
 
+In a cluster, turn this on once every node runs this version: another one does not
+answer the authority when that asks it on port 80.
+
 **4. Restart, and look:**
 
 ```bash
@@ -107,7 +110,7 @@ authority = "letsencrypt-staging"
 
 Take the line out when `cluster status` shows a certificate, and restart each node. The
 trial certificate is replaced at once. The other way does not happen: a node set to
-staging leaves a real certificate alone, and its log says so.
+staging leaves a real certificate alone, even one that has ended, and its log says so.
 
 Our tests order from an authority of their own, over real connections, not yet from
 Let's Encrypt itself: if something differs, please
@@ -161,8 +164,8 @@ its life is left. So there are weeks to mend something. The
 after a day.
 
 To change from one real authority to another, change `authority` on every node. Each
-certificate then moves when it is due. To move one at once, add `--replace` to
-`certificate retry`; so also if its private key may have been read by others.
+certificate then moves when it is due. To move one before that, add `--replace` to
+`certificate retry`: the nodes order it within an hour. So also if its private key may have been read by others.
 
 ## A certificate that you bring
 
@@ -280,6 +283,9 @@ have not tried certbot itself or a real authority yet: if something differs, ple
 - **Port 80 sends clients on** to the same address over HTTPS (308), and answers a
   certificate authority's challenges. Behind an address that maps ports, as a
   container's, say the port that clients see: `--https-public-port 443`.
+  The answers for a name whose certificate is ordered here are looked up in the bucket,
+  four times a second at most: whoever asks with made-up tokens, from however many
+  addresses, does not keep the authority from its answer.
 - **The app learns where a client comes from.** The node drops what the client
   says in `Forwarded`, `X-Forwarded-*` and `X-Real-IP`, and sets
   `X-Forwarded-Proto`, `X-Forwarded-For` and `X-Forwarded-Host` itself. So

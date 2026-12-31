@@ -489,22 +489,23 @@ impl Orders {
     /// the authority names, or when a third of its life is left (a half of a short one),
     /// whichever is first. 0: there is none that is valid, or one for trials alone, or an
     /// operator would have another. Whoever
-    /// issued it: see the head of this file.
+    /// issued it: see the head of this file. [`NEVER`]: it is a real one, and this node is
+    /// set to an authority for trials.
     fn due_at(&self, order: &Order, current: Option<&Current>, now: u64) -> u64 {
         let of = current.and_then(|of| Some((of.seq, of.good.as_ref()?)));
         let Some((seq, (loaded, directory))) = of else {
             return 0;
         };
         let ends = ms(loaded.not_after);
-        if now >= ends {
-            return 0;
-        }
         match (
             is_for_trials(directory),
             is_for_trials(&self.authority.directory),
         ) {
-            (true, false) => return 0,
+            // Also one that has ended: clients trust none of a trial's either, and the
+            // real one is renewed by whoever is set to its authority.
             (false, true) => return NEVER,
+            _ if now >= ends => return 0,
+            (true, false) => return 0,
             _ if order.given_up == Some(seq) => return 0,
             _ => {}
         }
@@ -1026,7 +1027,7 @@ impl Orders {
         // A node that is late stores the same certificate a second time, which is tidied.
         let stored = self
             .store
-            .add_certificate(&self.key, &self.host, &certificate);
+            .add_certificate(&self.key, &self.host, &certificate, now);
         let seq = stored.await?;
         let from = current.map(|c| c.version.clone());
         // On what was current before the attempt: another who was first had this same order.

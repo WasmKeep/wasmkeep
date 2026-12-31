@@ -175,8 +175,7 @@ pub(super) fn cluster_drain(args: &DrainArgs, drain: bool) -> anyhow::Result<()>
         wasmkeep_cluster::control::drain_key(node)?;
     }
     let (store, prefix) = open_bucket_unchecked(&args.bucket)?;
-    let keys =
-        wasmkeep_cluster::object_store::ObjectStoreBucket::new(store.clone(), prefix.clone());
+    let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(store, prefix.clone());
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -204,16 +203,15 @@ pub(super) fn cluster_drain(args: &DrainArgs, drain: bool) -> anyhow::Result<()>
         }
         (None, None) => anyhow::bail!("give a node id, or --process ID"),
     };
-    let history = if drain {
-        wasmkeep_cli::open_bucket_once(&args.bucket)?
-    } else {
-        store
-    };
-    let change = drain_change(&args.record, &history, &prefix, &ids, drain);
+    // The markers too: a repeat that comes late undoes what another operator did since.
+    let once = wasmkeep_cli::open_bucket_once(&args.bucket)?;
+    let markers =
+        wasmkeep_cluster::object_store::ObjectStoreBucket::new(once.clone(), prefix.clone());
+    let change = drain_change(&args.record, &once, &prefix, &ids, drain);
     rt.block_on(change.run(async {
         for id in &ids {
             check_drain(&keys, id, drain, args.force).await?;
-            drain_node(&keys, id, drain, &change).await?;
+            drain_node(&markers, id, drain, &change).await?;
         }
         announce_intent_async(&keys).await;
         Ok(())
@@ -271,7 +269,8 @@ async fn check_drain(
     Ok(())
 }
 
-/// A lost reply is not a reason to repeat a PUT or DELETE. Report the
+/// A lost reply is not a reason to repeat a PUT or DELETE: `keys` is of a client that
+/// repeats nothing (`open_bucket_once`). Report the
 /// marker as observed, without claiming which writer left it there. What
 /// the bucket said is the error's cause: a command prints it, the page of
 /// `inspect --manage` leaves it out.

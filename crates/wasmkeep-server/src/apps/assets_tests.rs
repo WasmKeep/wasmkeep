@@ -912,6 +912,90 @@ async fn assets_a_rollback_preview_writes_nothing() {
     assert!(index_of(&app, &back.current.version).await.html_extension());
 }
 
+/// Whether the files, the redirects and the headers of a site change is told before the
+/// switch, of a deploy and of a rollback: a rollback can bring an old redirect back.
+#[tokio::test]
+async fn assets_the_plan_tells_what_changes_of_the_site() {
+    use wasmkeep_cluster::app_format::floor::Minor;
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(store, "", "default", "shop").as_version(Minor {
+        major: 0,
+        minor: 30,
+    });
+    let rt = runtime();
+    let first = "html-extension true\nheader / x-page one\nheader / x-gone yes\n\
+                 redirect /away /about 302\nredirect /old /about 308\n";
+    let second = "html-extension true\nheader / x-page two\nredirect /away /about 308\n";
+    let site = |rules: &str, more: bool| {
+        let mut change = site_change(rules);
+        if let (Change::Set(b), true) = (&mut change.assets, more) {
+            let file = b.index.files["about.html"].clone();
+            b.index.files.insert("more.html".into(), file);
+        }
+        change
+    };
+    let of_site = |diff: &Diff| {
+        let lines = diff.lines().into_iter();
+        lines
+            .filter(|l| l.starts_with("assets"))
+            .collect::<Vec<_>>()
+    };
+    let deploy = async |change| {
+        let mut told = Vec::new();
+        let review = |diff: &Diff| {
+            told = of_site(diff);
+            true
+        };
+        app.deploy_changes_with(&rt, change, review).await.unwrap();
+        told
+    };
+    assert_eq!(
+        deploy(site(first, true)).await,
+        [
+            "assets files: 2 added",
+            "assets redirects: 2 added",
+            "assets headers: 2 added",
+        ]
+    );
+    assert_eq!(
+        deploy(site(second, false)).await,
+        [
+            "assets files: 1 removed",
+            "assets redirects: 1 changed, 1 removed",
+            "assets headers: 1 changed, 1 removed",
+        ]
+    );
+    let back = [
+        "assets files: 1 added",
+        "assets redirects: 1 added, 1 changed",
+        "assets headers: 1 added, 1 changed",
+    ];
+    assert_eq!(of_site(&app.preview_rollback().await.unwrap().diff), back);
+    // Rules that are neither.
+    let mut rules = site(second, false);
+    if let Change::Set(b) = &mut rules.assets {
+        b.index.not_found = "404".into();
+        b.index.front_first.insert("api/".into());
+    }
+    let other = "assets rules: not-found, front-first changed";
+    assert_eq!(deploy(rules).await, [other]);
+    // A version without a site.
+    deploy(Changes {
+        assets: Change::Remove,
+        ..Changes::default()
+    })
+    .await;
+    assert_eq!(
+        of_site(&app.preview_rollback().await.unwrap().diff),
+        [
+            "assets files: 1 added",
+            "assets redirects: 1 added",
+            "assets headers: 1 added",
+            other,
+        ]
+    );
+}
+
 /// Beside a live node from before the site index, on a floor that allows it,
 /// files alone are written in the form that node reads.
 #[tokio::test]

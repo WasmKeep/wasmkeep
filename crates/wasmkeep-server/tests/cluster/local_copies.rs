@@ -238,8 +238,15 @@ mod unused {
         )
         .await;
         settle().await;
-        node.service.reclaim_for_tests(Duration::ZERO, false).await;
+        swept(&node, Duration::ZERO, false).await;
         node
+    }
+
+    /// A pass with the clock `ahead`, once the job of an earlier one has left the actor's
+    /// mailbox: a pass skips an actor that has one, and says nothing of it.
+    async fn swept(node: &Node, ahead: Duration, low: bool) -> Vec<Option<u64>> {
+        eventually("no mailbox is left", async || node.service.resident() == 0).await;
+        node.service.reclaim_for_tests(ahead, low).await
     }
 
     fn files(data: &Path) -> ActorFiles {
@@ -276,15 +283,46 @@ mod unused {
         read(&b, "3").await;
         asleep(&store, &b).await;
         assert!(files(da.path()).db().exists());
-        a.service.reclaim_for_tests(OLD, false).await;
+        swept(&a, OLD, false).await;
         assert!(!files(da.path()).db().exists());
         assert!(files(db.path()).db().exists());
         read(&a, "3").await;
         asleep(&store, &a).await;
         sleep_here(&store, &b, "b").await;
-        a.service.reclaim_for_tests(OLD * 2, false).await;
+        swept(&a, OLD * 2, false).await;
         assert!(files(da.path()).db().exists(), "older than the record");
         read(&a, "6").await;
+    }
+
+    /// The scan for alarms of a node that starts reads each database, and SQLite cleans up
+    /// after it by the files' names: none goes while it has it open, for the next one there
+    /// would be another database.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_that_the_alarm_scan_reads_stays() {
+        let store = bucket().await;
+        let dir = tempfile::tempdir().unwrap();
+        let a = start("a", dir.path(), &store, |_| {}).await;
+        sleep_here(&store, &a, "a").await;
+        drop(a);
+        wasmkeep_storage::faults::hold_next("alarm_scan");
+        let a = start("a", dir.path(), &store, |_| {}).await;
+        eventually("the scan reads the copy", async || {
+            wasmkeep_storage::faults::held("alarm_scan")
+        })
+        .await;
+        swept(&a, OLD, false).await;
+        assert!(files(dir.path()).db().exists());
+        wasmkeep_storage::faults::release("alarm_scan");
+        eventually("the scan has ended", async || {
+            !wasmkeep_storage::faults::held("alarm_scan")
+        })
+        .await;
+        eventually("the copy goes", async || {
+            swept(&a, OLD, false).await;
+            !files(dir.path()).db().exists()
+        })
+        .await;
+        read(&a, "3").await;
     }
 
     /// The last use is in the file's time: a restart neither forgets it nor
@@ -300,15 +338,15 @@ mod unused {
         let written = time();
         // Six days on: too young. Then it is only read.
         let six = Duration::from_secs(6 * 86400);
-        a.service.reclaim_for_tests(six, false).await;
+        swept(&a, six, false).await;
         read(&a, "3").await;
         asleep(&store, &a).await;
         assert!(time() > written + six - Duration::from_secs(60));
         drop(a);
         let a = start("a", dir.path(), &store, |_| {}).await;
-        a.service.reclaim_for_tests(OLD, false).await;
+        swept(&a, OLD, false).await;
         assert!(f.db().exists(), "read two days before");
-        a.service.reclaim_for_tests(OLD * 2, false).await;
+        swept(&a, OLD * 2, false).await;
         assert!(!f.db().exists());
         read(&a, "3").await;
     }
@@ -323,7 +361,7 @@ mod unused {
         let a = start("a", dir.path(), &store, |_| {}).await;
         sleep_here(&store, &a, "a").await;
         let hours = |n: u64| Duration::from_secs(n * 3600);
-        let waits = async |ahead, low| a.service.reclaim_for_tests(ahead, low).await;
+        let waits = async |ahead, low| swept(&a, ahead, low).await;
         // The app's floor covers it, as once actors of it were removed.
         let root = wasmkeep_cluster::state_root::StateRoot::new("", "default", "default");
         let floor = wasmkeep_cluster::generation_floor::GenerationFloor {
@@ -361,18 +399,14 @@ mod unused {
         sleep_here(&store, &a, "a").await;
         let f = files(dir.path());
         for (secs, low) in [(3500, true), (604700, false)] {
-            a.service
-                .reclaim_for_tests(Duration::from_secs(secs), low)
-                .await;
+            swept(&a, Duration::from_secs(secs), low).await;
             assert!(f.db().exists());
         }
         let bytes = [f.db(), &f.with(SIDECAR)]
             .map(|p| p.metadata().unwrap().len())
             .iter()
             .sum::<u64>();
-        a.service
-            .reclaim_for_tests(Duration::from_secs(3650), true)
-            .await;
+        swept(&a, Duration::from_secs(3650), true).await;
         assert!(!f.db().exists() && !f.with(SIDECAR).exists());
         let page = super::super::snapshots::metrics_page().await;
         assert!(page.contains("wasmkeep_local_reclaimed_total{reason=\"unused\"} 1\n"));
@@ -391,7 +425,7 @@ mod unused {
         })
         .await;
         sleep_here(&store, &a, "a").await;
-        a.service.reclaim_for_tests(OLD, true).await;
+        swept(&a, OLD, true).await;
         assert!(files(dir.path()).db().exists());
     }
 
@@ -445,14 +479,14 @@ mod unused {
             let bytes = changed.encode();
             assert_eq!(OwnerRecord::decode(&bytes), Some(changed.clone()));
             store.put(&key, bytes.into()).await.unwrap();
-            a.service.reclaim_for_tests(OLD, false).await;
+            swept(&a, OLD, false).await;
             assert!(files(dir.path()).db().exists(), "{changed:?}");
         }
         store.put(&key, "wasmkeep-owner 99\n".into()).await.unwrap();
-        a.service.reclaim_for_tests(OLD, false).await;
+        swept(&a, OLD, false).await;
         assert!(files(dir.path()).db().exists());
         store.put(&key, body.into()).await.unwrap();
-        a.service.reclaim_for_tests(OLD, false).await;
+        swept(&a, OLD, false).await;
         assert!(!files(dir.path()).db().exists());
     }
 
@@ -466,7 +500,7 @@ mod unused {
         let original = std::fs::read(f.db()).unwrap();
         for suffix in [WAL, ".replaced.1", ""] {
             std::fs::write(f.with(suffix), b"unrecorded").unwrap();
-            a.service.reclaim_for_tests(OLD, false).await;
+            swept(&a, OLD, false).await;
             assert!(f.db().exists() && f.with(suffix).exists(), "{suffix}");
             std::fs::remove_file(f.with(suffix)).unwrap();
         }
@@ -476,8 +510,8 @@ mod unused {
             .put(&root, "wasmkeep-reclaim-root 1\nother\n".into())
             .await
             .unwrap();
-        a.service.reclaim_for_tests(OLD, false).await;
-        a.service.reclaim_for_tests(OLD, false).await;
+        swept(&a, OLD, false).await;
+        swept(&a, OLD, false).await;
         assert!(f.db().exists());
     }
 
@@ -497,7 +531,7 @@ mod unused {
             "t/x/wal/0000000000000009-0000000000000008-0000000000000008.ltx",
         ));
         store.put(&orphan, vec![1; 128].into()).await.unwrap();
-        a.service.reclaim_for_tests(OLD, false).await;
+        swept(&a, OLD, false).await;
         assert!(f.db().exists());
         store.delete(&orphan).await.unwrap();
 
@@ -514,13 +548,13 @@ mod unused {
             resume.send(()).unwrap();
         };
         tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(a.service.reclaim_for_tests(OLD, false), change);
+            tokio::join!(swept(&a, OLD, false), change);
         })
         .await
         .unwrap();
         assert!(f.db().exists());
         store.put(&key, body.into()).await.unwrap();
-        a.service.reclaim_for_tests(OLD, false).await;
+        swept(&a, OLD, false).await;
         assert!(!f.db().exists());
     }
 
@@ -534,7 +568,7 @@ mod unused {
         let f = files(dir.path());
         let owner = test_key(Family::Owners, "t/x");
         *flaky.fail_gets_of.lock().unwrap() = Some(owner.clone());
-        a.service.reclaim_for_tests(OLD, false).await;
+        swept(&a, OLD, false).await;
         assert!(f.db().exists());
         *flaky.fail_gets_of.lock().unwrap() = None;
         let (entered, held) = oneshot::channel();
@@ -544,7 +578,7 @@ mod unused {
             entered,
             release,
         });
-        a.service.reclaim_for_tests(OLD, false).await;
+        swept(&a, OLD, false).await;
         tokio::time::timeout(Duration::from_secs(1), held)
             .await
             .unwrap()
@@ -558,7 +592,7 @@ mod unused {
             entered,
             release,
         });
-        let pass = a.service.reclaim_for_tests(OLD, false);
+        let pass = swept(&a, OLD, false);
         let queued = async {
             held.await.unwrap();
             let wake = read(&a, "3");
@@ -580,9 +614,9 @@ mod unused {
             a.service.resident() == 0 && lease_holder(&store, "x").await.is_none()
         })
         .await;
-        a.service.reclaim_for_tests(OLD, false).await;
+        swept(&a, OLD, false).await;
         assert!(f.db().exists());
-        a.service.reclaim_for_tests(OLD * 2, false).await;
+        swept(&a, OLD * 2, false).await;
         assert!(!f.db().exists());
     }
 
@@ -594,7 +628,7 @@ mod unused {
             let a = start("a", dir.path(), &store, |_| {}).await;
             sleep_here(&store, &a, "a").await;
             wasmkeep_storage::faults::fail_next(point);
-            a.service.reclaim_for_tests(OLD, false).await;
+            swept(&a, OLD, false).await;
             let f = files(dir.path());
             assert!(f.with(SIDECAR).exists());
             assert_eq!(f.db().exists(), point == "reclaim:companions");
@@ -641,7 +675,7 @@ mod unused {
                 .await
                 .unwrap();
         }
-        a.service.reclaim_for_tests(OLD, false).await;
+        swept(&a, OLD, false).await;
         assert!(f.db().exists());
         for (key, body) in saved {
             store.put(&key, body.into()).await.unwrap();
@@ -649,7 +683,7 @@ mod unused {
         // Another process of the node, which uploaded none of it.
         drop(a);
         let a = start("a", dir.path(), &store, sealed).await;
-        a.service.reclaim_for_tests(OLD, false).await;
+        swept(&a, OLD, false).await;
         assert!(!f.db().exists());
         read(&a, "3").await;
     }

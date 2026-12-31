@@ -18,6 +18,9 @@ pub(super) struct Settings {
 pub struct Diff {
     /// Assets added, changed, removed, or kept.
     pub assets: Option<&'static str>,
+    /// What changes of the site: `files: 2 added`, `redirects: 1 removed` and the like,
+    /// without a name of a file or the value of a header.
+    pub site: Vec<String>,
     /// Whether an extensionless path can now find its HTML file.
     pub html_extension: Option<(bool, bool)>,
     /// Classes added.
@@ -73,12 +76,18 @@ pub struct Diff {
 }
 
 impl Diff {
-    pub(super) fn html_change(
-        old: &crate::assets::Index,
-        new: &crate::assets::Index,
-    ) -> Option<(bool, bool)> {
-        let (before, after) = (old.html_extension(), new.html_extension());
-        (before != after).then_some((before, after))
+    /// Tells what changes between two assets indexes, either of which may be none.
+    pub(super) fn site_change(
+        &mut self,
+        old: Option<&crate::assets::Index>,
+        new: Option<&crate::assets::Index>,
+    ) {
+        if let (Some(old), Some(new)) = (old, new) {
+            let (before, after) = (old.html_extension(), new.html_extension());
+            self.html_extension = (before != after).then_some((before, after));
+        }
+        let none = crate::assets::Index::default();
+        self.site = new.unwrap_or(&none).changes_from(old.unwrap_or(&none));
     }
 
     /// The rule of `class`, added by this change: `open` when it has none.
@@ -296,7 +305,7 @@ impl Diff {
     /// One line per change, for `wasmkeep deploy` to print.
     #[must_use]
     pub fn lines(&self) -> Vec<String> {
-        let mut out = Vec::new();
+        let mut out: Vec<_> = self.site.iter().map(|l| format!("assets {l}")).collect();
         if let Some((before, after)) = self.html_extension {
             out.push(format!("assets html-extension: {before} -> {after}"));
         }

@@ -24,9 +24,13 @@ async fn two_hostnames_at_once_make_one_account() {
             () = seconds(HOUR) => {}
         }
         let done = first.is_finished();
-        assert_eq!(second.look().await.outcome, Outcome::Ordered(1), "{at}");
+        assert_eq!(
+            world.place_of(WWW, second.look().await.outcome).await,
+            1,
+            "{at}"
+        );
         gate.go.notify_one();
-        assert_eq!(first.await.unwrap().outcome, Outcome::Ordered(1), "{at}");
+        assert_eq!(world.place(first.await.unwrap().outcome).await, 1, "{at}");
         assert_eq!(world.at.accounts(), 1, "{at}");
         let issued = world.at.issued();
         let names: BTreeSet<_> = issued.iter().flat_map(|i| i.names.clone()).collect();
@@ -49,6 +53,10 @@ struct Node {
 impl World {
     /// A node that keeps the certificates of `hosts`, its ports closed yet.
     fn keeps(&self, name: &str, hosts: &[&str], turn: bool) -> Node {
+        self.keeps_of(false, name, hosts, turn)
+    }
+
+    fn keeps_of(&self, trial: bool, name: &str, hosts: &[&str], turn: bool) -> Node {
         let hosts: Vec<String> = hosts.iter().map(|h| (*h).to_owned()).collect();
         let followed = hosts.iter().map(|h| (self.store(), h.clone()));
         let certificates = Certificates::load_and_follow(vec![], vec![], followed.collect());
@@ -75,6 +83,7 @@ impl World {
             Arc::clone(&certificates),
             app,
             name.to_owned(),
+            trial,
             move || mine.load(Ordering::SeqCst),
         ));
         Node {
@@ -123,6 +132,39 @@ async fn it_orders_once_the_ports_listen_and_serves_at_once() {
         issued.iter().filter(|i| i.names == [host]).count()
     };
     assert_eq!((of(HOST), of(WWW)), (2, 2));
+}
+
+/// A copy of an app that is served as a trial has the hostnames of the app itself: nothing is
+/// asked of an authority for it and nothing written, now or later. What it has is served.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_ordered_for_a_trial() {
+    let logs = Logs::default();
+    let _guard = logs.catch();
+    let world = World::new();
+    let mut node = world.keeps_of(true, "a", &[HOST, WWW], true);
+    node.listens();
+    seconds(DAY).await;
+    let asked: usize = Step::ALL.iter().map(|step| world.at.asked(*step)).sum();
+    assert_eq!((asked, world.at.accounts()), (0, 0));
+    let written: Vec<_> = futures_util::TryStreamExt::try_collect(world.bucket.plain().list(None))
+        .await
+        .unwrap();
+    assert!(written.is_empty(), "{written:?}");
+    let said = logs.text();
+    assert_eq!(said.matches("is a trial").count(), 1, "{said}");
+    drop(node);
+
+    let mut of_the_app = world.keeps("b", &[HOST], true);
+    of_the_app.listens();
+    seconds(30).await;
+    drop(of_the_app);
+    let mut node = world.keeps_of(true, "a", &[HOST], true);
+    let asked = world.at.asked(Step::Directory);
+    node.listens();
+    seconds(100 * DAY).await;
+    assert!(node.certificates.covers(HOST));
+    assert_eq!(world.at.asked(Step::Directory), asked);
+    assert_eq!(world.at.issued().len(), 1);
 }
 
 /// The node whose turn it is orders. If that one does not, another does all the same, later:
@@ -208,7 +250,7 @@ async fn new_accounts_are_spread_out_and_known_ones_do_not_wait() {
             hosts: vec![HOST.to_owned()],
             key: world.key.clone(),
         };
-        keeping.spawn(Arc::clone(&keeper).keep(certificates, app, "a".into(), || true));
+        keeping.spawn(Arc::clone(&keeper).keep(certificates, app, "a".into(), false, || true));
     };
     for n in 0..40 {
         start(&format!("app-{n}"), &mut keeping);

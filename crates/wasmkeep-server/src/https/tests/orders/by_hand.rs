@@ -50,7 +50,7 @@ async fn a_wait_is_cleared_and_nothing_else() {
             ..before
         }
     );
-    assert_eq!(node.look().await.outcome, Outcome::Ordered(1));
+    assert_eq!(world.place(node.look().await.outcome).await, 1);
     assert_eq!((world.order().await.why, node.failures()), (None, 0));
 }
 
@@ -94,7 +94,7 @@ async fn a_node_that_orders_is_left_alone() {
     }
     assert_eq!(world.order().await, before);
     gate.go.notify_one();
-    assert_eq!(ordering.await.unwrap().outcome, Outcome::Ordered(1));
+    assert_eq!(world.place(ordering.await.unwrap().outcome).await, 1);
     world.is_well("after it").await;
 }
 
@@ -137,7 +137,7 @@ async fn a_node_that_was_faster_is_left_alone() {
     assert_eq!(command.await.unwrap(), Retried::Changed);
     assert_eq!(world.order().await, before);
     gate.go.notify_one();
-    assert_eq!(ordering.await.unwrap().outcome, Outcome::Ordered(1));
+    assert_eq!(world.place(ordering.await.unwrap().outcome).await, 1);
 }
 
 /// The secrets key is lost: neither the account nor the certificate opens. The node says so,
@@ -145,7 +145,8 @@ async fn a_node_that_was_faster_is_left_alone() {
 #[tokio::test(start_paused = true)]
 async fn what_a_lost_key_sealed_is_replaced() {
     let mut world = World::new();
-    assert_eq!(world.node("a").look().await.outcome, Outcome::Ordered(1));
+    assert_eq!(world.place(world.node("a").look().await.outcome).await, 1);
+    let (first, _) = world.served().await.unwrap();
     let store = world.store();
     let opens = retry(&store, HOST, by_new(&world.key)).await.unwrap();
     assert_eq!(opens, Retried::Opens);
@@ -164,10 +165,10 @@ async fn what_a_lost_key_sealed_is_replaced() {
     let Retried::Cleared(done) = done else {
         panic!("{done:?}");
     };
-    assert_eq!((done.new_account, done.given_up), (true, Some(1)));
-    assert_eq!(node.look().await.outcome, Outcome::Ordered(2));
+    assert_eq!((done.new_account, done.given_up), (true, Some(first)));
+    assert_eq!(world.place(node.look().await.outcome).await, 2);
     assert_eq!(world.at.accounts(), 2);
-    assert_eq!(world.served().await.unwrap().0, 2);
+    assert_eq!(world.served_place().await, 2);
     let order = world.order().await;
     assert_eq!((order.given_up, order.why), (None, None));
     // Nothing of the old was deleted by hand.
@@ -213,7 +214,7 @@ async fn an_account_that_does_not_open_is_named() {
         panic!("{done:?}");
     };
     assert_eq!((done.new_account, done.given_up), (true, None));
-    assert_eq!(node.look().await.outcome, Outcome::Ordered(1));
+    assert_eq!(world.place(node.look().await.outcome).await, 1);
     world.is_well("a new account").await;
 }
 
@@ -223,7 +224,8 @@ async fn an_account_that_does_not_open_is_named() {
 async fn a_good_certificate_is_replaced_when_told_to() {
     const OTHER: &str = "https://ca.other.test/directory";
     let world = World::new();
-    assert_eq!(world.node("a").look().await.outcome, Outcome::Ordered(1));
+    assert_eq!(world.place(world.node("a").look().await.outcome).await, 1);
+    let (first, _) = world.served().await.unwrap();
     let (other, trial) = (world.another(OTHER), world.another(STAGING));
     let node = world.node_of("a", &other, OTHER);
     retry(&world.store(), HOST, WAIT).await.unwrap();
@@ -237,13 +239,17 @@ async fn a_good_certificate_is_replaced_when_told_to() {
     let Retried::Cleared(done) = done else {
         panic!("{done:?}");
     };
-    assert_eq!((done.given_up, done.new_account), (Some(1), false));
-    assert_eq!(world.served().await.unwrap().0, 1);
+    assert_eq!((done.given_up, done.new_account), (Some(first), false));
+    assert_eq!(world.served_place().await, 1);
     let tries = world.node_of("b", &trial, STAGING);
     assert_eq!(tries.look().await.outcome, Outcome::NotDue);
-    assert_eq!(node.look().await.outcome, Outcome::Ordered(2));
+    assert_eq!(world.place(node.look().await.outcome).await, 2);
     assert_eq!(node.look().await.outcome, Outcome::NotDue);
-    let of = world.store().certificate(HOST, 2).await.unwrap();
+    let of = world
+        .store()
+        .certificate(HOST, world.served().await.unwrap().0)
+        .await
+        .unwrap();
     assert_eq!(
         (of.directory.as_str(), world.order().await.given_up),
         (OTHER, None)

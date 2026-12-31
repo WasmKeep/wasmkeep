@@ -6,6 +6,11 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+- **HTTPS without a proxy, certificates included:** nodes order and renew them by themselves, from Let's Encrypt or another authority. Turn it on once every node runs this version.
+- **Change things from the local page:** drain a node or go back one deploy, each shown before it happens and confirmed in your terminal. Sites of files get their own headers and redirects.
+- **Try a change on a copy** of an app that reaches nobody, and ask **whether a person's data is gone** everywhere it could be.
+- **Repaired:** a write that failed on a full disk could be backed up in place of the next good one. And a slow disk for the log no longer stops a node.
+
 [Full notes](docs/changelog/unreleased.md)
 
 ## 0.29.0 (2026-12-30)

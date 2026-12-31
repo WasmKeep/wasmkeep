@@ -404,6 +404,7 @@ pub(super) fn recover_compaction(
 
 pub(crate) fn copies(
     out: &Path,
+    bucket: &str,
     root: &wasmkeep_cluster::state_root::StateRoot,
     actor: &wasmkeep_runtime::ActorAddress,
 ) -> anyhow::Result<crate::actor_copies::Found> {
@@ -419,6 +420,12 @@ pub(crate) fn copies(
                 .as_str()
                 .is_some_and(|p| p.trim_end_matches('/') == root.prefix().trim_end_matches('/')),
         "wrong feed"
+    );
+    let fed = id["bucket"].as_str().context("no bucket in the feed")?;
+    let (fed, asked) = (crate::parse_bucket(fed)?.0, crate::parse_bucket(bucket)?.0);
+    ensure!(
+        fed == asked,
+        "this is a feed of the bucket {fed}, not of {asked}"
     );
     let state = Path::new(id["feed_id"].as_str().context("no state path")?);
     let lock = File::open(state.join(LOCK))?;
