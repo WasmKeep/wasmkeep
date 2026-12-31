@@ -2,11 +2,13 @@
 # Nodes already running under node.py. Environment as run.sh, or KILL_NODES (README.md).
 #
 #   tenures.sh RUN_DIR SECONDS EVERY "900 kill a" "1860 kill b" ...
+#   tenures.sh RUN_DIR --unused SECONDS EVERY "900 kill a" ...   and unused.py beside it
 #   tenures.sh RUN_DIR six [--short]
 set -uo pipefail
 run=$1
 here=$(cd "$(dirname "$0")" && pwd)
-ids=abc
+ids=abc unused=
+if [[ ${2:-} == --unused ]]; then unused=1; set -- "$1" "${@:3}"; fi
 ledgers=(ledger=24 ledgerb=24 hledger=24 hledgerb=24 ledgerh=48)
 if [[ $2 == six ]]; then
   ids=abcdef
@@ -52,9 +54,11 @@ do=(); for x in "$@"; do do+=(--do "$x"); done
 say "start: $secs s: $*"
 "$KILL_BIN" --version >> run.log; sha256sum "$KILL_BIN" >> run.log
 ruled
+[[ -z $unused ]] || { python3 -I "$here/unused.py" load --out "$PWD" "${nodes[@]}" 2>> run.log & unused=$!; }
 python3 -I "$here/tenures.py" --out "$PWD" "${nodes[@]}" --binary "$KILL_BIN" --bucket "$KILL_BUCKET" \
   --seconds "$secs" --every "$every" "${do[@]}" > tenures.log 2>&1
 code=$?
 [ $code = 0 ] || { say "tenures.py ended with $code"; echo "tenures.py ended with $code: $(tail -1 tenures.log)" > stopped; }
+if [[ -n $unused ]] && ! { kill "$unused" && wait "$unused"; }; then echo "unused.py failed" >> stopped; fi
 ending "${ledgers[@]}"
 say "done: tenures_check.py needs events-[$ids].jsonl and node-[$ids].log here"

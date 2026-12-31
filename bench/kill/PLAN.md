@@ -224,6 +224,17 @@ end each app must, and no sleeping actor may be one whose restore failed. In man
 actors are only read after their first writes, so that a node dies that wrote nothing of them:
 each answer must be the same as the first, and the ownership record written again at least once.
 
+## Unused copies: the gates
+
+A node removes the local database of an actor that nobody used there for a time. Beside *Old tenures, short history*, whose
+nodes keep such copies for one hour, the least there is: 60 actors, 20 of each write mode, get five writes each in the first
+minute. Then nobody uses them while the six kills go on (`unused.py`).
+
+- **Nothing is lost:** at the end each of the 60 holds exactly its five acknowledged writes, read from the bucket at once,
+  through each of the three nodes, and from the bucket with every node stopped.
+- **It was tried:** at least two nodes removed a copy for want of use, by their own metric. Otherwise this part is void.
+- Reported: how many copies each node removed.
+
 ## What a minor release needs again
 
 For a minor release that changes who may write or when a write is acknowledged,
@@ -236,7 +247,7 @@ run the following tests.
 4. **Starts:** repeat if the start check, node lease or clean stop changed.
    Stop each node twice in a row (`stop2`) and kill it once. Check that a
    stop within 40 s of startup completes (`--soon`).
-5. **Old tenures, short history: again** if collection, snapshots or restores changed.
+5. **Old tenures, short history: again** if collection, snapshots, restores or the removal of unused copies changed.
 6. **Old tenures, as shipped, 3 h: not again.** The short one shows the same with an option.
 7. **An upgrade under load** during test 1. Start each node on the previous release
    and restart it on the candidate after its first death (`node.py --later`,

@@ -36,6 +36,9 @@ and [results for 0.29.0 on 2026-12-30](../results/2026-12-30-v0.29.0-kill-test/R
   the readings, and searches every object of the bucket for text in the clear;
   `apps_check.py` judges. Their component is `bench/keeper`.
 - `pause.py` sets the pause after each kill of many deaths beside that of an earlier run.
+- `unused.py`, beside the load of `tenures.sh RUN_DIR --unused ...`, writes actors that nobody uses after that, counts
+  the local copies that each node removes, and judges whether every value is still there
+  ([gates](PLAN.md#unused-copies-the-gates)).
 - `leftover.py` looks at what a clean stop leaves on a witness when the bucket is slow,
   and `deletes.py` at how long the bucket takes to delete. Neither has gates.
 - `end.sh` is the end that every cell has: every actor read from the bucket and
