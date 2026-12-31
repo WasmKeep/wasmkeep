@@ -479,6 +479,7 @@ impl ActorService {
                         alarms,
                         alarm_failures: 0,
                         starting: None,
+                        init_spoke: false,
                         delivered_alarm: None,
                         service,
                         sockets,

@@ -180,6 +180,10 @@ pub(super) struct ActorState {
     /// Set while the actor is made ready ([`Self::ensure_ready`]): an event
     /// that ends meanwhile is a start that failed.
     pub(super) starting: Option<super::alarm_delivery::Start>,
+    /// Whether the last [`Self::ensure_ready`] failed with what `on-init`
+    /// said, not with a failure of the host before guest code ran: under a
+    /// gated hold those words wait for what `on-init` wrote (ADR 0067).
+    pub(super) init_spoke: bool,
     /// The latest alarm time this actor ran `on-alarm` for, with the lease
     /// generation of the hold that ran it (`None` on a single node): a
     /// local delivery of that time again, once the alarm moved, need not
@@ -1388,7 +1392,19 @@ impl ActorState {
             } else {
                 Outcome::Failed(e)
             };
-            let _ = response_tx.send(outcome);
+            // `on-init` ran, and what it says of its failure can come from
+            // rows it wrote: under a gated hold that waits as an answer
+            // does (ADR 0067, section 2). What the host says itself, of a
+            // start that failed before guest code ran, goes at once.
+            let gate = self.held.as_ref().and_then(Held::gate);
+            match gate.filter(|_| self.init_spoke) {
+                Some(gate) => {
+                    let _ = super::gated::carry(gate, response_tx).answer.send(outcome);
+                }
+                None => {
+                    let _ = response_tx.send(outcome);
+                }
+            }
             return None;
         }
         self.install_call_context().await;
@@ -2462,9 +2478,13 @@ impl ActorState {
         self.activation_interrupted = false;
         self.waiting = None;
         self.starting = Some(start);
+        self.init_spoke = false;
         let ready = match self.prepare().await {
             // `on-init`'s own outcome: its event is already finished.
-            Ok(outcome) => outcome,
+            Ok(outcome) => {
+                self.init_spoke = outcome.is_err();
+                outcome
+            }
             Err(e) => {
                 self.finish(false, true).await;
                 self.drop_instance().await;
@@ -2833,12 +2853,16 @@ impl ActorState {
                 _ => None,
             }
         };
+        let gated = self.held.as_ref().and_then(Held::gate).is_some();
         if delete {
             self.alarms.clear(self.address.clone());
             // Under `existing`, a deleted actor's sockets go with it (an
             // open class keeps them: the next message recreates the actor).
             // Their close events do not run: they would create it again.
-            if self.rule() != crate::access::Access::Open {
+            // Under a gated hold the close says that the actor is deleted,
+            // which is so once the reset is in the bucket (ADR 0067): a
+            // delete that is not durable yet closes them below.
+            if self.rule() != crate::access::Access::Open && !(gated && durable.is_none()) {
                 self.sockets
                     .close_deleted(&self.address, 1000, "actor deleted");
             }
@@ -2953,7 +2977,13 @@ impl ActorState {
                     }
                 }
                 None => match self.delete_recorded(stale, carried, false).await {
-                    Ok(()) => crate::metrics::deleted("self"),
+                    Ok(()) => {
+                        if gated && self.rule() != crate::access::Access::Open {
+                            self.sockets
+                                .close_deleted(&self.address, 1000, "actor deleted");
+                        }
+                        crate::metrics::deleted("self");
+                    }
                     Err(_) => crate::metrics::delete_failed("self"),
                 },
             }

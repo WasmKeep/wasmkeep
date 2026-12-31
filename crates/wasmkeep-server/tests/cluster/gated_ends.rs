@@ -175,6 +175,17 @@ async fn a_clean_stop_behind_a_slow_bucket_fails_what_is_left_as_unknown() {
     for answer in answers {
         is_unknown(&answer.await.unwrap());
     }
+    // Counted, by why the bucket could not confirm them.
+    let counted: u64 = [
+        "hold_ended",
+        "upload_failed",
+        "lease_lost",
+        "capture_restarted",
+    ]
+    .iter()
+    .map(|reason| wasmkeep_server::metrics::gated_answers_unknown_by(reason))
+    .sum();
+    assert_eq!(counted, 2);
 }
 
 /// A cut event (here a trap after a write): its commit stays and is
@@ -404,4 +415,211 @@ async fn a_flush_waits_for_the_bucket_and_frees_what_was_held() {
     let r = behind.await.unwrap();
     assert_eq!((r.status, r.body.trim()), (200, "4"), "{}", r.body);
     assert_eq!(b_has(&p, "/actor/t/x/plain").await, "4");
+}
+
+/// What `on-init` says of its failure can come from rows it wrote: it
+/// waits for them as an answer does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_on_init_is_told_after_what_it_wrote_is_in_the_bucket() {
+    let p = gated_pair(Duration::from_secs(30), |c| {
+        c.env
+            .extend("t", wasmkeep_server::env::parse("INIT_FAILS=1").unwrap());
+    })
+    .await;
+    p.flaky.hold_wal_puts.send_replace(true);
+    let failed = spawn_send(p.a.addr, "POST", "/actor/t/x/plain");
+    eventually("what on-init wrote is at the bucket", async || {
+        p.flaky.held_wal_puts.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        !failed.is_finished(),
+        "the caller was told of the failure before the bucket had its rows"
+    );
+    p.flaky.hold_wal_puts.send_replace(false);
+    let r = failed.await.unwrap();
+    assert_eq!(r.status, 500, "{}", r.body);
+}
+
+/// `delete-self` closes the actor's sockets with "actor deleted" (a class
+/// that is not open): the clients read that once the reset is in the
+/// bucket, not while the delete can still fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sockets_of_a_deleted_actor_close_once_the_reset_is_recorded() {
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    let p = gated_pair(Duration::from_secs(30), |c| {
+        c.access.set("t", wasmkeep_server::Access::Existing);
+        c.access.allow_creating("t", ["z".to_owned()]);
+    })
+    .await;
+    // x is made from inside, by an actor that may be made from outside.
+    let r = send(
+        p.a.addr,
+        "POST",
+        "/actor/t/z/call?to=t%2Fx&path=%2Fplain",
+        "",
+    )
+    .await;
+    assert_eq!((r.status, r.body.trim()), (200, "200:1"), "{}", r.body);
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/actor/t/x", p.a.addr))
+        .await
+        .unwrap();
+    p.flaky.hold_wal_puts.send_replace(true);
+    let write = spawn_send(p.a.addr, "POST", "/actor/t/x/plain");
+    eventually("the write's upload is at the bucket", async || {
+        p.flaky.held_wal_puts.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let delete = spawn_send(p.a.addr, "POST", "/actor/t/x/delete");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(700), ws.next())
+            .await
+            .is_err(),
+        "the socket was told of a delete that is not recorded"
+    );
+    assert!(!delete.is_finished());
+    p.flaky.hold_wal_puts.send_replace(false);
+    let closed = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("the socket was never closed")
+        .unwrap()
+        .unwrap();
+    match closed {
+        Message::Close(Some(frame)) => assert_eq!(frame.reason.as_str(), "actor deleted"),
+        other => panic!("{other:?}"),
+    }
+    let r = write.await.unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = delete.await.unwrap();
+    assert_eq!((r.status, r.body.trim()), (200, "ok"), "{}", r.body);
+}
+
+/// An operator's restore of one actor: the hold flushes to its barrier
+/// first, so every held answer goes out, and then the state is replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_of_the_actor_lets_every_held_answer_go_first() {
+    use super::restore::{actor_restore_outcome, actor_restore_stage, actor_restore_submit};
+    let p = gated_pair(Duration::from_secs(30), |c| {
+        c.max_unsent_age = Duration::from_secs(5);
+    })
+    .await;
+    warmed(&p).await;
+    let store: Arc<dyn ObjectStore> = p.flaky.clone();
+    // What is restored: the actor as it is now, with one write.
+    let stage = actor_restore_stage(&store, "x").await;
+    let before = segments(&p).await;
+    p.flaky.delay_wal_ms.store(600, Ordering::SeqCst);
+    let answers = writes(&p, 3);
+    eventually("the writes ran", async || segments(&p).await > before).await;
+    let key = actor_restore_submit(&store, "x", "00000000000000a1", &stage).await;
+    assert_eq!(all_told(answers).await, ["2", "3", "4"]);
+    actor_restore_outcome(&store, &key, "done").await;
+    p.flaky.delay_wal_ms.store(0, Ordering::SeqCst);
+    let r = send(p.a.addr, "GET", "/actor/t/x/plain", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+}
+
+/// The app is deleted with an answer held: the node stops, the hold ends,
+/// and the caller is not told "saved".
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_delete_fails_what_is_held() {
+    use super::app_delete::{app_node_configured, delete, deploy};
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(
+        Arc::clone(&shared),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let store: Arc<dyn ObjectStore> = flaky.clone();
+    deploy(&store).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (a, _follows) = app_node_configured("a", dir.path(), &store, |c| {
+        c.gated.insert("t".into());
+    })
+    .await
+    .unwrap();
+    settle().await;
+    let r = send(a.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    flaky.hold_wal_puts.send_replace(true);
+    let held = spawn_send(a.addr, "POST", "/actor/t/x/durable");
+    eventually("the write's upload is at the bucket", async || {
+        flaky.held_wal_puts.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!held.is_finished(), "the class does not run gated");
+    // The delete and the held caller run side by side on this task.
+    let told = async {
+        let r = tokio::time::timeout(Duration::from_secs(25), held)
+            .await
+            .expect("the answer was still held after the app's delete")
+            .unwrap();
+        flaky.hold_wal_puts.send_replace(false);
+        r
+    };
+    let (done, r) = tokio::join!(delete(&store), told);
+    assert_ne!(r.status, 200, "{}", r.body);
+    let done = done.unwrap();
+    assert!(done.starts_with("Deleted default/shop"), "{done}");
+}
+
+/// The class is deployed again as strict while an answer is held: the next
+/// event takes the new mode only after the hold has flushed, so the held
+/// answer leaves once its write is in the bucket, and no sooner.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_that_changes_the_mode_tells_nothing_early() {
+    let p = gated_pair(Duration::from_secs(30), |_| {}).await;
+    warmed(&p).await;
+    p.flaky.hold_wal_puts.send_replace(true);
+    let held = spawn_send(p.a.addr, "POST", "/actor/t/x/plain");
+    eventually("the write's upload is at the bucket", async || {
+        p.flaky.held_wal_puts.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    // No class of this version is gated or batched: `t` is strict from here.
+    p.a.service
+        .apply_deployed(
+            2,
+            &[(
+                "t".into(),
+                p.a.service.runtime().compile(test_actor_wasm()).unwrap(),
+                test_actor_wasm().to_vec(),
+            )],
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+    let after = spawn_send(p.a.addr, "POST", "/actor/t/x/plain");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        !held.is_finished(),
+        "the change of mode let a held answer go before its write was in the bucket"
+    );
+    assert!(!after.is_finished());
+    p.flaky.hold_wal_puts.send_replace(false);
+    assert_eq!(all_told(vec![held, after]).await, ["2", "3"]);
+    // Strict now: the answer of a plain write no longer waits for the
+    // bucket (a held upload does not keep it), and a durable one does.
+    let r = send(p.a.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    p.flaky.hold_wal_puts.send_replace(true);
+    let r = send(p.a.addr, "POST", "/actor/t/x/plain", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "4"), "{}", r.body);
+    p.flaky.hold_wal_puts.send_replace(false);
+    let r = send(p.a.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = b_answers(&p, "/actor/t/x/plain").await;
+    assert_eq!(
+        (r.status, r.body.trim(), r.node.as_deref()),
+        (200, "4", Some("b")),
+        "{}",
+        r.head
+    );
 }
