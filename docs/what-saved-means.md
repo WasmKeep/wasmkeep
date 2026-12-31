@@ -360,9 +360,15 @@ The node holds back what it sees leave. These it cannot do for you:
    event does. The mode pays for actors that mostly write and answer.
 6. **An answer set before `delete-self`** in the same event can leave before the delete is recorded. Set the
    answer after it, or use `delete-self-durable`.
-7. **Clocks and random numbers are not held.** Only what leaves is. Two answers of one actor leave in the
+7. **Commit before you stream a large answer.** An answer's body has 1 MiB of room while it waits; past
+   that your write waits, and with it your event, against its time limit. A body that reaches 1 MiB while its
+   answer waits for a transaction that is still open cannot leave before the commit, which cannot come while
+   your write waits. It is refused at once: your write fails, and the caller gets `500`, or a body that
+   breaks off if the head had left. The node's log, and the error that a calling actor reads, say "Commit
+   before you stream."
+8. **Clocks and random numbers are not held.** Only what leaves is. Two answers of one actor leave in the
    order of what they can speak of, which is not always the order in which their events ended.
-8. **An operator's look reads the bucket.** `inspect`, `actor sql`, `actor export`, the change feed and a
+9. **An operator's look reads the bucket.** `inspect`, `actor sql`, `actor export`, the change feed and a
    backup show the actor as the bucket has it. A write that a node has committed and not uploaded yet is not
    yet in the bucket, and they lack it for that moment.
 

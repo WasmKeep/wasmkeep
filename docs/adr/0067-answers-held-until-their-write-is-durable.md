@@ -237,6 +237,15 @@ next step. Where the task leaves a capture to the mailbox, the bound is the one 
 - Held answers: 1,024 and 4 MiB for an actor, 64 MiB for a process. Without room the event
   waits at its end. So a slow bucket ends in the queue, as today, and not in memory.
 - A body has 1 MiB in the gate. After that the guest waits in its write.
+  **Amended, as built.** This is checked with a real component: the host reads no further, the runtime gives the guest
+  no more room, and the gate never holds the whole body. A guest that waits in its write does not end its event, so
+  the mailbox captures nothing meanwhile. Two things follow. The task that carries the answer asks for the capture
+  itself while a body stands full: what is marked goes up without the mailbox, a periodic snapshot being due or not,
+  and as soon as the node's budget has room. And a body that stands full behind an open transaction can never go: no
+  boundary can be marked before the commit, and the commit cannot come while the guest waits. It is refused at once.
+  The guest's write fails, and the caller gets the host's error for an event that failed, which says "commit before
+  you stream" in the node's log and to an actor that called; if the head had left, the body breaks off. The wait in
+  the write counts against the event's wall, as any wait of the guest does.
 - A held answer has no clock of its own. It ends with its upload, or with the one after it: at
   most two budgets of 21 s, for segments within the cap. A forward and a call give up earlier, after 30 s, and say
   "unknown", as today.
@@ -528,7 +537,25 @@ Two things were found that told too early, and are mended:
   that called reads those words. They went out before the answer's carrier existed. Under a gated hold they are held as
   an error that the guest sets. A client outside reads only "actor error", and waits as well. A start that fails in
   the host before guest code ran is told at once, as before. A socket whose open meets a failed `on-init` is refused
-  at once and without its words.
+  without its words, and the refusal waits at the gate when `on-init` ran, so that it tells no more than under
+  `strict`.
+
+Four more were found by a strict reading of the built code, and are mended:
+
+- **Amended: the wait for the outcome of a socket's open.** It stood in the mailbox, outside any event, and captured
+  nothing. When the boundary had been left to the mailbox (a periodic snapshot due, no room in the node's budget),
+  nobody captured it and the actor stood still. The wait now captures while it waits, as the wait for room at the gate
+  does, and ends at a clean stop's deadline. The refusal after a failed `on-init` waits the same way; the mailbox has no other wait on the gate outside an event.
+- **Amended: a socket that was accepted and then cannot be told.** The guest accepted the socket, and the wait for its
+  write failed, so the client is refused. The actor then gets the close event of a socket that broke (code 1006), and
+  can clean its member row. When this node can no longer run the actor, the socket is in no node's list, and the next
+  owner cleans the row as it does after a crash.
+- **Amended: start functions.** A component's start functions run when the instance is made, before the first event's
+  context. The host had no gate then, and a call out went at once. A hold can have commits that are not uploaded at
+  that moment, when the instance before trapped. Under a gated hold the database captures as the hold's does, and the
+  gate is in place, before the instance is made: a start function's call out waits for the bucket, with what it wrote
+  itself.
+- **Amended: a body over its room.** See section 5.
 
 ## As built: how a hold ends
 
@@ -571,6 +598,8 @@ The code does not hold these for the app:
 - **An answer that fails is "unknown", not "not run".** A caller that sends the write again must make it safe to run
   twice, as after any `503` of an owner that ran.
 - **An answer set before `delete-self`** in the same event may be out before the delete is recorded.
+- **Commit before streaming a large answer.** A body that reaches 1 MiB while its answer waits for a transaction that
+  is still open is refused: the caller gets an error, or a body that breaks off.
 - **Calling out costs a round trip to the bucket** each time something was committed since the last one. An event that
   calls out in each run gains nothing over `strict`.
 - **Time and order outside the actor.** What is read from a clock, or decided by a random number, is not held back:
@@ -580,6 +609,12 @@ The code does not hold these for the app:
 - **A component of WASI 0.3** is refused in such a class.
 
 ## The model, before the code
+
+**The model is a model of the gate. It does not run the gate that is built.** `sim/tests/madsim_gated.rs` has its own
+gate, its own upload task and its own order of a hold's end, written from this record; the server's `replica/gate.rs`,
+the task that carries an answer and the host's calls are not linked into it. A green simulation says that the design
+holds under the orders it tries. It says nothing of whether the built code follows the design: that is what the tests
+on the real code are for (the replica, the actor's state, the host's calls, and two nodes).
 
 It is written: `sim/tests/madsim_gated.rs`, on three nodes and two actors. It calls the server's code for the node lease and its fences,
 the acknowledgement under a hold's cell, the choice of what a restore reads, the keys and the alarm entries. The gate, the upload task that
