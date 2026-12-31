@@ -82,6 +82,16 @@ fn a_known_object_still_opens_and_seals_the_same() {
     assert_eq!(opened, plain);
 }
 
+#[test]
+fn a_sealed_object_of_a_later_form_is_refused_here_too() {
+    let key = SecretsKey::from_text(&"11".repeat(32), "k").unwrap();
+    let place = Place::new("prod", "acme", "shop");
+    let name = "tls/shop.example.com/cert/0000000000000003";
+    let later = include_str!("known_object.txt").replacen("wasmkeep-tls 1", "wasmkeep-tls 2", 1);
+    let e = SEALED.open(&[key], &place, name, later.as_bytes());
+    assert!(matches!(e, Err(SecretsError::Malformed)), "{e:?}");
+}
+
 #[tokio::test]
 async fn what_is_stored_is_read_again() {
     let key = SecretsKey::generate().unwrap();

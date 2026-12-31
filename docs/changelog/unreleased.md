@@ -9,8 +9,8 @@
 - **A node orders and renews its HTTPS certificates by itself.** Write `[certificates]` with `auto = true` and
   `terms-agreed = true` in the node file, and each hostname gets one of Let's Encrypt, or of another ACME authority. The
   certificate and its sealed private key are in the bucket: one node orders, any node answers the authority on port 80,
-  and all serve it, after a restart at once. Without a node file: `--auto-certificates NAME`
-  ([HTTPS without a proxy](../deploy/https.md#automatic-certificates)).
+  and all serve it, after a restart at once. Turn it on once every node runs this version. Without a node file:
+  `--auto-certificates NAME` ([HTTPS without a proxy](../deploy/https.md#automatic-certificates)).
 - `wasmkeep cluster status` shows each hostname whose certificate the nodes order: when it ends, the last try, and why it
   failed. `wasmkeep certificate retry` has them try again at once. Two metrics and an alert,
   `WasmKeepCertificateNotOrdered`, tell of it too.
