@@ -53,7 +53,7 @@ wasmkeep app changes --bucket s3://example/prod --cluster
 | `ok` | It is done | Nothing |
 | `requested` | The nodes were asked, and go on with it | Follow it, as below |
 | `failed` | It did not work. Part of it may be done | Read the error kind. `conflict`: somebody else changed it first. `refused`: a check said no |
-| `switched-then-failed` | The new version or secrets **are current**, and a later step failed | Read `step`. Nodes can take a minute to notice |
+| `switched-then-failed` | The new version or secrets **went in**, and a later step failed | Read `step`. `superseded`: another deploy has replaced them already. Otherwise they are current. Nodes can take a minute to notice |
 | `unknown` | The bucket gave no clear answer | Check the bucket before you try again |
 | `unfinished or unknown` | Only the request was saved. The command may be running, may have died, or may have worked | Check the current state |
 | `unreadable` | The record is damaged | Look at the object named by `key` |
@@ -68,6 +68,7 @@ To follow a `requested` change:
 | --- | --- |
 | Drain | `wasmkeep cluster status`, until `drained` |
 | Actor move | `wasmkeep actor where` |
+| Job run | `wasmkeep app jobs show` |
 | Encryption, key rotation, `state was-restored` | `wasmkeep cluster status` and `wasmkeep state status --history`. Then run the matching `--finish` |
 | Actor delete or restore | Run it again with `--resume` and the operation id that it printed. The request id in the history is another one |
 
@@ -134,6 +135,7 @@ Counts are what was asked for, not what was done.
 | `app delete` | `app-delete` | |
 | `app delete --resume` | `app-delete-resume` | |
 | `app format --enable` | `app-format-enable` | |
+| `app jobs pause`, `resume`, `run` | `job-pause`, `job-resume`, `job-run` | `class`, `actor`, `sequence_from`, `sequence_to` |
 | `map repair --yes` | `map-repair` | `maps` |
 | `backup restore` | `backup-restore` | `archive_id`, the run id in `backup list` |
 | `backup restore --resume` | `backup-restore-resume` | `archive_id` if known |

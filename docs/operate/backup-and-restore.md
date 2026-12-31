@@ -241,6 +241,10 @@ Nothing stops. The other actors go on.
 3. Wait for `Restored to txid ...`. The actor answers again about 31 seconds
    later. Until then it answers `503`.
 
+**`no such actor`?** A day or more after a delete, nothing of the actor is left
+in the bucket. Send it a request that writes something, then restore it from the
+backup.
+
 Its files are not restored. [More on restoring one
 actor](actor-data-access.md#restore-one-actor-while-its-cluster-runs).
 
@@ -260,7 +264,10 @@ This replaces the state of the app where it is. Other apps can keep running.
 
 2. **Stop every node of the app.**
    `wasmkeep cluster status --bucket s3://live/prod` must show none of them
-   live.
+   live. With `writes = "peer-held"`, first help [each actor that waits for its
+   witness](cluster-operations.md#an-actor-that-waits-for-its-witness). A write
+   that only a second node has is lost for good: the undo has only what is in the
+   bucket.
 
 3. Restore. **Everything written since the backup is replaced.** The command
    first makes a backup of the present state, so that you can [undo
@@ -324,7 +331,8 @@ Try them once before you need them.
    settings.
 5. Check: `wasmkeep cluster status` lists every node and app, and
    `wasmkeep cluster verify --deep --bucket s3://new-bucket/prod` finds nothing
-   wrong. Then call a few actors of each app.
+   wrong. Add `--secrets-key FILE` for encrypted apps: without it the command
+   exits 2, no verdict. Then call a few actors of each app.
 
 An app started with `--actor` instead of `--app` (`default/default`) cannot be
 restored this way. For it, use [a copy made with another
@@ -345,9 +353,12 @@ tool](#a-copy-made-with-another-tool).
 - Saved usage counters are not in a backup. What is in the target stays.
 
 If a copy under another name reports that a scheduler row belongs to another
-app, first check that you are on the copy. Then run
-`wasmkeep actor delete _jobs/NAME` there and deploy again. This loses the job's
-history, its pause and its request IDs.
+app, delete that row **in the copy**, with the copy's app and bucket, and deploy
+again. This loses the job's history, its pause and its request IDs.
+
+```bash
+wasmkeep actor delete _jobs/NAME --app acme/copy --bucket s3://new-bucket/prod
+```
 
 ### Undo a restore in place
 
@@ -367,8 +378,9 @@ latest one if you give no `--run`: that is the state you just replaced. So give
 `--run RUN_ID` to every restore.
 
 `--force` lets a restore go on when some actors could not be copied into the
-undo run. **It names them: you cannot get those back.** To restore such an undo
-run, give `--force` again. It never allows a running node.
+undo run. **It names them: you cannot get those back.** Such an undo run works
+only while the restore is unfinished, and with `--force` again. Once the restore
+is done, it is refused. `--force` never allows a running node.
 
 ### If a restore stops half-way
 
@@ -376,16 +388,16 @@ run, give `--force` again. It never allows a running node.
 bucket.** It keeps nodes from serving half of the data. As long as it is there,
 no node starts the app.
 
-1. **Run the same command again**, with the same options. It goes on where it
-   stopped, with the same backup.
+1. **Run the same command again**, with the same options and `--resume ID`, the
+   operation ID that it printed. It goes on where it stopped, with the same
+   backup, or says `done` if the restore had finished. **Without `--resume`, a
+   finished restore starts again**, and replaces what was written since.
 2. **If it says `operation already locked`**, a command was killed. Make sure
-   that it no longer runs, wait at least 40 seconds, and delete only the object
-   `apps/acme/shop/restore-lock`. Then look for `apps/acme/shop/restoring`. If it
-   is there, run the command again. **If it is not, the restore had finished, or
-   had not begun yet:** look at the app's data first. Run it again only if
-   nothing was restored, with `--run`.
-3. **If it cannot finish**, read `apps/acme/shop/restoring`. It names the
-   `phase`, the `run` and the undo run (`before_restore`).
+   that it no longer runs, wait at least 40 seconds, delete only the object
+   `apps/acme/shop/restore-lock`, and go back to step 1.
+3. **If it cannot finish, or you lost the ID**, read `apps/acme/shop/restoring`.
+   It names the `phase`, the `run`, the undo run (`before_restore`) and the ID
+   (`nonce`).
 
 | Phase | Restore into an empty place | Restore in place |
 | --- | --- | --- |
@@ -399,8 +411,9 @@ wasmkeep backup restore --abort --from s3://archive/shop \
   --bucket s3://live/prod --app acme/shop
 ```
 
-- **Abort of a restore into an empty place** deletes what was copied, with the
-  code and secrets of the backup. It needs no access to the archive.
+- **Abort of a restore into an empty place** deletes what was copied, and the
+  app's code and secrets there, **also those from before the restore**, unless
+  you gave `--deploy keep`. It needs no access to the archive.
 - **Abort in place** works only in `prepare`, and keeps the app as it was, files
   included. If it refuses because it cannot keep the files, finish the restore,
   then restore the undo run.
@@ -493,7 +506,8 @@ wasmkeep backup prune --from s3://archive/shop --keep-runs 7
 ```
 
 `--from` is the prefix that you gave to `--to`. The command keeps the newest 7
-complete backups. It also always keeps:
+finished backups. **One with failed actors counts too**, although it cannot be
+restored: make sure that enough good ones are left. It also always keeps:
 
 - the latest one;
 - every one younger than 24 hours. The time comes from the bucket, so keep the
@@ -577,9 +591,11 @@ encrypted in its backups. Give the secrets key to `create`, `verify` and
 ```bash
 wasmkeep backup create --bucket s3://live/prod --app acme/shop \
   --to s3://archive/prod --to-env backup.env --secrets-key secrets.key
+# With the archive account's AWS_* settings in the environment:
 wasmkeep backup verify --from s3://archive/prod --deep --secrets-key secrets.key
-wasmkeep backup restore --from s3://archive/prod --app acme/shop \
-  --bucket s3://live/recovery --secrets-key secrets.key
+# With those of the cluster's bucket again:
+wasmkeep backup restore --from s3://archive/prod --from-env backup.env \
+  --app acme/shop --bucket s3://live/recovery --secrets-key secrets.key
 ```
 
 **If you lose the secrets key, all these backups are lost.** The key opens them
@@ -606,6 +622,9 @@ without the live bucket, so keep it away from the archive.
 | A node then refuses the app with `went-back` | Restart that node |
 | Two buckets behind the same address, such as a tunnel to `localhost` | Give the second another address. If not, the copy shares its data key with the original |
 
+- **The app's secrets keep the key that sealed them.** If the code and secrets
+  come from the backup and your nodes no longer have that key, set the secrets
+  again with `wasmkeep secrets reset`.
 - You can refresh a copy from its app as often as you like, in place. It keeps
   its own keys.
 - **A copy elsewhere gets its own data key. If a data key leaked, change it in
@@ -622,9 +641,10 @@ without the live bucket, so keep it away from the archive.
 - Check that the key you give is one that your nodes hold. A new app cannot
   tell.
 
-**If `create` stops at an object that it cannot open**, the data key of that
-object is gone. Bring the key back from an earlier backup, or delete that file:
-nothing else can open it.
+**If `create` stops at a file that it cannot open**, delete nothing yet. First
+give every secrets key that the app has had, and check your rights. If a data key
+is missing, bring it back from an earlier backup, or from the bucket's old
+versions. Only if nobody has it is the file lost: then delete it.
 
 **On your machine:** while a command runs, `TMPDIR` holds databases in the
 clear. They go when it ends. After a power cut or `kill -9` they stay until the
@@ -655,9 +675,9 @@ them.
   and goes on.
 - A big room can come back with parts that do not agree. It repairs itself.
 
-`runs/<id>/verified` in the archive is the report of the last check. It was a
-full one if `sample` is `null`, `file_bodies` equals `files`, and there is no
-`refused` and no `verdict`.
+`runs/<id>/verified` in the archive is the report of the last check that came to
+a verdict, at the time `at_ms`. It was a full one if `sample` is `null`,
+`file_bodies` equals `files`, and there is no `refused` and no `verdict`.
 
 ### A sharded key-value store: hold, then `check`
 
@@ -694,7 +714,8 @@ wasmkeep map repair acme/shop --bucket s3://live/prod --yes
   on. After a run that was killed, add `--take-over`, once it no longer runs.
 - It waits for a node that is silent and not known to have stopped. If that node
   is gone, run the `wasmkeep cluster fence NODE` that it prints.
-- It does not lift a hold that you set yourself.
+- It does not lift a hold that you set yourself, except on a map that it held
+  itself in a run that did not finish.
 
 **It can stop with a list of rows** that the map would leave behind: newer ones,
 or keys that a client has deleted since. It has done nothing to them, and wrote
@@ -724,8 +745,8 @@ map components](../build/sharded-maps.md#deploy-a-sharded-map).
 #### Restore one part of a map
 
 1. **Hold the map.** Set `WASMKEEP_SHARD_HOLD` to its name in the configuration
-   of the shards' class, and deploy it. Use commas for several maps, or `*` for
-   all:
+   of the shards' class, and deploy it. Use commas for several maps, and not `*`:
+   `map repair` refuses that.
 
    ```bash
    wasmkeep deploy --app acme/shop --bucket s3://live/prod --config kv=hold.env
@@ -745,9 +766,10 @@ map components](../build/sharded-maps.md#deploy-a-sharded-map).
      --at 2026-12-24T11:30:00Z
    ```
 
-   **Deploy nothing, and run no repair, until it says that it is done.** Either
-   makes the node refuse the restore. Run no `clear_aside` either: after one that
-   dropped rows the restore is *not* refused, and those rows can be lost.
+   **Deploy nothing, and run no repair, until it says that it is done.** The node
+   then refuses the restore, or, with a shard built by an older SDK, can miss the
+   repair and lose rows. Run no `clear_aside` either: after one that dropped rows
+   the restore is *not* refused, and those rows can be lost.
 
 4. **Check.** For about 31 seconds the restored part answers nobody, so `check`
    says `silent`, `no-keeper` or `no-map`. Run it again.
@@ -822,7 +844,8 @@ A clean `check` compares ranges, not rows. It does not say that the newest rows
 are the ones served. [How check and repair
 work](../protocols/sharded-maps.md#holding-checking-repairing) has every step.
 
-**`clear_aside` deletes rows for good.** Export them first, with the map held.
+**`clear_aside` with `Drop` deletes rows for good**; with `Reopen` it serves them
+again. Export them first, with the map held.
 Give the number of rows that `check` showed: if there are more by now, nothing
 is deleted. If you restore the shard after the export, export again.
 
@@ -831,14 +854,15 @@ is deleted. If you restore the shard after the export, export again.
 `repair` leaves some lines in the report. Fix them by hand, with the map held,
 then run `check` again. Export first (`wasmkeep actor export`) what a shard
 holds, if it may have taken writes. These restores need `--accept-lost-writes`,
-and the command says when they need `--accept-old-rows` too.
+and the command says when they need `--accept-old-rows` too. A held map takes no
+writes: write newer keys again once it is clean and you have lifted the hold.
 
 | Line | What to do |
 | --- | --- |
 | `two`, `unnamed` | Two shards serve the range, or the wrong one does. If the directory was put back, put it forward first (above). Otherwise put back the shard that the directory does not name, to after its change ended. Or restore the whole map to a moment with no change in progress. No rule can choose between two copies that both took writes |
 | `none`, `incoming` | No shard serves the range. Put back the shard that the directory names, to after the change that brought it the range. **Never delete an `incoming` range: it can be the only copy** |
 | `none` after an `aside` | No complete copy is left in service. Export the rows aside, then put back the shard that the directory names to when it served the range, or the map to when no change ran. See below if the change was cancelled |
-| `aside` after a cancelled change | The report is clean. The copy can have writes that the source lost. Export it, compare, write the newer keys again through the map, then drop it with `clear_aside` |
+| `aside` after a cancelled change | The report is clean. The copy can have writes that the source lost. Export it, and drop it with `clear_aside`. Lift the hold, compare, and write the newer keys again through the map |
 | `lost S OP RANGE` | The source `S` has deleted rows that its target does not serve. Export what `S` has left. Put back the **target**, to after it opened the range. Putting back `S` does not help: later writes went to the target. `repair` refuses until this is done |
 | `stale S OP RANGE` | The target went back to before the change, and serves older rows than `S` has, or had. Export its rows, then put it back to after it opened the range, or to after the change. If neither history has such a moment, the newer rows are gone, and no command removes the line: lifting the hold then means that you keep the older rows. The map can refuse later splits and merges. `repair` refuses until this is done |
 | `grant`, `ungranted`, `orphan` | The keeper and a shard disagree on a change. Put back the one that is wrong, to a moment when both agree. `status` of the keeper and of the shards names the change |
@@ -850,8 +874,9 @@ the target's copy then, nor anything while `check` is incomplete.
 1. Export both.
 2. Restore the map to before the change, so that the directory names the source.
 3. Reopen the source's range with `clear_aside`.
-4. Write again through the map the keys that are newer in the target's export.
-5. Drop the target's copy with `clear_aside`.
+4. Drop the target's copy with `clear_aside`.
+5. Once `check` is clean, lift the hold. Write again through the map the keys
+   that are newer in the target's export.
 
 ### If part of a map was deleted
 
@@ -874,10 +899,13 @@ for each that the map ever had. Ask again until one is made.
    ```bash
    for actor in kv/users.0 kv/users.1 kv/users directory/shard:users; do
      wasmkeep actor restore "$actor" --app acme/shop --bucket s3://live/prod \
-       --from s3://archive/prod --run 20261220T030000Z-1f0c2d3e
+       --from s3://archive/prod --run 20261220T030000Z-1f0c2d3e || break
    done
    ```
 
+   **Go on only when all four say `Restored to txid`.** For one that says
+   `Restore requested`, run it again with `--resume ID` in place of `--from` and
+   `--run`.
    If it asks for `--accept-old-rows` because the keeper was deleted, give it:
    all go back together here. Restoring the whole app works too.
 4. [Repair the map](#repair-the-map), then lift the hold.
@@ -993,7 +1021,10 @@ for an app started with `--actor`. The example uses
    rclone check src:acme-wasmkeep/prod dst:acme-wasmkeep-backup/2026-11-12/prod
    ```
 
-3. Check it: `wasmkeep cluster verify --deep` on the copy.
+3. Check it:
+   `wasmkeep cluster verify --deep --bucket s3://acme-wasmkeep-backup/2026-11-12/prod`.
+   An encrypted app opens only under its own prefix (`prod`): check it once it is
+   restored, with `--secrets-key FILE`.
 4. Start the nodes again.
 
 **A copy of a running cluster is not a backup.** Some actors in it may not
@@ -1005,8 +1036,9 @@ restore, and records can disagree. Nothing tests such a copy.
 
 1. **Stop every node.** `wasmkeep cluster status` exits with 1.
 2. **Copy into an empty prefix, never over the damaged one.** Newer objects left
-   there would win over those of the copy. Keep the prefix's name (`prod`):
-   secrets open only under it. Otherwise run `wasmkeep secrets reset`.
+   there would win over those of the copy. Keep the prefix's name (`prod`).
+   Under another one an encrypted app does not open, and secrets need
+   `wasmkeep secrets reset`.
 
    ```bash
    rclone copy dst:acme-wasmkeep-backup/2026-11-12/prod src:acme-wasmkeep-restored/prod
@@ -1080,7 +1112,8 @@ secrets.
 - If it is killed, delete its `restore-drill-<random>/` prefix by hand.
 - `SOAK_RESTORE_DRILL=1 ./bench/soak.sh` runs it during a soak. A remote soak
   also needs `WASMKEEP_SOAK_BUCKET=s3://BUCKET/PREFIX`, with the app
-  `restore-drill/fixture` deployed there.
+  `restore-drill/fixture` deployed there: class `t` alone, the same component
+  file, no front.
 - To run it against a soak that is already going, give it the counts that were
   confirmed before it starts, as JSON (`{"/actor/t/s123-0/durable": 41}`):
 

@@ -35,7 +35,8 @@ provider may bill.
 - **[Usage](monitoring.md#saved-app-usage)** of the current UTC day, with the
   same warnings about missing periods.
 - **Scheduled jobs:** last times and results. `unknown` means that the page
-  could not check them.
+  could not check them. For the jobs of an encrypted app, give that app with
+  `--app`, and its `--secrets-key`.
 
 If a read fails, the page keeps the last values and shows their age. For all of
 this, the credentials need `usage/`, `changes/`, `formats/` and `state/`.
@@ -107,7 +108,7 @@ too.
 A [rollback](../deploy/deploying.md) deploys the previous version again. Check in
 the preview the deploy number, classes, access rules, front, and what changes in
 the site's files, redirects and headers. If somebody deploys meanwhile, the
-rollback stops.
+rollback stops, or their version replaces it. The page says which.
 
 **If the result is unknown, do not repeat the rollback.** A second one could go
 back one version more. Look at `wasmkeep cluster status` and at the recorded

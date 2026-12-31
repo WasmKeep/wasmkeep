@@ -19,14 +19,17 @@ Before you start:
 wasmkeep actor delete cart/u-1842 --app acme/shop --bucket s3://live/prod
 ```
 
+For an encrypted app, add `--secrets-key FILE`. A directory or the keeper of a map
+is refused until you delete the actors that it names.
+
 Wait for `Deleted`. The rows and the alarm are gone, and a new actor of that
 name cannot see the old files. The node also tries to erase the older history,
 and looks for late files for about a day. **If one of these fails, files or
 history can be left:** the next step finds them.
 
-The name itself stays in a few records of the bucket for at least a day after
-the last write (`--ended-record-age-secs`). A new request can create the actor
-again at once.
+The name itself stays in a few records of the bucket for about a day after the
+last write (`--ended-record-age-secs`). A new request can create the actor again
+at once.
 
 ## 2. Look for copies
 
@@ -61,7 +64,8 @@ it.**
 - **To see if a large or encrypted database was deleted**, use
   [`actor history --deep`](actor-data-access.md).
 
-`--json` is for scripts: read `overall`, `remaining` and `kinds`. The values are
+`--json` is for scripts: read `overall`, `remaining` and `kinds`. Check all
+`kinds`: `overall` can be `there` while one is `not_known`. The values are
 `there`, `gone`, `expected_gone_by` and `not_known`, and `_ms` times are Unix
 milliseconds. It exits 0 even when it finds copies, and with an error only if a
 read failed.
@@ -83,6 +87,7 @@ and apply it again before you open the restored app.
   copies. Run step 2 on each one, or delete it.
 - Old versions of objects and unfinished uploads in the bucket: set [bucket
   rules](../deploy/buckets.md#lifecycle-rules-and-versioning).
-- Incomplete backups, disk snapshots, logs, traces, exports, and the tables of
-  other systems.
+- Incomplete backups. `backup prune` by hand removes them, and data that no
+  backup uses, after 24 hours.
+- Disk snapshots, logs, traces, exports, and the tables of other systems.
 - Data saved under another name.

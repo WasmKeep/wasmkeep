@@ -113,7 +113,8 @@ wasmkeep feed acme/shop --bucket s3://my-bucket/prefix \
 
 It takes no `--out` or `--state`: progress is in the tables `_wk_feed`,
 `_wk_heads` and `_wk_tables`. Do not edit them. You can run the next poll from
-another machine.
+another machine. A poll that was killed can leave copies in the clear in the
+system's temporary directory: delete them.
 
 ```sql
 SELECT _wk_name, count(*) FROM shop_feed.carts_items GROUP BY _wk_name;
@@ -121,8 +122,8 @@ SELECT key, kind, reason, seq FROM shop_feed._wk_heads ORDER BY key;
 ```
 
 Tables have the latest state only, with the same `_wk_` columns. A poll writes
-in transactions of up to 10,000 actors or 1 GiB, each with its progress. If it
-is killed, the next one goes on without duplicates.
+in transactions of up to 10,000 actors or about 1 GiB, each with its progress. If
+it is killed, the next one goes on without duplicates.
 
 | SQLite | PostgreSQL |
 | --- | --- |
@@ -163,8 +164,8 @@ wasmkeep feed compact --out shop-feed --state shop-feed-state
 This keeps the latest state of each actor and removes the older Parquet files.
 It needs no bucket. `_history` then has only what was kept. Load the views
 again, and stop readers that use the old files. It needs space for the old and
-the new files together. If it is interrupted, the next poll or compaction
-finishes it.
+the new files together. **If it is interrupted, run it again:** a poll does not
+always finish it, and the old data can still be there.
 
 **Deleted data stays in the files until you compact.** The names of deleted
 actors stay even then: to remove them, build a new feed in new directories. See

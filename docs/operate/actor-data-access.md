@@ -31,8 +31,9 @@ wasmkeep actor history acme/shop cart/u-1842 --bucket s3://my-bucket/prefix
 `history` lists what the bucket still has. Add `--deep` to rebuild the database
 and check it, and `--json` for scripts. The bucket keeps one hour by default
 (`--history-retention-secs`). For an actor that has stopped writing, it keeps
-only the last state after that. A delete removes the earlier history. For
-anything older, use a [backup](backup-and-restore.md).
+only the last state after that. A delete also erases the earlier history, but
+some can be [left](delete-a-persons-data.md). For anything older, use a
+[backup](backup-and-restore.md).
 
 ## Query with SQL
 
@@ -63,8 +64,9 @@ stderr.
 
 It has what is in the bucket when the command reads it: every durable write
 confirmed before that. It can lack a plain write that the node has not uploaded
-yet ([what saved means](../build/what-saved-means.md)). It can also have a last
-write that was not confirmed to anybody.
+yet, or a `peer-held` one that only a second node has ([what saved
+means](../build/what-saved-means.md)). It can also have a last write that was not
+confirmed to anybody.
 
 The command says how sure it is, on stderr. If the app [goes by its ownership
 records](../protocols/hand-over.md#which-history-is-the-actors), the actor is
@@ -87,8 +89,8 @@ need:
 
 - LIST and GET on `state/TENANT/APP/actors/`;
 - LIST and GET on `formats/TENANT/APP/state-keys/`, which says if the app is
-  encrypted. Without it, an app that is not encrypted is still read, with a
-  warning;
+  encrypted. Without it, the command warns, and accepts a plain object even if
+  the app takes only encrypted ones;
 - optionally GET on `state/TENANT/APP/owners/`, for the check of the owner.
 
 **Disk.** The temporary copy is **in the clear**, even for an encrypted app.
@@ -157,8 +159,9 @@ printed. Add only the app, the actor and the bucket. **A request that is gone is
 no proof: only `done` or `Restored` is.**
 
 To protect a newer write, add `--if-head GEN:TXID`. The restore then refuses if
-the actor has changed since. After a node was lost it can refuse although
-nothing changed: ask again with the position that it names.
+the actor has changed since. **Look at the actor before you ask again** with the
+position that it names: that replaces the newer write. After a node was lost, the
+position can change although nothing was written.
 
 ### Before you start
 
@@ -191,8 +194,9 @@ nothing changed: ask again with the position that it names.
 
 The restore is a new write. To undo it, restore again: from the history while
 the bucket has it, or from a backup. To bring back a deleted actor you mostly
-need a backup. If the app itself is deleted or restored meanwhile, the request
-is refused.
+need a backup. If the command says `no such actor`, send the actor a request that
+writes something first. If the app itself is deleted or restored meanwhile, the
+request is refused.
 
 If the cluster keeps less than 3003 seconds of history, a restore over a deleted
 actor can be refused.
