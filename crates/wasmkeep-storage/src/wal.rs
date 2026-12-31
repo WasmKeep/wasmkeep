@@ -25,7 +25,8 @@ mod batched;
 #[cfg(test)]
 mod snapshot_tests;
 pub use batched::{
-    BoundaryChanges, BoundaryPlan, DEFAULT_SEGMENT_BYTES, WalBoundary, estimated_segment_bytes,
+    BoundaryChanges, BoundaryPlan, CaptureReader, DEFAULT_SEGMENT_BYTES, WalBoundary,
+    estimated_segment_bytes,
 };
 
 const WAL_HEADER: usize = 32;
@@ -172,6 +173,9 @@ pub struct WalCapture {
     running: (u32, u32),
     session: u64,
     scan: batched::BoundaryScan,
+    /// The batched hold under which a [`CaptureReader`] may capture, and the byte cap of
+    /// what it plans. `None`: nobody but the connection captures.
+    reader: Option<(std::sync::Weak<()>, u64)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,6 +236,7 @@ impl WalCapture {
             header: None,
             running: (0, 0),
             scan: batched::BoundaryScan::default(),
+            reader: None,
         })
     }
 

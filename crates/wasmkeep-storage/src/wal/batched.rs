@@ -1,6 +1,7 @@
 //! Boundary capture is deliberately separate from strict's capture loop.
 use super::*;
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, Weak};
 
 /// Default upper bound for an encoded batched segment (1 MiB).
 pub const DEFAULT_SEGMENT_BYTES: u64 = 1 << 20;
@@ -64,6 +65,81 @@ pub fn estimated_segment_bytes(page_size: u32, distinct_pages: usize) -> u64 {
     (fixed as u64).saturating_add((distinct_pages as u64).saturating_mul(per_page as u64))
 }
 
+/// The capture of an open database, for the task that uploads its segments (ADR 0067,
+/// section 4): it plans and captures marked boundaries while the connection runs
+/// statements, so the next segment does not wait for the event that runs.
+///
+/// It reads the log's file, never the connection. What it reads is at or below a marked
+/// boundary, which SQLite does not write again before a checkpoint, and a checkpoint has
+/// the capture's lock and is refused while a boundary is marked and not captured. It is
+/// of one batched hold on one capture: once that hold is over, batched capture has ended,
+/// the capture was started again or the database is closed, it captures nothing.
+#[derive(Debug, Clone)]
+pub struct CaptureReader {
+    capture: Arc<Mutex<WalCapture>>,
+    hold: Weak<()>,
+}
+
+impl CaptureReader {
+    pub(crate) fn new(capture: &Arc<Mutex<WalCapture>>, hold: &Weak<()>) -> Self {
+        Self {
+            capture: Arc::clone(capture),
+            hold: Weak::clone(hold),
+        }
+    }
+
+    /// The byte cap of this reader's plans, if it may still capture from `capture`.
+    fn cap_of(&self, capture: &WalCapture) -> Result<u64, CaptureError> {
+        match &capture.reader {
+            Some((hold, cap)) if hold.ptr_eq(&self.hold) && hold.strong_count() != 0 => Ok(*cap),
+            _ => Err(CaptureError::Sql("no live batched capture hold".into())),
+        }
+    }
+
+    /// Whether the hold this reader captures under lives: asked without the capture, so
+    /// only a "no" is final.
+    pub fn live(&self) -> bool {
+        self.hold.strong_count() != 0
+    }
+
+    /// [`crate::ActorDb::next_bounded_capture`], without waiting for the connection:
+    /// `None` while it marks, captures or checkpoints, which whoever asked for that
+    /// follows with a capture of its own; `Some(None)`: nothing is marked, or this reader
+    /// captures no more.
+    pub fn try_next_bounded_capture(&self) -> Option<Option<BoundaryPlan>> {
+        let capture = match self.capture.try_lock() {
+            Ok(capture) => capture,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let Ok(cap) = self.cap_of(&capture) else {
+            return Some(None);
+        };
+        Some(capture.next_capture(cap))
+    }
+
+    /// [`crate::ActorDb::take_bounded_changes`], without the connection and without a
+    /// checkpoint. Call it on a thread that may block: it waits for the connection's own
+    /// work on the capture, and reads up to a segment.
+    ///
+    /// # Errors
+    /// As there; and if the hold ended, also while this read: what it read is then not
+    /// to be uploaded.
+    pub fn take_bounded_changes(
+        &self,
+        plan: BoundaryPlan,
+    ) -> Result<BoundaryChanges, CaptureError> {
+        let mut capture = self
+            .capture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.cap_of(&capture)?;
+        let changes = capture.capture_plan(plan)?;
+        self.cap_of(&capture)?;
+        Ok(changes)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct Cursor {
     offset: u64,
@@ -90,6 +166,22 @@ pub(super) struct BoundaryScan {
 }
 
 impl WalCapture {
+    /// A reader may capture under `hold`, in segments of at most `byte_cap` bytes.
+    pub(crate) fn allow_reader(&mut self, hold: Weak<()>, byte_cap: u64) {
+        self.reader = Some((hold, byte_cap));
+    }
+
+    /// No reader captures from here on.
+    pub(crate) fn end_reader(&mut self) {
+        self.reader = None;
+    }
+
+    pub(crate) fn set_reader_cap(&mut self, byte_cap: u64) {
+        if let Some((_, cap)) = &mut self.reader {
+            *cap = byte_cap;
+        }
+    }
+
     /// Scan newly committed frames without advancing the captured checksum or
     /// position. Call only between mailbox jobs or at a flush point. Several
     /// transactions since the previous mark form one indivisible event.
@@ -341,6 +433,19 @@ impl WalCapture {
             file.seek(SeekFrom::Start(offset)).map_err(io)?;
             file.read_exact(&mut page).map_err(io)?;
             out.insert(pgno, page);
+        }
+        #[cfg(feature = "fault-injection")]
+        crate::faults::pause("capture_read");
+        // The log is still the one that was marked: a checkpoint or a restart behind the
+        // capture's lock would have put other frames where these were read.
+        file.seek(SeekFrom::Start(0)).map_err(io)?;
+        file.read_exact(&mut h).map_err(io)?;
+        if Some(parse_header(&h, self.page_size)?) != cursor.header
+            || file.metadata().map_err(io)?.len() < cursor.offset
+        {
+            return Err(CaptureError::Lost(
+                "boundary WAL was reset under the capture",
+            ));
         }
         // All fallible reads precede advancing any capture state.
         let pre_apply = self.db;

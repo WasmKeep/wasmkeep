@@ -1,10 +1,12 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::guest_functions::{GuestStops, Look, WAL_UNREAD};
-use crate::wal::{BoundaryChanges, BoundaryPlan, CaptureError, Changes, WalBoundary, WalCapture};
+use crate::wal::{
+    BoundaryChanges, BoundaryPlan, CaptureError, CaptureReader, Changes, WalBoundary, WalCapture,
+};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
@@ -454,8 +456,12 @@ pub struct ActorDb {
     /// What stops the guest's statements: the CPU deadline of the running
     /// one, and a cut ([`StatementCut`]).
     guest_stops: Arc<GuestStops>,
-    /// Change capture for replication, once started.
-    capture: Option<WalCapture>,
+    /// Change capture for replication, once started. Shared with the readers of a batched
+    /// hold ([`CaptureReader`]): whoever captures, checkpoints or restarts it has its lock,
+    /// so no capture reads a log that is checkpointed under it.
+    capture: Option<Arc<Mutex<WalCapture>>>,
+    /// The WAL of [`Self::capture`], for what a guest's statement asks: never the lock.
+    capture_wal: Option<Arc<Path>>,
     /// A checkpoint was blocked (a reader still on the WAL) after moving
     /// every frame, all of them captured, into the main file. SQLite then
     /// restarts the WAL at the next write once the reader leaves, which
@@ -479,22 +485,34 @@ impl Drop for ActorDb {
         // after it freed what the hook owns: without this, it would call
         // the hook on freed memory.
         let _ = self.conn.rollback_hook(None::<fn()>);
+        // Before the connection closes: a capture that runs ends first, and none begins.
+        let clean = !self
+            .batch_hold
+            .as_ref()
+            .is_some_and(|h| h.strong_count() != 0)
+            || self
+                .locked()
+                .is_none_or(|c| matches!(c.has_uncaptured_commits(), Ok(false)));
+        if let Some(mut capture) = self.locked() {
+            capture.end_reader();
+        }
         // Do not double-panic during unwinding. NO_CKPT_ON_CLOSE still keeps
         // the WAL in place; a failed hold must be restored from its head.
         if !std::thread::panicking() {
             debug_assert!(
-                !self
-                    .batch_hold
-                    .as_ref()
-                    .is_some_and(|h| h.strong_count() != 0)
-                    || self
-                        .capture
-                        .as_ref()
-                        .is_none_or(|c| matches!(c.has_uncaptured_commits(), Ok(false))),
+                clean,
                 "ActorDb dropped with uncaptured commits while its hold lives"
             );
         }
     }
+}
+
+/// The capture, whatever became of a thread that had it: its position moves in one step,
+/// after its last read.
+fn lock(capture: &Arc<Mutex<WalCapture>>) -> MutexGuard<'_, WalCapture> {
+    capture
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Refuses a statement that may write while the WAL is full. Transaction
@@ -1178,6 +1196,7 @@ impl ActorDb {
             max_sql_cpu: config.max_sql_cpu_per_event,
             guest_stops,
             capture: None,
+            capture_wal: None,
             wal_restart_ok: false,
             checkpoint_blocked: false,
             failed_checkpoints: 0,
@@ -1207,7 +1226,13 @@ impl ActorDb {
             .internal(|conn| conn.pragma_query_value(None, "page_size", |r| r.get(0)))
             .map_err(|e| CaptureError::Sql(e.to_string()))?;
         let page_size = u32::try_from(page_size).unwrap_or(4096);
-        self.capture = Some(WalCapture::start(&self.path, page_size)?);
+        let capture = WalCapture::start(&self.path, page_size)?;
+        // What read the capture before this one reads it no more.
+        if let Some(mut before) = self.locked() {
+            before.end_reader();
+        }
+        self.capture_wal = Some(capture.wal_path());
+        self.capture = Some(Arc::new(Mutex::new(capture)));
         self.wal_restart_ok = false;
         if self.batch_hold.take().is_some() {
             self.conn
@@ -1238,6 +1263,9 @@ impl ActorDb {
             )
             .map_err(|e| CaptureError::Sql(e.to_string()))?;
         self.batch_hold = Some(Arc::downgrade(&hold.0));
+        if let Some(mut capture) = self.locked() {
+            capture.allow_reader(Arc::downgrade(&hold.0), self.segment_byte_cap);
+        }
         // Boundary capture does not keep `wal_restart_ok` up to date.
         self.wal_restart_ok = false;
         Ok(())
@@ -1255,6 +1283,23 @@ impl ActorDb {
     /// the check (#757).
     pub fn forget_hold_unrun(&mut self) {
         self.batch_hold = None;
+        if let Some(mut capture) = self.locked() {
+            capture.end_reader();
+        }
+    }
+
+    /// The capture of this database for the task that uploads its segments (ADR 0067,
+    /// section 4), under the batched hold that lives now: `None` without one. It captures
+    /// marked boundaries while this connection runs statements, and nothing once the hold
+    /// is over, batched capture has ended or the database is closed.
+    pub fn capture_reader(&self) -> Option<CaptureReader> {
+        let hold = self.batch_hold.as_ref().filter(|h| h.strong_count() != 0)?;
+        Some(CaptureReader::new(self.capture.as_ref()?, hold))
+    }
+
+    /// The capture, locked: against a reader that captures.
+    fn locked(&self) -> Option<MutexGuard<'_, WalCapture>> {
+        self.capture.as_ref().map(lock)
     }
 
     /// Whether batched capture is on, under a hold that still lives.
@@ -1277,7 +1322,7 @@ impl ActorDb {
     /// the captured position): what a drop cannot account for from the
     /// marks. `false` when not capturing.
     pub fn has_unmarked_commits(&self) -> Result<bool, CaptureError> {
-        match &self.capture {
+        match self.locked() {
             Some(c) => c.has_unmarked_commits(),
             None => Ok(false),
         }
@@ -1287,6 +1332,9 @@ impl ActorDb {
     /// zero cap makes progress: each writing event is then oversize alone.
     pub fn set_segment_byte_cap(&mut self, bytes: u64) {
         self.segment_byte_cap = bytes;
+        if let Some(mut capture) = self.locked() {
+            capture.set_reader_cap(bytes);
+        }
     }
 
     /// Mark the last commit at a mailbox gap or flush point, without capture.
@@ -1303,28 +1351,29 @@ impl ActorDb {
     /// age, node budget and `wal_wants_checkpoint`. Use boundary sequences
     /// for alarm metadata: offsets restart after a checkpoint.
     pub fn boundaries(&self) -> impl Iterator<Item = WalBoundary> + '_ {
-        self.capture.iter().flat_map(WalCapture::boundaries)
+        let all: Vec<_> = self
+            .locked()
+            .map(|c| c.boundaries().collect())
+            .unwrap_or_default();
+        all.into_iter()
     }
 
     /// Exposed for the server's hold/barrier assertions.
     pub fn has_pending_boundaries(&self) -> bool {
-        self.capture
-            .as_ref()
-            .is_some_and(WalCapture::has_pending_boundaries)
+        self.locked().is_some_and(|c| c.has_pending_boundaries())
     }
 
     /// The next segment and byte reservation, without consuming it. Keep the
     /// mailbox serialized between reserving the budget and capture.
     pub fn next_bounded_capture(&self) -> Option<BoundaryPlan> {
-        self.capture.as_ref()?.next_capture(self.segment_byte_cap)
+        self.locked()?.next_capture(self.segment_byte_cap)
     }
 
     /// Whether WAL pressure requires holding new events until fully drained
     /// and checkpointed. Rewrites can keep the page estimate small while the
     /// physical WAL grows. The threshold is at most 4 MiB.
     pub fn wal_wants_checkpoint(&self) -> bool {
-        self.capture
-            .as_ref()
+        self.locked()
             .is_some_and(|c| c.wal_len() >= CHECKPOINT_AFTER_BYTES.min(self.max_wal_bytes))
     }
 
@@ -1345,14 +1394,23 @@ impl ActorDb {
     }
 
     /// Retry maintenance after draining, including when no boundary remains.
+    ///
+    /// The capture is locked from the look for uncaptured commits to the new log: a reader
+    /// that captures ends first, and the next one finds the log empty.
     pub fn checkpoint_batched_capture(&mut self) -> Result<(), CaptureError> {
-        if self.batched_capture()?.has_uncaptured_commits()? {
+        self.live_batched_hold()?;
+        let shared = self
+            .capture
+            .clone()
+            .ok_or(CaptureError::Sql("capture not started".into()))?;
+        let mut capture = lock(&shared);
+        if capture.has_uncaptured_commits()? {
             return Err(CaptureError::BoundariesPending);
         }
-        self.checkpoint()?;
-        if let Some(c) = self.capture.as_mut() {
-            c.wal_truncated();
+        if !self.try_checkpoint_under(Some(&capture), true)? {
+            return Err(CaptureError::Sql("checkpoint blocked".into()));
         }
+        capture.wal_truncated();
         Ok(())
     }
 
@@ -1368,10 +1426,13 @@ impl ActorDb {
             )
             .map_err(|e| CaptureError::Sql(e.to_string()))?;
         self.batch_hold = None;
+        if let Some(mut capture) = self.locked() {
+            capture.end_reader();
+        }
         Ok(())
     }
 
-    fn batched_capture(&mut self) -> Result<&mut WalCapture, CaptureError> {
+    fn live_batched_hold(&self) -> Result<(), CaptureError> {
         if !self
             .batch_hold
             .as_ref()
@@ -1379,14 +1440,25 @@ impl ActorDb {
         {
             return Err(CaptureError::Sql("no live batched capture hold".into()));
         }
-        self.capture
-            .as_mut()
+        Ok(())
+    }
+
+    fn batched_capture(&self) -> Result<MutexGuard<'_, WalCapture>, CaptureError> {
+        self.live_batched_hold()?;
+        self.locked()
             .ok_or(CaptureError::Sql("capture not started".into()))
     }
 
     fn check_batched_checkpoint(&self) -> Result<(), CaptureError> {
+        self.check_batched_checkpoint_under(self.locked().as_deref())
+    }
+
+    fn check_batched_checkpoint_under(
+        &self,
+        capture: Option<&WalCapture>,
+    ) -> Result<(), CaptureError> {
         if self.batch_hold.is_some()
-            && let Some(capture) = &self.capture
+            && let Some(capture) = capture
             && capture.has_uncaptured_commits()?
         {
             return Err(CaptureError::BoundariesPending);
@@ -1405,15 +1477,14 @@ impl ActorDb {
             return Ok(None);
         }
         let changes = self.capture_pending()?;
-        let Some(capture) = self.capture.as_ref() else {
-            return Ok(None);
-        };
         // A checkpoint cannot run inside an open transaction; try later.
         let threshold = CHECKPOINT_AFTER_BYTES.min(self.max_wal_bytes);
         // The file, not just what was captured: a rolled-back transaction
         // that spilled leaves frames no capture consumes, and a WAL left
         // over the cap would refuse every later write.
-        let size = capture.wal_bytes().max(capture.wal_len());
+        let Some(size) = self.locked().map(|c| c.wal_bytes().max(c.wal_len())) else {
+            return Ok(None);
+        };
         // Checkpointing is maintenance: once consumed, the changes are
         // returned even if it fails (a reader still on the WAL, say). The
         // WAL stays over the threshold, so the next call tries again, without
@@ -1421,7 +1492,7 @@ impl ActorDb {
         if size >= threshold && self.conn.is_autocommit() {
             match self.try_checkpoint(!self.checkpoint_blocked) {
                 Ok(true) => {
-                    if let Some(c) = self.capture.as_mut() {
+                    if let Some(mut c) = self.locked() {
                         c.wal_truncated();
                     }
                 }
@@ -1442,9 +1513,8 @@ impl ActorDb {
             return Err(CaptureError::Pending(Box::new(pending)));
         }
         self.checkpoint()?;
-        let capture = self
-            .capture
-            .as_mut()
+        let mut capture = self
+            .locked()
             .ok_or(CaptureError::Sql("capture not started".into()))?;
         capture.wal_truncated();
         capture.snapshot()
@@ -1459,22 +1529,20 @@ impl ActorDb {
         if !self.batched_capture_enabled() {
             return Err(CaptureError::Sql("no live batched capture hold".into()));
         }
-        self.capture
-            .as_ref()
+        self.locked()
             .ok_or(CaptureError::Sql("capture not started".into()))?
             .snapshot_at_captured()
     }
 
     /// The database checksum as of the last capture, if capturing.
     pub fn captured_checksum(&self) -> Option<crate::ltx::DbChecksum> {
-        self.capture.as_ref().map(WalCapture::checksum)
+        self.locked().map(|c| c.checksum())
     }
 
     /// The database's size in bytes as of the last capture, if capturing:
     /// what a snapshot of it would hold, read without copying it.
     pub fn captured_bytes(&self) -> Option<u64> {
-        self.capture
-            .as_ref()
+        self.locked()
             .map(|c| u64::from(c.pages()).saturating_mul(u64::from(c.page_size())))
     }
 
@@ -1482,10 +1550,11 @@ impl ActorDb {
     /// WAL restart that `wal_restart_ok` allows.
     fn capture_pending(&mut self) -> Result<Option<Changes>, CaptureError> {
         let restart_ok = self.wal_restart_ok;
-        let capture = self
+        let shared = self
             .capture
-            .as_mut()
+            .clone()
             .ok_or(CaptureError::Sql("capture not started".into()))?;
+        let mut capture = lock(&shared);
         let changes = match capture.capture() {
             // Exactly one restart (SQLite adds one to salt-1 at each). Any
             // other change is someone else's doing and stays an error.
@@ -1520,7 +1589,18 @@ impl ActorDb {
     /// [`Self::checkpoint`]: `false` when a reader blocked it. Without
     /// `wait`, a reader is not waited for (the busy timeout).
     fn try_checkpoint(&mut self, wait: bool) -> Result<bool, CaptureError> {
-        self.check_batched_checkpoint()?;
+        let shared = self.capture.clone();
+        let capture = shared.as_ref().map(lock);
+        self.try_checkpoint_under(capture.as_deref(), wait)
+    }
+
+    /// [`Self::try_checkpoint`], with the capture locked by the caller.
+    fn try_checkpoint_under(
+        &mut self,
+        capture: Option<&WalCapture>,
+        wait: bool,
+    ) -> Result<bool, CaptureError> {
+        self.check_batched_checkpoint_under(capture)?;
         #[cfg(feature = "fault-injection")]
         if crate::faults::take("checkpoint") {
             return Err(CaptureError::Sql("disk I/O error (injected)".into()));
@@ -1545,7 +1625,7 @@ impl ActorDb {
             // restart the WAL at the next write, losing nothing. Strict
             // capture only: boundary capture holds events until a checkpoint
             // succeeds, and does not keep this flag up to date.
-            let all_captured = match (&self.capture, u64::try_from(log)) {
+            let all_captured = match (capture, u64::try_from(log)) {
                 (Some(c), Ok(frames)) => {
                     c.wal_bytes()
                         == WAL_HEADER_BYTES
@@ -1665,9 +1745,9 @@ impl ActorDb {
     /// The WAL file and its cap, while capturing (otherwise SQLite
     /// checkpoints on its own).
     fn wal_limit(&self) -> Option<(Arc<Path>, u64)> {
-        self.capture
+        self.capture_wal
             .as_ref()
-            .map(|c| (c.wal_path(), self.max_wal_bytes))
+            .map(|wal| (Arc::clone(wal), self.max_wal_bytes))
     }
 
     /// For the guest call about to run its statements: dropped before
