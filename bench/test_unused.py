@@ -29,6 +29,13 @@ class Verdict(unittest.TestCase):
                     path.write_text("".join(f"{n + 1} {op}\n" for n, op in enumerate(ids)))
         (self.run_ / "logs/unused.log").write_text("\n".join(lines) + "\n")
         self.counts(a=[0, 4], b=[0, 7], c=[0, 0])
+        self.removed(a=[f"{c}/u{i}" for c in unused.CLASSES for i in range(0, 10)], b=["ledger/u10"])
+
+    def removed(self, **nodes):
+        for node, actors in nodes.items():
+            (self.run_ / f"node-{node}.log").write_text("".join(
+                f'2026-01-01T00:00:00Z  INFO wasmkeep_server::actor::reclaim: reclaimed local files app=kill/main actor={a} bytes=40988 reason="unused"\n'
+                for a in actors))
 
     def counts(self, **nodes):
         rows = [{"at": 1, "node": n, "removed": x} for n, counts in nodes.items() for x in counts]
@@ -50,7 +57,19 @@ class Verdict(unittest.TestCase):
         self.assertEqual(self.result(), "FAIL")
 
     def test_one_node_alone_removed_copies_is_void(self):
-        self.counts(a=[0, 4], b=[0], c=[0, 0])
+        self.removed(b=[])
+        self.assertEqual(self.result(), "VOID")
+
+    def test_copies_of_other_actors_do_not_count(self):
+        self.removed(a=[f"t/called-{i}-a" for i in range(40)], b=["t/caller-1-b"])
+        self.assertEqual(self.result(), "VOID")
+
+    def test_a_write_mode_without_a_removed_copy_is_void(self):
+        self.removed(a=[f"{c}/u{i}" for c in unused.CLASSES[:2] for i in range(20)])
+        self.assertEqual(self.result(), "VOID")
+
+    def test_too_few_removed_copies_are_void(self):
+        self.removed(a=[f"{c}/u{i}" for c in unused.CLASSES for i in range(9)])
         self.assertEqual(self.result(), "VOID")
 
     def test_a_write_nobody_acknowledged_is_void(self):

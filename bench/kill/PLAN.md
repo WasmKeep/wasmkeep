@@ -260,12 +260,14 @@ each answer must be the same as the first, and the ownership record written agai
 ## Unused copies: the gates
 
 A node removes the local database of an actor that nobody used there for a time. Beside *Old tenures, short history*, whose
-nodes keep such copies for one hour, the least there is: 60 actors, 20 of each write mode, get five writes each in the first
-minute. Then nobody uses them while the six kills go on (`unused.py`).
+nodes keep such copies for one hour, the least there is: 60 actors, 20 of each write mode, get five writes each eleven minutes
+after the start, before the first kill. Then nobody uses them while the six kills go on (`unused.py`). Not earlier: a new node
+removes only copies written after its removal began, ten minutes after its start.
 
 - **Nothing is lost:** at the end each of the 60 holds exactly its five acknowledged writes, read from the bucket at once,
   through each of the three nodes, and from the bucket with every node stopped.
-- **It was tried:** at least two nodes removed a copy for want of use, by their own metric. Otherwise this part is void.
+- **It was tried:** by the nodes' logs, the copies of at least 30 of the 60 were removed for want of use, some of each write
+  mode, by at least two nodes. Copies of other actors do not count. Otherwise this part is void.
 - Reported: how many copies each node removed.
 
 ## What a minor release needs again
