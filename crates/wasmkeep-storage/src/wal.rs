@@ -310,7 +310,15 @@ impl WalCapture {
         // A log restarted by SQLite after a checkpoint that moved everything
         // has new salts, and frames from its start again once one is written.
         if header.is_some_and(|h| h.salt != index.salt) {
-            return Ok(Reach::Restarted);
+            if last > 0 {
+                return Ok(Reach::Restarted);
+            }
+            // The index has begun the new log and nothing is in it: whatever the
+            // file still holds after the position, a commit that failed left it.
+            return match change {
+                Some(c) if c != index.change => Err(CaptureError::Lost(GONE)),
+                _ => Ok(Reach::Nothing),
+            };
         }
         if last < consumed {
             return Err(CaptureError::Lost("the log was emptied behind the capture"));

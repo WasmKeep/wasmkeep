@@ -10,21 +10,26 @@
 //!
 //! The failure here is the growth of the `-shm` file at the log's 4063rd
 //! frame, refused as a full disk through the VFS's own override of its system
-//! calls. Each test arms it for its whole process, so it must run in a process
-//! of its own, as `cargo nextest` runs it.
+//! calls. What is armed is armed for the whole process: the tests that do it
+//! run one after the other ([`failures`]).
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, unsafe_code)]
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 
 use rusqlite::{Connection, ffi};
 use wasmkeep_storage::wal::{Changes, Restorer};
 use wasmkeep_storage::{ActorDb, CaptureHold, StateDir, Storage, StorageConfig};
 
-/// Whether a one-byte write is refused now: SQLite extends the `-shm` file by
-/// such writes, and writes nothing else of that size here.
-static ARMED: AtomicBool = AtomicBool::new(false);
+/// The size of the writes that are refused now; 0: none.
+static ARMED: AtomicUsize = AtomicUsize::new(0);
+/// SQLite extends the `-shm` file by such writes, and writes nothing else of that
+/// size here.
+const SHM_GROWTH: usize = 1;
+/// The log's own header, written when a log begins.
+const LOG_HEADER: usize = 32;
 static REFUSED: AtomicU32 = AtomicU32::new(0);
 static WRITE: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 static PWRITE: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
@@ -37,7 +42,7 @@ unsafe extern "C" {
 const ENOSPC: i32 = 28;
 
 fn refuse(len: usize) -> bool {
-    if len == 1 && ARMED.load(Ordering::SeqCst) {
+    if len != 0 && len == ARMED.load(Ordering::SeqCst) {
         REFUSED.fetch_add(1, Ordering::SeqCst);
         // SAFETY: glibc's own place for this thread's `errno`.
         unsafe { *__errno_location() = ENOSPC };
@@ -82,6 +87,17 @@ unsafe extern "C" fn pwrite64(fd: i32, buf: Buf, len: usize, at: i64) -> isize {
         let real = std::mem::transmute::<*mut (), Pwrite>(PWRITE64.load(Ordering::SeqCst));
         real(fd, buf, len, at)
     }
+}
+
+/// This process's writes, to refuse some of them, while the guard lives.
+fn failures() -> MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    static OVERRIDE: Once = Once::new();
+    let one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    OVERRIDE.call_once(override_writes);
+    ARMED.store(0, Ordering::SeqCst);
+    REFUSED.store(0, Ordering::SeqCst);
+    one
 }
 
 /// Puts the three ways SQLite's unix VFS writes behind [`ARMED`].
@@ -164,6 +180,39 @@ fn rows(path: &Path) -> (i64, String) {
     .unwrap()
 }
 
+/// Fills the log to just below the wal-index's second page. The reader keeps
+/// every checkpoint from emptying it.
+fn fill(db: &mut ActorDb) -> Connection {
+    let reader = reader(db);
+    while frames(db) < SECOND_INDEX_PAGE - 20 {
+        db.exec("INSERT INTO t VALUES ('fill', zeroblob(30000))", &[])
+            .unwrap();
+        assert!(frames(db) < SECOND_INDEX_PAGE, "filled too far");
+    }
+    reader
+}
+
+fn reader(db: &ActorDb) -> Connection {
+    let reader = Connection::open(db.path()).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM t")
+        .unwrap();
+    reader
+}
+
+/// A statement that fails because writes of `size` do.
+fn fails(db: &mut ActorDb, size: usize, sql: &str) {
+    REFUSED.store(0, Ordering::SeqCst);
+    ARMED.store(size, Ordering::SeqCst);
+    let failed = db.exec(sql, &[]);
+    ARMED.store(0, Ordering::SeqCst);
+    assert!(failed.is_err(), "it did not fail: {failed:?}");
+    assert!(REFUSED.load(Ordering::SeqCst) > 0, "nothing was refused");
+}
+
+/// Above a filled log: its frames are written, its entry is not.
+const FAILED: &str = "INSERT INTO t VALUES ('failed', zeroblob(200000))";
+
 /// The scenario, with `capture` as the mode's capture of everything committed:
 /// the log is filled to just below the wal-index's second page, a transaction
 /// that crosses it fails, a small one then succeeds. Returns what the live
@@ -173,7 +222,7 @@ fn failed_then_good(
     batched: bool,
     mut capture: impl FnMut(&mut ActorDb) -> Vec<Changes>,
 ) -> ((i64, String), (i64, String)) {
-    override_writes();
+    let _one = failures();
     let mut db = open(dir);
     let replayed = dir.join("replayed.db");
     let mut restorer = Restorer::create(&replayed, 1 << 30).unwrap();
@@ -185,12 +234,6 @@ fn failed_then_good(
     if batched {
         db.enable_batched_capture(&hold).unwrap();
     }
-    // A reader at this point keeps every checkpoint from emptying the log, so
-    // it grows to the size the failure needs.
-    let reader = Connection::open(db.path()).unwrap();
-    reader
-        .execute_batch("BEGIN; SELECT count(*) FROM t")
-        .unwrap();
     let mut take = |db: &mut ActorDb, restorer: &mut Restorer| {
         for changes in capture(db) {
             txid += 1;
@@ -199,20 +242,12 @@ fn failed_then_good(
                 .unwrap();
         }
     };
-    while frames(&db) < SECOND_INDEX_PAGE - 20 {
-        db.exec("INSERT INTO t VALUES ('fill', zeroblob(30000))", &[])
-            .unwrap();
-        assert!(frames(&db) < SECOND_INDEX_PAGE, "filled too far");
-    }
+    let reader = fill(&mut db);
     take(&mut db, &mut restorer);
     let before = frames(&db);
 
     // The commit that fails after its frames are written.
-    ARMED.store(true, Ordering::SeqCst);
-    let failed = db.exec("INSERT INTO t VALUES ('failed', zeroblob(200000))", &[]);
-    ARMED.store(false, Ordering::SeqCst);
-    assert!(failed.is_err(), "the commit did not fail: {failed:?}");
-    assert!(REFUSED.load(Ordering::SeqCst) > 0, "nothing was refused");
+    fails(&mut db, SHM_GROWTH, FAILED);
     assert!(
         frames(&db) > SECOND_INDEX_PAGE,
         "its frames are in the file: {} after {before}",
@@ -263,6 +298,46 @@ fn batched_capture_takes_no_commit_that_failed_and_misses_none_after_it() {
     });
     assert_eq!(live.1, "good,last", "the live database");
     assert_eq!(replay, live, "what was captured is not what was committed");
+}
+
+/// The log of a failed commit is begun again after a checkpoint that moved everything,
+/// and that fails too: the index says a new log with nothing in it, the file still has the
+/// old one, with the failed commit's frames. Nothing was committed, and nothing is lost.
+#[test]
+fn a_log_that_could_not_begin_again_has_nothing_new() {
+    let _one = failures();
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(dir.path());
+    let replayed = dir.path().join("replayed.db");
+    let mut restorer = Restorer::create(&replayed, 1 << 30).unwrap();
+    restorer
+        .apply(&db.snapshot().unwrap().to_ltx(1, 1, 0).unwrap())
+        .unwrap();
+    let mut take = |changes: Changes, txid| {
+        restorer
+            .apply(&changes.to_ltx(txid, txid, 0).unwrap())
+            .unwrap();
+    };
+    let old = fill(&mut db);
+    take(db.take_changes().unwrap().unwrap(), 2);
+    fails(&mut db, SHM_GROWTH, FAILED);
+    drop(old);
+
+    // Everything moves to the main file; a reader keeps the log from ending.
+    let last = reader(&db);
+    assert!(db.snapshot().is_err(), "the checkpoint was not blocked");
+    assert!(db.wal_restart_expected());
+    drop(last);
+    fails(&mut db, LOG_HEADER, "INSERT INTO t VALUES ('unbegun', 1)");
+    assert!(db.take_changes().unwrap().is_none());
+
+    db.exec("INSERT INTO t VALUES ('good', zeroblob(10))", &[])
+        .unwrap();
+    take(db.take_changes().unwrap().unwrap(), 3);
+    restorer.finish().unwrap();
+    let live = rows(db.path());
+    assert_eq!(live.1, "good");
+    assert_eq!(rows(&replayed), live);
 }
 
 /// Commits `tag` on a connection of its own and empties the log behind it, as
