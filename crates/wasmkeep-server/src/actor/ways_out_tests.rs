@@ -504,3 +504,93 @@ async fn a_hold_that_is_not_gated_is_asked_nothing() {
     })
     .await;
 }
+
+/// The start functions of an instance are guest code under the hold: an
+/// earlier event committed and its upload is held, the instance after it
+/// went (as after a trap), and the next one's start function reads and
+/// calls out. It waits for the bucket as an event's call does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_function_that_calls_out_waits_for_what_the_hold_committed() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let f = fixture().await;
+    let gated = Arc::clone(&f.gated);
+    on_gated(&f, "start", move |s, _| {
+        Box::pin(async move {
+            // A component whose start function calls the host's `out`.
+            let component = s
+                .runtime
+                .compile(
+                    &wat::parse_str(
+                        r#"
+        (component
+          (import "out" (func $out))
+          (core func $out (canon lower (func $out)))
+          (core module $m
+            (import "" "out" (func $out))
+            (func $start call $out)
+            (start $start))
+          (core instance (instantiate $m
+            (with "" (instance (export "out" (func $out)))))))
+    "#,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let (asked, left) = (
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let mut linker = super::classes::actor_linker(&s.runtime).unwrap();
+            let (asked_in, left_in) = (Arc::clone(&asked), Arc::clone(&left));
+            linker
+                .root()
+                .func_wrap_async("out", move |mut store, (): ()| {
+                    let (asked, left) = (Arc::clone(&asked_in), Arc::clone(&left_in));
+                    Box::new(async move {
+                        let host: &mut ActorHost = store.data_mut();
+                        // It reads what the earlier event wrote.
+                        let rows = host
+                            .with_db(|db| db.query("SELECT v FROM t", &[]).map(|r| r.values.len()))
+                            .await??;
+                        assert_eq!(rows, 1);
+                        asked.store(true, Ordering::SeqCst);
+                        host.leaving(ways_out::ACTORS, "call").await?;
+                        left.store(true, Ordering::SeqCst);
+                        Ok(())
+                    })
+                })
+                .unwrap();
+            let mut class = (*s.class).clone();
+            class.pre = linker.instantiate_pre(&component).unwrap();
+            class.writes = crate::apps::Writes::Gated;
+            s.class = Arc::new(class);
+
+            // The earlier event: a commit, marked, its upload held.
+            gated.open.send_replace(false);
+            let db = s.db.as_mut().unwrap();
+            db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
+            {
+                let mut ready = Box::pin(s.ensure_ready());
+                assert!(
+                    waits(&mut ready).await,
+                    "the start function ran on with the row not in the bucket"
+                );
+                assert!(
+                    asked.load(Ordering::SeqCst),
+                    "the start function did not run"
+                );
+                assert!(
+                    !left.load(Ordering::SeqCst),
+                    "a start function's call left before the bucket had the row"
+                );
+                gated.open.send_replace(true);
+                // The component is no actor: it has no events. Its start
+                // function ran to its end all the same.
+                let _ = ready.await;
+            }
+            assert!(left.load(Ordering::SeqCst));
+            assert_eq!(gated.segments("start").await.len(), 1);
+        })
+    })
+    .await;
+}

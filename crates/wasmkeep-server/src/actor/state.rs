@@ -1585,6 +1585,36 @@ impl ActorState {
             chain: Arc::clone(&self.chain),
             deadline: tokio::time::Instant::now() + (wall - super::call_margin(wall)),
         };
+        let (stop, batched) = self.batched_event().await;
+        // A write of a file needs this node to hold the actor (ADR 0030,
+        // section 3); alone, it always does.
+        let gate = match (&self.cluster, &self.held) {
+            (None, _) => crate::blobs::host::Gate::Free,
+            (Some(_), Some(held)) => crate::blobs::host::Gate::Held(held.lease().view()),
+            (Some(_), None) => crate::blobs::host::Gate::Unheld,
+        };
+        if let Some(live) = self.live.as_mut() {
+            let host = live.store.data_mut();
+            host.call = Some(ctx);
+            host.replica_stop = stop.clone();
+            host.egress.replica_stop = stop;
+            host.batched = batched;
+            host.blob.new_event(gate);
+        }
+    }
+
+    /// What guest code that starts now runs under, if the hold shares
+    /// uploads: the flag of a replication that stopped, and the hold's
+    /// flush deadline, completion and gate. For an event, and for the
+    /// start functions of an instance (ADR 0067): they are guest code
+    /// too, and can read what an earlier event of the hold committed.
+    async fn batched_event(
+        &mut self,
+    ) -> (
+        Option<tokio::sync::watch::Receiver<Option<crate::replica::Stop>>>,
+        Option<BatchedEvent>,
+    ) {
+        let wall = self.limits.wall;
         // The gate follows the hold's mode at every event, including a
         // redeploy which reused this instance. Never carry a batched gate
         // into a strict event or miss it when the hold switches to batched.
@@ -1615,13 +1645,6 @@ impl ActorState {
         };
         // A batched flush waits until the wall less one second at most
         // (ADR 0034, section 4).
-        // A write of a file needs this node to hold the actor (ADR 0030,
-        // section 3); alone, it always does.
-        let gate = match (&self.cluster, &self.held) {
-            (None, _) => crate::blobs::host::Gate::Free,
-            (Some(_), Some(held)) => crate::blobs::host::Gate::Held(held.lease().view()),
-            (Some(_), None) => crate::blobs::host::Gate::Unheld,
-        };
         crate::traces::attribute("write_batched", stop.is_some());
         let batched = stop.is_some().then(|| BatchedEvent {
             flush_until: tokio::time::Instant::now() + wall.saturating_sub(Duration::from_secs(1)),
@@ -1629,14 +1652,7 @@ impl ActorState {
             gate: self.held.as_ref().and_then(Held::gate),
             answer_set: false,
         });
-        if let Some(live) = self.live.as_mut() {
-            let host = live.store.data_mut();
-            host.call = Some(ctx);
-            host.replica_stop = stop.clone();
-            host.egress.replica_stop = stop;
-            host.batched = batched;
-            host.blob.new_event(gate);
-        }
+        (stop, batched)
     }
 
     /// In a cluster, makes sure the database is being captured, and uploads
@@ -2578,6 +2594,23 @@ impl ActorState {
                     return Err(format!("activation not anchored: {why}; retry"));
                 }
             };
+            // A gated hold's start functions run as its events do (ADR
+            // 0067): the database captures as the hold's does, and the
+            // gate is in place, so that what a start function sends waits
+            // for the bucket, with what an earlier event of this hold
+            // committed and what it wrote itself. The hold can have such
+            // commits when the instance before this one trapped.
+            let gated = self.held.as_ref().and_then(Held::gate).is_some();
+            let db = if gated {
+                self.db = Some(db);
+                if let Err(e) = self.ensure_batched_capture().await {
+                    self.abandon(&e);
+                    return Err(e);
+                }
+                self.db.take().ok_or("the actor's database is not here")?
+            } else {
+                db
+            };
             let mut host = ActorHost::new(
                 db,
                 Arc::clone(&self.sockets),
@@ -2591,6 +2624,12 @@ impl ActorState {
                 crate::logging::actor(&self.address).to_string(),
             );
             host.env = Arc::clone(&self.class.env);
+            if gated {
+                let (stop, batched) = self.batched_event().await;
+                host.replica_stop = stop.clone();
+                host.egress.replica_stop = stop;
+                host.batched = batched;
+            }
             // Its own namespace, at its incarnation (ADR 0030, slice B4);
             // writes wait for the event's hold.
             host.blob = crate::blobs::host::Caller::new(
