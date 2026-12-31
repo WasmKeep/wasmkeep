@@ -563,7 +563,8 @@ async fn a_restore_of_the_actor_lets_every_held_answer_go_first() {
     assert_eq!(all_told(answers).await, ["2", "3", "4"]);
     actor_restore_outcome(&store, &key, "done").await;
     p.flaky.delay_wal_ms.store(0, Ordering::SeqCst);
-    let r = send(p.a.addr, "GET", "/actor/t/x/plain", "").await;
+    // The hold that restored may still be ending: its refusal says to retry.
+    let r = send_runnable(p.a.addr, "GET", "/actor/t/x/plain", "").await;
     assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
 }
 
