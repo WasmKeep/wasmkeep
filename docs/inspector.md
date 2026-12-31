@@ -84,7 +84,8 @@ Check for [witness copies](cluster-operations.md#an-actor-that-waits-for-its-wit
 before stopping the node.
 
 A [rollback](cluster-deploying.md) copies the previous version into a
-new deploy. Check the deploy number, classes, access rules and front.
+new deploy. Check the deploy number, classes, access rules and front, and
+what changes of the site: files, redirects and headers.
 A concurrent deploy stops the switch. If the outcome is unknown, check
 `wasmkeep cluster status` and the recorded changes. **Do not repeat a
 rollback.** It could take the app back another version.

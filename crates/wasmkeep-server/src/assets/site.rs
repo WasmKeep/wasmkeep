@@ -74,6 +74,24 @@ fn reserved(name: &str) -> bool {
 }
 
 impl Site {
+    /// What [`Index::changes_from`] tells of the redirects and the headers.
+    pub(super) fn changes_from(&self, old: &Self) -> Vec<String> {
+        let headers = |site: &Self| {
+            let mut out: BTreeMap<_, Vec<_>> = BTreeMap::new();
+            for h in &site.headers {
+                let key = (h.prefix.clone(), h.name.as_str().to_owned());
+                out.entry(key).or_default().push(h.value.clone());
+            }
+            out
+        };
+        let redirects = super::counts(&old.redirects, &self.redirects);
+        let told = super::counts(&headers(old), &headers(self))
+            .or_else(|| (old.headers != self.headers).then(|| "in another order".into()));
+        let redirects = redirects.map(|n| format!("redirects: {n}"));
+        let headers = told.map(|n| format!("headers: {n}"));
+        redirects.into_iter().chain(headers).collect()
+    }
+
     pub fn header(&mut self, path: &str, name: &str, value: &str) -> Result<(), String> {
         // An escape would be compared as it stands with a decoded path, and
         // the header be missing without a word.
