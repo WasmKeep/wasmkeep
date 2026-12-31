@@ -3817,6 +3817,51 @@ async fn a_deploy_without_actors_is_replaced_in_place_and_can_be_undone() {
     assert_eq!(current().await, b"v9 9 3\n");
 }
 
+/// Secrets alone, set before the first deploy: the refusal says to deploy first, and then the
+/// restore in place takes them into the undo run.
+#[tokio::test]
+async fn secrets_without_a_deploy_are_kept_until_the_app_is_deployed() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    let zero = std::time::Duration::ZERO;
+    let target: Store = Arc::new(object_store::memory::InMemory::new());
+    let name = wasmkeep_server::secrets::object_name(1);
+    let pointer = format!("{name}\n").into_bytes();
+    let there = [
+        (format!("apps/acme/shop/secrets/{name}"), b"sealed".to_vec()),
+        ("apps/acme/shop/secrets/current".to_owned(), pointer),
+    ];
+    for (path, body) in &there {
+        put(&target, path, body.clone(), false).await.unwrap();
+    }
+    set_floor(&target, NINETEEN).await;
+    let args = restore_args(&id, false);
+    let refused = restore::execute(&args, &f.dest, "", &target, "", zero).await;
+    let refused = format!("{:#}", refused.unwrap_err());
+    assert!(refused.contains("Deploy the app there first"), "{refused}");
+    for (path, body) in [
+        ("apps/acme/shop/current", &b"v9 9 3\n"[..]),
+        ("apps/acme/shop/v9/manifest", b"wasmkeep-manifest 1\n"),
+    ] {
+        put(&target, path, body.to_vec(), false).await.unwrap();
+    }
+    let mut args = restore_args(&id, true);
+    args.deploy = Some(DeployChoice::Backup);
+    restore::execute(&args, &f.dest, "", &target, "", zero)
+        .await
+        .unwrap();
+    let current = async || read(&target, "apps/acme/shop/current", MAX).await.unwrap();
+    assert_eq!(current().await, b"v1 1 3\n");
+    args.run = latest(&f.dest, "").await.unwrap();
+    restore::execute(&args, &f.dest, "", &target, "", zero)
+        .await
+        .unwrap();
+    assert_eq!(current().await, b"v9 9 3\n");
+    for (path, body) in &there {
+        assert_eq!(&read(&target, path, MAX).await.unwrap(), body, "{path}");
+    }
+}
+
 /// The undo run of a restore with `--force` lacks an actor. Once that restore is done it is still
 /// all there is of the replaced state: `--force` restores it, and says what it lacks.
 #[tokio::test]

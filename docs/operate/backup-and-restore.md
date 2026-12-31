@@ -301,7 +301,8 @@ This replaces the state of the app where it is. Other apps can keep running.
 The same, into a place where the app has nothing yet: another bucket, or another
 prefix. It refuses a place where the app has actors, code or secrets. If only
 the code and secrets are there, `--deploy keep` keeps them, and
-`--in-place --deploy backup` replaces them after a backup of them.
+`--in-place --deploy backup` replaces them after a backup of them. Both need a
+deploy there: if there are only secrets, deploy the app first.
 
 ```bash
 wasmkeep backup restore --from s3://archive/shop --from-env archive.env \

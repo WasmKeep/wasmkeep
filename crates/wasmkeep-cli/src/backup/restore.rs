@@ -1104,10 +1104,18 @@ async fn check_no_deploy(
     if args.in_place || choice == DeployChoice::Keep {
         return Ok(());
     }
-    for (tail, what) in [("current", "a deploy"), ("secrets/current", "secrets")] {
+    // Both ways need a deploy there: with secrets alone, one has to be made first.
+    for (tail, what, first) in [
+        ("current", "a deploy", "Give"),
+        (
+            "secrets/current",
+            "secrets",
+            "Deploy the app there first. Then give",
+        ),
+    ] {
         ensure!(
             optional(target, &key(base, tail)).await?.is_none(),
-            "{}/{} has {what} there already, which this restore would replace. Give --deploy keep \
+            "{}/{} has {what} there already, which this restore would replace. {first} --deploy keep \
              to keep its code and secrets, or --in-place --deploy backup, which makes a backup of \
              them first, or choose another prefix",
             args.app.0,

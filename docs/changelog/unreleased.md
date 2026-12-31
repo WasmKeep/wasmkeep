@@ -25,7 +25,7 @@
 - **`backup restore` into another place refuses if the app has code or secrets
   there.** It replaced them, and an abort then deleted them. Give
   `--deploy keep`, or `--in-place --deploy backup`, which makes a backup of them
-  first.
+  first. If only secrets are there, deploy the app first.
 
 ### Fixed
 
