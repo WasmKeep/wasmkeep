@@ -712,10 +712,11 @@ jobs:
   # time still fails the job. That profile leaves out the cluster suite's
   # copy over mutual TLS (.config/nextest.toml). A shard builds for 15 to 38
   # minutes, as fast as its runner is, then tests for about 40 on three cores.
-  # Of four shards one passed all its tests in the minute its time ran out.
+  # A shard that passes takes 59 to 88 minutes, and at 90 one or two of the five
+  # were stopped each night with nothing red.
   test-macos:
     name: test shard (macos-latest, ${{ matrix.shard }}/5)
-    timeout-minutes: 90
+    timeout-minutes: 130
     needs: changes
     if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: macos-latest

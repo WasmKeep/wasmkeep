@@ -24,6 +24,8 @@ now = time.monotonic
 HOT = [f"h{i}" for i in range(4)]
 SINGLE = {f"s{i}": ("socket", "call", "fetch", "")[i % 4] for i in range(20)}
 ACTORS = [*HOT, *SINGLE, "receipts"]
+PAGE = 2000  # rows of one answer of the guest
+READERS = 8  # callers that read one ledger
 
 
 class Trial(live.Trial):
@@ -169,27 +171,35 @@ class Trial(live.Trial):
         await asyncio.gather(*(one(a) for a in ACTORS))
 
     async def pages(self, actor, via):
-        # Bound the read even under load. Do not chase a moving tail.
-        client = Client(self.target(via))
-        try:
-            async def get(path):
-                async with asyncio.timeout(120):
-                    while True:
-                        status, _, body = await client.ask("GET", "ledger", actor + "/" + path, 120)
-                        if status == 200:
-                            return body
-                        await asyncio.sleep(0.5)
+        # Bound the read even under load. Do not chase a moving tail. Each answer of a gated class
+        # waits for an upload, so READERS callers share the pages: one after the other, those of a
+        # ledger of 40 minutes would take most of the 120 s after a kill.
+        async def reader(paths):
+            client = Client(self.target(via))
+            try:
+                got = []
+                for path in paths:
+                    async with asyncio.timeout(120):
+                        while True:
+                            status, _, body = await client.ask("GET", "ledger", actor + "/" + path, 120)
+                            if status == 200:
+                                break
+                            await asyncio.sleep(0.5)
+                    got.append(body.splitlines())
+                return got
+            finally:
+                client.close()
 
-            head = int(await get("head"))
-            lines = []
-            while len(lines) < head:
-                page = (await get(f"page?after={len(lines)}")).splitlines()
-                if not page:
-                    raise ValueError("page ended before head")
-                lines.extend(page)
-            return lines[:head]
-        finally:
-            client.close()
+        head = int((await reader(["head"]))[0][0])
+        paths = [f"page?after={after}" for after in range(0, head, PAGE)]
+        parts = await asyncio.gather(*(reader(paths[n::READERS]) for n in range(min(READERS, len(paths)))))
+        lines = []
+        for n in range(len(paths)):
+            page = parts[n % READERS][n // READERS]
+            if len(page) < min(PAGE, head - len(lines)):
+                raise ValueError("page ended before head")
+            lines.extend(page)
+        return lines[:head]
 
     async def read(self, phase, via=None):
         print("reading", phase, flush=True)

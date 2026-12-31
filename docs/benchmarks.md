@@ -696,7 +696,6 @@ losing one server from losing both copies of a [peer-held write](what-saved-mean
 | Uploads of a dead node that land after a read, four rounds | What the read had answered stood for all 64 actors, through each node and in the bucket. |
 | Six stops and three kills | All three stops within 40 s of startup completed. One other stop was incomplete under load. |
 | Nodes that own actors for longer than the bucket keeps their history, six kills in 115 minutes | All 922,510 acknowledged writes survived with [300 s retention](../bench/results/2026-12-31-v0.30.0-kill-test/verdict-short.txt). |
-| Beside it, 60 actors that nobody uses, on nodes that remove an unused local copy after an hour | The nodes removed eight copies. [All 300 acknowledged writes](../bench/results/2026-12-31-v0.30.0-kill-test/verdict-unused.txt) were there. |
 
 Two of the tests were [judged a second time](../bench/results/2026-12-31-v0.30.0-kill-test/README.md#what-our-scripts-did-wrong):
 our scripts had written their logs after those of an earlier test. We cut the logs where this test began.

@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """Actors that nobody uses while their nodes are killed (bench/kill/PLAN.md, "Unused copies").
 
-    unused.py load  --node a=ADDR:HTTP:CTL:METRICS [--node ...] --out RUN_DIR
+    unused.py load  --node a=ADDR:HTTP:CTL:METRICS [--node ...] --out RUN_DIR [--after 660]
     unused.py check RUN_DIR
 
-`load` writes five ids to each of 20 actors `u<n>` of three classes, one of each write mode, each actor
-through one node, and then leaves them alone. Until SIGTERM it reads from each node, twice a minute, how many
+`load` waits, then writes five ids to each of 20 actors `u<n>` of three classes, one of each write mode, each
+actor through one node, and then leaves them alone. It waits because a new node removes only copies written
+after its removal began, which is ten minutes after its start: written before that, none of the 60 is ever
+removed. Until SIGTERM it reads from each node, twice a minute, how many
 local copies it removed for want of use: RUN_DIR/unused.jsonl. The writes are in RUN_DIR/logs/unused.log, in the
 lines of `ledgerload`. The nodes must run with `local-copy-retention-secs = 3600`.
 
 `check` is for after the end of the cell, which read every actor of the bucket: at once, through each node, and
-with every node stopped. PASS: each of the 60 held exactly its five ids in every reading. VOID: fewer than two
-nodes removed a copy, or not every id was acknowledged. Standard library only.
+with every node stopped. PASS: each of the 60 held exactly its five ids in every reading. VOID: by their logs
+(node-*.log) the nodes removed the copies of fewer than 30 of the 60, or of none of one write mode, or fewer
+than two nodes did; or not every id was acknowledged. Copies of other actors do not count. Standard library only.
 """
 
 import argparse
@@ -30,7 +33,9 @@ from extra import Log  # noqa: E402
 from pairs import Client  # noqa: E402
 
 CLASSES, ACTORS, IDS = ("ledger", "ledgerb", "ledgerh"), 20, 5
+TRIED = 30  # of the 60, at least
 REMOVED = re.compile(r'^wasmkeep_local_reclaimed_total\{[^}]*reason="unused"[^}]*\} (\S+)$', re.M)
+OURS = re.compile(rf'reclaimed local files .*actor=(({"|".join(CLASSES)})[/]u\d+) .*reason="unused"')
 
 
 def removed(page):
@@ -76,6 +81,10 @@ async def load(args):
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, over.set)
     log = Log(args.out / "logs/unused.log")
     targets = [http for http, _ in nodes.values()]
+    try:
+        await asyncio.wait_for(over.wait(), args.after)
+    except TimeoutError:
+        pass
     await asyncio.gather(*(written(log, c, i, targets) for c in CLASSES for i in range(ACTORS)))
 
     def look(url):
@@ -112,6 +121,12 @@ def verdict(run):
         row = json.loads(line)
         seen.setdefault(row["node"], []).append(row["removed"])
     counts = {node: total(rows) for node, rows in sorted(seen.items())}
+    tried = {node: set() for node in seen}
+    for path in sorted(run.glob("node-*.log")):
+        with open(path, encoding="utf-8", errors="replace") as log:
+            tried[path.stem.removeprefix("node-")] = {m[1] for m in map(OURS.search, log) if m}
+    ours = set().union(*tried.values()) & set(acked)
+    enough = len(ours) >= TRIED and {a.partition("/")[0] for a in ours} == set(CLASSES) and sum(map(bool, tried.values())) >= 2
     readings = [run / "read/bucket1", *(run / "read/nodes" / node for node in sorted(seen)), run / "read/bucket2"]
     bad = []
     for folder in readings:
@@ -121,10 +136,11 @@ def verdict(run):
             if lines is None or sorted(lines) != sorted(f"{seq} {op}" for op, seq in ids.items()):
                 bad.append(f"{folder.relative_to(run)}: {actor}: {'not readable' if lines is None else lines}")
     said = [f"{len(acked)} actors, {sum(map(len, acked.values()))} acknowledged ids, {len(readings)} readings, {len(bad)} not as acknowledged",
-            f"copies removed for want of use: {', '.join(f'{node} {n}' for node, n in counts.items()) or 'no node read'}", *bad[:20]]
+            f"of the {len(CLASSES) * ACTORS}, copies removed for want of use: {len(ours)} ({', '.join(f'{node} {len(a)}' for node, a in sorted(tried.items()))})",
+            f"copies removed for want of use, of any actor: {', '.join(f'{node} {n}' for node, n in counts.items()) or 'no node read'}", *bad[:20]]
     if bad:
         return "FAIL", said
-    return "PASS" if whole and sum(n > 0 for n in counts.values()) >= 2 else "VOID", said
+    return "PASS" if whole and enough else "VOID", said
 
 
 def main():
@@ -133,6 +149,7 @@ def main():
     one = what.add_parser("load")
     one.add_argument("--node", action="append", required=True)
     one.add_argument("--out", type=pathlib.Path, required=True)
+    one.add_argument("--after", type=float, default=660)
     what.add_parser("check").add_argument("run", type=pathlib.Path)
     args = parser.parse_args()
     if args.what == "load":

@@ -1,5 +1,9 @@
 # WasmKeep and celld
 
+**celld has been discontinued.** Its [repository](https://github.com/denoland/celld) is archived. Its authors say that there will
+be no more releases and that the work goes on in [workerd](https://github.com/cloudflare/workerd). The last release is v0.6.3, which
+this page describes.
+
 The 2026-11-11 tests measured WasmKeep 0.2.0 code (`488369d` on one node, `c556110` on three) against celld v0.6.3.
 
 [celld](https://github.com/denoland/celld) and WasmKeep solve the same
