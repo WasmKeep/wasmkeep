@@ -153,9 +153,11 @@ pub(crate) struct Removed {
     ground: tokio::sync::OnceCell<Option<Ground>>,
 }
 
+const STORE: &str = "witness";
+
 /// The folder of `app`'s tenures in the witness store over `data`.
 pub(crate) fn folder_of(data: &Path, app: &str) -> PathBuf {
-    data.join("witness").join("tenures").join(app)
+    data.join(STORE).join("tenures").join(app)
 }
 
 /// What a sweep knows of the actors this store holds by a digest of their
@@ -229,6 +231,39 @@ fn install(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
     f.sync_all()?;
     fs::rename(&temp, file)?;
     File::open(parent)?.sync_all()
+}
+
+/// Tenure folders for this actor, including stores set aside as older.
+/// Never open the store: opening it can lock or repair it.
+pub fn witness_folders(
+    data: &Path,
+    app: &str,
+    address: &wasmkeep_runtime::ActorAddress,
+) -> std::io::Result<Vec<PathBuf>> {
+    let Some(actor) = super::witness_actor(address) else {
+        return Ok(vec![]);
+    };
+    let prefix = wasmkeep_cluster::witness::actor_prefix(&format!("{app}/{actor}"));
+    let mut folders = Vec::new();
+    for dir in std::iter::once(data.join(STORE)).chain(set_aside_in(data)?.into_iter().map(|v| v.0))
+    {
+        let path = dir.join(&prefix);
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+            && parent.try_exists()?
+        {
+            for entry in fs::read_dir(parent)? {
+                let entry = entry?;
+                if entry
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(name.as_encoded_bytes())
+                {
+                    folders.push(entry.path());
+                }
+            }
+        }
+    }
+    Ok(folders)
 }
 
 /// The stores set aside in `data`, by their directories' names.
@@ -419,7 +454,7 @@ impl NodeStore {
         // For a call that was let in before that was known, also if a step below
         // fails. The next try, or the next start, goes on from there.
         s.store.close();
-        let root = self.data.join("witness");
+        let root = self.data.join(STORE);
         // Moved by a try before this one, which then failed.
         let aside = match s.moved_to.take() {
             Some(aside) => aside,
@@ -667,7 +702,7 @@ impl Witness {
         serves: BTreeSet<String>,
     ) -> Result<Self, Error> {
         let data = fs::canonicalize(data).map_err(io("resolving", data))?;
-        let root = data.join("witness");
+        let root = data.join(STORE);
         // Only what is spent waiting for a closing counts, not the time
         // the registry's lock takes.
         let mut left = wait;

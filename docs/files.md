@@ -384,6 +384,8 @@ repairs neither case: the app does, in this order.
 
 ## When an actor ends
 
+[Check for copies](delete-a-persons-data.md) after a delete.
+
 An actor's files end with it: `delete-self`, `delete-self-durable`,
 `wasmkeep actor delete` and idle expiry all remove them. A new actor at
 the same address starts with no file, even before the old ones are

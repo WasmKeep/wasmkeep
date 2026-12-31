@@ -184,7 +184,7 @@ pub(crate) fn report_on(
         let root = StateRoot::new("", tenant.as_str(), app.as_str());
         let key = root.key(
             Family::Owners,
-            &format!("{class}/{}", wasmkeep_storage::encode_segment(&name)),
+            &wasmkeep_server::history::actor_tail(&class, &name),
         );
         // One GET: the record, and its time by the bucket's clock.
         let read = rt

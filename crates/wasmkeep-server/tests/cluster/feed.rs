@@ -1368,3 +1368,190 @@ async fn write_after_delete(addr: std::net::SocketAddr, path: &str) -> String {
 async fn s3_feed() {
     super::s3::run("feed", feed_one_poll_projection_cost_and_read_only_on).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actor_copies_after_delete_collection_and_reuse() {
+    use wasmkeep_cli::actor_copies::inspect;
+    let live: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let archive: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let da = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let state = dir.path().join("state");
+    let root = StateRoot::new("", "default", "default");
+    let actor = wasmkeep_runtime::ActorAddress::new("default", "blob", "u42").unwrap();
+    let start = |id, path| {
+        blobs::class_node_with(Some((id, &live)), path, "blob", blobs::blob_actor(), |c| {
+            let cluster = c.cluster.as_mut().unwrap();
+            cluster.placement = false;
+            cluster.expiry_every = Duration::from_millis(300);
+            cluster.late_landing = Duration::from_millis(500);
+            cluster.ended_record_age = Duration::from_secs(2);
+            cluster.blob_sweep_every = Duration::from_millis(100);
+            cluster.blob_sweep_ages = wasmkeep_cluster::blob_sweep::Ages {
+                judge_after: 500,
+                relist_after: 1000,
+                last_after: 2000,
+                age_out: 5000,
+                quiet: 100,
+            };
+        })
+    };
+    let a = start("a", da.path()).await;
+    let b = start("b", db.path()).await;
+    settle().await;
+    let touch = async |node: &Node| {
+        let reply = blobs::call(node.addr, "POST", "/actor/blob/u42/touch", "", b"").await;
+        assert_eq!(reply.body, "touched");
+    };
+    touch(&a).await;
+    assert_eq!(
+        blobs::call(a.addr, "PUT", "/actor/blob/u42/b/pic", "", b"old")
+            .await
+            .status,
+        200
+    );
+    assert_eq!(holder(&live, "blob", "u42").await.as_deref(), Some("a"));
+    let moved = request_move_of(&live, "blob", "u42", "b").await;
+    eventually("moved to b", async || {
+        live.head(&moved).await.is_err()
+            && holder(&live, "blob", "u42").await.as_deref() == Some("b")
+    })
+    .await;
+    // The implicit app needs a deploy for backup.
+    for (key, body) in [
+        ("current", "v1 1 3\n"),
+        ("v1/manifest", "wasmkeep-manifest 1\n"),
+    ] {
+        live.put(
+            &StorePath::from(format!("apps/default/default/{key}")),
+            body.into(),
+        )
+        .await
+        .unwrap();
+    }
+    restore::archive_command(
+        &[
+            "create",
+            "--bucket",
+            "s3://local",
+            "--to",
+            "s3://archive",
+            "--app",
+            "default/default",
+        ],
+        &live,
+        &archive,
+    )
+    .await;
+    let args = feed_args(&out, &state, "default/default");
+    assert_eq!(wasmkeep_cli::feed::poll(&args, &live, "").await.unwrap(), 0);
+    let (source, _) = Counted::over(&live);
+    let (backups, requests) = Counted::over(&archive);
+    let look = async |who: &wasmkeep_runtime::ActorAddress| {
+        let report = inspect(
+            &source,
+            &root,
+            who,
+            Some((&backups, "")),
+            Some(&out),
+            Some(da.path()),
+        )
+        .await
+        .json();
+        assert_eq!(report["failed"], false, "{report:#}");
+        report
+    };
+    let unchanged = feed_files(dir.path());
+    let before = look(&actor).await;
+    assert_eq!(before["nodes"], serde_json::json!(["a", "b"]));
+    let kinds = &before["kinds"];
+    assert_eq!(kinds["files"]["bytes"], 3);
+    assert_eq!(kinds["archive"]["count"], 1);
+    assert!(kinds["archive"]["bytes"].as_u64().unwrap() > 3);
+    assert_eq!(kinds["feed"]["detail"]["head"], true);
+    assert!(kinds["feed"]["detail"]["rows"].as_u64().unwrap() >= 2);
+    // A snapshot behind the head does not prove absence of a label in later pages.
+    assert_eq!(kinds["delete_marker"]["verdict"], "not_known", "{before:#}");
+    assert_eq!(kinds["history"]["verdict"], "there");
+    assert_eq!(kinds["ownership"]["verdict"], "there");
+    drop(a);
+    after_stopped(da.path()).await;
+    let request = request_delete_of(&live, "blob", "u42").await;
+    deletes::done_within(&live, &request, Duration::from_secs(12)).await;
+    eventually("ended index", async || {
+        !removal::keys_under(&live, &test_key(Family::Ended, "blob/u42"))
+            .await
+            .is_empty()
+    })
+    .await;
+    let deleted = look(&actor).await;
+    for kind in ["ended_index", "history", "delete_marker", "archive", "disk"] {
+        assert_eq!(
+            deleted["kinds"][kind]["verdict"], "there",
+            "{kind} {deleted:#}"
+        );
+    }
+    assert_eq!(deleted["kinds"]["deletes"]["verdict"], "expected_gone_by");
+    removal::within("live data collected", Duration::from_secs(40), async || {
+        let keys = bucket_keys(&live).await;
+        !keys.iter().any(|k| {
+            [
+                "/actors/",
+                "/owners/",
+                "/ended/",
+                "/blobs/",
+                "/blob-sweeps/",
+            ]
+            .iter()
+            .any(|part| k.contains(part))
+        })
+    })
+    .await;
+    let collected = look(&actor).await;
+    for kind in [
+        "ownership",
+        "history",
+        "delete_marker",
+        "ended_index",
+        "files",
+        "file_sweeps",
+    ] {
+        assert_eq!(collected["kinds"][kind]["verdict"], "gone", "{kind}");
+    }
+    for kind in ["disk", "archive", "feed"] {
+        assert_eq!(collected["kinds"][kind]["verdict"], "there", "{kind}");
+    }
+    assert_eq!(collected["overall"], "there");
+    touch(&b).await;
+    eventually("new write", async || {
+        !removal::keys_under(&live, &test_key(Family::History, "blob/u42"))
+            .await
+            .is_empty()
+    })
+    .await;
+    drop(b);
+    after_stopped(db.path()).await;
+    let again = look(&actor).await;
+    assert_eq!(again["kinds"]["history"]["verdict"], "there");
+    assert_eq!(
+        again["kinds"]["history"]["detail"]["first_write_ms"],
+        again["kinds"]["history"]["oldest_ms"],
+        "{again:#}"
+    );
+    assert!(
+        again["kinds"]["history"]["oldest_ms"].as_i64().unwrap()
+            > deleted["kinds"]["history"]["newest_ms"].as_i64().unwrap()
+    );
+    let absent = wasmkeep_runtime::ActorAddress::new("default", "blob", "u4").unwrap();
+    assert_eq!(look(&absent).await["overall"], "gone");
+    assert_eq!(feed_files(dir.path()), unchanged);
+    assert!(
+        !requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.key.starts_with("data/"))
+    );
+}

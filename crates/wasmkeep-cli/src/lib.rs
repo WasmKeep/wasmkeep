@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use anyhow::Context;
+pub mod actor_copies;
 mod actor_groups;
 pub mod app_files;
 pub mod backup;
@@ -22,6 +23,15 @@ pub fn parse_app(s: &str) -> Result<(String, String), String> {
         .filter(|(t, a)| !t.is_empty() && !a.is_empty() && !a.contains('/'))
         .ok_or_else(|| format!("expected TENANT/APP, got {s:?}"))?;
     Ok((tenant.to_owned(), app.to_owned()))
+}
+
+/// `word` as a shell takes it, for a command that is shown to be copied.
+pub fn shell_word(word: &str) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"_-./:@%+,=".contains(&b);
+    if !word.is_empty() && word.bytes().all(plain) {
+        return word.to_owned();
+    }
+    format!("'{}'", word.replace('\'', r"'\''"))
 }
 
 /// One transport policy for all the cluster clients built from the environment.

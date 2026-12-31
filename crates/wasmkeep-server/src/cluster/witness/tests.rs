@@ -3085,3 +3085,38 @@ fn the_room_is_kept_for_landings_and_seals_alone() {
         before = now;
     }
 }
+
+#[test]
+fn actor_copies_finds_a_long_name_in_an_open_or_older_store() {
+    use wasmkeep_runtime::ActorAddress;
+    let dir = tempfile::tempdir().unwrap();
+    let w = Witness::open(dir.path(), "t/shop").unwrap();
+    let id = w.id();
+    let actor = ActorAddress::new("t", "c", "X".repeat(190)).unwrap();
+    let mut message = append(id, 1);
+    if let Message::Append { append, .. } = &mut message {
+        append.actor = super::super::witness_actor(&actor).unwrap();
+    }
+    assert_eq!(w.apply(message, None), Ok(Message::Held { store: id }));
+    let check = || {
+        let before = files(dir.path());
+        let folders = witness_folders(dir.path(), "t/shop", &actor).unwrap();
+        assert_eq!(folders.len(), 1);
+        assert!(!files(&folders[0]).is_empty());
+        let other = ActorAddress::new("t", "c", "X".repeat(189)).unwrap();
+        assert!(
+            witness_folders(dir.path(), "t/shop", &other)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(files(dir.path()), before);
+    };
+    check();
+    drop(w);
+    fs::rename(
+        dir.path().join(STORE),
+        dir.path().join(format!("{OLDER}{}", beat::hex(id))),
+    )
+    .unwrap();
+    check();
+}

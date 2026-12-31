@@ -6,6 +6,8 @@
 
 ### Added
 
+- [`wasmkeep actor copies`](../delete-a-persons-data.md) shows what remains after an actor is deleted.
+
 - **A node orders and renews its HTTPS certificates by itself.** Write `[certificates]` with `auto = true` and
   `terms-agreed = true` in the node file, and each hostname gets one of Let's Encrypt, or of another ACME authority. The
   certificate and its sealed private key are in the bucket: one node orders, any node answers the authority on port 80,

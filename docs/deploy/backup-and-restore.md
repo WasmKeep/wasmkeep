@@ -606,6 +606,8 @@ them.
 
 ## Prune an online archive
 
+To see which runs still hold an actor, see [Delete a person's data](../delete-a-persons-data.md).
+
 ```bash
 wasmkeep backup prune --from s3://archive/prod --keep-runs 7
 ```
@@ -1501,7 +1503,7 @@ Keep that directory separate when copying an app back.
 History objects are deleted only by garbage collection, by the node that
 holds the actor, after a newer snapshot of its own was acknowledged, and
 only once they are older than `--history-retention-secs` (one hour by
-default). A deleted actor's history is erased at once
+default). On delete the node tries to erase older history at once
 ([History in the bucket](../cluster.md#history-in-the-bucket),
 [ADR 0012](../adr/0012-bucket-garbage-collection.md)).
 

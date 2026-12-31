@@ -481,6 +481,10 @@ async fn corrupt_ltx_records_partial_and_never_verifies() {
     let id = latest(&f.dest, "").await.unwrap().unwrap();
     let run = load(&f.dest, "", &id).await.unwrap();
     assert_eq!(array(&run.complete, "failed").unwrap().len(), 1);
+    let actor = wasmkeep_runtime::ActorAddress::new("acme", "counter", "alice").unwrap();
+    let found = copies(&f.dest, "", "shop", &actor).await.unwrap();
+    assert_eq!(found.detail["names_only"], 1);
+    assert_eq!(found.detail["runs"], json!([id]));
     assert!(verify_now(&f.dest, "", &id, None).await.is_err());
 }
 
@@ -3537,6 +3541,9 @@ async fn an_actor_of_any_name_is_found_in_a_backup() {
     }
     f.create().await;
     for (n, name) in names.iter().enumerate() {
+        let actor = wasmkeep_runtime::ActorAddress::new("acme", "counter", *name).unwrap();
+        let found = copies(&f.dest, "", "shop", &actor).await.unwrap();
+        assert_eq!(found.detail["runs"].as_array().unwrap().len(), 1, "{name}");
         let output = f._dir.path().join(format!("{n}.db"));
         let from = export_actor(
             &actor_archive(&f.dest, ""),
@@ -7506,4 +7513,44 @@ async fn scheduler_same_sequence_identity_is_refused_before_restore_mutation() {
         assert!(format!("{error:#}").contains("same sequence"), "{error:#}");
         assert_eq!(list_bounded(&target.source, "").await.unwrap(), before);
     }
+}
+
+#[tokio::test]
+async fn actor_copies_counts_sealed_runs_and_pins_without_a_key() {
+    let app = sealed::App::sealed(wasmkeep_server::state_keys::Use::SealedOnly).await;
+    let first = app.create(&[&app.file]).await.unwrap();
+    prune::pin(&app.f.dest, "", &first).await.unwrap();
+    let second = app.create(&[&app.file]).await.unwrap();
+    let actor = wasmkeep_runtime::ActorAddress::new("acme", "counter", "alice").unwrap();
+    let report = crate::actor_copies::inspect(
+        &app.f.source,
+        &sealed::root(),
+        &actor,
+        Some((&app.f.dest, "")),
+        None,
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(report["failed"], false, "{report:#}");
+    let kinds = &report["kinds"];
+    assert_eq!(kinds["delete_marker"]["verdict"], "not_known");
+    assert!(
+        kinds["delete_marker"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("--secrets-key")
+    );
+    assert_eq!(kinds["history"]["count"], 2);
+    let runs = &kinds["archive"];
+    assert_eq!(runs["count"], 2);
+    assert_eq!(runs["detail"]["names_only"], 0);
+    let mut ids = [&first, &second];
+    ids.sort();
+    assert_eq!(runs["detail"]["runs"], json!(ids));
+    assert_eq!(runs["detail"]["pinned_runs"], json!([first]));
+    assert_eq!(runs["detail"]["latest"], second);
+    assert!(runs["oldest_ms"].as_i64().unwrap() <= runs["newest_ms"].as_i64().unwrap());
+    sealed::flip(&app.f.dest, &Key::from(format!("runs/{first}/complete")), 1).await;
+    assert!(copies(&app.f.dest, "", "shop", &actor).await.is_err());
 }

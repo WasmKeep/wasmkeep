@@ -525,6 +525,22 @@ Act on one actor of a cluster, through its bucket
 
 Usage: `wasmkeep actor [OPTIONS] <COMMAND>`
 
+#### `wasmkeep actor copies`
+
+Find copies of an actor without writing or contacting a node
+
+Usage: `wasmkeep actor copies [OPTIONS] --app <TENANT/APP> --bucket <BUCKET> <CLASS/NAME>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `<CLASS/NAME>` | | Actor address, including any later use of the name |
+| `--app <TENANT/APP>` |  | App that owns the actor |
+| `--bucket <BUCKET>` |  | Live bucket, read with LIST, HEAD and GET |
+| `--from <s3://BUCKET/PREFIX>` |  | Online backup archive, as for actor restore [alias: --archive] |
+| `--out <DIR>` |  | Parquet output and the state directory it names [alias: --feed] |
+| `--data-dir <DIR>` |  | Local data directory, to check on each node |
+| `--json` |  | Print JSON for scripts |
+
 #### `wasmkeep actor history`
 
 List retained history without taking ownership

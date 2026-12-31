@@ -300,8 +300,8 @@ async fn export_mode(
     if root.tenant() != actor.tenant() {
         return Err(Error::Point("actor tenant differs from state root".into()));
     }
+    let tail = actor_tail(actor.class(), actor.name());
     let encoded = wasmkeep_storage::encode_segment(actor.name());
-    let tail = format!("{}/{encoded}", actor.class());
     let prefix = format!("{}/", root.bucket_key(Family::History, &tail));
     let keyless;
     let opener = match options.opener {
@@ -766,6 +766,17 @@ pub fn ancestry(listing: &Listing, head: SegmentId) -> Vec<SegmentId> {
     chain
 }
 
+/// The object that dates a write, and whether it is a snapshot.
+/// The first upload is a snapshot at txid 1, with no segment. It creates
+/// the position itself. Later snapshots do not date commits.
+pub fn stamp_key(listing: &Listing, id: SegmentId) -> Result<(String, bool), Error> {
+    match key_for(listing, id) {
+        Ok(key) => Ok((key, false)),
+        Err(_) if id.txid == 1 && listing.snapshots.contains(&id) => Ok((snapshot_key(id), true)),
+        Err(e) => Err(e),
+    }
+}
+
 fn key_for(listing: &Listing, id: SegmentId) -> Result<String, Error> {
     listing
         .segments
@@ -890,13 +901,7 @@ impl Reader<'_> {
         }
     }
     async fn stamp_position(&mut self, listing: &Listing, id: SegmentId) -> Result<i64, Error> {
-        // The first upload is a snapshot at txid 1, with no segment. It
-        // creates the position itself; later snapshots do not date commits.
-        let (key, snapshot) = match key_for(listing, id) {
-            Ok(key) => (key, false),
-            Err(_) if id.txid == 1 && listing.snapshots.contains(&id) => (snapshot_key(id), true),
-            Err(e) => return Err(e),
-        };
+        let (key, snapshot) = stamp_key(listing, id)?;
         let bytes = self.read(&key).await?;
         self.read_count += 1;
         let h = checked_header(&bytes, id, snapshot)?;
@@ -906,7 +911,8 @@ impl Reader<'_> {
         Ok(h.timestamp_ms)
     }
 }
-fn checked_header(bytes: &[u8], id: SegmentId, snapshot: bool) -> Result<ltx::Header, Error> {
+/// Read the LTX header and check its position against the object name.
+pub fn checked_header(bytes: &[u8], id: SegmentId, snapshot: bool) -> Result<ltx::Header, Error> {
     let h = ltx::Header::decode(
         bytes
             .get(..ltx::HEADER_SIZE)
@@ -938,6 +944,11 @@ pub fn check_object(bytes: &[u8], id: SegmentId, snapshot: bool) -> Result<(u64,
     let (_, trailer) = ltx::visit(bytes, |_| Ok::<_, ()>(()), |_, _| Ok(()))
         .map_err(|e| Error::Corrupt(format!("{e:?}")))?;
     Ok((header.pre_apply_checksum, trailer.post_apply_checksum))
+}
+
+/// Relative to the history or ownership folder, before store escaping.
+pub fn actor_tail(class: &str, name: &str) -> String {
+    format!("{class}/{}", wasmkeep_storage::encode_segment(name))
 }
 
 /// Keep identity from the same listing as the keys. An app recreation can

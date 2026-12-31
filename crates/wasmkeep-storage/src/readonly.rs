@@ -16,7 +16,7 @@ pub struct Verification {
     pub replaced: Option<String>,
 }
 
-fn immutable(path: &Path) -> Result<Connection, SqlError> {
+pub fn immutable(path: &Path) -> Result<Connection, SqlError> {
     let path = path
         .canonicalize()
         .map_err(|e| SqlError::new(SqlErrorKind::Internal, e.to_string()))?;
@@ -38,7 +38,10 @@ fn immutable(path: &Path) -> Result<Connection, SqlError> {
 
 // Install before any verification SQL, including schema and host metadata reads.
 fn verification_connection(path: &Path) -> Result<Connection, SqlError> {
-    let mut conn = immutable(path)?;
+    guarded(immutable(path)?)
+}
+
+fn guarded(mut conn: Connection) -> Result<Connection, SqlError> {
     limits(&mut conn)?;
     conn.authorizer(Some(|ctx: AuthContext<'_>| {
         verification_authorizer(ctx, &[])
@@ -169,6 +172,31 @@ pub fn verify(path: &Path) -> Result<Verification, SqlError> {
     drop(stmt);
     let tables = conn.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND lower(substr(name,1,10)) != '_wasmkeep_' AND name NOT LIKE 'sqlite_%' ORDER BY name")?
         .query_map([], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    let replaced = replacement(&conn)?;
+    drop(conn);
+    Ok(Verification {
+        foreign_key_violations,
+        tables,
+        replaced,
+    })
+}
+
+/// Read a snapshot's label without creating a database or journal on disk.
+pub fn snapshot_label(mut image: Vec<u8>) -> Result<Option<String>, SqlError> {
+    // SQLite's in-memory deserializer requires rollback journal format.
+    if let Some(mode) = image.get_mut(18..20)
+        && mode == [2, 2]
+    {
+        mode.fill(1);
+    }
+    let mut conn = Connection::open_in_memory()?;
+    conn.deserialize_read_exact("main", image.as_slice(), image.len(), true)?;
+    conn.pragma_update(None, "trusted_schema", false)?;
+    conn.pragma_update(None, "query_only", true)?;
+    replacement(&guarded(conn)?)
+}
+
+fn replacement(conn: &Connection) -> Result<Option<String>, SqlError> {
     let has_meta: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='_wasmkeep_meta')",
         [],
@@ -185,12 +213,7 @@ pub fn verify(path: &Path) -> Result<Verification, SqlError> {
     } else {
         None
     };
-    drop(conn);
-    Ok(Verification {
-        foreign_key_violations,
-        tables,
-        replaced,
-    })
+    Ok(replaced)
 }
 
 fn make_portable(path: &Path) -> Result<(), SqlError> {

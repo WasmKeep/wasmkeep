@@ -1082,6 +1082,41 @@ async fn load_with_budget(
     index_limit: u64,
     lanes: &Lanes,
 ) -> anyhow::Result<Run> {
+    let spool = lanes.tempdir()?;
+    let mut actors = Vec::new();
+    let (complete, apps) = manifests(
+        store,
+        prefix,
+        id,
+        (spool_limit, index_limit),
+        lanes,
+        |_, _, bytes| {
+            let path = spool.path().join(format!("{:08}.json", actors.len()));
+            std::fs::write(&path, bytes)?;
+            let n = path.as_os_str().len();
+            actors.push(path);
+            Ok(n)
+        },
+    )
+    .await?;
+    Ok(Run {
+        files: files::Needs::default(),
+        complete,
+        _spool: spool,
+        actors,
+        apps,
+    })
+}
+
+// Inspect one bounded actor at a time. Only callers that need replay spool it.
+async fn manifests(
+    store: &Store,
+    prefix: &str,
+    id: &str,
+    (spool_limit, index_limit): (u64, u64),
+    lanes: &Lanes,
+    mut visit: impl FnMut(&Value, &Value, &[u8]) -> anyhow::Result<usize>,
+) -> anyhow::Result<(Value, Vec<Value>)> {
     safe_id(id)?;
     let base = key(prefix, &format!("runs/{id}"));
     let root: Value = serde_json::from_slice(&read(store, &key(&base, "root"), META_MAX).await?)?;
@@ -1115,10 +1150,10 @@ async fn load_with_budget(
         encode_bounded(&complete, INDEX_MAX)?.len() as u64 <= index_limit,
         "backup resident index budget exceeded"
     );
-    let spool = lanes.tempdir()?;
-    let mut actors = Vec::new();
-    let mut pending: Option<std::fs::File> = None;
-    let mut actor_bytes = 0;
+    let mut pending = Vec::new();
+    let mut addresses = BTreeSet::new();
+    let mut failures = Vec::new();
+    let (mut provisional, mut behind) = (0u64, 0u64);
     let mut disk_bytes = 0;
     let mut index_bytes = 0;
     charge(
@@ -1165,10 +1200,11 @@ async fn load_with_budget(
         lanes.did(0, 1);
         for fragment in value.as_array().context("actor chunk is not an array")? {
             ensure!(
-                number(fragment, "part")? == if pending.is_none() { 0 } else { part },
+                number(fragment, "part")? == part,
                 "actor fragment order mismatch"
             );
             let fragment_bytes = text(fragment, "json")?.as_bytes();
+            let mut actor_bytes = pending.len() as u64;
             charge(
                 &mut actor_bytes,
                 fragment_bytes.len() as u64,
@@ -1181,62 +1217,52 @@ async fn load_with_budget(
                 spool_limit,
                 "spool disk",
             )?;
-            let path = spool.path().join(format!("{:08}.json", actors.len()));
-            if pending.is_none() {
-                pending = Some(std::fs::File::create(&path)?);
-            }
-            std::io::Write::write_all(pending.as_mut().context("missing spool")?, fragment_bytes)?;
+            pending.extend_from_slice(fragment_bytes);
             part += 1;
             if fragment["last"] == true {
-                drop(pending.take());
-                let actor = disk_actor(&path)?;
+                let actor: Value = serde_json::from_slice(&pending)?;
                 ensure!(
                     actor["run"] == id && actor["started_sha256"] == complete["started_sha256"],
                     "actor run binding mismatch"
                 );
                 charge(
                     &mut index_bytes,
-                    path.as_os_str().len() as u64 + text(&actor, "prefix")?.len() as u64 + 256,
+                    visit(&complete, &actor, &pending)? as u64
+                        + text(&actor, "prefix")?.len() as u64
+                        + 256,
                     index_limit,
                     "resident index",
                 )?;
-                actors.push(path);
-                actor_bytes = 0;
+                pending.clear();
                 part = 0;
                 ensure!(
                     actor["status"] == "copied" || actor["status"] == "failed",
                     "invalid actor status"
                 );
+                ensure!(
+                    addresses.insert(text(&actor, "prefix")?.to_owned()),
+                    "duplicate actor"
+                );
+                provisional += u64::from(standing::provisional(&actor).is_some());
+                behind += u64::from(standing::on_witness(&actor).is_some());
+                if actor["status"] == "failed" {
+                    charge(
+                        &mut index_bytes,
+                        encode_bounded(&actor["failure"], ACTOR_MAX)?.len() as u64,
+                        index_limit,
+                        "resident index",
+                    )?;
+                    failures.push(actor["failure"].clone());
+                }
             }
         }
     }
     drop(chunks);
-    ensure!(pending.is_none(), "unfinished actor fragments");
+    ensure!(part == 0, "unfinished actor fragments");
     ensure!(
-        actors.len() as u64 == number(&complete, "actors")?,
+        addresses.len() as u64 == number(&complete, "actors")?,
         "actor count mismatch"
     );
-    let mut addresses = BTreeSet::new();
-    let mut failures = Vec::new();
-    let (mut provisional, mut behind) = (0u64, 0u64);
-    for path in &actors {
-        let actor = disk_actor(path)?;
-        ensure!(
-            addresses.insert(text(&actor, "prefix")?.to_owned()),
-            "duplicate actor"
-        );
-        provisional += u64::from(standing::provisional(&actor).is_some());
-        behind += u64::from(standing::on_witness(&actor).is_some());
-        if actor["status"] == "failed" {
-            charge(
-                &mut index_bytes,
-                encode_bounded(&actor["failure"], ACTOR_MAX)?.len() as u64,
-                index_limit,
-                "resident index",
-            )?;
-            failures.push(actor["failure"].clone());
-        }
-    }
     ensure!(
         complete["format"] != RUN_FORMAT_BY_RECORD
             || (number(&complete, standing::COUNT)? == provisional
@@ -1300,14 +1326,114 @@ async fn load_with_budget(
         "app incarnation membership mismatch"
     );
     array(&complete, "failed")?;
-    Ok(Run {
-        files: files::Needs::default(),
-        complete,
-        _spool: spool,
-        actors,
-        apps,
-    })
+    Ok((complete, apps))
 }
+
+fn archived_prefix(source: &str, tenant: &str, app: &str, class: &str, name: &str) -> String {
+    let root = wasmkeep_cluster::state_root::StateRoot::new(source, tenant, app);
+    let path = root.whole(&wasmkeep_server::history_folder(&root, class, name));
+    format!("{}/", Key::from(path))
+}
+
+pub(crate) async fn copies(
+    store: &Store,
+    prefix: &str,
+    app: &str,
+    actor: &wasmkeep_runtime::ActorAddress,
+) -> anyhow::Result<crate::actor_copies::Found> {
+    let listed = list_bounded(store, &format!("{}/", key(prefix, "runs"))).await?;
+    let latest = latest(store, prefix).await?;
+    let pins = prune::pins(store, prefix).await?;
+    let mut found = crate::actor_copies::Found::default();
+    let mut pinned = Vec::new();
+    let of = format!("{}/{app}", actor.tenant());
+    let folder = format!(
+        "{}/",
+        wasmkeep_server::blobs::actor_folder(actor.class(), actor.name())
+    );
+    let mut runs = Vec::new();
+    let mut names_only = 0usize;
+    let mut complete_runs = BTreeSet::new();
+    for id in listed.keys().filter_map(|k| k.strip_suffix("/complete")) {
+        let mut size = None;
+        let mut only_name = false;
+        let mut expected = None;
+        let (complete, apps) = manifests(
+            store,
+            prefix,
+            id,
+            (u64::MAX, INDEX_MAX),
+            &Lanes::one(),
+            |run, a, _| {
+                if expected.is_none() {
+                    let (_, source) = crate::parse_bucket(text(run, "source")?)?;
+                    expected = Some(archived_prefix(
+                        source,
+                        actor.tenant(),
+                        app,
+                        actor.class(),
+                        actor.name(),
+                    ));
+                }
+                if Some(text(a, "prefix")?) == expected.as_deref() {
+                    if a["status"] == "failed" && a.get("objects").is_none() {
+                        only_name = true;
+                        size = Some(0);
+                        return Ok(0);
+                    }
+                    let mut bytes = 0u64;
+                    for o in a["objects"]
+                        .as_object()
+                        .context("missing object map")?
+                        .values()
+                    {
+                        charge(&mut bytes, number(o, "size")?, u64::MAX, "actor bytes")?;
+                    }
+                    size = Some(bytes);
+                }
+                Ok(0)
+            },
+        )
+        .await?;
+        complete_runs.insert(id);
+        for record in apps.iter().filter(|a| a["app"] == of) {
+            for entry in files::entries(store, prefix, record).await? {
+                if text(&entry, "rel")?.starts_with(&folder) {
+                    only_name = false;
+                    charge(
+                        size.get_or_insert(0),
+                        number(&entry, "size")?,
+                        u64::MAX,
+                        "actor bytes",
+                    )?;
+                }
+            }
+        }
+        if let Some(bytes) = size {
+            runs.push(id);
+            names_only += usize::from(only_name);
+            found.add(bytes, began_ms(id, &complete).context("missing run time")?);
+            if pins.contains(id) {
+                pinned.push(id);
+            }
+        }
+    }
+    ensure!(
+        !complete_runs.is_empty()
+            && latest
+                .as_deref()
+                .is_none_or(|id| complete_runs.contains(id)),
+        "no complete runs or missing latest"
+    );
+    found.detail =
+        json!({"runs":runs,"pinned_runs":pinned,"latest":latest,"names_only":names_only});
+    found.note = format!(
+        "{names_only} with only the name. {} pinned. Backup prune or the schedule decides. Latest, pins and runs up to a day old stay.",
+        pinned.len()
+    );
+    Ok(found)
+}
+
 fn disk_actor(path: &std::path::Path) -> anyhow::Result<Value> {
     let file = std::fs::File::open(path)?;
     ensure!(
@@ -4079,13 +4205,7 @@ async fn export_actor_in(
     prune::pin(store, prefix, &id).await?;
     let run = load_in(store, prefix, &id, lanes).await?;
     let (_, source_prefix) = crate::parse_bucket(text(&run.complete, "source")?)?;
-    let suffix = format!(
-        "state/{tenant}/{app}/actors/{class}/{}/",
-        wasmkeep_storage::encode_segment(name)
-    );
-    // As the run names it: the bucket's client encodes the `%` in the name of
-    // the folder again.
-    let expected_prefix = format!("{}/", Key::from(key(source_prefix, &suffix)));
+    let expected_prefix = archived_prefix(source_prefix, tenant, app, class, name);
     let of = format!("{tenant}/{app}");
     let live = wasmkeep_server::state_keys::StateKeys::new(Arc::clone(live.0), live.1, tenant, app);
     let keys = reading::Keys {
@@ -4106,6 +4226,7 @@ async fn export_actor_in(
     )?);
     let root = wasmkeep_cluster::state_root::StateRoot::new("", tenant, app);
     let address = wasmkeep_runtime::ActorAddress::new(tenant, class, name)?;
+    let suffix = wasmkeep_server::history_folder(&root, class, name);
     for path in &run.actors {
         let actor = disk_actor(path)?;
         if actor["status"] == "failed" || text(&actor, "prefix")? != expected_prefix {

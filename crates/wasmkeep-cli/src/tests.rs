@@ -3202,6 +3202,7 @@ fn every_cli_command_has_a_history_decision() {
         "cluster diagnose",
         "cluster verify",
         "cluster upgrade status",
+        "actor copies",
         "actor history",
         "actor export",
         "actor sql",
@@ -3305,5 +3306,34 @@ fn jobs_commands_are_closed_and_manual_runs_require_an_explicit_id() {
             )
             .is_err()
         );
+    }
+}
+
+#[test]
+fn actor_copies_accepts_existing_flags_and_aliases() {
+    use clap::Parser;
+    for (archive, feed) in [("--from", "--out"), ("--archive", "--feed")] {
+        let cli = super::Cli::try_parse_from([
+            "wasmkeep",
+            "actor",
+            "copies",
+            "cart/u42",
+            "--app",
+            "t/shop",
+            "--bucket",
+            "s3://live",
+            archive,
+            "s3://backup",
+            feed,
+            "feed-dir",
+            "--data-dir",
+            "data",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            super::Command::Actor(super::ActorCommand::Copies(_))
+        ));
     }
 }

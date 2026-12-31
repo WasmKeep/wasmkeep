@@ -943,6 +943,14 @@ fn run(cli: Cli, arena_configured: bool) -> anyhow::Result<()> {
             result
         }
         Command::Feed(args) => wasmkeep_cli::feed::run(&args),
+        Command::Actor(ActorCommand::Copies(args)) => {
+            let (_, class, name) = move_target(&args.actor, Some(&args.app))?;
+            actor_read::run(args.run(wasmkeep_runtime::ActorAddress::new(
+                &args.app.0,
+                class,
+                name,
+            )?))
+        }
         Command::Actor(ActorCommand::History(args)) => actor_read::history(&args),
         Command::Actor(ActorCommand::Export(args)) => actor_read::finish(actor_read::export(&args)),
         Command::Actor(ActorCommand::Sql(args)) => actor_read::finish(actor_read::sql(&args)),

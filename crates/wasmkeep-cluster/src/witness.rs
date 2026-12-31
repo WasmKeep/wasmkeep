@@ -1141,8 +1141,13 @@ fn shows(entries: &BTreeMap<u64, Append>, judged: &Held, shown: Shown<'_>, rule:
     })
 }
 
+/// Common prefix of the files of all tenures of one actor.
+pub fn actor_prefix(actor: &str) -> String {
+    format!("{TENURES}{actor}@")
+}
+
 fn prefix(actor: &str, generation: u64) -> String {
-    format!("{TENURES}{actor}@{generation:016x}")
+    format!("{}{generation:016x}", actor_prefix(actor))
 }
 fn split_key(key: &str) -> Result<(&str, u64, &str), Error> {
     let key = key.strip_prefix(TENURES).ok_or(Error::Corrupt)?;

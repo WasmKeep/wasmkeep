@@ -217,15 +217,8 @@ async fn prune(store: &Store, prefix: &str, keep: Keep<'_>, now: u128) -> anyhow
     Ok(())
 }
 
-async fn collect(store: &Store, prefix: &str, keep: Keep<'_>, now: u128) -> anyhow::Result<()> {
-    let root = format!("{}/", key(prefix, "runs"));
-    let listed = list_bounded(store, &root).await?;
-    let mut runs = BTreeSet::new();
-    let mut complete = BTreeSet::new();
+pub(super) async fn pins(store: &Store, prefix: &str) -> anyhow::Result<BTreeSet<String>> {
     let mut protected = BTreeSet::new();
-    if let Some(id) = latest(store, prefix).await? {
-        protected.insert(id);
-    }
     for family in ["before-restore", "restoring"] {
         for meta in list_bounded(store, &format!("{}/", key(prefix, family)))
             .await?
@@ -237,6 +230,19 @@ async fn collect(store: &Store, prefix: &str, keep: Keep<'_>, now: u128) -> anyh
             protected.insert(id.to_owned());
         }
     }
+    Ok(protected)
+}
+
+async fn collect(store: &Store, prefix: &str, keep: Keep<'_>, now: u128) -> anyhow::Result<()> {
+    let root = format!("{}/", key(prefix, "runs"));
+    let listed = list_bounded(store, &root).await?;
+    let mut runs = BTreeSet::new();
+    let mut complete = BTreeSet::new();
+    let mut protected = BTreeSet::new();
+    if let Some(id) = latest(store, prefix).await? {
+        protected.insert(id);
+    }
+    protected.extend(pins(store, prefix).await?);
     let mut others = BTreeSet::new();
     for path in listed.keys() {
         let (id, _) = path.split_once('/').context("invalid run key")?;

@@ -5,6 +5,8 @@ use wasmkeep_cli::changes::Actor;
 
 #[derive(Debug, Subcommand)]
 pub(super) enum ActorCommand {
+    /// Find copies of an actor without writing or contacting a node.
+    Copies(wasmkeep_cli::actor_copies::Args),
     /// List retained history without taking ownership.
     History(actor_read::HistoryArgs),
     /// Export a verified, portable SQLite database from bucket history. No node or hold.
@@ -364,7 +366,14 @@ pub(super) fn actor_delete(args: &DeleteArgs) -> anyhow::Result<()> {
         args,
         || open_bucket_unchecked(&args.bucket),
         std::time::Duration::from_millis(500),
-    )
+    )?;
+    let ((tenant, app), class, name) = move_target(&args.actor, args.app.as_ref())?;
+    println!(
+        "To see what is left of it: wasmkeep actor copies {} --app {tenant}/{app} --bucket {}",
+        wasmkeep_cli::shell_word(&format!("{class}/{name}")),
+        wasmkeep_cli::shell_word(&args.bucket)
+    );
+    Ok(())
 }
 
 /// [`actor_delete`] on the bucket `open` gives, looking every `poll`.

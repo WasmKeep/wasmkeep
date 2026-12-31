@@ -470,7 +470,7 @@ pub(crate) fn history(args: &HistoryArgs) -> anyhow::Result<()> {
         let (store, prefix) = crate::open_bucket_unchecked(&args.bucket)?;
         let root = StateRoot::new(&prefix, tenant, app);
         let encoded = wasmkeep_storage::encode_segment(actor.name());
-        let tail = format!("{}/{encoded}", actor.class());
+        let tail = history::actor_tail(actor.class(), actor.name());
         let prefix = format!("{}/", root.bucket_key(Family::History, &tail));
         let gate = standing::Gate::of(&store, &root).await;
         let owner = standing::owner_of(&root, &tail);

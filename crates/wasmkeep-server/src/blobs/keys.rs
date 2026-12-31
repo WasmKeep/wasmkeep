@@ -175,13 +175,18 @@ pub(crate) struct Namespace {
     rel: String,
 }
 
+/// An actor's files across all incarnations, relative to the epoch.
+pub fn actor_folder(class: &str, name: &str) -> String {
+    format!("{class}/{}", name_id(name))
+}
+
 impl Namespace {
     /// An actor's namespace at `incarnation` (`0` for an actor never
     /// deleted since this release): its name is hashed, so its length and
     /// bytes never matter.
     pub(crate) fn actor(class: &str, name: &str, incarnation: &str) -> Self {
         Self {
-            rel: format!("{class}/{}/{incarnation}", name_id(name)),
+            rel: format!("{}/{incarnation}", actor_folder(class, name)),
         }
     }
 
