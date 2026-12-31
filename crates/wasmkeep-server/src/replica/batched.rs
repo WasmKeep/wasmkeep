@@ -797,6 +797,15 @@ impl Replica {
             .saturating_add(std::time::Duration::from_secs(1).saturating_mul(megabytes))
     }
 
+    /// Why uploads stopped, if they did: the upload task says it before the mailbox applies
+    /// the outcome, which is when [`Replica::failed`] says it too.
+    pub(crate) fn uploads_stopped(&self) -> Option<String> {
+        let stop = self.batched.shared.failure.borrow();
+        stop.as_ref()
+            .filter(|stop| stop.batched)
+            .map(|stop| stop.reason.to_string())
+    }
+
     /// The failure flag (ADR 0034, section 8): set the moment a batched
     /// upload or capture fails, before the outcome is applied. Only this
     /// module marks batched stops; strict inline stops carry `batched: false`.

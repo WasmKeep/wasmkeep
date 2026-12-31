@@ -52,3 +52,7 @@ upgrade floor is 0.31 and every live node knows the mode.
   durable", and the node gave the actor up and restored it from the bucket: plain writes of the last moments that were
   not uploaded yet were dropped with it, as when a node dies. No write that was reported durable was lost, and no call
   was answered `ok` wrongly. Such a call is now the hold's flush, as in an event.
+- **In a `batched` class, an event that was queued when an upload failed ran on the actor the node was about to give up.**
+  Its statements were refused and its caller got an error. An event that nobody sends again was lost: an actor
+  might never hear that a WebSocket had closed. Such an event now runs on the actor as restored from the bucket.
+  No write that was told as durable was affected.

@@ -26,6 +26,8 @@ pub(super) struct Gated {
     pub(super) open: tokio::sync::watch::Sender<bool>,
     /// Uploads that may pass a shut gate.
     pub(super) passes: tokio::sync::watch::Sender<usize>,
+    /// Uploads fail, once the gate lets them by.
+    pub(super) fails: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Display for Gated {
@@ -58,6 +60,12 @@ impl ObjectStore for Gated {
                     _ = open.changed() => {}
                     _ = passes.changed() => {}
                 }
+            }
+            if self.fails.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(object_store::Error::Generic {
+                    store: "gated",
+                    source: "upload failed".into(),
+                });
             }
         }
         self.inner.put_opts(location, payload, opts).await
@@ -122,6 +130,7 @@ pub(super) async fn fixture() -> Fixture {
         inner: object_store::memory::InMemory::new(),
         open: tokio::sync::watch::Sender::new(true),
         passes: tokio::sync::watch::Sender::new(0),
+        fails: std::sync::atomic::AtomicBool::new(false),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gated) as Arc<dyn ObjectStore>;
     let cluster = node(&store).await;

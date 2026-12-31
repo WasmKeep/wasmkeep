@@ -592,3 +592,49 @@ async fn the_hosts_error_for_an_event_that_ran_waits_for_its_writes() {
     })
     .await;
 }
+
+/// ADR 0034, section 8: no queued event starts on a hold whose upload failed. The upload
+/// task says so at once, and the mailbox applies it in a job of its own: an event that is
+/// already queued comes first, and would run on what the bucket never got. Its writes were
+/// refused, and an event that nobody sends again (a socket's end) was lost with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_queued_when_the_upload_failed_does_not_start_on_that_hold() {
+    let f = fixture().await;
+    for (name, writes) in [("gated", Writes::Gated), ("batched", Writes::Batched)] {
+        let gated = Arc::clone(&f.gated);
+        let address = ActorAddress::new("t", "c", name).unwrap();
+        f.mailboxes
+            .submit(&address, move |s: &mut ActorState| {
+                Box::pin(async move {
+                    restored_as(s, writes).await;
+                    gated.fails.store(true, std::sync::atomic::Ordering::SeqCst);
+                    write(s).await;
+                    let slot = s.batched_replica().unwrap();
+                    let mut failure = slot.lock().await.failure_flag();
+                    capture(s).await;
+                    let failed = failure.wait_for(Option::is_some);
+                    tokio::time::timeout(Duration::from_secs(30), failed)
+                        .await
+                        .expect("the upload did not fail")
+                        .unwrap();
+                    gated
+                        .fails
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    // The next event, before the mailbox saw that outcome.
+                    assert!(s.ensure_owner().await.is_ok(), "{name}");
+                    assert!(
+                        s.live.is_none() && s.db.is_none(),
+                        "{name}: the event would run on what the bucket never got"
+                    );
+                    let held = s.held.as_ref().expect("a new hold");
+                    assert!(held.is_valid(), "{name}");
+                    if let Some(now) = held.replica() {
+                        assert!(!Arc::ptr_eq(now, &slot), "{name}: the same hold");
+                    }
+                })
+            })
+            .await
+            .unwrap();
+        f.mailboxes.hibernate(&address);
+    }
+}

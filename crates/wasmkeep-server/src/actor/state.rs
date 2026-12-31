@@ -1081,6 +1081,9 @@ impl ActorState {
             }
             return Ok(());
         };
+        if listed.is_none() {
+            self.give_up_stopped_hold().await;
+        }
         if listed.is_none() && self.held.as_ref().is_some_and(Held::is_valid) {
             // Held, but this node cannot open the app's current secrets:
             // never run the actor with an older set. The drain hands it

@@ -10,6 +10,7 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 - **Read before you switch a class to it:** `exec-durable` returns before the bucket has the write, and the answer waits instead. Commit before you call out, and before you stream an answer of 1 MiB or more.
 - **An outcome that nobody knows is said so:** `503` with `x-wasmkeep-outcome: unknown`. Four metrics show the answers that wait, and the operator's pages say that they show what the bucket has.
 - **Repaired:** in a `batched` class, `exec-durable` called while a component starts could fail and make the node give the actor up.
+- **Repaired:** in a `batched` class, an event queued behind a failed upload could be lost, such as the end of a WebSocket.
 
 [Full notes](docs/changelog/unreleased.md)
 

@@ -1050,6 +1050,20 @@ impl ActorState {
         Err(format!("{REPLICATION_STOPPED}: {reason}"))
     }
 
+    /// Before an event or a job starts on the hold it finds: gives the actor up if the hold's
+    /// uploads stopped, as [`Self::complete_uploads`] does when its turn in the mailbox comes.
+    /// What was queued before that turn would run on an instance whose writes are all
+    /// refused (ADR 0034, section 8: no queued event starts on that state).
+    pub(super) async fn give_up_stopped_hold(&mut self) {
+        let Some(slot) = self.batched_replica() else {
+            return;
+        };
+        let stopped = slot.lock().await.uploads_stopped();
+        if let Some(why) = stopped {
+            self.abandon(&why);
+        }
+    }
+
     /// The actor's database, wherever it is now.
     pub(super) fn db_at(&mut self) -> DbAt<'_> {
         if let Some(live) = self.live.as_mut() {
