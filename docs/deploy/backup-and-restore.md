@@ -163,7 +163,7 @@ on the stopped target first, then restore. Run no backup during the switch.
 A run with an [encrypted app](#an-app-that-is-encrypted-in-the-bucket) uses
 format 3. `backup create` reports when a run raises the archive's format.
 An in-place restore can do this too. Its undo run backs up the target and
-becomes the archive's latest run. [Upgrade backup hosts before finalizing](../cluster-upgrades.md#from-029-to-030).
+becomes the archive's latest run. [Upgrade backup hosts before finalizing](../cluster-upgrades.md#from-030-to-031).
 
 A run in which an app [goes by its ownership records](#how-certain-a-backed-up-actor-is) uses
 format 4. The same holds for it.

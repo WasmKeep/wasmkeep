@@ -145,7 +145,7 @@ Excerpt from `--app acme/shop --deep`:
 
 ```text
 Verifying s3://wasmkeep-demo, bodies read
-app acme/shop: deployed 7d551a82e742945e (deploy 2), recorded-head format, floor 0.29
+app acme/shop: deployed 7d551a82e742945e (deploy 2), recorded-head format, floor 0.30
   actors: 4 with history, 4 restorable (34 objects, 17 KiB); 4 ownership records, 4 read; 4 read whole
   alarms: 2 entries; lease markers left: 0
   generation floor: 1, markers none

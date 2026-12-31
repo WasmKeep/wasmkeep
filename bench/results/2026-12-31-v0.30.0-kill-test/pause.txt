@@ -1,0 +1,55 @@
+kills counted: 37 of 39, and 37 of 39
+
+| Seconds | Before: 0.29.0 | After: 0.30.0 |
+| --- | ---: | ---: |
+| Ledgers, median | 17.6 | 17.4 |
+| Ledgers, 90th percentile | 19.2 | 20.6 |
+| Ledgers, slowest | 21.1 | 22.1 |
+| Ledgers, mean the 15 s of the lease, from the kill | 14.15 | 14.11 |
+| Ledgers, mean until the node is fenced | 0.13 | 0.14 |
+| Ledgers, mean until the actor is taken | 1.56 | 0.89 |
+| Ledgers, mean until it is restored | 1.30 | 1.80 |
+| Ledgers, mean until its first answer | 0.41 | 0.80 |
+| Rooms, median | 18.9 | 18.4 |
+| Rooms, 90th percentile | 19.7 | 20.7 |
+| Rooms, slowest | 21.6 | 22.7 |
+| Rooms, mean the 15 s of the lease, from the kill | 14.13 | 14.09 |
+| Rooms, mean until the node is fenced | 0.13 | 0.14 |
+| Rooms, mean until the actor is taken | 2.44 | 1.41 |
+| Rooms, mean until it is restored | 1.76 | 2.62 |
+| Rooms, mean until its first answer | 0.31 | 0.37 |
+| Bucket, mean delete, ms | 28 | 18 |
+| Bucket, mean get, ms | 18 | 18 |
+| Bucket, mean head, ms | 34 | 21 |
+| Bucket, mean list, ms | 0 | 0 |
+| Bucket, mean multipart, ms | 48 | 38 |
+| Bucket, mean put, ms | 82 | 68 |
+
+ledgers, the whole pause, by kill: +0.21 s (95 %: -0.42 to +0.87)
+ledgers, after the 15 s of the lease, by kill: +0.31 s (95 %: -0.30 to +0.93)
+rooms, the whole pause, by kill: -0.26 s (95 %: -0.79 to +0.30)
+rooms, after the 15 s of the lease, by kill: -0.21 s (95 %: -0.69 to +0.29)
+
+The median of the ledgers after each counted kill, in order; for 0.30.0 with the time of the kill, UTC
+0.29.0: 18.1 16.9 18.1 14.9 16.0 15.5 16.6 16.9 17.4 17.4 17.2 17.0 17.1 16.9 17.4 17.7 18.1 17.8 18.7 19.0 19.1 17.0 18.4 16.7 17.2 18.5 17.8 19.3 17.9 21.0 18.9 18.6 16.3 17.5 17.8 18.5 18.4
+0.29.0, ledgers: 837 recoveries, 18 of them longer than 20 s
+0.29.0, rooms: 144 recoveries, 7 of them longer than 20 s
+0.30.0: 09:49=16.1 09:52=16.4 09:55=17.2 09:58=18.8 10:01=17.7 10:04=18.1 10:07=17.3 10:10=18.6 10:13=20.7 10:16=19.8 10:19=21.3 10:22=20.6 10:25=21.9 10:28=21.2 10:31=15.3 10:34=17.6 10:37=16.9 10:40=16.7 10:43=16.8 10:46=15.4 10:49=15.7 10:52=17.3 10:55=16.1 10:58=17.3 11:01=17.4 11:04=18.4 11:07=17.2 11:10=19.4 11:13=17.3 11:16=17.7 11:19=17.1 11:22=18.3 11:25=16.7 11:28=17.3 11:31=16.2 11:34=18.1 11:37=19.6
+0.30.0, ledgers: 837 recoveries, 118 of them longer than 20 s
+0.30.0, rooms: 145 recoveries, 25 of them longer than 20 s
+
+The parts of a restore, in ms: the mean over the nodes killed at these kills, each over its own life
+(wasmkeep_restore_part_seconds and wasmkeep_restore_read_seconds, read just before the kill)
+
+| Kills | Version | One read | List | Read | Tail | Whole |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 to 10 | 0.29.0 | 35 | 318 | 190 | 146 | 515 |
+| 1 to 10 | 0.30.0 | 35 | 307 | 193 | 197 | 509 |
+| 11 to 18 | 0.29.0 | 51 | 833 | 382 | 442 | 1254 |
+| 11 to 18 | 0.30.0 | 92 | 1608 | 808 | 1513 | 2601 |
+| 19 to 28 | 0.29.0 | 54 | 1047 | 408 | 584 | 1530 |
+| 19 to 28 | 0.30.0 | 52 | 1412 | 449 | 811 | 1953 |
+| 29 to 39 | 0.29.0 | 56 | 1207 | 475 | 940 | 1799 |
+| 29 to 39 | 0.30.0 | 62 | 1432 | 468 | 797 | 1988 |
+
+Objects of the actors in the bucket at the end, both apps: 641,603 with 0.29.0 and 829,881 with 0.30.0
