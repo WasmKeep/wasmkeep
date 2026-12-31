@@ -6,7 +6,7 @@ the world, use a CDN.
 
 ## 1. The smallest site
 
-[Install WasmKeep](../../README.md#install). Start in an empty folder. If you
+[Install WasmKeep](../start/install.md). Start in an empty folder. If you
 already have HTML, skip the first two lines and put your folder's name in place
 of `public`. **Everything in that folder becomes public: keep secrets out of
 it.**
@@ -118,7 +118,7 @@ HTTPS works well. [Static assets](static-assets.md) has all the rules.
 
 ## 5. Add something live
 
-Add the counter of [Your first actor](../start/first-actor.md) to the same
+Add the counter of [the Quickstart](../start/quickstart.md) to the same
 project. With `access = "open"`, a page can POST to `/actor/counter/guide` to
 add one, and GET it to read the count. Anyone else can too.
 

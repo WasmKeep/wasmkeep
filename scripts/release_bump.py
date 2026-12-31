@@ -4,12 +4,15 @@
         Cargo.toml, the SDK manifests scripts/check-versions.py lists, the
         other copies of the TypeScript SDK's version in package-lock.json
         files, the Python SDK's __version__, the release-pinned links and
-        commands in the docs (PINNED below), and the changelog: the notes
-        of docs/changelog/unreleased.md become docs/changelog/<new>.md, and
-        the Unreleased entry of CHANGELOG.md becomes <new>'s. Refused, with
-        nothing written, without notes or without points in that entry, and
-        for a minor version that upgrade.rs names as the release of what is
-        not built (check_promises below). The Cargo.lock files are cargo's
+        commands in the docs (PINNED below), and the changelog: the points of
+        CHANGELOG.md's Unreleased entry and the notes of
+        docs/changelog/unreleased.md become <new>'s, at the top of its minor
+        version's page (docs/changelog/X.Y.md), and the points in
+        CHANGELOG.md too. A new minor version gets a page and a line in the
+        menu. Refused, with nothing written, without notes, without points,
+        without a new minor version's introduction, and for one that
+        upgrade.rs names as the release of what is not built
+        (check_promises below). The Cargo.lock files are cargo's
         (`cargo update --workspace`, run by release.sh).
 
     python3 -I scripts/release_bump.py try-next
@@ -39,10 +42,10 @@
         and a diff from it that changes only text files, each exactly as
         the bump from the parent's version to <version> writes it, Cargo.lock
         files that check-locks accepts, and the release's changelog, whose
-        text may change (CHANGELOG.md, docs/changelog/unreleased.md, and the
-        only new files, docs/changelog/<version>.md and its other parts);
-        every copy of the version at <commit> says <version>. Prints the
-        parent and exits 0, or says why
+        text may change (CHANGELOG.md, docs/changelog/unreleased.md and the
+        minor version's page, the only file that may be new); every copy of
+        the version at <commit> says <version>. Prints the parent and exits
+        0, or says why
         not and exits 1 (scripts/ci-gate.sh then asks for the commit's own
         full suite).
 
@@ -200,64 +203,63 @@ def bump_cargo_toml(text, old, new):
     return text[:section.start(1)] + body + text[section.end(1):]
 
 
-# The changelog (docs/about/releasing.md, "The changelog"): CHANGELOG.md is an index,
-# a few points and a link for each version, newest first; docs/changelog/ has
-# the full notes, unreleased.md while they are written, then X.Y.Z.md.
+# The changelog (docs/about/releasing.md, "The changelog"): docs/changelog/ has a
+# page for each minor version, X.Y.md, with every patch of it, newest first,
+# and unreleased.md while notes are written. CHANGELOG.md is the index: the
+# points of the newest minor versions, and one row for each older one.
 NOTES = 'docs/changelog/'
 UNRELEASED = NOTES + 'unreleased.md'
 BACK = '[All versions](../../CHANGELOG.md)'
 UNRELEASED_PAGE = f'# Unreleased\n\n{BACK}\n\n### Breaking changes\n\n### Added\n\n### Changed\n\n### Fixed\n'
 UNRELEASED_ENTRY = f'## Unreleased\n\n[Full notes]({UNRELEASED})\n\n'
-# The size of a page, in bytes: a longer one may not open in the GitHub mobile
-# app. scripts/check.sh reads it here and warns past it.
-PAGE_LIMIT = 14000
-# How many versions keep their points in the index: the older ones have a line.
-WITH_POINTS = 20
+# Between a version's points and its notes, on a line of its own:
+# scripts/release-notes.sh prints what follows it.
+FULL = '**Full notes**'
+# How many minor versions keep their points in the index.
+WITH_POINTS = 3
+TABLE = '## Older versions\n\n| Version | Released | What it brought |\n| --- | --- | --- |\n'
 
 
-def note_pages(version, date, notes, breaks=(), limit=PAGE_LIMIT):
-    """The pages of a version's notes, as [(path, text)]: one, or more when
-    they pass `limit`, cut before a `### ` heading, or before an entry of a
-    section that is too long by itself. A page is its title and its links, a
-    line `---`, then the notes. The first of several lists the others with
-    what they hold, and `breaks`, the index's points on what breaks, since
-    those entries can be in any part. All but the last end with a line to the
-    next one. scripts/release-notes.sh takes all of that off again."""
-    notes = notes.strip('\n') + '\n'
-    top = ''.join(f'- {point}\n' for point in breaks)
-    room = limit - 200
-    if len(notes.encode()) > room:
-        room = limit - 700 - len(top.encode())   # for the links too
-    pieces = []
-    for section in re.split(r'(?m)^(?=### )', notes):
-        heading = re.match(r'### (.*)', section)
-        cut = re.split(r'(?m)^(?=- )', section) if len(section.encode()) > room else [section]
-        pieces += [(heading[1] if heading else 'Introduction', n == 0, text) for n, text in enumerate(cut) if text]
-    parts = []   # (what the page holds, its text)
-    for name, first, text in pieces:
-        if not parts or len((parts[-1][1] + text).encode()) > room:
-            parts.append([[], ''])
-        if first or not parts[-1][0]:
-            more = 'More changes' if name == 'Introduction' else f'{name} (continued)'
-            parts[-1][0].append(name if first else more)
-        parts[-1][1] += text
-    names = [f'{version}.md'] + [f'{version}-{n}.md' for n in range(2, len(parts) + 1)]
-    pages = []
-    for n, (name, (_, part)) in enumerate(zip(names, parts), 1):
-        title, links = f'# WasmKeep {version} ({date})', f'{BACK}\n'
-        if len(parts) > 1:
-            title += f', part {n} of {len(parts)}'
-            links += '\n' + ''.join(f'- [Part {m}]({other}): {", ".join(held)}\n'
-                                    for m, (other, (held, _)) in enumerate(zip(names, parts), 1) if m != n)
-            if n == 1 and top:
-                links += f'\nWhat breaks, in all parts:\n\n{top}'
-        text = f'{title}\n\n{links}\n---\n\n{part.rstrip()}\n'
-        if n < len(parts):
-            # Which of the two says whether a blank line was there.
-            start = 'Continued' if part.endswith('\n\n') else 'The list continues'
-            text += f'\n{start} in [part {n + 1}]({names[n]}).\n'
-        pages.append((NOTES + name, text))
-    return pages
+def minor_of(version):
+    return version.rpartition('.')[0]
+
+
+def minor_page(version):
+    return f'{NOTES}{minor_of(version)}.md'
+
+
+def anchor(version, date):
+    """The id of a version's heading on its page, on GitHub and on the site."""
+    return f'{version.replace(".", "")}-{date}'
+
+
+def from_index(text):
+    """Text of CHANGELOG.md with its links made relative to a page."""
+    text = re.sub(r'\]\((?!#|/|[a-z]+:)([^)]*)\)', r'](../../\1)', text)
+    return text.replace('](../../docs/changelog/', '](').replace('](../../docs/', '](../')
+
+
+def version_section(version, date, listed, notes):
+    """A version on its minor version's page: `listed`, its points as
+    CHANGELOG.md has them, then its notes. A link of the notes to one of their
+    own headings goes to the version's: every version has the same headings."""
+    notes = re.sub(r'\]\(#[^)]*\)', f'](#{anchor(version, date)})', notes)
+    listed, notes = from_index(listed).strip('\n'), notes.strip('\n')
+    return f'## {version} ({date})\n\n{listed}\n\n{FULL}\n\n{notes}\n'
+
+
+def new_page(version, intro, section):
+    return f'# WasmKeep {minor_of(version)}\n\n{from_index(intro)}\n\n{BACK}\n\n{section}'
+
+
+def add_section(page, version, section):
+    """The page of a minor version with its new patch above the others."""
+    first = re.search(r'^## (\d+\.\d+)\.\d+ \(', page, re.M)
+    if not page.startswith(f'# WasmKeep {minor_of(version)}\n') or not first or first[1] != minor_of(version):
+        raise BumpError(f'not the page of WasmKeep {minor_of(version)}')
+    if f'\n## {version} (' in page:
+        raise BumpError(f'{version} is there already')
+    return f'{page[:first.start()]}{section}\n{page[first.start():]}'
 
 
 def unreleased_notes(text):
@@ -270,6 +272,8 @@ def unreleased_notes(text):
     notes = ''.join(piece for piece in pieces if piece.strip() and not re.fullmatch(r'### .*\s*', piece))
     if not notes:
         raise BumpError("has no text: write the release's notes first")
+    if re.search(r'^## ', notes, re.M):
+        raise BumpError('has a heading "## ": that is a version on its page, so write "### "')
     return notes
 
 
@@ -287,55 +291,77 @@ def unreleased_entry(text):
     return found
 
 
-def what_breaks(entry):
-    return [point for point in points(entry) if point.startswith('**Breaking:** ')]
+def release_texts(text, new):
+    """What the Unreleased entry says of <new>: (the introduction of a new
+    minor version, or None for a patch; its points, as they are written)."""
+    named, body = unreleased_entry(text).groups()
+    if named not in (None, new):
+        raise BumpError(f'its Unreleased entry is for {named}, not {new}')
+    body = body.replace(f'[Full notes]({UNRELEASED})', '').strip('\n')
+    intro, dash, listed = ('\n' + body).partition('\n- ')
+    intro, listed = ' '.join(intro.split()), dash.lstrip('\n') + listed
+    if not 1 <= len(points(listed)) <= 4:
+        raise BumpError(f'{len(points(listed))} points under "## Unreleased": write two to four short ones, '
+                        'lines "- ...", on what a user gains and what breaks (one is enough for a small patch)')
+    known = re.search(rf'^## {re.escape(minor_of(new))}$', text, re.M)
+    if known and intro:
+        raise BumpError(f'text above the points under "## Unreleased", and {new} is a patch: only a new minor '
+                        'version has an introduction')
+    if not known and not intro:
+        raise BumpError(f'no introduction of {minor_of(new)}: write one or two sentences on what it brings, '
+                        'above the points under "## Unreleased"')
+    return intro or None, listed
+
+
+def table_row(minor, body):
+    """The row of an older minor version, from its section of the index: its
+    introduction, and the dates of its versions."""
+    dates = re.findall(r'^### \d+\.\d+\.\d+ \(([^)\n]*)\)$', body, re.M)
+    if not dates:
+        raise BumpError(f'"## {minor}" has no version, a line "### X.Y.Z (date)"')
+    released = dates[0] if dates[0] == dates[-1] else f'{dates[-1]} to {dates[0]}'
+    intro = ' '.join(body.strip('\n').split('\n\n')[0].split()).replace('|', r'\|')
+    return f'| [{minor}]({NOTES}{minor}.md) | {released} | {intro} |\n'
 
 
 def bump_index(text, new, date):
     """CHANGELOG.md with its Unreleased entry become <new>'s, a new empty one
-    above it, and one line for each version past WITH_POINTS."""
-    found = unreleased_entry(text)
-    if found[1] not in (None, new):
-        raise BumpError(f'its Unreleased entry is for {found[1]}, not {new}')
-    if not 1 <= len(points(found[2])) <= 4:
-        raise BumpError(f'{len(points(found[2]))} points under "## Unreleased": write two to four short ones, '
-                        'lines "- ...", on what a user gains and what breaks (one is enough for a small patch)')
-    if re.search(r'^(## |- \[)' + re.escape(new) + r'[\] ]', text, re.M):
+    above it, and a row in the table for each minor version past WITH_POINTS."""
+    intro, listed = release_texts(text, new)
+    if re.search(rf'^### {re.escape(new)} \(', text, re.M):
         raise BumpError(f'{new} is there already')
-    body = found[2].replace(f']({UNRELEASED})', f']({NOTES}{new}.md)')
-    text = f'{text[:found.start()]}{UNRELEASED_ENTRY}## {new} ({date})\n{body}{text[found.end():]}'
-
-    older = '## Older versions\n\n'
-    if older not in text:
-        raise BumpError('no list "## Older versions"')
-    past = list(re.finditer(r'^## (\d+\.\d+\.\d+) \(([^)\n]*)\)\n(.*?)(?=^## )', text, re.M | re.S))[WITH_POINTS:]
-    lines = ''
-    for entry in past:
-        version, day, listed = entry[1], entry[2], points(entry[3])
-        # What breaks first, then what is gained: the first point of each.
-        breaks = [point.removeprefix('**Breaking:** ') for point in what_breaks(entry[3])]
-        gains = [point for point in listed if not point.startswith('**Breaking:** ')]
-        said = ' '.join(point[0].upper() + point[1:] for point in breaks[:1] + gains[:1])
-        lines += f'- [{version}]({NOTES}{version}.md) ({day}{", breaking" if breaks else ""}): {said}\n'
+    if TABLE not in text:
+        raise BumpError('no table "## Older versions"')
+    found = unreleased_entry(text)
+    before, rest = text[:found.start()] + UNRELEASED_ENTRY, text[found.end():]
+    entry = f'### {new} ({date})\n\n{listed.rstrip()}\n\n'
+    if intro:
+        link = f'[Full notes]({minor_page(new)})'
+        text = f'{before}## {minor_of(new)}\n\n{intro}\n\n{link}\n\n{entry}{rest}'
+    else:
+        # The minor version's own section: its introduction and link stay on top.
+        own = re.search(rf'^## {re.escape(minor_of(new))}\n.*?(?=^### )', rest, re.M | re.S)
+        if not own or '\n## ' in own[0]:
+            raise BumpError(f'"## {minor_of(new)}" has no version, a line "### X.Y.Z (date)"')
+        text = f'{before}{rest[:own.end()]}{entry}{rest[own.end():]}'
+    past = list(re.finditer(r'^## (\d+\.\d+)\n(.*?)(?=^## )', text, re.M | re.S))[WITH_POINTS:]
+    rows = ''.join(table_row(*entry.groups()) for entry in past)
     for entry in reversed(past):
         text = text[:entry.start()] + text[entry.end():]
-    return text.replace(older, older + lines)
+    return text.replace(TABLE, TABLE + rows)
 
 
-def list_pages(summary, version, pages):
-    """docs/SUMMARY.md with a version's pages above the other versions'."""
-    first = re.search(r'^- \[\d+\.\d+\.\d+\]\(changelog/', summary, re.M)
+def list_minor(summary, version):
+    """docs/SUMMARY.md with a new minor version's page above the others: the
+    one that was the newest goes under the older ones, if they are folded."""
+    first = re.search(r'^- \[\d+\.\d+\]\(changelog/', summary, re.M)
     if not first:
-        raise BumpError('no list of versions, lines "- [X.Y.Z](changelog/X.Y.Z.md)"')
-    names = [path.removeprefix('docs/') for path, _ in pages]
-    lines = f'- [{version}]({names[0]})\n' + ''.join(
-        f'  - [{version}, part {n}]({name})\n' for n, name in enumerate(names[1:], 2))
-    # Keep the previous release and all of its parts together under the archive.
-    # Older release branches have a flat list.
+        raise BumpError('no list of versions, lines "- [X.Y](changelog/X.Y.md)"')
+    minor = minor_of(version)
     current, archive, rest = summary[first.start():].partition('- [Earlier releases]()\n')
     if archive:
         current = ''.join('  ' + line for line in current.splitlines(keepends=True))
-    return summary[:first.start()] + lines + archive + current + rest
+    return f'{summary[:first.start()]}- [{minor}](changelog/{minor}.md)\n{archive}{current}{rest}'
 
 
 # What a build names as still to come: in this file, X_BUILT says whether the
@@ -430,15 +456,20 @@ def planned(read, files, old, new, date):
     """Every file the bump from old to new changes, as {path: new text}
     (`versions`, and the changelog and the docs)."""
     edits, edit = versions(read, files, old, new)
-    pages = []
-    edit('CHANGELOG.md', lambda t: bump_index(t, new, date))
-    breaks = what_breaks(unreleased_entry(read('CHANGELOG.md'))[2])
-    edit(UNRELEASED, lambda t: pages.extend(note_pages(new, date, unreleased_notes(t), breaks)) or UNRELEASED_PAGE)
-    for path, text in pages:
-        if path in files:
-            raise BumpError(f'{path} is there already')
-        edits[path] = text
-    edit('docs/SUMMARY.md', lambda t: list_pages(t, new, pages))
+    texts = []
+    edit('CHANGELOG.md', lambda t: texts.extend(release_texts(t, new)) or bump_index(t, new, date))
+    edit(UNRELEASED, lambda t: texts.append(unreleased_notes(t)) or UNRELEASED_PAGE)
+    intro, listed, notes = texts
+    section, page = version_section(new, date, listed, notes), minor_page(new)
+    if intro:
+        if page in files:
+            raise BumpError(f'{page} is there already')
+        edits[page] = new_page(new, intro, section)
+        edit('docs/SUMMARY.md', lambda t: list_minor(t, new))
+    elif page in files:
+        edit(page, lambda t: add_section(t, new, section))
+    else:
+        raise BumpError(f'no {page}, the page that {new} goes on')
     for path in files:
         if not path.endswith('.md') or PINNED_SKIP.match(path):
             continue
@@ -497,7 +528,7 @@ def covered_transition(read_parent, old, new):
 # bump: what `planned` writes, Cargo.lock files that check_lock accepts, and
 # the release's own changelog, which no build or test reads (the release text
 # comes from it, and CI checks that it is there): CHANGELOG.md, unreleased.md
-# and the version's pages, the only files it may add.
+# and the minor version's page, the only file it may add.
 def release_only(read_parent, read_commit, parent_files, changes, version):
     """The reasons, if any, why a commit is not the version bump to
     `version` of its parent and nothing else. `changes` lists the diff as
@@ -516,7 +547,7 @@ def release_only(read_parent, read_commit, parent_files, changes, version):
     if reason:
         return [reason]
     try:
-        heading = re.search(r'^## ' + re.escape(version) + r' \((\d{4}-\d\d-\d\d)\)[ \t]*$',
+        heading = re.search(r'^### ' + re.escape(version) + r' \((\d{4}-\d\d-\d\d)\)[ \t]*$',
                             read_commit('CHANGELOG.md'), re.M)
         if not heading:
             return [f'CHANGELOG.md has no dated entry for {version}']
@@ -542,7 +573,7 @@ def release_only(read_parent, read_commit, parent_files, changes, version):
         except (BumpError, UnicodeDecodeError) as error:
             reasons.append(f'{path}: not readable as text: {error}')
             continue
-        if path in ('CHANGELOG.md', UNRELEASED):
+        if path in ('CHANGELOG.md', UNRELEASED, minor_page(version)):
             continue
         if path == 'Cargo.lock' or path.endswith('/Cargo.lock'):
             reasons += [f'{path}: {error}' for error in check_lock(before, after, old, version)]

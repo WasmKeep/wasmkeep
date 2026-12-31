@@ -1,7 +1,7 @@
 # Examples
 
 Complete apps that you can run, read and copy. Each app has the commands to
-start it. New here? Do [Your first actor](../docs/start/first-actor.md), then
+start it. New here? Do the [Quickstart](../docs/start/quickstart.md), then
 pick what is closest to your app.
 
 ## Apps

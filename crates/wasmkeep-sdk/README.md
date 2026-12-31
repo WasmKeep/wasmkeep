@@ -59,7 +59,7 @@ cargo build --release --target wasm32-wasip2
 
 The result, `target/wasm32-wasip2/release/<name>.wasm`, is a component for
 the `wasmkeep:actor/actor` world; run it with `wasmkeep serve`. The
-[tutorial](https://docs.wasmkeep.dev/start/first-actor.html)
+[tutorial](https://docs.wasmkeep.dev/start/quickstart.html)
 goes from an empty directory to an actor whose state survives a restart.
 
 ## What is in the crate

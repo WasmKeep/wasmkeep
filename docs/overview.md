@@ -1,18 +1,57 @@
-# What is WasmKeep?
+# WasmKeep
 
-WasmKeep runs **actors** on your own servers. An actor is a small program that
-has a name and its own SQLite database.
+<p class="lead">Durable actors on your own servers: a small program for each
+room, user or order, with its own SQLite database. When a server dies, another
+one goes on with the data.</p>
 
-You write the program once, as a *class*, and build it to WebAssembly. Each name
-you use is a separate actor of that class:
+<div class="cards">
+<a class="card first" href="start/quickstart.md"><strong>Quickstart</strong><span>Install it, make an app and change it while it runs. Five minutes.</span></a>
+<a class="card" href="start/use-cases.md"><strong>What to build with it</strong><span>Chat, rate limits, orders, reminders, AI assistants: one actor for each.</span></a>
+<a class="card" href="build/concepts.md"><strong>Concepts</strong><span>What an actor can do, how it lives and sleeps, and its limits.</span></a>
+<a class="card" href="start/first-app.md"><strong>Your first app</strong><span>A page, an API and sign-in, deployed and rolled back.</span></a>
+<a class="card" href="deploy/single-node.md"><strong>Put it online</strong><span>One server with HTTPS, or several that take over from each other.</span></a>
+<a class="card" href="reference/cli.md"><strong>Reference</strong><span>Every command, setting, limit and call.</span></a>
+</div>
+
+## A chat server, complete
+
+```ts
+import { defineActor, sockets, storage } from "@wasmkeep/sdk";
+
+// One actor for each room, each with its own SQLite database.
+export default defineActor({
+  init() {
+    storage.exec("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, text TEXT)");
+  },
+
+  websocket: {
+    // Someone joins: show the last 20 messages.
+    open(conn) {
+      const last = storage.query("SELECT text FROM messages ORDER BY id DESC LIMIT 20");
+      for (const row of last.reverse()) sockets.send(conn, String(row.text));
+    },
+
+    // Someone speaks: save it, then show it to everyone in the room.
+    message(_conn, text) {
+      if (typeof text !== "string") return;
+      storage.exec("INSERT INTO messages (text) VALUES (?)", text);
+      sockets.broadcast(text);
+    },
+  },
+});
+```
+
+Connect a WebSocket to `/actor/room/lobby` and you are in the room `lobby`. The
+address names the **class**, `room`, which is this program, and the **actor**,
+`lobby`. Every other name is another actor, with its own data:
 
 ```text
-/actor/chat/room-42      class "chat", actor "room-42"
-/actor/limit/api-key-7   class "limit", actor "api-key-7"
+/actor/room/lobby       class "room", actor "lobby"
+/actor/room/kitchen     the same program, another room, another database
 ```
 
 The first request to a name creates the actor. There is nothing to register and
-no database to set up.
+no database to set up. You can write the same in Rust, Python, Go, C or Zig.
 
 ## How an actor behaves
 
@@ -34,6 +73,20 @@ no database to set up.
 Different actors run in parallel. More actors use more cores and more servers;
 one actor does not get faster.
 
+## What happens when a server dies
+
+<img src="images/how-it-works.svg" alt="Three nodes run actors, each with its own SQLite database, and copy every database to one shared bucket. Node b has stopped, and its actor chat/room-42 runs again on node c, from the bucket." width="880">
+
+One server needs nothing else. Several share one S3-compatible bucket, which
+holds the data and says which node runs each actor. If a node dies, its actors
+start on another one about 15 seconds later. [Kill a node
+yourself](start/kill-a-node.md), or read [what your callers
+see](operate/failover-and-scaling.md).
+
+We [test this](about/benchmarks.md#three-nodes-against-a-real-bucket) by killing
+servers under load. Keep [backups](operate/backup-and-restore.md) all the same.
+[Where it stands](../README.md#status): alpha today, beta next.
+
 ## When to use it
 
 Use WasmKeep when your app has many things that each keep their own state. Good
@@ -46,13 +99,9 @@ signs:
 - **You run it yourself:** your servers, your bucket, no fee for each request to
   a platform.
 
-It also runs functions that keep nothing. A plain `wasi:http` component answers
-[without any actor](../examples/hello), and a node serves [static
-sites](build/static-site.md) and [React apps](build/react.md). So one program
-can hold your whole app.
-
-[What to build with it](start/use-cases.md) has examples, step by step.
-[wasmkeep.dev](https://wasmkeep.dev) is a WasmKeep app
+A node also answers [without any actor](../examples/hello), and serves [static
+sites](build/static-site.md) and [React apps](build/react.md), so one program can
+hold your whole app. [wasmkeep.dev](https://wasmkeep.dev) is one
 ([source](https://github.com/WasmKeep/website)).
 
 ## When to add something else
@@ -63,11 +112,6 @@ can hold your whole app.
 | One thing that everybody writes to at once | [Split it](build/hot-actors.md) over several actors. One actor uses one core at a time |
 | A server near every user in the world | Use a worldwide network. WasmKeep runs in [one region](deploy/three-nodes.md#one-region). See [the comparison](about/compared-with-workers.md) |
 | To run code from strangers | Give each one servers and a bucket of its own. [Why](reference/security.md) |
-
-We [test clusters](about/benchmarks.md#three-nodes-against-a-real-bucket) by
-killing processes on three servers under load. Keep
-[backups](operate/backup-and-restore.md) all the same. [Where it
-stands](../README.md#where-it-stands): alpha today, beta next.
 
 ## How it is built
 
@@ -83,12 +127,4 @@ stands](../README.md#where-it-stands): alpha today, beta next.
 - **Cluster:** nodes share one S3-compatible bucket. It holds the data and says
   which node owns each actor. If a node dies, another one takes its actors, and
   they pause until then. There is no other service to run.
-
-## Next
-
-- [Your first actor](start/first-actor.md): try it.
-- [What to build with it](start/use-cases.md): is it right for your app?
-- [Concepts](build/concepts.md): how actors behave, in detail.
-- [When a server dies, and how it scales](operate/failover-and-scaling.md): what
-  your callers see.
-- [Design decisions](adr/): why it is built this way.
+- **Decisions:** why it is built this way is in the [design decisions](adr/).

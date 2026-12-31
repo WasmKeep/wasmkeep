@@ -15,7 +15,7 @@ and a [TypeScript actor](../../examples/ts-counter) is built to one.
 
 ## A rate limit for each customer
 
-You need [WasmKeep and Rust](../../README.md#install) with the `wasm32-wasip2`
+You need [WasmKeep and Rust](../start/install.md) with the `wasm32-wasip2`
 target. From the root of the WasmKeep repository, start the [rate
 limiter](../../examples/rate-limiter):
 

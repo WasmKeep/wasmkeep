@@ -11,7 +11,8 @@ SCRIPTS = Path(__file__).resolve().parent
 
 
 class Runner(unittest.TestCase):
-    NOTES = '# WasmKeep\n\n[All versions](../../CHANGELOG.md)\n\n---\n\nNotes.\n'
+    NOTES = ('# WasmKeep 1.2\n\nNew.\n\n[All versions](../../CHANGELOG.md)\n\n'
+             '## 1.2.3 (2026-12-09)\n\n- A point.\n\n**Full notes**\n\nNotes.\n')
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -21,7 +22,8 @@ class Runner(unittest.TestCase):
         for name in ('check.sh', 'doctor.sh', 'release-notes.sh', 'release_bump.py', 'connect-suites.sh'):
             shutil.copy2(SCRIPTS / name, self.root / 'scripts' / name)
         self.write('CHANGELOG.md', '# Changelog\n')
-        self.write('docs/changelog/1.2.3.md', self.NOTES)
+        self.write('docs/changelog/1.2.md', self.NOTES)
+        self.write('docs/changelog/unreleased.md', '# Unreleased\n')
         for name in ('docs-site.sh', 'cli-reference.sh', 'licenses.sh', 's3-suites.sh', 'languages.sh',
                      'package-rust-sdk.sh', 'next-release-suites.sh'):
             self.write('scripts/' + name, '#!/bin/sh\necho "' + name + '" >> "$CALLS"\n', executable=True)
@@ -144,8 +146,7 @@ esac
         self.assertNotIn('cargo ', calls)
 
     def test_a_long_changelog_page_warns_and_passes(self):
-        for page, limit in (('CHANGELOG.md', 14000), ('docs/changelog/unreleased.md', 8000),
-                            ('docs/changelog/1.2.3.md', 14000)):
+        for page, limit in (('CHANGELOG.md', 14000), ('docs/changelog/unreleased.md', 8000)):
             with self.subTest(page=page):
                 self.write(page, self.NOTES + '.' * (limit - len(self.NOTES)))
                 result, _ = self.run_check()
@@ -155,15 +156,22 @@ esac
                 result, _ = self.run_check()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(f'warning: {page} is {limit + 1} bytes, over {limit}: ', result.stdout)
-
-    def test_a_version_without_notes_fails(self):
-        self.write('Cargo.toml', '[workspace.package]\nversion = "1.3.0"\nrust-version = "1.97"\n')
-        result, _ = self.run_check()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('docs/changelog/1.3.0.md has no notes', result.stderr)
-        self.write('docs/changelog/1.3.0.md', self.NOTES)
+        # A minor version's page holds every patch of it, however long.
+        self.write('docs/changelog/1.2.md', self.NOTES + '.' * 60000)
         result, _ = self.run_check()
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('docs/changelog/1.2.md', result.stdout)
+
+    def test_a_version_without_notes_fails(self):
+        for version, page in (('1.2.4', 'docs/changelog/1.2.md'), ('1.3.0', 'docs/changelog/1.3.md')):
+            with self.subTest(version=version):
+                self.write('Cargo.toml', f'[workspace.package]\nversion = "{version}"\nrust-version = "1.97"\n')
+                result, _ = self.run_check()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f'{page} has no notes of {version}', result.stderr)
+                self.write(page, self.NOTES.replace('1.2.3', version))
+                result, _ = self.run_check()
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_s3_runs_the_s3_suites(self):
         result, calls = self.run_check('--s3')

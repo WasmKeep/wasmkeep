@@ -1,71 +1,102 @@
+<div align="center">
+
+<img src="docs/images/logo.svg" alt="" width="88" height="88">
+
 # WasmKeep
 
-**Run small programs that remember, on your own servers.**
+**Durable actors on your own servers.**<br>
+A small program for each room, user or order, with its own SQLite database.<br>
+When a server dies, another one goes on with the data.
 
-Give each chat room, device or customer a name. WasmKeep starts an *actor*
-for each name, with its own SQLite database. An actor handles one event at a
-time, so you never write a lock. When a server dies, another one takes over
-its actors.
+<p>
+  <a href="https://github.com/WasmKeep/wasmkeep/actions/workflows/ci.yml?query=branch%3Amain"><img alt="CI on main" src="https://img.shields.io/github/actions/workflow/status/WasmKeep/wasmkeep/ci.yml?branch=main&amp;label=CI"></a>
+  <a href="https://github.com/WasmKeep/wasmkeep/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/WasmKeep/wasmkeep?include_prereleases&amp;label=release&amp;color=5b3fd1"></a>
+  <a href="https://crates.io/crates/wasmkeep-sdk"><img alt="crates.io" src="https://img.shields.io/crates/v/wasmkeep-sdk?label=crates.io&amp;color=5b3fd1"></a>
+  <a href="https://www.npmjs.com/package/@wasmkeep/sdk"><img alt="npm" src="https://img.shields.io/npm/v/@wasmkeep/sdk?label=npm&amp;color=5b3fd1"></a>
+  <a href="https://pypi.org/project/wasmkeep/"><img alt="PyPI" src="https://img.shields.io/pypi/v/wasmkeep?label=PyPI&amp;color=5b3fd1"></a>
+  <a href="https://docs.wasmkeep.dev"><img alt="Documentation" src="https://img.shields.io/badge/docs-docs.wasmkeep.dev-5b3fd1"></a>
+  <a href="LICENSE"><img alt="Apache License 2.0" src="https://img.shields.io/github/license/WasmKeep/wasmkeep?label=license&amp;color=5b3fd1"></a>
+</p>
 
-If you know Cloudflare Durable Objects, this is the same idea on machines
-you choose.
-
-[Documentation](https://docs.wasmkeep.dev) ·
-[Install](#install) ·
-[Examples](examples/README.md) ·
+[Quickstart](docs/start/quickstart.md) &nbsp;|&nbsp;
+[Documentation](https://docs.wasmkeep.dev) &nbsp;|&nbsp;
+[Examples](examples/README.md) &nbsp;|&nbsp;
+[Roadmap](ROADMAP.md) &nbsp;|&nbsp;
 [Changelog](CHANGELOG.md)
 
-| | |
-| --- | --- |
-| **Good for** | Chat, live pages, rate limits, orders, reminders, AI agents. [When to use it](#when-to-use-it) |
-| **Runs too** | APIs and functions that keep nothing, static sites, React apps |
-| **Works with** | PostgreSQL, MySQL, Redis, NATS, S3, and the app you already have |
-| **You write** | Rust, TypeScript, Python, Go, C or Zig, built to WebAssembly |
-| **You run** | One program on one Linux server, or on several with an S3-compatible bucket |
-| **Status** | In use, with a new release every few days. Alpha today, [beta next](#where-it-stands) |
+</div>
 
-[wasmkeep.dev](https://wasmkeep.dev) is a WasmKeep app
-([its source](https://github.com/WasmKeep/website)).
+## A chat server, complete
 
-## Install
+<!-- test: room -->
+```ts
+import { defineActor, sockets, storage } from "@wasmkeep/sdk";
 
-You need Linux (x86_64 or aarch64, glibc 2.28 or newer) and `curl`.
-On macOS or Windows, [see the options](docs/start/first-actor.md).
+// One actor for each room, each with its own SQLite database.
+export default defineActor({
+  init() {
+    storage.exec("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, text TEXT)");
+  },
 
-<!-- test: download -->
-```bash
-v=0.31.0
-f=wasmkeep-$v-$(uname -m)-unknown-linux-gnu.tar.gz
-for file in "$f" SHA256SUMS; do
-  curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$file"
-done
+  websocket: {
+    // Someone joins: show the last 20 messages.
+    open(conn) {
+      const last = storage.query("SELECT text FROM messages ORDER BY id DESC LIMIT 20");
+      for (const row of last.reverse()) sockets.send(conn, String(row.text));
+    },
+
+    // Someone speaks: save it, then show it to everyone in the room.
+    message(_conn, text) {
+      if (typeof text !== "string") return;
+      storage.exec("INSERT INTO messages (text) VALUES (?)", text);
+      sockets.broadcast(text);
+    },
+  },
+});
 ```
 
-<!-- test: install -->
+Connect a WebSocket to `/actor/room/lobby` and you are in the room `lobby`. Every
+other name is another room, with its own data. There is no database to set up,
+no Redis, no lock, and no list of rooms to keep.
+
+If you know Cloudflare Durable Objects, this is the same idea on machines you
+choose.
+
+## Why WasmKeep
+
+- **State lives with the code.** Each actor has its own SQLite database, on the
+  same machine. A read is a function call, not a network trip.
+- **No locks.** An actor handles one event at a time, so two people cannot take
+  the last seat.
+- **It survives a dead server.** Every database is copied to your S3 bucket. In
+  our [latest test](docs/about/benchmarks.md#three-nodes-against-a-real-bucket)
+  we killed servers 39 times in two hours: all 896,175 confirmed durable writes
+  were still there.
+- **Idle actors sleep.** After 30 seconds without an event, an actor leaves
+  memory. The next event wakes it. Its WebSockets stay open meanwhile.
+- **One program to run.** HTTP, WebSockets, alarms, scheduled jobs, queues,
+  workflows, files, static sites, automatic HTTPS, backups and metrics are all
+  in it. Start on one server, add more later.
+- **Your language.** Rust, TypeScript, Python, Go, C and Zig, built to
+  WebAssembly. They all pass the same tests.
+
+## Quickstart
+
+You need Linux and [Node.js](https://nodejs.org/en/download) 22 or later. ([macOS
+and Windows](docs/start/install.md#macos-and-windows), [other ways to
+install](docs/start/install.md), [in Rust](docs/start/quickstart.md#2-make-an-app))
+
+<!-- test: install-script -->
 ```bash
-grep "  $f\$" SHA256SUMS | sha256sum -c - && tar xzf "$f"
-mkdir -p ~/.local/bin && install -m 755 "${f%.tar.gz}/wasmkeep" ~/.local/bin/
+curl -fsSL https://wasmkeep.dev/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 wasmkeep --version
 ```
 
-You should see `OK` and the version number. Other ways:
-[install script](docs/start/first-actor.md#other-ways-to-install),
-[container image](deploy/compose/README.md#the-image-on-its-own),
-[from source](docs/start/first-actor.md#building-from-source).
-To check who built the file, [verify its signature](docs/deploy/single-node.md#1-install-the-binary).
-
-## Run your first actor
-
-This example is in Rust. You need [rustup](https://rustup.rs) with Rust 1.97
-or later, and a C linker (`sudo apt install build-essential` on Debian or
-Ubuntu, `sudo dnf install gcc` on Fedora). No compiler at hand? Use the
-[prebuilt counter](docs/start/first-actor.md#try-the-counter-without-a-compiler).
-
-<!-- test: new-rust -->
+<!-- test: new-typescript -->
 ```bash
-wasmkeep new hits --lang rust && cd hits
-rustup target add wasm32-wasip2
+wasmkeep new hits --lang typescript && cd hits
+npm install
 ```
 
 <!-- test: dev -->
@@ -82,82 +113,42 @@ curl -X POST localhost:8080/actor/counter/alice   # 2
 curl localhost:8080/actor/counter/bob             # 0, another actor
 ```
 
-The address names the class (`counter`) and the actor (`alice` or `bob`).
-Same code, separate data. Save a change and it rebuilds. Restart, and the
-counts are still there.
+Change the code and it reloads. Restart it and the counts are still there. The
+[Quickstart](docs/start/quickstart.md) goes on from here, then shows you how to
+[kill a node and keep the data](docs/start/kill-a-node.md).
 
-[Your first actor](docs/start/first-actor.md) goes on from here: three nodes,
-a killed server, a backup and a restore. It takes about an hour.
+## What to build with it
 
-## When to use it
-
-Use WasmKeep when your app has many things that each keep their own state, and
-each needs one place that decides.
-
-| You are building | One actor for each | Start from |
+| You build | One actor for each | Start from |
 | --- | --- | --- |
-| Chat, a live document, a game lobby | room | [Chat room](examples/chat-room), [thousands in one room](examples/ts-big-room) |
-| A page that updates while people look at it | list or board | [React todos](examples/react-todos) |
+| Chat, live documents, game lobbies | room | [Chat room](examples/ts-chat-room), [thousands in one room](examples/ts-big-room) |
+| Pages that update by themselves | list or board | [React todos](examples/react-todos) |
 | Rate limits, quotas, credits | API key or customer | [Rate limiter](examples/rate-limiter) |
 | Orders, payments, webhooks | order | [Shop](examples/shop), [workflows](examples/ts-workflows) |
-| An AI assistant that remembers | conversation | [Agent](examples/agent) |
-| Uptime checks, reminders, nightly jobs | site or task | [Uptime monitor](examples/watch), [scheduled job](examples/ts-scheduled-job) |
-| An app with sign-in and private data | user | [Todo app](examples/ts-todo-front) |
-| An API, a webhook receiver, a website | none needed | [Hello](examples/hello), [static site](docs/build/static-site.md) |
+| AI assistants that remember | conversation | [Agent](examples/agent) |
+| Reminders, monitors, nightly jobs | site or task | [Uptime monitor](examples/watch), [scheduled job](examples/ts-scheduled-job) |
+| Apps with sign-in and private data | user | [Todo app](examples/ts-todo-front) |
 
-You get this without a cache, a queue, a cron server or a lock service.
-[All examples](examples/README.md), in every language, and [four apps step by
-step](docs/start/use-cases.md#four-apps-step-by-step).
+It also runs [APIs](examples/hello) and [static sites](docs/build/static-site.md)
+that keep nothing, and works beside your
+[PostgreSQL, MySQL, Redis, NATS and S3](docs/connect/connections.md).
+[wasmkeep.dev](https://wasmkeep.dev) is a WasmKeep app
+([source](https://github.com/WasmKeep/website)). See [all
+examples](examples/README.md).
 
-## What you get today
+## How it works
 
-A complete platform in one program:
+<img src="docs/images/how-it-works.svg" alt="Three nodes run actors, each with its own SQLite database, and copy every database to one shared bucket. Node b has stopped, and its actor chat/room-42 runs again on node c, from the bucket." width="880">
 
-- **Build:** HTTP, WebSockets, alarms, scheduled jobs, queues, workflows,
-  files, and a page in front. `wasmkeep dev` rebuilds on each save.
-- **Keep data safe:** each write copied to your bucket, backups while the app
-  runs, restore of one actor or a whole app, encryption with your own key.
-- **Run it:** automatic HTTPS, secrets, rollback, limits for each app,
-  upgrades one server at a time, a web page to look inside, metrics and alerts.
-- **Trust it:** more than 8,000 automated tests, and servers
-  [killed under load](#when-a-server-dies), with the results published.
+One server needs nothing else. Several servers share one S3-compatible bucket:
+it holds the data, and says which node runs each actor. If a node dies, its
+actors start on another one about 15 seconds later. Until then, a request waits
+or gets a `503`.
 
-## Where it stands
-
-**Use it now** for side projects, internal tools, prototypes and staging. It
-runs [wasmkeep.dev](https://wasmkeep.dev). Development is fast: more than 60
-releases since November 2026. **Beta is next, then 1.0 for production**: the
-[roadmap](ROADMAP.md) says what is left.
-
-Until then, WasmKeep is **alpha**, so:
-
-- Keep [backups](docs/operate/backup-and-restore.md) of data that matters.
-- Run code that you trust. An outside [security](docs/reference/security.md)
-  review comes before 1.0.
-- Read the [upgrade guide](docs/operate/upgrading.md) before a new version.
-
-**It scales by splitting.** One actor handles one event at a time; many actors
-use all your cores and servers. For search, reports and joins over everything,
-[connect your PostgreSQL](docs/connect/postgres.md) and use both.
-
-## When a server dies
-
-Several nodes share one bucket. The bucket holds the data, and says which node
-runs each actor. If a node dies, its actors start on another one about 15
-seconds later. Until then, a request waits or gets a `503`.
-
-**You choose what a successful write means:**
-
-- A plain write is fast. It can be lost if the node dies first.
-- `exec-durable` waits until the write is safe: in the bucket, or on disk on a
-  single server.
-- [More modes](docs/build/what-saved-means.md) sit in between.
-
-We test this by killing servers under load. In the
-[latest test](docs/about/benchmarks.md#three-nodes-against-a-real-bucket)
-(WasmKeep 0.30.0, three servers, two hours, 39 kills), all 896,175 confirmed
-durable writes survived, each exactly once. We did not cut the power, or test
-on AWS S3.
+**You choose what a successful write means.** A plain write is fast, and can be
+lost if the node dies first. `execDurable` waits until the write is safe: in the
+bucket, or on disk on a single server. [More
+modes](docs/build/what-saved-means.md) sit in between.
 
 <details>
 <summary>Try it: three nodes on your machine, and kill one</summary>
@@ -180,44 +171,39 @@ Grafana.
 
 </details>
 
-## Where to go next
+## Documentation
 
-| I want to | Read |
+| | |
 | --- | --- |
-| Understand it | [What is WasmKeep?](docs/overview.md), [Concepts](docs/build/concepts.md) |
-| Build an app | [Your first app](docs/start/first-app.md), [Languages](docs/build/languages.md), [A static site](docs/build/static-site.md), [React](docs/build/react.md) |
-| Connect a database | [PostgreSQL, MySQL, Redis, NATS, S3](docs/connect/connections.md) |
-| Put it online | [One server](docs/deploy/single-node.md), [Three nodes](docs/deploy/three-nodes.md), [HTTPS](docs/deploy/https.md), [Costs](docs/deploy/cost.md) |
-| Keep it running | [Backups](docs/operate/backup-and-restore.md), [Upgrades](docs/operate/upgrading.md), [Monitoring](docs/operate/monitoring.md), [Troubleshooting](docs/operate/troubleshooting.md) |
-| Look something up | [Command line](docs/reference/cli.md), [Project file](docs/reference/project-file.md), [API](docs/reference/api.md), [Limits](docs/reference/limitations.md) |
+| **Start** | [Quickstart](docs/start/quickstart.md), [Your first app](docs/start/first-app.md), [What to build](docs/start/use-cases.md) |
+| **Build** | [Concepts](docs/build/concepts.md), [Languages](docs/build/languages.md), [React](docs/build/react.md), [Workflows](docs/build/workflows.md), [Testing](docs/build/testing.md) |
+| **Deploy** | [One server](docs/deploy/single-node.md), [Three nodes](docs/deploy/three-nodes.md), [HTTPS](docs/deploy/https.md), [Costs](docs/deploy/cost.md) |
+| **Operate** | [Backups](docs/operate/backup-and-restore.md), [Upgrades](docs/operate/upgrading.md), [Monitoring](docs/operate/monitoring.md), [Troubleshooting](docs/operate/troubleshooting.md) |
+| **Look up** | [Command line](docs/reference/cli.md), [Project file](docs/reference/project-file.md), [API](docs/reference/api.md), [Limits](docs/reference/limitations.md), [Security](docs/reference/security.md) |
+| **Compare** | [Cloudflare Workers](docs/about/compared-with-workers.md), [celld](docs/about/compared-with-celld.md), [Benchmarks](docs/about/benchmarks.md) |
 
-## How it compares
+## Status
 
-- [Cloudflare Workers and Durable Objects](docs/about/compared-with-workers.md):
-  a managed worldwide network. With WasmKeep you run the servers yourself, and
-  pay only your own provider.
-- [celld](docs/about/compared-with-celld.md): the same idea for existing
-  Workers code, on your servers. It is discontinued.
-- [Benchmarks](docs/about/benchmarks.md): the same counter on each of them,
-  with every build, date and limit. [Run them yourself](bench/README.md).
+WasmKeep is in **alpha**, and moves fast: more than 60 releases since November
+2026. **Beta is next, then 1.0 for production.** The [roadmap](ROADMAP.md) says
+what is left.
+
+Use it now for side projects, internal tools, prototypes and staging. Keep
+[backups](docs/operate/backup-and-restore.md) of data that matters, run only code
+that you trust, and read the [upgrade guide](docs/operate/upgrading.md) before a
+new version.
+
+One actor handles one event at a time, so WasmKeep grows by using many actors.
+For search and reports over all your data, [connect
+PostgreSQL](docs/connect/postgres.md) and use both.
 
 ## Contributing
 
 Tried it on something real? [Tell me what worked and what did
 not](https://github.com/WasmKeep/wasmkeep/issues/new). For code, start with
 [CONTRIBUTING.md](CONTRIBUTING.md); your first pull request asks you to sign
-the [CLA](CLA.md) with one comment. What comes next is in the
-[roadmap](ROADMAP.md). Report a security problem [privately](SECURITY.md).
-
-## License
-
-Copyright 2026 Julien Turbide. [Apache License 2.0](LICENSE)
-([NOTICE](NOTICE)). The name is covered by [TRADEMARK.md](TRADEMARK.md).
-[Licences and compliance](docs/about/legal.md) covers the dependencies, and what
-you inherit when you ship an actor.
-
-Product names in these docs belong to their owners. WasmKeep is not affiliated
-with or endorsed by any of them.
+the [CLA](CLA.md) with one comment. Report a security problem
+[privately](SECURITY.md).
 
 ## Authors
 
@@ -235,10 +221,14 @@ with or endorsed by any of them.
 - **Kimi** (Moonshot AI): implementation and reviews, as second opinions
   on designs and code.
 
-## How it is made
+One person decides the design and answers for every change. AI models write most
+of the code, the tests and the docs, under strict rules. [How WasmKeep is
+made](docs/about/how-it-is-made.md) has the whole story.
 
-One person decides the design and answers for every change. AI models write
-most of the code, the tests and the docs, under strict rules: a bug fix starts
-with a failing test, risky changes get adversarial reviews, and every number
-comes from a file. [How WasmKeep is made](docs/about/how-it-is-made.md) has the
-whole story.
+## License
+
+Copyright 2026 Julien Turbide. [Apache License 2.0](LICENSE)
+([NOTICE](NOTICE)). The name is covered by [TRADEMARK.md](TRADEMARK.md), and
+[Licences and compliance](docs/about/legal.md) covers the dependencies and what
+you inherit when you ship an actor. Product names in these docs belong to their
+owners. WasmKeep is not affiliated with or endorsed by any of them.

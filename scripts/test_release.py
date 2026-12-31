@@ -114,11 +114,20 @@ class Locks(unittest.TestCase):
 # A small changelog, ready for the release of 0.13.1.
 CHANGELOG = {
     'CHANGELOG.md': '# Changelog\n\n## Unreleased\n\n- Fixed.\n\n[Full notes](docs/changelog/unreleased.md)\n\n'
-                    '## 0.13.0 (2026-12-08)\n\n- New.\n\n[Full notes](docs/changelog/0.13.0.md)\n\n'
-                    '## Older versions\n\n- [0.12.0](docs/changelog/0.12.0.md) (2026-12-07): Old.\n',
+                    '## 0.13\n\nThirteen is new.\n\n[Full notes](docs/changelog/0.13.md)\n\n'
+                    '### 0.13.0 (2026-12-08)\n\n- New.\n\n' + rb.TABLE +
+                    '| [0.12](docs/changelog/0.12.md) | 2026-12-07 | Old. |\n',
     'docs/changelog/unreleased.md': rb.UNRELEASED_PAGE + '\n- Fixed, see v0.13.0.\n',
-    'docs/SUMMARY.md': '# Changelog\n\n- [0.13.0](changelog/0.13.0.md)\n- [0.12](changelog/0.12.md)\n',
+    'docs/changelog/0.13.md': f'# WasmKeep 0.13\n\nThirteen is new.\n\n{rb.BACK}\n\n'
+                              '## 0.13.0 (2026-12-08)\n\n- New.\n\n**Full notes**\n\n### Added\n\n- New, in full.\n',
+    'docs/SUMMARY.md': '# History\n\n- [0.13](changelog/0.13.md)\n- [Earlier releases]()\n  - [0.12](changelog/0.12.md)\n'
+                       '- [Design decisions]()\n',
 }
+
+
+def for_a_minor(text=CHANGELOG['CHANGELOG.md']):
+    """That CHANGELOG.md, ready for a new minor version instead."""
+    return text.replace('- Fixed.\n', 'Fourteen brings\nmore.\n\n- Fixed.\n')
 UPGRADE = ('pub const STATE_SEALING_BUILT: bool = false;\n'
            'pub const STATE_SEALING_RELEASE: Minor = m(0, 15);\n')
 
@@ -209,52 +218,88 @@ class Files(unittest.TestCase):
 
 
 class Changelog(unittest.TestCase):
-    """What a release does to CHANGELOG.md, the index, and to the pages of
-    docs/changelog."""
+    """What a release does to CHANGELOG.md, the index, to the pages of
+    docs/changelog and to the menu."""
+    TEXT = CHANGELOG['CHANGELOG.md']
 
-    def index(self, text=CHANGELOG['CHANGELOG.md'], new='0.13.1'):
+    def index(self, text=TEXT, new='0.13.1'):
         return rb.bump_index(text, new, '2026-12-09')
 
-    def test_the_unreleased_entry_becomes_the_version(self):
+    def test_a_patch_goes_above_the_others_of_its_minor(self):
         out = self.index()
         self.assertEqual(out, '# Changelog\n\n## Unreleased\n\n[Full notes](docs/changelog/unreleased.md)\n\n'
-                              '## 0.13.1 (2026-12-09)\n\n- Fixed.\n\n[Full notes](docs/changelog/0.13.1.md)\n\n'
-                              '## 0.13.0 (2026-12-08)\n\n- New.\n\n[Full notes](docs/changelog/0.13.0.md)\n\n'
-                              '## Older versions\n\n- [0.12.0](docs/changelog/0.12.0.md) (2026-12-07): Old.\n')
+                              '## 0.13\n\nThirteen is new.\n\n[Full notes](docs/changelog/0.13.md)\n\n'
+                              '### 0.13.1 (2026-12-09)\n\n- Fixed.\n\n### 0.13.0 (2026-12-08)\n\n- New.\n\n'
+                              + rb.TABLE + '| [0.12](docs/changelog/0.12.md) | 2026-12-07 | Old. |\n')
         # The new entry has no point yet: the next release needs its own.
         with self.assertRaisesRegex(rb.BumpError, '0 points under "## Unreleased"'):
             self.index(out, '0.13.2')
 
+    def test_a_new_minor_has_its_own_part(self):
+        out = self.index(for_a_minor(), '0.14.0')
+        self.assertEqual(out, '# Changelog\n\n## Unreleased\n\n[Full notes](docs/changelog/unreleased.md)\n\n'
+                              '## 0.14\n\nFourteen brings more.\n\n[Full notes](docs/changelog/0.14.md)\n\n'
+                              '### 0.14.0 (2026-12-09)\n\n- Fixed.\n\n' + self.TEXT[self.TEXT.index('## 0.13\n'):])
+
     def test_a_named_entry_is_for_that_version_alone(self):
-        text = CHANGELOG['CHANGELOG.md'].replace('## Unreleased', '## Unreleased (0.14.0)')
-        self.assertIn('## 0.14.0 (2026-12-09)\n', self.index(text, '0.14.0'))
+        text = for_a_minor().replace('## Unreleased', '## Unreleased (0.14.0)')
+        self.assertIn('### 0.14.0 (2026-12-09)\n', self.index(text, '0.14.0'))
         with self.assertRaisesRegex(rb.BumpError, 'is for 0.14.0, not 0.13.1'):
             self.index(text)
 
     def test_what_is_refused(self):
-        text = CHANGELOG['CHANGELOG.md']
-        for bad, why in ((text.replace('- Fixed.', 'Fixed.'), '0 points'),
-                         (text.replace('- Fixed.', '- a\n- b\n- c\n- d\n- e'), '5 points'),
-                         (text.replace('## Unreleased', '## Next'), 'no entry "## Unreleased"'),
-                         (text.replace('(docs/changelog/unreleased.md)', '(x.md)'), 'no entry "## Unreleased"'),
-                         (text.replace('## Older versions', '## Before'), 'no list "## Older versions"'),
-                         (text.replace('0.13.0', '0.13.1'), '0.13.1 is there already')):
+        text = self.TEXT
+        for bad, new, why in ((text.replace('- Fixed.\n\n', ''), '0.13.1', '0 points'),
+                              (text.replace('- Fixed.', '- a\n- b\n- c\n- d\n- e'), '0.13.1', '5 points'),
+                              (text.replace('## Unreleased', '## Next'), '0.13.1', 'no entry "## Unreleased"'),
+                              (text.replace('(docs/changelog/unreleased.md)', '(x.md)'), '0.13.1', 'no entry "## Unreleased"'),
+                              (text.replace('## Older versions', '## Before'), '0.13.1', 'no table "## Older versions"'),
+                              (text.replace('0.13.0', '0.13.1'), '0.13.1', '0.13.1 is there already'),
+                              (text.replace('### 0.13.0 (2026-12-08)\n\n', ''), '0.13.1', '"## 0.13" has no version'),
+                              (text, '0.14.0', 'no introduction of 0.14'),
+                              (for_a_minor(), '0.13.1', '0.13.1 is a patch')):
             with self.subTest(why=why):
                 with self.assertRaisesRegex(rb.BumpError, why):
-                    self.index(bad)
+                    self.index(bad, new)
 
-    def test_older_versions_keep_one_line(self):
-        entry = '## 0.13.{0} (2026-12-08)\n\n- **Breaking:** b{0}.\n- Gain {0},\n  on two lines.\n\n[Full notes](docs/changelog/0.13.{0}.md)\n\n'
-        text = ('# Changelog\n\n## Unreleased\n\n- Fixed.\n\n[Full notes](docs/changelog/unreleased.md)\n\n'
-                + ''.join(entry.format(n) for n in range(20, -1, -1)) + '## Older versions\n\n- [0.12.0](x) (d): Old.\n')
-        out = self.index(text, '0.13.21')
-        self.assertEqual(len(re.findall(r'(?m)^## 0', out)), rb.WITH_POINTS)
-        self.assertIn('## 0.13.2 (2026-12-08)\n', out)
-        self.assertTrue(out.endswith(
-            '## Older versions\n\n'
-            '- [0.13.1](docs/changelog/0.13.1.md) (2026-12-08, breaking): B1. Gain 1, on two lines.\n'
-            '- [0.13.0](docs/changelog/0.13.0.md) (2026-12-08, breaking): B0. Gain 0, on two lines.\n'
-            '- [0.12.0](x) (d): Old.\n'), out)
+    def test_older_minors_keep_one_row(self):
+        minors = ''.join(f'## 0.{n}\n\nBrings {n} | more,\non two lines.\n\n[Full notes](docs/changelog/0.{n}.md)\n\n'
+                         f'### 0.{n}.1 (2026-12-0{n - 6})\n\n- Fixed.\n\n### 0.{n}.0 (2026-12-01)\n\n- New.\n\n'
+                         for n in (13, 12, 11, 10))
+        text = self.TEXT[:self.TEXT.index('## 0.13\n')] + minors + rb.TABLE + '| [0.9](x) | d | Old. |\n'
+        # A minor version with one date, in the fourth place.
+        text = text.replace('(2026-12-05)', '(2026-12-01)')
+        for bumped, new, kept in ((text, '0.13.2', ['0.13', '0.12', '0.11']), (for_a_minor(text), '0.14.0', ['0.14', '0.13', '0.12'])):
+            with self.subTest(new=new):
+                out = self.index(bumped, new)
+                self.assertEqual(re.findall(r'(?m)^## (0.*)$', out), kept)
+                rows = ('' if '0.11' in kept else '| [0.11](docs/changelog/0.11.md) | 2026-12-01 | Brings 11 \\| more, on two lines. |\n')
+                self.assertTrue(out.endswith(
+                    rb.TABLE + rows + '| [0.10](docs/changelog/0.10.md) | 2026-12-01 to 2026-12-04 | Brings 10 \\| more, on two lines. |\n'
+                    '| [0.9](x) | d | Old. |\n'), out)
+
+    def test_a_page_and_its_links(self):
+        section = rb.version_section('0.13.1', '2026-12-09', '- See [a](docs/changelog/0.12.md), [b](docs/build/x.md#y), '
+                                     '[c](README.md) and [d](https://example.invalid/).', 'See [below](#fixed).\n')
+        self.assertEqual(section, '## 0.13.1 (2026-12-09)\n\n- See [a](0.12.md), [b](../build/x.md#y), [c](../../README.md) and '
+                                  '[d](https://example.invalid/).\n\n**Full notes**\n\nSee [below](#0131-2026-12-09).\n')
+        page = CHANGELOG['docs/changelog/0.13.md']
+        out = rb.add_section(page, '0.13.1', section)
+        self.assertEqual(out.replace(section + '\n', ''), page)
+        self.assertLess(out.index('## 0.13.1 ('), out.index('## 0.13.0 ('))
+        for bad, version, why in ((page, '0.14.0', 'not the page of WasmKeep 0.14'), (out, '0.13.1', 'there already'),
+                                  ('# WasmKeep 0.13\n', '0.13.1', 'not the page')):
+            with self.assertRaisesRegex(rb.BumpError, why):
+                rb.add_section(bad, version, section)
+
+    def test_the_menu_has_one_line_for_each_minor(self):
+        self.assertEqual(rb.list_minor(CHANGELOG['docs/SUMMARY.md'], '0.14.0'),
+                         '# History\n\n- [0.14](changelog/0.14.md)\n- [Earlier releases]()\n  - [0.13](changelog/0.13.md)\n'
+                         '  - [0.12](changelog/0.12.md)\n- [Design decisions]()\n')
+        self.assertEqual(rb.list_minor('- [0.13](changelog/0.13.md)\n', '0.14.0'),
+                         '- [0.14](changelog/0.14.md)\n- [0.13](changelog/0.13.md)\n')
+        with self.assertRaisesRegex(rb.BumpError, 'no list of versions'):
+            rb.list_minor('# Summary\n', '0.14.0')
 
     def test_the_notes(self):
         text = rb.UNRELEASED_PAGE.replace('### Added\n', '### Added\n\n- A thing.\n')
@@ -265,33 +310,8 @@ class Changelog(unittest.TestCase):
             rb.unreleased_notes(rb.UNRELEASED_PAGE)
         with self.assertRaisesRegex(rb.BumpError, 'does not start with'):
             rb.unreleased_notes('### Added\n\n- A thing.\n')
-
-    LONG = ('An introduction.\n\n### Added\n\n' + '- An addition.\n' * 500 + '\n### Changed\n\n- A change.\n\n'
-            '### Fixed\n\n' + '- A fix.\n' * 1000)
-
-    def test_menu_moves_the_last_release_with_its_parts(self):
-        current = '- [0.13.0](changelog/0.13.0.md)\n  - [0.13.0, part 2](changelog/0.13.0-2.md)\n'
-        older = '  - [0.12](changelog/0.12.md)\n\n# Design decisions\n'
-        archive = '- [Earlier releases]()\n'
-        pages = rb.note_pages('0.13.1', '2026-12-09', self.LONG)
-        self.assertEqual(rb.list_pages('# Changelog\n' + current + archive + older, '0.13.1', pages),
-                         '# Changelog\n- [0.13.1](changelog/0.13.1.md)\n'
-                         '  - [0.13.1, part 2](changelog/0.13.1-2.md)\n' + archive +
-                         '  - [0.13.0](changelog/0.13.0.md)\n    - [0.13.0, part 2](changelog/0.13.0-2.md)\n' + older)
-
-    def test_long_notes_are_cut_at_a_section(self):
-        self.assertEqual([path for path, _ in rb.note_pages('0.13.1', '2026-12-09', 'Short.\n')],
-                         ['docs/changelog/0.13.1.md'])
-        (first, one), (second, two) = rb.note_pages('0.13.1', '2026-12-09', self.LONG, ['**Breaking:** a.'])
-        self.assertEqual((first, second), ('docs/changelog/0.13.1.md', 'docs/changelog/0.13.1-2.md'))
-        self.assertTrue(one.startswith('# WasmKeep 0.13.1 (2026-12-09), part 1 of 2\n\n[All versions](../../CHANGELOG.md)\n\n'
-                                       '- [Part 2](0.13.1-2.md): Fixed\n\nWhat breaks, in all parts:\n\n'
-                                       '- **Breaking:** a.\n\n---\n\nAn introduction.\n'), one[:300])
-        self.assertTrue(one.endswith('- A change.\n\nContinued in [part 2](0.13.1-2.md).\n'), one[-200:])
-        self.assertIn('\n\n- [Part 1](0.13.1.md): Introduction, Added, Changed\n\n---\n\n### Fixed\n', two[:300])
-        self.assertEqual(rb.list_pages('- [0.13.0](changelog/0.13.0.md)\n', '0.13.1', [(first, one), (second, two)]),
-                         '- [0.13.1](changelog/0.13.1.md)\n  - [0.13.1, part 2](changelog/0.13.1-2.md)\n'
-                         '- [0.13.0](changelog/0.13.0.md)\n')
+        with self.assertRaisesRegex(rb.BumpError, 'has a heading "## "'):
+            rb.unreleased_notes(text.replace('### Added', '## Added'))
 
 
 class Promises(unittest.TestCase):
@@ -329,16 +349,19 @@ class Promises(unittest.TestCase):
 
 
 class ReleaseNotes(unittest.TestCase):
-    """scripts/release-notes.sh, on the pages the bump writes."""
+    """scripts/release-notes.sh, on the page the bump writes."""
 
-    def notes(self, version, text, limit=rb.PAGE_LIMIT):
+    def notes(self, version, text):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'scripts').mkdir()
             (root / 'docs/changelog').mkdir(parents=True)
             shutil.copy2(HERE / 'release-notes.sh', root / 'scripts')
-            for path, page in rb.note_pages('0.13.1', '2026-12-09', text, ['**Breaking:** a.'], limit):
-                (root / path).write_text(page)
+            # Between two other versions of the page.
+            page = CHANGELOG['docs/changelog/0.13.md']
+            for new, notes in (('0.13.1', text), ('0.13.10', 'Of another version.\n')):
+                page = rb.add_section(page, new, rb.version_section(new, '2026-12-09', '- **Breaking:** a.', notes))
+            (root / 'docs/changelog/0.13.md').write_text(page)
             whole = subprocess.run(['sh', str(root / 'scripts/release-notes.sh'), version], check=True,
                                    capture_output=True, text=True).stdout
         if not whole:
@@ -346,7 +369,7 @@ class ReleaseNotes(unittest.TestCase):
         # What WasmKeep is and where to begin, then the notes.
         what, links, blank, text = whole.split('\n', 3)
         self.assertTrue(what.startswith('WasmKeep runs stateful actors'), what)
-        self.assertIn(f'/blob/v{version}/README.md#install)', links)
+        self.assertIn(f'/blob/v{version}/docs/start/install.md)', links)
         self.assertEqual(blank, '')
         return text
 
@@ -355,38 +378,75 @@ class ReleaseNotes(unittest.TestCase):
 
     def test_the_text_and_its_links(self):
         base = 'https://github.com/WasmKeep/wasmkeep/blob/v0.13.1/'
-        self.assertEqual(self.notes('0.13.1', '[a](../build/files.md#limits), [b](../../README.md), [c](0.12.0.md), [d](#fixed), '
+        self.assertEqual(self.notes('0.13.1', '[a](../build/files.md#limits), [b](../../README.md), [c](0.12.md), [d](#fixed), '
                                               '[e](https://example.invalid/docs/x.md)\n'),
-                         f'[a]({base}docs/build/files.md#limits), [b]({base}README.md), [c]({base}docs/changelog/0.12.0.md), '
-                         '[d](#fixed), [e](https://example.invalid/docs/x.md)\n')
+                         f'[a]({base}docs/build/files.md#limits), [b]({base}README.md), [c]({base}docs/changelog/0.12.md), '
+                         f'[d]({base}docs/changelog/0.13.md#0131-2026-12-09), [e](https://example.invalid/docs/x.md)\n')
         self.assertEqual(self.notes('0.13.2', 'Text.\n'), '')
 
-    def test_notes_in_several_pages_are_whole(self):
-        self.assertEqual(self.notes('0.13.1', Changelog.LONG), Changelog.LONG)
-
-    def test_a_section_over_the_limit_is_cut_at_an_entry(self):
-        # Entries with and without a blank line between them.
-        text = '\n'.join(['### Added\n\n- One\n  more.\n- Two.\n\n- Three.\n- Four.\n\n### Fixed\n\n- Five.\n- Six.\n'] * 12)
-        for limit in range(720, 1000, 3):
-            with self.subTest(limit=limit):
-                self.assertEqual(self.notes('0.13.1', text, limit), text)
-        pages = rb.note_pages('0.13.1', '2026-12-09', text, limit=740)
-        self.assertGreater(len(pages), 9)
-        self.assertIn('): Added (continued)', pages[0][1])
+    def test_this_version_s_notes_and_nothing_else(self):
+        text = 'An introduction.\n\n### Added\n\n- One\n  more.\n- Two.\n\n- Three.\n\n### Fixed\n\n```\ncode\n\n\nmore\n```\n'
+        self.assertEqual(self.notes('0.13.1', text), text)
+        self.assertEqual(self.notes('0.13.0', text), '### Added\n\n- New, in full.\n')
+        self.assertEqual(self.notes('0.13.10', text), 'Of another version.\n')
+        self.assertEqual(self.notes('0.14.0', text), '')
 
     def test_every_version_of_this_repository(self):
         root = HERE.parent
-        listed = re.findall(r'(?m)^(?:## |- \[)(\d+\.\d+\.\d+)[\] ]', (root / 'CHANGELOG.md').read_text())
-        pages = {path.stem for path in (root / 'docs/changelog').glob('*.md')}
-        self.assertEqual(set(listed), {name for name in pages if re.fullmatch(r'\d+\.\d+\.\d+', name)})
-        self.assertEqual(len(set(listed)), len(listed))
-        for name in listed:
-            with self.subTest(version=name):
-                text = subprocess.run(['sh', str(HERE / 'release-notes.sh'), name], check=True,
-                                      capture_output=True, text=True).stdout
-                self.assertTrue(text)
-                self.assertNotIn('](../', text)
-                self.assertNotIn('CHANGELOG.md)', text.split('\n')[0])
+        pages = {path.stem: path.read_text() for path in (root / 'docs/changelog').glob('*.md') if path.stem != 'unreleased'}
+        index, menu = (root / 'CHANGELOG.md').read_text(), (root / 'docs/SUMMARY.md').read_text()
+        by_number = sorted(pages, key=lambda minor: tuple(map(int, minor.split('.'))), reverse=True)
+        # Each minor version once, newest first: in the index and in the menu.
+        self.assertEqual(re.findall(r'(?m)^(?:## |\| \[)(\d+\.\d+)(?:\]|$)', index), by_number)
+        self.assertEqual(re.findall(r'(?m)^ *- \[(.*)\]\(changelog/\1\.md\)$', menu), by_number)
+        self.assertEqual(menu.count('](changelog/'), len(pages))
+        self.assertEqual(len(re.findall(r'(?m)^## \d', index)), rb.WITH_POINTS)
+        for minor, page in pages.items():
+            versions = re.findall(r'(?m)^## (\S+) \(\d{4}-\d\d-\d\d\)$', page)
+            self.assertEqual(versions, [f'{minor}.{patch}' for patch in range(len(versions) - 1, -1, -1)])
+            self.assertEqual(len(re.findall(r'(?m)^## ', page)), len(versions))
+            self.assertTrue(page.startswith(f'# WasmKeep {minor}\n\n'))
+            for name in versions:
+                with self.subTest(version=name):
+                    text = subprocess.run(['sh', str(HERE / 'release-notes.sh'), name], check=True,
+                                          capture_output=True, text=True).stdout
+                    self.assertTrue(text)
+                    self.assertNotIn('](../', text)
+                    self.assertNotIn(rb.FULL, text)
+                    self.assertNotIn('CHANGELOG.md)', text.split('\n')[0])
+
+    def test_the_next_release_of_this_repository(self):
+        """A patch and a new minor version, planned on the texts of this
+        checkout, and the release text that each would have."""
+        root = HERE.parent
+
+        def plan(new, intro=''):
+            files = rb.tracked(root)
+            index = re.sub(r'(?s)(\n## Unreleased)\b.*?(?=\[Full notes\])', lambda m: f'{m[1]}\n\n{intro}- A point.\n\n',
+                           (root / 'CHANGELOG.md').read_text(), count=1)
+            given = {'CHANGELOG.md': index, rb.UNRELEASED: rb.UNRELEASED_PAGE + '\n- A fix, see [b](../build/files.md).\n'}
+            return rb.planned(lambda path: given[path] if path in given else (root / path).read_text(),
+                              files, old, new, '2027-01-05')
+
+        old = rb.tomllib.loads((root / 'Cargo.toml').read_text())['workspace']['package']['version']
+        major, minor, patch = rb.parse_version(old)
+        for new, intro in ((f'{major}.{minor}.{patch + 1}', ''), (f'{major}.{minor + 1}.0', 'What it brings.\n\n')):
+            with self.subTest(new=new):
+                edits, page = plan(new, intro), rb.minor_page(new)
+                before = '' if intro else (root / page).read_text()
+                section = (f'## {new} (2027-01-05)\n\n- A point.\n\n{rb.FULL}\n\n### Fixed\n\n'
+                           '- A fix, see [b](../build/files.md).\n')
+                self.assertIn(section, edits[page])
+                if intro:
+                    self.assertEqual(edits[page], f'# WasmKeep {rb.minor_of(new)}\n\nWhat it brings.\n\n{rb.BACK}\n\n{section}')
+                else:
+                    self.assertEqual(edits[page].replace(section + '\n', ''), before)
+                self.assertEqual('docs/SUMMARY.md' in edits, bool(intro))
+                index = edits['CHANGELOG.md']
+                self.assertIn(f'\n### {new} (2027-01-05)\n\n- A point.\n\n', index)
+                self.assertEqual(len(re.findall(r'(?m)^## \d', index)), rb.WITH_POINTS)
+                rows = (root / 'CHANGELOG.md').read_text().count('\n| [')
+                self.assertEqual(index.count('\n| ['), rows + bool(intro))
 
 
 class Assets(unittest.TestCase):
@@ -471,22 +531,41 @@ class Bump(unittest.TestCase):
 
     def test_bump(self):
         written = rb.bump(self.root, '0.13.0', '0.13.1', '2026-12-09')
-        self.assertEqual(written, ['CHANGELOG.md', 'Cargo.toml', 'README.md', 'docs/SUMMARY.md',
-                                   'docs/changelog/0.13.1.md', 'docs/changelog/unreleased.md',
+        self.assertEqual(written, ['CHANGELOG.md', 'Cargo.toml', 'README.md', 'docs/changelog/0.13.md',
+                                   'docs/changelog/unreleased.md',
                                    'examples/ts-x/package-lock.json',
                                    'sdks/c/wasmkeep.h', 'sdks/python/wasmkeep/__init__.py',
                                    'sdks/typescript/package.json'])
         lock = json.loads((self.root / 'examples/ts-x/package-lock.json').read_text())
         self.assertEqual(lock['packages']['node_modules/y']['version'], '0.13.0')
         self.assertIn('@v0.13.0', (self.root / 'docs/deploy/upgrading-to-0.13.md').read_text())
-        self.assertEqual((self.root / 'docs/changelog/0.13.1.md').read_text(),
-                         f'# WasmKeep 0.13.1 (2026-12-09)\n\n{rb.BACK}\n\n---\n\n### Fixed\n\n- Fixed, see v0.13.0.\n')
+        self.assertEqual((self.root / 'docs/changelog/0.13.md').read_text(),
+                         f'# WasmKeep 0.13\n\nThirteen is new.\n\n{rb.BACK}\n\n## 0.13.1 (2026-12-09)\n\n- Fixed.\n\n'
+                         '**Full notes**\n\n### Fixed\n\n- Fixed, see v0.13.0.\n\n## 0.13.0 (2026-12-08)\n\n- New.\n\n'
+                         '**Full notes**\n\n### Added\n\n- New, in full.\n')
         self.assertEqual((self.root / 'docs/changelog/unreleased.md').read_text(), rb.UNRELEASED_PAGE)
-        self.assertIn('\n\n- [0.13.1](changelog/0.13.1.md)\n- [0.13.0]', (self.root / 'docs/SUMMARY.md').read_text())
+        # A patch adds no line to the menu.
+        self.assertEqual((self.root / 'docs/SUMMARY.md').read_text(), CHANGELOG['docs/SUMMARY.md'])
         # Run again: the version is no longer the old one, so it stops
         # before writing anything.
         with self.assertRaises(rb.BumpError):
             rb.bump(self.root, '0.13.0', '0.13.1', '2026-12-09')
+
+    def test_bump_to_a_new_minor(self):
+        (self.root / 'CHANGELOG.md').write_text(for_a_minor())
+        written = rb.bump(self.root, '0.13.0', '0.14.0', '2026-12-09')
+        self.assertIn('docs/SUMMARY.md', written)
+        self.assertIn('docs/changelog/0.14.md', written)
+        self.assertNotIn('docs/changelog/0.13.md', written)
+        self.assertEqual((self.root / 'docs/changelog/0.14.md').read_text(),
+                         f'# WasmKeep 0.14\n\nFourteen brings more.\n\n{rb.BACK}\n\n## 0.14.0 (2026-12-09)\n\n- Fixed.\n\n'
+                         '**Full notes**\n\n### Fixed\n\n- Fixed, see v0.13.0.\n')
+
+    def test_a_patch_without_its_minor_s_page_writes_nothing(self):
+        subprocess.run(['git', 'rm', '-q', '-f', 'docs/changelog/0.13.md'], cwd=self.root, check=True)
+        with self.assertRaisesRegex(rb.BumpError, 'no docs/changelog/0.13.md'):
+            rb.bump(self.root, '0.13.0', '0.13.1', '2026-12-09')
+        self.assertIn('"0.13.0"', (self.root / 'Cargo.toml').read_text())
 
     def test_try_next_writes_the_version_and_nothing_else_of_a_release(self):
         kept = {p: (self.root / p).read_text() for p in ('CHANGELOG.md', 'README.md', 'docs/changelog/unreleased.md')}
@@ -508,7 +587,7 @@ class Bump(unittest.TestCase):
         with self.assertRaisesRegex(rb.BumpError, 'STATE_SEALING_RELEASE is 0.15, not after 0.15'):
             rb.bump(self.root, '0.13.0', '0.15.0', '2026-12-20')
         self.assertIn('"0.13.0"', (self.root / 'Cargo.toml').read_text())
-        self.assertFalse((self.root / 'docs/changelog/0.15.0.md').exists())
+        self.assertFalse((self.root / 'docs/changelog/0.15.md').exists())
 
     def test_a_release_without_its_texts_writes_nothing(self):
         for path, text, why in (
@@ -521,7 +600,7 @@ class Bump(unittest.TestCase):
                     rb.bump(self.root, '0.13.0', '0.13.1', '2026-12-09')
                 (self.root / path).write_text(kept)
                 self.assertIn('"0.13.0"', (self.root / 'Cargo.toml').read_text())
-                self.assertFalse((self.root / 'docs/changelog/0.13.1.md').exists())
+                self.assertNotIn('0.13.1', (self.root / 'docs/changelog/0.13.md').read_text())
 
 
 class VersionsAt(unittest.TestCase):
@@ -744,34 +823,43 @@ class ReleaseOnly(ReleaseCommits):
         commit = self.release()
         self.assertEqual(rb.commit_release_only(self.root, commit, '0.13.1'), (self.parent, []))
         self.assertEqual(self.git('diff', '--name-only', self.parent, commit).split(),
-                         ['CHANGELOG.md', 'Cargo.lock', 'Cargo.toml', 'README.md', 'docs/SUMMARY.md',
-                          'docs/changelog/0.13.1.md', 'docs/changelog/unreleased.md', 'examples/ts-x/package-lock.json',
+                         ['CHANGELOG.md', 'Cargo.lock', 'Cargo.toml', 'README.md',
+                          'docs/changelog/0.13.md', 'docs/changelog/unreleased.md', 'examples/ts-x/package-lock.json',
                           'sdks/c/wasmkeep.h', 'sdks/python/wasmkeep/__init__.py', 'sdks/typescript/package.json'])
 
-    PAGE = 'docs/changelog/0.13.1.md'
+    PAGE = 'docs/changelog/0.13.md'
 
     def test_more_changelog_text_and_no_lockfile(self):
-        for path, text in (('CHANGELOG.md', '## 0.13.1 (2026-12-09)\n\n- Fixed, and more.\n'),
-                           (self.PAGE, '# 0.13.1\n\nFixed, and more.\n'),
+        for path, text in (('CHANGELOG.md', '### 0.13.1 (2026-12-09)\n\n- Fixed, and more.\n'),
+                           (self.PAGE, '# 0.13\n\nFixed, and more.\n'),
                            ('docs/changelog/unreleased.md', rb.UNRELEASED_PAGE + '\n- Merged meanwhile.\n')):
             with self.subTest(path=path):
                 self.assertEqual(self.reasons(self.release(lambda: self.write({path: text}), lock=False)), [])
 
-    def test_only_the_release_s_own_page_may_be_added(self):
-        for path in ('docs/changelog/0.13.1-2.md', 'docs/changelog/0.12.0.md'):
+    def test_no_other_page_may_be_added(self):
+        for path in ('docs/changelog/0.13.1.md', 'docs/changelog/0.12.md'):
             with self.subTest(path=path):
                 self.assertEqual(self.reasons(self.release(lambda: self.write({path: 'x\n'}))),
                                  [f'{path}: A, not a modified file'])
         self.assertEqual(self.reasons(self.release(lambda: (self.root / self.PAGE).chmod(0o755))),
-                         [f'{self.PAGE}: A, not a modified file'])
+                         [f'{self.PAGE}: mode 100644 to 100755'])
         self.assertEqual(self.reasons(self.release(lambda: self.write({'docs/SUMMARY.md': 'x\n'}))),
-                         ['docs/SUMMARY.md: not what the bump from 0.13.0 writes'])
+                         ['docs/SUMMARY.md: not a file the version bump changes'])
 
     def test_a_new_minor(self):
-        self.write({'scripts/next-release-suites.sh': '  default_next=0.14.0\n'})
+        self.write({'scripts/next-release-suites.sh': '  default_next=0.14.0\n', 'CHANGELOG.md': for_a_minor()})
         self.parent = self.commit('before 0.14.0')
         rb.bump(self.root, '0.13.0', '0.14.0', '2026-12-20')
         self.assertEqual(self.reasons(self.commit('release: 0.14.0'), '0.14.0'), [])
+        # Its page is the only new one, and the menu is as the bump writes it.
+        for path, reason in (('docs/changelog/0.12.md', 'A, not a modified file'),
+                             ('docs/changelog/0.13.md', 'not a file the version bump changes'),
+                             ('docs/SUMMARY.md', 'not what the bump from 0.13.0 writes')):
+            with self.subTest(path=path):
+                self.git('switch', '-q', '--detach', self.parent)
+                rb.bump(self.root, '0.13.0', '0.14.0', '2026-12-20')
+                self.write({path: 'x\n'})
+                self.assertEqual(self.reasons(self.commit('release: 0.14.0'), '0.14.0'), [f'{path}: {reason}'])
 
     def test_code(self):
         self.assertEqual(self.reasons(self.release(lambda: self.write({'crates/x/src/lib.rs': 'pub fn g() {}\n'}))),
@@ -806,7 +894,7 @@ class ReleaseOnly(ReleaseCommits):
         self.assertEqual(reasons, ['Cargo.toml: mode 100644 to 100755'])
 
     def test_no_version_bump(self):
-        self.write({'CHANGELOG.md': '## 0.13.1 (2026-12-09)\n\nFixed.\n'})
+        self.write({'CHANGELOG.md': '### 0.13.1 (2026-12-09)\n\nFixed.\n'})
         reasons = self.reasons(self.commit('only the changelog'))
         self.assertTrue(reasons, reasons)
         self.assertTrue(any(reason.startswith('at the commit, Cargo.toml:') for reason in reasons), reasons)
@@ -816,7 +904,7 @@ class ReleaseOnly(ReleaseCommits):
         self.assertTrue(self.reasons(commit, '0.13.2'))
         self.assertTrue(self.reasons(commit, '0.14.0'))
         # The commit after it at the same version: not a bump.
-        self.write({'CHANGELOG.md': '## 0.13.1 (2026-12-09)\n\nFixed, again.\n'})
+        self.write({'CHANGELOG.md': '### 0.13.1 (2026-12-09)\n\nFixed, again.\n'})
         self.assertTrue(self.reasons(self.commit('a later edit'), '0.13.1'))
 
     def test_covered_transitions(self):

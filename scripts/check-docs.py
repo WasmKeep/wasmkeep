@@ -72,7 +72,7 @@ for path in sorted(pages):
             continue
         if fence:
             continue
-        for target in re.findall(r'(?<!!)\[[^\]]*\]\(([^)\s]+)\)', line):
+        for target in re.findall(r'(?<!!)\[[^\]]*\]\(([^)\s]+)\)', line) + re.findall(r'<(?:a href|img src)="([^"]+)"', line):
             if re.match(r'^[a-zA-Z][a-zA-Z0-9+.-]*:', target):
                 continue
             target, _, anchor = target.partition('#')

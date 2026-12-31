@@ -158,7 +158,7 @@ REVIEWED_PATHS = {
     "bench/workerd/config.capnp": {"/workerd/workerd.capnp"},
     "bench/workerd/counter.js": {"/counter/", "/counter/{name}"},
     "docs/about/benchmarks.md": {"/work"},
-    "docs/build/concepts.md": {"/history?limit=20"},
+    "docs/build/concepts.md": {"/history?limit=20", "/book/A1"},
     # A route of the examples of a sharded map.
     "docs/build/sharded-maps.md": {"/setup"},
     # The user of a connection's URL (`postgres://shop:PASSWORD@...`), and a bucket's path in one.
@@ -183,8 +183,6 @@ REVIEWED_PATHS = {
         "/var/lib/wasmkeep/data/state", "/var/lib/wasmkeep/data/state.before", "/var/lib/wasmkeep/data/",
         "/var/backups/wasmkeep", "/var/backups/wasmkeep/2027-01-31-0300/state",
     },
-    # A route of the page as it was before 0.19 (--range reads old commits too).
-    "docs/start/first-actor.md": {"/?who=alice"},
     # The route of the example that the test kit's page tests.
     "docs/build/testing.md": {"/orders"},
     # The React tutorial's source files: URL paths and a regular expression
@@ -224,8 +222,11 @@ REVIEWED_LITERALS = {
     "docs/reference/project-file.md": ("`*/5 * * * *`",),
     # A Redis URL's database index, not a filename.
     "docs/connect/redis.md": ("`/0` to `/9999`",),
-    # Where the first hour installs the binary: a common place in anyone's home.
-    "docs/start/first-actor.md": ("~/.local/bin/", "~/.local/bin", "${f%.tar.gz}/wasmkeep"),
+    # The seats that a front lets in, as a pattern.
+    "docs/build/concepts.md": ('/^[A-Z][0-9]{1,2}$/.test(seat ?? "")',),
+    # Where the install script and the page put the binary: a common place in anyone's home.
+    "docs/start/quickstart.md": ("`~/.local/bin`",),
+    "docs/start/install.md": ("~/.local/bin/", "~/.local/bin", "${f%.tar.gz}/wasmkeep"),
     # A certificate's subject, as openssl writes it.
     "docs/deploy/https.md": ("-subj /CN=shop.example.com",),
     "docs/deploy/single-node.md": (

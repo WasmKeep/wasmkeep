@@ -36,8 +36,9 @@ half-way](#if-a-run-stops-half-way).
 ### 1. Write the texts
 
 In a pull request, before the release: the introduction of
-`docs/changelog/unreleased.md`, and the points under `## Unreleased` in
-`CHANGELOG.md` ([what to write](#the-changelog)). Merge it. Leave
+`docs/changelog/unreleased.md`, and under `## Unreleased` in `CHANGELOG.md` the
+points, with one or two sentences above them for a new minor version ([what to
+write](#the-changelog)). Merge it. Leave
 `publish = true` in `crates/wasmkeep-sdk/Cargo.toml`.
 
 ### 2. Prepare
@@ -46,14 +47,16 @@ In a pull request, before the release: the introduction of
 
 - writes the version in `Cargo.toml`, every `Cargo.lock`, the SDK manifests and
   the links and commands in the docs that name the release;
-- moves the notes to `docs/changelog/X.Y.Z.md`, and updates `CHANGELOG.md` and
+- writes the points and the notes at the top of `docs/changelog/X.Y.md`, and the
+  points in `CHANGELOG.md`. A new minor version gets its page and its line in
   `docs/SUMMARY.md`;
 - rebuilds the embedded scheduler, and runs `scripts/check-versions.py`;
 - commits `release: X.Y.Z` and opens the pull request of that title.
 
 **Never use that title for another change.** CI and `release.sh tag` go by it.
 
-It refuses, and changes nothing, if the release has no notes or no points, or if
+It refuses, and changes nothing, if the release has no notes or no points, if a
+new minor version has no introduction in `CHANGELOG.md`, or if
 `upgrade.rs` names this minor release for something that is not built
 (`STATE_SEALING_RELEASE`). It fails if a lockfile changed in anything but
 WasmKeep's own versions: correct that on `main` first.
@@ -209,17 +212,20 @@ of `main` that is not its tip. `prepare` always cuts from the tip.
    `scripts/release.sh tag X.Y.Z --base release/X.Y`. The site then shows this
    patch's docs.
 4. **Right after the tag, bring to `main`:** its pin in
-   `scripts/mixed-version.sh`, its page `docs/changelog/X.Y.Z.md`, its line in
-   `docs/SUMMARY.md`, and its entry in `CHANGELOG.md`, below higher versions.
+   `scripts/mixed-version.sh`, its part of `docs/changelog/X.Y.md`, and its
+   points in `CHANGELOG.md`, or its date if `X.Y` is in the table there.
    Take what it shipped out of `unreleased.md`. If it is the newest release,
    `main` also takes its version (`scripts/release_bump.py`), and `ROADMAP.md`
    and `docs/reference/limitations.md` say so.
 
 ## The changelog
 
-[`CHANGELOG.md`](../../CHANGELOG.md) is the index. The full notes are in
-`docs/changelog/`, one page for each version, and are also the text of the
-GitHub release. People read them to decide whether to upgrade, often on a phone.
+The full notes are in `docs/changelog/`, one page for each minor version, with
+all its patches, newest first: `docs/changelog/0.17.md` has every 0.17.x. Each
+version has its points, a line `**Full notes**`, then its notes. Those notes
+alone are the text of the GitHub release. [`CHANGELOG.md`](../../CHANGELOG.md) is
+the index: the points of the newest three minor versions, and a table of the
+older ones. People read them to decide whether to upgrade, often on a phone.
 
 **Every pull request writes its entry in `docs/changelog/unreleased.md`**, and
 nowhere else, under `Breaking changes`, `Added`, `Changed` or `Fixed`.
@@ -240,11 +246,24 @@ nowhere else, under `Breaking changes`, `Added`, `Changed` or `Fixed`.
   links, and nothing that the notes do not say. `## Unreleased (X.Y.Z)` allows
   only that version to be prepared.
 
-`prepare` cuts notes over 14,000 bytes into several pages (`PAGE_LIMIT` in
-`scripts/release_bump.py`), and shortens the entries of older versions.
-`scripts/check.sh` warns, and never fails, when a page is over 14,000 bytes or
-`unreleased.md` over 8,000. Released notes stay as they are. Do not add an index
-page for a minor version (`X.Y.md`).
+**For a new minor version, also write its introduction:** one or two sentences
+above those points, in plain words, on what it brings. It goes to the top of the
+minor version's page, and later into the table. A patch has none.
+
+```markdown
+## Unreleased
+
+What this minor version brings, in one or two sentences.
+
+- **Breaking:** what breaks, and what to do.
+- What a user gains.
+
+[Full notes](docs/changelog/unreleased.md)
+```
+
+`prepare` does the rest. The fourth minor version from the top becomes a row of
+the table. `scripts/check.sh` warns, and never fails, when `CHANGELOG.md` is over
+14,000 bytes or `unreleased.md` over 8,000. Released notes stay as they are.
 
 ## The mixed-version check
 
