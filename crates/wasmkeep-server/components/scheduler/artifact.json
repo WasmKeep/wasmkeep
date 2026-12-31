@@ -1,11 +1,11 @@
 {
   "artifact": {
     "bytes": 172592,
-    "sha256": "8785b1097532053a103bef66d6895f75b1b631986df37f7f79a010e6530f0381"
+    "sha256": "29ea1560444b63525e5c54e4320f9ea22e81749a62bb2e3eccce70b1a4e0b4b8"
   },
   "format": 1,
   "inputs": {
-    "Cargo.toml": "1c181a9ba74c6120406b205e0972f022aa6eed5e265e77ce7eb4f44cd9474aee",
+    "Cargo.toml": "290e42bb7ff8c9dcaebef4e103e9ad7cefdca3da0dbd648f22474fa7cf7ab7eb",
     "crates/wasmkeep-sdk/Cargo.toml": "155a220c30deae2994aa3d0a0e3b9ef4ca66226087099cf069a44d184ec2e9e0",
     "crates/wasmkeep-sdk/src/aggregate.rs": "f11415df782dccac0a9153045f94c7f409d51708072ff537412e601cd73f822a",
     "crates/wasmkeep-sdk/src/aggregate/apply-vectors.txt": "866e95dd622c53a6234a6a0cd00b08227da6c32adbfee9f764f8d177c58fff54",
@@ -165,7 +165,7 @@
     "crates/wasmkeep-sdk/wit/deps/io.wit": "96e206d00076fa0480df32c5bcf255a3fa4862805ac2f6b8537a781cce54f433",
     "crates/wasmkeep-sdk/wit/deps/random.wit": "48578c40213d5cab6650980905fa146a0be8c39c4433ee5e7e00637b87dbe08f",
     "crates/wasmkeep-sdk/wit/deps/sockets.wit": "ad38dbf3b0bbdf34c0f2b608edcbfee04d71b443a63faff1f5e0053c3f84b377",
-    "crates/wasmkeep-server/components/scheduler/Cargo.lock": "2320e1bde2948464498ee728fd9ff62695e83987aa1747c61adcf8c4d1249bbd",
+    "crates/wasmkeep-server/components/scheduler/Cargo.lock": "8541e6916308ee884593f300b64ff65d9b34e26c55efb7075937aa75b325593b",
     "crates/wasmkeep-server/components/scheduler/Cargo.toml": "46d4366747923c1aa15987e4059c2c011cc6a6bf42212f2764a934dff058e149",
     "crates/wasmkeep-server/components/scheduler/src/lib.rs": "f30b3da2a27a0c4c4c360298d4ef25e3a6a2c0194c7bbc6043b04604ba3c7bd0",
     "crates/wasmkeep-wit/wit/actor.wit": "2a85bdb06f4348e7b78f57efa68ff298750ac5195c7958f09c697de567b617e4",

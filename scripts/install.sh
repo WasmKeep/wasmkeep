@@ -40,7 +40,7 @@
 set -eu
 
 # The release that this file belongs to (scripts/release_bump.py moves it).
-version=0.30.0
+version=0.31.0
 
 releases=https://github.com/WasmKeep/wasmkeep/releases/download
 identity=https://github.com/WasmKeep/wasmkeep/.github/workflows/release.yml@refs/tags

@@ -98,8 +98,9 @@
 
 # Changelog
 
-- [0.30.0](changelog/0.30.0.md)
+- [0.31.0](changelog/0.31.0.md)
 - [Earlier releases]()
+  - [0.30.0](changelog/0.30.0.md)
   - [0.29.0](changelog/0.29.0.md)
   - [0.28.0](changelog/0.28.0.md)
   - [0.27.0](changelog/0.27.0.md)
