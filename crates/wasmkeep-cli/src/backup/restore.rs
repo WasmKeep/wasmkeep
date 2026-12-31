@@ -599,9 +599,12 @@ async fn verify_undo(
         let warning = format!("partial undo: actors not covered: {}", missing.join(", "));
         ensure!(
             force,
-            "{warning}; use --force to proceed without their undo coverage"
+            "{warning}; use --force to proceed: an undo does not bring them back, and a restore of \
+             this run leaves the app without them"
         );
-        eprintln!("WARNING: {warning}; these actors cannot be recovered by undo (--force)");
+        eprintln!(
+            "WARNING: {warning}; an undo does not bring them back, and a restore of this run leaves the app without them (--force)"
+        );
     }
     verify_run(archive, ap, id, run, force, keys, lanes).await
 }
@@ -2140,7 +2143,8 @@ async fn execute_in(
         // an in-place restore can still be aborted. Check on resume too.
         check_kept(&journal).await?;
         if journal["phase"] == "prepare" {
-            check_no_deploy(args, choice, target, &base).await?;
+            let free = check_no_deploy(args, choice, target, &base).await;
+            free.context("this restore has begun: end it with --abort, which removes nothing yet, before you change its options")?;
             journal["phase"] = json!(if args.in_place { "clear" } else { "copy" });
             save_journal(target, &fence, &journal).await?;
         }
