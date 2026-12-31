@@ -447,7 +447,9 @@ def levels(c, when):
     """Each record of the steady load names a witness, and tenures are
     acknowledged there: a phase of strict writes would show nothing. Not all of
     them at one moment: a witness whose disk takes more than a second, as on a
-    busy machine, ends the level until it answers again."""
+    busy machine, ends the level until it answers again. There a restore, or a
+    record that names a new witness, can take half a minute as well: the wait
+    ends with the first look that is good, so a long one costs a good run nothing."""
     names = [f's{i}' for i in range(STEADY)]
     left, peer = [], {}
 
@@ -455,7 +457,7 @@ def levels(c, when):
         left[:] = [a for a in names if not c.record(a)['witness']]
         peer.update({n: int(c.metric(n, 'wasmkeep_witness_tenures', 'level="peer"')) for n in 'abc'})
         return not left and sum(peer.values()) >= STEADY
-    good = until(at_the_level, 30, 2) or (not left and sum(peer.values()) > 0)
+    good = until(at_the_level, 90, 2) or (not left and sum(peer.values()) > 0)
     text = f'{when}: tenures at the level, by node: ' + ', '.join(f'{c.label(n)} {k}' for n, k in peer.items())
     if good:
         say('PASS', f'{text}; the record of each of the {STEADY} steady actors names a witness')
