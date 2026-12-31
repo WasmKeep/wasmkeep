@@ -193,7 +193,7 @@ deploy, and Prometheus and Grafana on the same cluster;
   runs standard components directly on Wasmtime. You operate the servers
   and pay your provider for compute, storage, requests and traffic.
   There is no WasmKeep account or service fee.
-- [celld](docs/compared-with-celld.md) also runs SQLite-backed objects
+- [celld](docs/compared-with-celld.md), discontinued since, also ran SQLite-backed objects
   on your servers with an S3-compatible bucket. It fits existing Workers
   code. Compare what each system waits for before acknowledging a write.
 - [Benchmarks](docs/benchmarks.md) compares the same counter on WasmKeep,
