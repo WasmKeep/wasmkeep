@@ -4,15 +4,16 @@ This page covers the `wasmkeep` binary. To roll out application code, see
 [Deploying](cluster-deploying.md#deploying).
 
 <a id="from-027-to-028"></a>
+<a id="from-028-to-029"></a>
 
-## From 0.28 to 0.29
+## From 0.29 to 0.30
 
-**One node at a time, while the cluster serves.** Start from the last patch of 0.28.
+**One node at a time, while the cluster serves.** Start from the last patch of 0.29.
 Keep the cluster mixed only for the upgrade. From further back, either
 [stop every node](#with-every-node-stopped) or move up one minor version at a time,
 following the guide in the Git tag of each release you move to.
 
-1. **Finalize every app at 0.28** with the 0.28 command. Stop scheduled backups and
+1. **Finalize every app at 0.29** with the 0.29 command. Stop scheduled backups and
    wait for any running backup to finish before you finalize. Check the plan before
    passing `--yes`.
 
@@ -21,8 +22,8 @@ following the guide in the Git tag of each release you move to.
    wasmkeep cluster upgrade finalize --bucket s3://BUCKET/PREFIX --yes
    ```
 
-2. With the **0.29** binary run `wasmkeep cluster upgrade status --bucket s3://BUCKET/PREFIX`.
-   Check that every app shows `floor: 0.28`. Resolve any refusal before moving a node.
+2. With the **0.30** binary run `wasmkeep cluster upgrade status --bucket s3://BUCKET/PREFIX`.
+   Check that every app shows `floor: 0.29`. Resolve any refusal before moving a node.
    [Make a backup](deploy/backup-and-restore.md) and let it finish.
 3. **Move one node at a time.** Wait for `serving` and check
    [every app](deploy/several-apps.md) before the next node. Include nodes that
@@ -37,14 +38,13 @@ following the guide in the Git tag of each release you move to.
    wasmkeep cluster status --bucket s3://BUCKET/PREFIX
    ```
 
-4. **Upgrade every machine that runs commands to 0.29**, including CI and backup hosts.
+4. **Upgrade every machine that runs commands to 0.30**, including CI and backup hosts.
    End any commands still running the old binary.
-5. **When you will no longer go back**, run the finalize commands of step 1 with 0.29.
+5. **When you will no longer go back**, run the finalize commands of step 1 with 0.30.
    Check `cluster upgrade status` for every app. Keep backups stopped during finalization
    and through the switch below.
 6. **Switch each app still on version 1 records.** A [live switch](#the-recorded-head-ownership-format)
-   needs a floor of at least 0.28 and every live node on 0.28 or later. Step 1 suffices
-   for that floor. You can switch before finalizing 0.29. No backup may run during the switch.
+   works from step 1 on, also before you finalize. No backup may run during the switch.
 
    ```sh
    wasmkeep app format --app TENANT/APP --bucket s3://BUCKET/PREFIX
@@ -52,11 +52,14 @@ following the guide in the Git tag of each release you move to.
    ```
 
    Wait for exit code 0 before resuming backups. On exit code 3 repeat `--enable`.
+7. **Turn on what needs the new version everywhere.** [Automatic certificates](deploy/https.md#automatic-certificates)
+   once every node runs 0.30. For the [headers, redirects and short addresses of a site](static-assets.md#headers-and-redirects),
+   deploy its files again after step 5.
 
-Until step 5 you can return to 0.28 by the same steps, one node at a time.
-**If you may go back, do not create an app once the last 0.28 node is
-gone.** The new app can start with a floor of 0.29. Once an app has that
-floor, you cannot serve it with 0.28. You can restore a backup made before
+Until step 5 you can return to 0.29 by the same steps, one node at a time.
+**If you may go back, do not create an app once the last 0.29 node is
+gone.** The new app can start with a floor of 0.30. Once an app has that
+floor, you cannot serve it with 0.29. You can restore a backup made before
 finalization into another prefix.
 
 For the command output and refusal cases see [the walkthrough](deploy/operating.md).
@@ -186,21 +189,21 @@ Stop it.
 **Check each app's upgrade floor.** An app with state or registered nodes needs a floor
 of at least 0.19. If a node runs 0.19.1 with floor 0.18, first
 [finalize at 0.19](cluster-operations.md#generation-floor-and-upgrade-refusals).
-From floor 0.19 on you can go straight to 0.29, even if the last upgrade was never
+From floor 0.19 on you can go straight to 0.30, even if the last upgrade was never
 finalized. An app with only a deploy and no registered nodes can get its floor at
 the next deploy or start. Plan for downtime.
 
-1. With 0.29 run `wasmkeep cluster upgrade status --bucket s3://BUCKET/PREFIX`.
+1. With 0.30 run `wasmkeep cluster upgrade status --bucket s3://BUCKET/PREFIX`.
    A live node can block the jump until you stop it. Resolve any unreadable or
    unsupported floor first. [Make a backup](deploy/backup-and-restore.md) with
    the version that runs now. Wait for it to finish and suspend backup jobs.
    Once step 6 raises the floor, this backup is the only way back to a version
-   older than 0.28.
+   older than 0.29.
 2. Stop every node cleanly (`systemctl stop wasmkeep`, `SIGTERM`). Each
    finishes its requests and releases its actors. A clean stop usually
    ends within about 31 s, more on a node with `peer-held` classes
    ([stop timeouts](deploy/three-nodes.md#operating-it)).
-3. With 0.29 run `wasmkeep cluster status --bucket s3://BUCKET/PREFIX`.
+3. With 0.30 run `wasmkeep cluster status --bucket s3://BUCKET/PREFIX`.
    Check for no live nodes (exit 1). Stop any still running. Check
    `cluster upgrade status` again. A clean stop shows `no (released)`.
    For `no (stale, not fenced)`, make sure the process has ended, then run
@@ -211,11 +214,11 @@ the next deploy or start. Plan for downtime.
    run, including CI runners and scheduled jobs. Replacing a file leaves an old
    process running. It can still publish a deploy or report the wrong history
    as soon as a new node raises the floor.
-5. Install 0.29 on every node.
-6. Start the nodes. The first start raises any supported floor below 0.28 to
-   0.28 before serving. With `cluster status` check that every node is live,
-   serving and on 0.29.
-7. **When you will no longer go back**, finalize with 0.29. Keep backups stopped.
+5. Install 0.30 on every node.
+6. Start the nodes. The first start raises any supported floor below 0.29 to
+   0.29 before serving. With `cluster status` check that every node is live,
+   serving and on 0.30.
+7. **When you will no longer go back**, finalize with 0.30. Keep backups stopped.
    Check the plan first.
 
    ```sh
@@ -224,8 +227,7 @@ the next deploy or start. Plan for downtime.
    ```
 
 8. **Run no backup during the [live switch](#the-recorded-head-ownership-format).**
-   A floor of at least 0.28 and live nodes all on 0.28 or later suffice for the
-   switch. Step 6 gets you there even before you finalize 0.29. Check each app
+   It works from step 6 on, also before you finalize. Check each app
    and run the second command for version 1 records.
 
    ```sh
@@ -241,7 +243,7 @@ the next deploy or start. Plan for downtime.
 | Two or more minor versions below (0.19 and newer) | all `released`, or `fenced` for 15 s | raises the floor to the version before its own, then serves |
 | Two or more minor versions below (0.19 and newer) | one is live | refuses, and names it |
 | Two or more minor versions below (0.19 and newer) | one stale lease, no live node of another version | restart that node under its own ID once its old process has ended, or fence it first |
-| One minor version below, or this one | one stale node older than 0.28 | only that node can restart under its own ID if the live versions allow it. Otherwise fence it first |
+| One minor version below, or this one | one stale node older than 0.29 | only that node can restart under its own ID if the live versions allow it. Otherwise fence it first |
 | Below 0.19, or none, and the app has actors or nodes | any | refuses |
 
 **Going back before the finalize** is the same procedure, to the minor version before this one, whichever
@@ -253,7 +255,7 @@ when it finds the old one. It then stops, and its log says that the floor is rai
 
 Builds made from
 a git checkout report the release they follow and their commit
-(`0.29.0+4f1c2a9e7b3d`), a release's tag the release alone, so the version
+(`0.30.0+4f1c2a9e7b3d`), a release's tag the release alone, so the version
 column tells two builds of `main` apart. A build without git (a source
 tarball, a container image built locally) reports the release alone:
 step 3 is what proves no old node is left.
@@ -329,8 +331,8 @@ does not show it yet, the node lists again (at most ten times within
 the record and waits 1, 2, 4, 8, 16, then 30 s before that actor's next
 try. Nothing is served from the older history.
 
-A first deploy into an empty app and a whole-app restore enable recorded heads
-at a resulting floor of 0.28 or higher. Encryption also requires them.
+A first deploy into an empty app and a whole-app restore enable recorded heads,
+unless the app's floor stays older than the version before this one. Encryption also requires them.
 [Check the floor before deploying a peer-held class](cluster-operations.md#after-an-upgrade).
 
 **Run no backup during the switch.** A backup can otherwise describe the app as
@@ -341,9 +343,8 @@ wasmkeep app format --app acme/shop --bucket s3://my-bucket/prefix           # s
 wasmkeep app format --app acme/shop --bucket s3://my-bucket/prefix --enable  # switch
 ```
 
-**The app goes on serving.** Its floor and every live node must be at least 0.28.
-[Finalize at 0.28](#versions-the-upgrade-floor-and-finalize) if needed before a rolling
-upgrade. A stopped upgrade can raise the floor to 0.28 at the first start.
+**The app goes on serving.** Neither its floor nor a live node may be older than the version
+before this one: an app that this version serves has such a [floor](#versions-the-upgrade-floor-and-finalize).
 The command writes `formats/<tenant>/<app>/recorded-head`, outside
 the app's own prefixes, which deploys, rollbacks, `deploy --recreate` and `backup restore` keep,
 and tells the nodes. Each node then lets go of the actors that it had taken before: their open

@@ -457,11 +457,9 @@ release's upgrading page says what else applies.
   format --enable`, which switches the app while it runs
   ([enabling the recorded-head format](what-saved-means.md#enabling-the-recorded-head-format)).
   A first deploy into an empty app, including a recreate, enables recorded
-  heads at floor 0.28 or higher. A recreate raises a lower floor
-  to 0.28. For a new name, a live node of another app under the prefix
-  that is older than 0.28 can give the new app a lower floor. An unencrypted
+  heads. For a new name, a live node of another app under the prefix
+  that is older than the version before this one can give the new app too low a floor for them. An unencrypted
   app then needs the setting enabled separately before a `peer-held` deploy.
-  A live switch needs a floor of at least 0.28 and every live node on 0.28 or later.
   On exit code 3 repeat `--enable` and wait for exit code 0 before deploying.
   Every node with a cluster listener announces the word; check
   `cluster status` shows each live node with it before such a deploy.

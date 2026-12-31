@@ -153,9 +153,9 @@ has one: the minor version below which no node may serve it. Such a run is
 backup format 2 (with `--all`, as soon as one app of the run has a floor), and
 one in which no app has a floor is format 1. An unreadable floor record fails
 the backup. The recorded-head setting
-(`formats/<tenant>/<app>/recorded-head`) is not carried. A whole-app restore enables it
-at a resulting floor of 0.28 or higher, or for encryption. An unencrypted backup at
-a lower floor restored into an empty target keeps that floor. If a manifest to restore
+(`formats/<tenant>/<app>/recorded-head`) is not carried. A whole-app restore enables it,
+for encryption always, else unless the resulting floor is older than the version before this one. An unencrypted
+backup with such a floor restored into an empty target keeps it. If a manifest to restore
 has a `peer-held` class and the target lacks the setting, the restore refuses.
 [Enable recorded heads](../cluster-upgrades.md#the-recorded-head-ownership-format)
 on the stopped target first, then restore. Run no backup during the switch.
@@ -163,7 +163,7 @@ on the stopped target first, then restore. Run no backup during the switch.
 A run with an [encrypted app](#an-app-that-is-encrypted-in-the-bucket) uses
 format 3. `backup create` reports when a run raises the archive's format.
 An in-place restore can do this too. Its undo run backs up the target and
-becomes the archive's latest run. [Upgrade backup hosts before finalizing](../cluster-upgrades.md#from-028-to-029).
+becomes the archive's latest run. [Upgrade backup hosts before finalizing](../cluster-upgrades.md#from-029-to-030).
 
 A run in which an app [goes by its ownership records](#how-certain-a-backed-up-actor-is) uses
 format 4. The same holds for it.

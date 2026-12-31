@@ -310,7 +310,7 @@ A deploy of such a class is refused, saying what to do, until:
   cluster listener (TLS), and does not withhold the word
   (`serve --no-witness`);
 - the app writes ownership records with the recorded head, as a new app
-  does from its first deploy at floor 0.28 or higher, that of this class included (for any other, see
+  does from its first deploy, that of this class included (for any other, see
   [below](#enabling-the-recorded-head-format)).
 
 Each tenure names its witness right after it acquired and restored the actor: the node with
@@ -412,8 +412,7 @@ available now, see [Designing for hot actors](designing-for-hot-actors.md).
 ### Enabling the recorded-head format
 
 Check the setting and switch if the app still writes version 1 records.
-A live switch needs [floor 0.28 or higher](cluster-upgrades.md#versions-the-upgrade-floor-and-finalize)
-and every live node on 0.28 or later. Pause backups and wait for any running backup to finish.
+The app goes on serving. Pause backups and wait for any running backup to finish.
 
 ```bash
 wasmkeep app format --app acme/shop --bucket s3://my-bucket/prefix

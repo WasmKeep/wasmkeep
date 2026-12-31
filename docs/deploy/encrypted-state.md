@@ -151,8 +151,7 @@ provider opens it.
 - **Finish the [upgrade](../cluster-upgrades.md) on every node** before encrypting.
 - **The app has the
   [recorded-head format](../cluster-upgrades.md#the-recorded-head-ownership-format).**
-  `state seal` refuses without it. A first deploy into an empty app enables it at floor 0.28
-  or higher. For a live switch the floor and all live nodes must be at least 0.28.
+  `state seal` refuses without it. A first deploy into an empty app enables it.
   Pause backups, wait for any running backup to finish and run
   `wasmkeep app format --app acme/shop --bucket s3://BUCKET/PREFIX --enable`.
   Open sockets close once. On exit code 3 repeat the command until it exits with 0.

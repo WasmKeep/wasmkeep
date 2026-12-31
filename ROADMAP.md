@@ -20,21 +20,23 @@ a guarantee that every item will ship in the next version.
 
 ## Now
 
-**[0.29.0](CHANGELOG.md)** is about stability and speed, with no new features. The simulation runs the server's own
-code for who owns an actor and for its uploads. The [kill test](docs/benchmarks.md#three-nodes-against-a-real-bucket)
-also pauses a node, moves its clock, and kills both nodes of a machine at once. The first call to an actor after a quiet
-time needs fewer requests to the bucket, and some requests are answered sooner after a node dies.
-Before it came [answers that stay true](docs/protocols/hand-over.md#which-history-is-the-actors) after a node is lost,
+**[0.30.0](CHANGELOG.md)** makes WasmKeep comfortable to run. Nodes [order and renew their HTTPS
+certificates](docs/deploy/https.md#automatic-certificates) by themselves. You can drain a node or go back one deploy from
+the [local page](docs/inspector.md#make-changes-from-the-page), try a change on
+[a copy of an app](docs/deploy/backup-and-restore.md#try-a-change-on-a-copy), and find out whether
+[a person's data is gone](docs/delete-a-persons-data.md). A site of files has its own
+[headers and redirects](docs/static-assets.md#headers-and-redirects), and a node's disk no longer
+keeps every actor it ever ran.
+Before it came faster first calls and a simulation of the server's own code, [answers that stay
+true](docs/protocols/hand-over.md#which-history-is-the-actors) after a node is lost,
 [deploys from GitHub Actions](docs/deploy/from-github.md), [encrypted apps](docs/deploy/encrypting-an-app.md),
-[scheduled jobs](docs/scheduled-jobs.md), [limits per app](docs/deploy/several-apps.md), [HTTPS](docs/deploy/https.md),
-[scheduled backups](docs/deploy/backup-and-restore.md#schedule-a-backup) and a cluster page in the
-[inspector](docs/inspector.md).
+[scheduled jobs](docs/scheduled-jobs.md) and [limits per app](docs/deploy/several-apps.md).
 
 ## Next
 
 | Release | Theme | Planned work |
 | --- | --- | --- |
-| **0.30** | Comfortable to run | Certificates that a node orders and renews. One upload for several durable writes of a busy actor ([#816](https://github.com/WasmKeep/wasmkeep/issues/816), [designed](docs/adr/0067-answers-held-until-their-write-is-durable.md)). Drain a node or go back one deploy from the local web page, delete everything about one person, and try a copy of an app with its own data. Local copies that are not in use go by themselves ([#484](https://github.com/WasmKeep/wasmkeep/issues/484)). With these features in: new measurements beside `workerd`, celld and Rivet, with everything needed to repeat them. |
+| **0.31** | Busy actors | One upload for several durable writes of a busy actor: it goes on working while its answers wait for the bucket ([#816](https://github.com/WasmKeep/wasmkeep/issues/816), [designed](docs/adr/0067-answers-held-until-their-write-is-durable.md)). New measurements beside `workerd`, celld and Rivet, with everything needed to repeat them. |
 
 Then Beta and 1.0, below. The [release gates](docs/releasing.md) apply to each release commit, with the checks of a
 cluster that runs two versions. A new API, protocol or stored form belongs in a minor release. The changelog and the
