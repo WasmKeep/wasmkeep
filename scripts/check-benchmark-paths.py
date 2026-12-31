@@ -77,7 +77,7 @@ PUBLIC_DOC_ROUTES = {"/metrics"}
 # complete candidates rather than exempting a whole line, directory, or /var.
 REVIEWED_PATHS = {
     # HTTP routes of the examples, and the user of a `mysql://` URL.
-    CHANGELOG: {"/setup", "/user", "/api/live", "/api/team", "/history", "/rooms/lobby", "/rooms/lobby/join"},
+    CHANGELOG: {"/setup", "/user", "/api/live", "/api/team", "/history", "/about", "/rooms/lobby", "/rooms/lobby/join"},
     # Public ingress-policy grammar and literal HTTP route examples (ADR 0036).
     "docs/adr/0036-per-node-ingress-rate-limits.md": {"/api/*", "/api/", "/api", "/s", "/m", "/h"},
     # Addresses of pages that went, redirected by the site.
@@ -86,8 +86,16 @@ REVIEWED_PATHS = {
         *(f"/deploy/upgrading-to-0.{v}.html" for v in range(4, 27)),
     },
     "docs/adr/0029-a-database-client-as-an-sdk-pattern.md": {"/wasmkeep-db/v1/migrate"},
+    # Addresses of a site of files: its pages, a header rule's folder, old addresses that lead on.
+    "docs/adr/0030-files-and-static-assets.md": {"/about"},
+    "docs/build/static-site.md": {"/about", "/about.html", "/old", "/guide/"},
+    "docs/cluster-deploying.md": {"/about"},
+    "docs/static-assets.md": {
+        "/about", "/about/", "/about.html", "/old", "/old/", "/old/*", "/old/start?q=1",
+        "/docs", "/docs/", "/docs/*", "/docs-old/", "/docs/start?q=1",
+    },
     "docs/designing-for-hot-actors.md": {"/stats", "/rooms/", "/rooms/lobby", "/rooms/lobby/join"},
-    "docs/project-file.md": {"/signin", "/api/*", "/api/", "/api", "/s", "/m", "/h", "/a%2Fb", "/a/b"},
+    "docs/project-file.md": {"/signin", "/about", "/old", "/api/*", "/api/", "/api", "/s", "/m", "/h", "/a%2Fb", "/a/b"},
     "bench/compare/src/main.rs": {"/actor/counter/{name}", "/counter/{name}", "/work"},
     "bench/compare/src/cluster.rs": {
         "/actor/counter/{name}", "/counter/{name}",
