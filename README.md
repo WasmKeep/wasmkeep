@@ -122,11 +122,13 @@ Change the code and it reloads. Restart it and the counts are still there. The
 | You build | One actor for each | Start from |
 | --- | --- | --- |
 | Chat, live documents, game lobbies | room | [Chat room](examples/ts-chat-room), [thousands in one room](examples/ts-big-room) |
-| Pages that update by themselves | list or board | [React todos](examples/react-todos) |
+| Pages that update by themselves | list or board | [React todos](examples/react-todos), [live poll](examples/live-poll) |
+| Bookings, seats, stock | day or show | [Booking page](examples/booking) |
 | Rate limits, quotas, credits | API key or customer | [Rate limiter](examples/rate-limiter) |
 | Orders, payments, webhooks | order | [Shop](examples/shop), [workflows](examples/ts-workflows) |
 | AI assistants that remember | conversation | [Agent](examples/agent) |
 | Reminders, monitors, nightly jobs | site or task | [Uptime monitor](examples/watch), [scheduled job](examples/ts-scheduled-job) |
+| Forms and small tools for a site | form or link | [Contact form](examples/contact-form), [short links](examples/short-links) |
 | Apps with sign-in and private data | user | [Todo app](examples/ts-todo-front) |
 
 It also runs [APIs](examples/hello) and [static sites](docs/build/static-site.md)
