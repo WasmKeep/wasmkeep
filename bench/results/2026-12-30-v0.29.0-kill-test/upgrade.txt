@@ -1,0 +1,12 @@
+2026-12-30T23:38:52Z versions: a=0.28.0 b=0.28.0 c=0.28.0
+2026-12-30T23:42:13Z versions: a= b=0.28.0 c=0.28.0
+2026-12-30T23:43:30Z versions: a=0.29.0 b=0.28.0 c=0.28.0
+2026-12-30T23:45:12Z versions: a=0.29.0 b= c=0.28.0
+2026-12-30T23:46:30Z versions: a=0.29.0 b=0.29.0 c=0.28.0
+2026-12-30T23:48:12Z versions: a=0.29.0 b=0.29.0 c=
+2026-12-30T23:49:30Z versions: a=0.29.0 b=0.29.0 c=0.29.0
+2026-12-30T23:49:56Z kill/main: kill/main: finalized at 0.29
+2026-12-30T23:50:23Z kill/held: kill/held: finalized at 0.29
+2026-12-30T23:50:24Z kill/main: kill/main: the recorded-head format is already enabled
+2026-12-30T23:50:32Z kill/held: kill/held: the recorded-head format is already enabled
+upgraded

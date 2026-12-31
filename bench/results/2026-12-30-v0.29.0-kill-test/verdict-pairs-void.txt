@@ -1,0 +1,19 @@
+round,ending,pair,verdict,actors_that_lost_both,actors_that_lost_writes,writes_lost,oldest_lost_ms,widest_loss_ms,numbers_given_twice
+0,back,ab,VOID: no actor that lost both was being written to,2,0,0,0,0,0
+1,gone,bc,VOID: no actor that lost both was being written to,3,3,44,5665,743,44
+2,late,ca,VOID: no actor that lost both was being written to,4,4,127,3466,1443,80
+3,gone,ba,PASS,3,3,110,3605,1640,60
+4,late,cb,PASS,4,4,128,3637,1883,73
+5,back,ac,VOID: no actor that lost both was being written to,4,0,0,0,0,0
+6,late,ab,VOID: no actor that lost both was being written to,3,3,116,4719,1640,60
+7,back,bc,PASS,2,0,0,0,0,0
+8,gone,ca,VOID: no actor that lost both was being written to,3,3,97,6252,1598,60
+9,back,ba,PASS,7,0,0,0,0,0
+10,gone,cb,VOID: no actor that lost both was being written to,5,5,209,5166,1805,100
+11,late,ac,PASS,4,4,91,5336,1762,65
+totals: both 44, lost 922, actors_that_lost 29, numbers_given_twice 542, waited_with_one 0, acknowledged 34168
+kill/held goes by its ownership records: yes: from 0 s on, 34 looks, 0 later ones with a node that did not say so
+kill/main goes by its ownership records: yes: from 0 s on, 34 looks, 0 later ones with a node that did not say so
+no sleeping actor whose restore failed: yes: not tried: no node went through them in this cell
+records written before an actor ran: yes: ownership_anchors_total/written 40
+RESULT VOID: valid rounds {'gone': 1, 'late': 2, 'back': 2}, 3 lost an acknowledged write, 6 wanted
