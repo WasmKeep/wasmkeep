@@ -245,3 +245,61 @@ async fn a_socket_is_told_nothing_before_the_bucket_has_the_write() {
     let r = sent.await.unwrap();
     assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
 }
+
+/// The actor accepted a socket, and the bucket never got what its open
+/// event wrote: the client is refused, and the actor is told of the
+/// socket's end as of one that broke (1006). Without that a member row
+/// that landed after all would name a socket that never was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_socket_that_was_accepted_and_never_told_is_closed_for_the_actor() {
+    let p = gated_pair(Duration::from_secs(30), |_| {}).await;
+    warmed(&p).await;
+    p.flaky.hold_wal_puts.send_replace(true);
+    let url = format!("ws://{}/actor/t/x", p.a.addr);
+    let open = tokio::spawn(async move { tokio_tungstenite::connect_async(url).await });
+    eventually("what the open event wrote is at the bucket", async || {
+        p.flaky.held_wal_puts.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    // Its upload fails for good; later ones pass.
+    p.flaky.fail_wal.store(u32::MAX, Ordering::SeqCst);
+    p.flaky.hold_wal_puts.send_replace(false);
+    assert!(
+        open.await.unwrap().is_err(),
+        "the client was connected to a socket whose open is not saved"
+    );
+    p.flaky.fail_wal.store(0, Ordering::SeqCst);
+    eventually("the actor is told of the socket's end", async || {
+        let r = send(p.a.addr, "POST", "/actor/t/x/ws-closed", "").await;
+        r.status == 200 && r.body.trim() == "1"
+    })
+    .await;
+    let r = send(p.a.addr, "POST", "/actor/t/x/ws-close-code", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1006"), "{}", r.body);
+}
+
+/// A socket's open that meets a failed `on-init` is refused no sooner than
+/// the bucket has what `on-init` wrote.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_socket_refused_by_a_failed_on_init_waits_for_what_it_wrote() {
+    let p = gated_pair(Duration::from_secs(30), |c| {
+        c.env
+            .extend("t", wasmkeep_server::env::parse("INIT_FAILS=1").unwrap());
+    })
+    .await;
+    p.flaky.hold_wal_puts.send_replace(true);
+    let url = format!("ws://{}/actor/t/x", p.a.addr);
+    let mut open = tokio::spawn(async move { tokio_tungstenite::connect_async(url).await });
+    eventually("what on-init wrote is at the bucket", async || {
+        p.flaky.held_wal_puts.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut open)
+            .await
+            .is_err(),
+        "the client was refused before the bucket had what on-init wrote"
+    );
+    p.flaky.hold_wal_puts.send_replace(false);
+    assert!(open.await.unwrap().is_err());
+}

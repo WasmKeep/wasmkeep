@@ -103,6 +103,44 @@ async fn the_gate_opens_where_the_upload_ends_while_the_mailbox_is_busy() {
     .await;
 }
 
+/// A wait in the mailbox outside an event (the outcome of a socket's open):
+/// a boundary marked behind a segment in flight, with a periodic snapshot
+/// due when that segment lands, is left to the mailbox by the upload task.
+/// The mailbox is the one that waits, so it captures while it waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wait_in_the_mailbox_captures_what_was_left_to_it() {
+    let f = fixture().await;
+    let gated = Arc::clone(&f.gated);
+    on_gated(&f, "pumps", move |s, gate| {
+        Box::pin(async move {
+            gated.open.send_replace(false);
+            write_settled(s).await;
+            capture(s).await;
+            gated.upload_at_the_gate().await;
+            let second = write_settled(s).await;
+            // Due as soon as the segment in flight is acknowledged.
+            s.batched_replica()
+                .unwrap()
+                .lock()
+                .await
+                .set_snapshot_bytes(1);
+            gated.open.send_replace(true);
+            // Nobody but the mailbox takes the second boundary.
+            let mut plain = Box::pin(gate.wait(second));
+            assert!(
+                waits(&mut plain).await,
+                "the upload task took the boundary: this shows nothing"
+            );
+            drop(plain);
+            tokio::time::timeout(Duration::from_secs(10), s.wait_at_gate(&gate, second))
+                .await
+                .expect("the mailbox stood at the gate and captured nothing")
+                .unwrap();
+        })
+    })
+    .await;
+}
+
 /// Section 1: while the guest's database may hold what no boundary covers,
 /// what is taken has the next boundary as its position, whichever that is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

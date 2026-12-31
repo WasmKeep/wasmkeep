@@ -1052,6 +1052,47 @@ impl ActorState {
         }
     }
 
+    /// A wait in the mailbox, outside any event, until the hold's gate is
+    /// open to `position` (ADR 0067): what an event left to the mailbox is
+    /// captured here meanwhile, a periodic snapshot that is due included,
+    /// since nobody else can while the mailbox stands. Without that the
+    /// wait would never end, and a sleep, a drain and a move would queue
+    /// behind it. Ends at a clean stop's deadline, as the waits at an
+    /// event's end do. `Err`: what the position speaks of is not known to
+    /// be in the bucket.
+    pub(super) async fn wait_at_gate(
+        &mut self,
+        gate: &crate::replica::Gate,
+        position: crate::replica::GatePosition,
+    ) -> Result<(), String> {
+        let Some(slot) = self.batched_replica() else {
+            return gate.wait(position).await.map_err(|why| why.to_string());
+        };
+        let completion = self.completion();
+        let stop = self.stop_deadline();
+        let mut opened = std::pin::pin!(gate.wait(position));
+        loop {
+            let pumped = pump(&slot, &mut self.db_at(), Some(&completion), stop).await;
+            if let Err(e) = pumped {
+                self.abandon(&e);
+                return Err(e);
+            }
+            let moved = slot.lock().await.moved();
+            let stopping = async {
+                match stop {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                opened = &mut opened => return opened.map_err(|why| why.to_string()),
+                () = moved => {}
+                () = stopping => return Err("the node stops".into()),
+            }
+        }
+    }
+
     /// Flushes the hold to its barrier by `deadline` (ADR 0034, section 6),
     /// a periodic snapshot uploading included: what a hold's end, a mode
     /// switch, a delete or a restore of one actor waits for. A strict hold

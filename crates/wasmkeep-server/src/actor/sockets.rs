@@ -13,6 +13,10 @@ pub(super) enum OpenFailure {
     /// restore, an activation cut short, a value not set yet. A retry may
     /// pass, here or on another node.
     NotNow(String),
+    /// `on-websocket-open` ran and accepted the socket under a gated hold,
+    /// and what it wrote is not known to be in the bucket (ADR 0067): the
+    /// client is refused, and the actor is told of the socket's end.
+    Unsaved(String),
     /// The guest trapped or ran past its wall clock, or the actor may not be
     /// opened (deleted, internal, its class gone) since the upgrade's check.
     Failed(String),
@@ -94,7 +98,17 @@ impl ActorState {
                         return Err(OpenFailure::NotNow(format!("lease: {e}")));
                     }
                 }
-                self.ensure_ready().await.map_err(OpenFailure::NotNow)?;
+                if let Err(e) = self.ensure_ready().await {
+                    // What `on-init` said waits for what it wrote, under a
+                    // gated hold (ADR 0067): the refusal is told no sooner
+                    // than a strict class would tell it.
+                    if self.init_spoke
+                        && let Some(gate) = self.held.as_ref().and_then(Held::gate)
+                    {
+                        let _ = self.wait_at_gate(&gate, gate.position()).await;
+                    }
+                    return Err(OpenFailure::NotNow(e));
+                }
                 self.install_call_context().await;
                 // The gate of the hold that the event runs under, if it is
                 // gated: what the event says is told behind it.
@@ -128,11 +142,16 @@ impl ActorState {
                 // sent to the socket meanwhile waits in the socket's
                 // queue.
                 if let Some(gate) = gate
-                    && let Err(why) = gate.wait(gate.position()).await
+                    && let Err(why) = self.wait_at_gate(&gate, gate.position()).await
                 {
-                    return Err(OpenFailure::NotNow(format!(
-                        "on-websocket-open ran, and what it wrote is not durable ({why})"
-                    )));
+                    let why =
+                        format!("on-websocket-open ran, and what it wrote is not durable ({why})");
+                    // The guest saw a good open: it is owed the socket's end.
+                    return Err(if matches!(run, Ok(Ok(Ok(())))) {
+                        OpenFailure::Unsaved(why)
+                    } else {
+                        OpenFailure::NotNow(why)
+                    });
                 }
                 match run {
                     Ok(Ok(accepted)) => Ok(accepted),
@@ -524,6 +543,17 @@ impl ServiceInner {
             }
             Ok(Err(OpenFailure::NotNow(e))) => {
                 crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&address), error = %e, "websocket open: not now");
+                return Err(crate::websocket::OpenError::Unavailable);
+            }
+            // The actor accepted the socket, and nobody may be told so: it
+            // gets the close of a socket that broke, here if this node can
+            // still run it. If it cannot (the hold is over, and no node
+            // takes the event), the socket is in no node's `connections`,
+            // as after a crash.
+            Ok(Err(OpenFailure::Unsaved(e))) => {
+                crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&address), error = %e, "websocket open: not now");
+                self.sockets.begin_close(id);
+                self.deliver_close(&address, id, 1006, String::new()).await;
                 return Err(crate::websocket::OpenError::Unavailable);
             }
             Ok(Err(OpenFailure::Failed(e))) => {
