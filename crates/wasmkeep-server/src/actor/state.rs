@@ -730,7 +730,9 @@ impl ActorState {
     /// Whether the actor's database holds commits after its last boundary,
     /// read where it is now; `None` if it cannot tell (the connection is
     /// with database work cut short, or was lost under a batched hold, or
-    /// the read failed).
+    /// the read failed, or the upload task is reading the capture). Asked
+    /// where a hold ends, on a thread of the runtime with the lease alive:
+    /// it never waits for the task's read of the disk.
     pub(super) fn unmarked_commits(&self) -> Option<bool> {
         match (self.live.as_ref(), self.db.as_ref()) {
             (Some(live), _) => live
@@ -738,8 +740,8 @@ impl ActorState {
                 .data()
                 .db
                 .as_deref()
-                .and_then(|db| db.has_unmarked_commits().ok()),
-            (None, Some(db)) => db.has_unmarked_commits().ok(),
+                .and_then(|db| db.try_has_unmarked_commits()?.ok()),
+            (None, Some(db)) => db.try_has_unmarked_commits()?.ok(),
             // Closed under a live capture token: lost, not clean (#812).
             (None, None) if self.database_lost() => None,
             (None, None) => Some(false),

@@ -28,6 +28,7 @@
 - [Running a cluster](cluster.md)
   - [Deploying to a cluster](cluster-deploying.md)
   - [Checking and operating a cluster](cluster-operations.md)
+  - [Delete a person's data](delete-a-persons-data.md)
 - [Exporting and querying an actor](actor-data-access.md)
 - [Local inspector](inspector.md)
 - [Querying the change feed with DuckDB](change-feed.md)

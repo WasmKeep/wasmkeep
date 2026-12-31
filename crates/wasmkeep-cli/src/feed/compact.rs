@@ -20,10 +20,10 @@ pub(super) fn compact(
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
-        .open(state.join("lock"))?;
+        .open(state.join(LOCK))?;
     lock.try_lock().context("feed state is locked")?;
     let mut db = Connection::open_with_flags(
-        state.join("state.db"),
+        state.join(STATE_DB),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
     )?;
     db.execute_batch("PRAGMA synchronous=FULL;")?;
@@ -35,7 +35,7 @@ pub(super) fn compact(
         "state belongs to another output directory"
     );
     ensure!(
-        std::fs::read_to_string(out.join("_wk_feed.json"))? == binding,
+        std::fs::read_to_string(out.join(IDENTITY))? == binding,
         "output identity differs from state"
     );
     let rights = rights(&db, &out)?;
@@ -49,7 +49,7 @@ pub(super) fn compact(
     // Use reader-visible heads, including an F3 batch whose progress transaction
     // rolled back. Such an actor retains an unknown identity for the next poll.
     let mut latest = BTreeMap::new();
-    for path in parquet_files(&out.join("_wk_states"))? {
+    for path in parquet_files(&out.join(STATES))? {
         for row in reader(&path)?.get_row_iter(None)? {
             let row = row?;
             let key = (row.get_string(2)?.clone(), as_listed(row.get_string(3)?));
@@ -132,7 +132,7 @@ pub(super) fn compact(
             .context("invalid filename")?
             .parse()?;
         if !out
-            .join("_wk_states")
+            .join(STATES)
             .join(format!("{file_seq:020}.parquet"))
             .exists()
         {
@@ -281,7 +281,7 @@ fn rights(db: &Connection, out: &Path) -> anyhow::Result<Rights> {
     #[allow(unused_mut)] // only Unix has a mode to look at
     let mut found = Rights::Umask;
     #[cfg(unix)]
-    if let Some(newest) = parquet_files(&out.join("_wk_states"))?.last() {
+    if let Some(newest) = parquet_files(&out.join(STATES))?.last() {
         use std::os::unix::fs::PermissionsExt;
         if std::fs::metadata(newest)?.permissions().mode() & 0o077 == 0 {
             found = Rights::Private;
@@ -327,12 +327,12 @@ fn reader(path: &Path) -> anyhow::Result<SerializedFileReader<File>> {
 }
 fn parquet_files(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
-    if dir.exists() {
+    if dir.try_exists()? {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             ensure!(!entry.file_type()?.is_symlink(), "symlink in feed output");
             let path = entry.path();
-            if path.is_dir() {
+            if entry.file_type()?.is_dir() {
                 files.extend(parquet_files(&path)?);
             } else if path.extension().is_some_and(|e| e == "parquet") {
                 files.push(path);
@@ -365,11 +365,7 @@ pub(super) fn recover_compaction(
     let Some(seq) = seq else {
         return Ok(());
     };
-    if out
-        .join("_wk_states")
-        .join(format!("{seq:020}.parquet"))
-        .exists()
-    {
+    if out.join(STATES).join(format!("{seq:020}.parquet")).exists() {
         // The states rename is the switch. Complete it, even if F3's SQLite
         // transaction did not commit. Identities and labels were saved earlier.
         recover_visible(db, out, seq - 1)?;
@@ -404,4 +400,80 @@ pub(super) fn recover_compaction(
     db.execute("DELETE FROM compaction", [])?;
     checkpoint("finished")?;
     Ok(())
+}
+
+pub(crate) fn copies(
+    out: &Path,
+    root: &wasmkeep_cluster::state_root::StateRoot,
+    actor: &wasmkeep_runtime::ActorAddress,
+) -> anyhow::Result<crate::actor_copies::Found> {
+    use wasmkeep_storage::{files, readonly};
+    let binding = std::fs::read_to_string(out.join(IDENTITY))?;
+    let id: serde_json::Value = serde_json::from_str(&binding)?;
+    ensure!(
+        id["tenant"] == root.tenant()
+            && id["app"] == root.app()
+            && id["format"] == 1
+            && id["out"] == out.canonicalize()?.to_str().context("non-UTF8 output")?
+            && id["prefix"]
+                .as_str()
+                .is_some_and(|p| p.trim_end_matches('/') == root.prefix().trim_end_matches('/')),
+        "wrong feed"
+    );
+    let state = Path::new(id["feed_id"].as_str().context("no state path")?);
+    let lock = File::open(state.join(LOCK))?;
+    lock.try_lock_shared()?;
+    let path = state.join(STATE_DB);
+    let wal = files::with_suffix(&path, files::WAL);
+    ensure!(
+        !wal.try_exists()? || wal.metadata()?.len() == 0,
+        "feed has a WAL"
+    );
+    let db = readonly::immutable(&path)?;
+    let saved: String = db.query_row("SELECT binding FROM feed WHERE id=1", [], |r| r.get(0))?;
+    ensure!(saved == binding, "feed binding mismatch");
+    let head: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM heads WHERE class=?1 AND name=?2)",
+        params![actor.class(), as_listed(actor.name())],
+        |r| r.get(0),
+    )?;
+    let mut f = crate::actor_copies::Found::default();
+    if head {
+        f.file(&path)?;
+    }
+    let mut rows = 0;
+    let tables = class_folder(out, actor.class());
+    for file in parquet_files(out)? {
+        let states = file.starts_with(out.join(STATES));
+        if !states && !file.starts_with(&tables) {
+            continue;
+        }
+        let input = reader(&file)?;
+        let cols = input.metadata().file_metadata().schema_descr().columns();
+        let column = |key| {
+            cols.iter()
+                .position(|c| c.name() == key)
+                .context("missing feed column")
+        };
+        let name = column("_wk_name")?;
+        let class = states.then(|| column("_wk_class")).transpose()?;
+        let before = rows;
+        for row in input.get_row_iter(None)? {
+            let row = row?;
+            if row.get_string(name)? == actor.name()
+                && class
+                    .map(|i| row.get_string(i))
+                    .transpose()?
+                    .is_none_or(|c| c == actor.class())
+            {
+                rows += 1;
+            }
+        }
+        if rows > before {
+            f.file(&file)?;
+        }
+    }
+    f.detail = serde_json::json!({"rows":rows,"head":head});
+    f.note = format!("{rows} rows including states. Head: {head}. Sizes are whole files.");
+    Ok(f)
 }

@@ -14,6 +14,7 @@ use wasmkeep_server::operator::{Recorder, Step, Target};
 use wasmkeep_server::secret_store::SecretStoreError;
 
 mod read;
+pub(crate) use read::copies;
 pub use read::{Args, recent, run};
 
 const HEADER: &str = "wasmkeep-change 1";
@@ -282,6 +283,10 @@ fn root(prefix: &str) -> Path {
     Path::from(prefix.trim_matches('/')).join("changes")
 }
 
+fn scope_folder(base: &Path, scope: &str) -> object_store::Result<Path> {
+    Ok(Path::parse(format!("{base}/{scope}"))?)
+}
+
 fn key_parts(file: &str) -> Option<(i64, &str)> {
     let (digits, id) = file.split_once('-')?;
     (digits.len() == 20
@@ -537,7 +542,7 @@ impl Change {
     }
 
     fn folder(&self) -> object_store::Result<Path> {
-        Ok(Path::parse(format!("{}/{}", self.base, self.scope))?)
+        scope_folder(&self.base, &self.scope)
     }
 
     async fn start(&self, target: &str) -> Result<Option<Path>, String> {

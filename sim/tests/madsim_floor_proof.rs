@@ -605,6 +605,7 @@ async fn discover(
         sum: |id| sum(id, 0),
         rng: Rng::new(seed),
         listings: 0,
+        gate: None,
     };
     let result = {
         let restores = Restores::of(&view).with_fault(fault);

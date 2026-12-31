@@ -428,6 +428,9 @@ impl AppRef {
             read = tokio::time::timeout(CURRENT_WAIT, current).await.ok();
         }
         let seq = match read {
+            Some(Ok(Some(c))) if c.trial.is_some() != service.is_trial() => {
+                return (Ok(false), None);
+            }
             Some(Ok(current)) => current.map(|c| c.seq),
             _ => None,
         };
@@ -479,6 +482,12 @@ impl AppRef {
         let Some(current) = self.current().await? else {
             return Ok(false);
         };
+        if current.trial.is_some() != service.is_trial() {
+            return Err(DeployError::Deleted(format!(
+                "{} (trial changed)",
+                self.name()
+            )));
+        }
         if current.seq <= service.deploy_seq() {
             return Ok(false);
         }

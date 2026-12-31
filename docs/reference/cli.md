@@ -198,6 +198,7 @@ Usage: `wasmkeep backup restore [OPTIONS] --from <FROM> --app <APP> --bucket <BU
 | `--run <RUN>` |  | The run to restore, by its id from `backup list`. |
 | `--app <APP>` |  | The app to restore, TENANT/APP |
 | `--bucket <BUCKET>` |  | The bucket to restore into, s3://BUCKET[/PREFIX] |
+| `--trial` |  | Restore to an empty root without sealed secrets, outbound calls, alarms or schedules |
 | `--in-place` |  | Replace the state the app has there, after a backup of it in the archive (the undo run). |
 | `--abort` |  | Cancel an empty-root restore before opening; in-place restores only in prepare |
 | `--deploy <DEPLOY>` |  | Which code and secrets the app has afterwards: those in the backup, or the ones it has now. One of: backup, keep. |
@@ -524,6 +525,22 @@ Usage: `wasmkeep cluster verify [OPTIONS] --bucket <BUCKET>`
 Act on one actor of a cluster, through its bucket
 
 Usage: `wasmkeep actor [OPTIONS] <COMMAND>`
+
+#### `wasmkeep actor copies`
+
+Find copies of an actor without writing or contacting a node
+
+Usage: `wasmkeep actor copies [OPTIONS] --app <TENANT/APP> --bucket <BUCKET> <CLASS/NAME>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `<CLASS/NAME>` | | Actor address, including any later use of the name |
+| `--app <TENANT/APP>` |  | App that owns the actor |
+| `--bucket <BUCKET>` |  | Live bucket, read with LIST, HEAD and GET |
+| `--from <s3://BUCKET/PREFIX>` |  | Online backup archive, as for actor restore [alias: --archive] |
+| `--out <DIR>` |  | Parquet output and the state directory it names [alias: --feed] |
+| `--data-dir <DIR>` |  | Local data directory, to check on each node |
+| `--json` |  | Print JSON for scripts |
 
 #### `wasmkeep actor history`
 

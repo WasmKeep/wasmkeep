@@ -82,6 +82,7 @@ pub use cluster::identity::{FirstRead, first_lease_read};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use cluster::sealing::history_writers;
+pub use cluster::witness::witness_folders;
 pub use cluster::{
     ClusterConfig, ClusterPlaintext, ClusterTlsConfig, DEFAULT_HEARTBEAT, IMPLICIT_APP_NAME,
     NodeProcess, failover_wait_default, heartbeat_horizon_ms, older_nodes_advice,
@@ -124,7 +125,7 @@ pub fn history_folder(root: &StateRoot, class: &str, name: &str) -> String {
         "{}/",
         root.key(
             wasmkeep_cluster::state_root::Family::History,
-            &format!("{class}/{}", wasmkeep_storage::encode_segment(name)),
+            &history::actor_tail(class, name),
         )
     )
 }

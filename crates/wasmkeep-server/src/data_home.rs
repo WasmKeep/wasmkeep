@@ -28,6 +28,10 @@ use std::path::{Path, PathBuf};
 /// The mark, in the app's folder.
 const FILE: &str = ".served";
 
+/// In the folder of an app that is a trial ([`crate::apps::Trial`]). What a trial may not do
+/// is said by its deploy, which a start without a bucket never reads.
+const TRIAL: &str = ".trial";
+
 /// How an app was served from its folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Home {
@@ -212,6 +216,39 @@ fn clear(app_dir: &Path) -> io::Result<()> {
     }
 }
 
+/// Keeps the folder of a trial and that of the app itself apart, before a start touches
+/// `app_dir`: the data of a trial is served by nothing that may call out.
+///
+/// # Errors
+/// The folder is the other's, for the operator; or it cannot be read or marked.
+pub(crate) fn keep_trials_apart(app_dir: &Path, trial: bool) -> Result<(), String> {
+    let mark = app_dir.join(TRIAL);
+    let dir = app_dir.display();
+    let marked = mark.try_exists().map_err(|e| unread(app_dir, &e))?;
+    if marked == trial {
+        return Ok(());
+    }
+    if marked {
+        return Err(format!(
+            "{dir} holds the data of a trial, and this start is not one: it could call out and \
+             fire alarms with that data. Nothing there was changed. Give another --data-dir, or \
+             remove that directory if you are done with the trial"
+        ));
+    }
+    if holds_data(app_dir).map_err(|e| unread(app_dir, &e))? {
+        return Err(format!(
+            "{dir} holds data of the app itself, and this start is a trial of it. Nothing there \
+             was changed. Give the trial a --data-dir of its own"
+        ));
+    }
+    let made = || {
+        std::fs::create_dir_all(app_dir)?;
+        std::fs::File::create(&mark)?.sync_all()?;
+        std::fs::File::open(app_dir)?.sync_all()
+    };
+    made().map_err(|e: io::Error| format!("marking {dir} as a trial's: {e}"))
+}
+
 /// Leaves the mark of a start in `app_dir`, before it writes anything there. Data that was
 /// only there stays that: a deployed version served over it does not make it the bucket's.
 /// And a cluster's stays known as one.
@@ -284,6 +321,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_trial_and_the_app_itself_never_take_each_others_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (live, trial) = (dir.path().join("live"), dir.path().join("trial"));
+        // Before there is any data, either may begin; a trial says so at once.
+        keep_trials_apart(&live, false).unwrap();
+        assert!(!live.exists());
+        keep_trials_apart(&trial, true).unwrap();
+        for app in [&live, &trial] {
+            let why = keep_trials_apart(&trial, false).unwrap_err();
+            assert!(why.contains("holds the data of a trial"), "{why}");
+            write(app, DB);
+        }
+        let why = keep_trials_apart(&live, true).unwrap_err();
+        assert!(why.contains("of its own"), "{why}");
+        assert!(!live.join(TRIAL).exists());
+        keep_trials_apart(&live, false).unwrap();
+        keep_trials_apart(&trial, true).unwrap();
+        // It goes with the folder.
+        remove(&trial).unwrap();
+        keep_trials_apart(&trial, false).unwrap();
     }
 
     /// From before the mark: what only a cluster's node leaves tells.

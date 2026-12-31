@@ -80,7 +80,7 @@ async fn list(
 ) -> anyhow::Result<Vec<Value>> {
     let base = root(prefix);
     let folder = if let Some((t, a)) = &args.app {
-        Path::parse(format!("{base}/{}", app_scope(t, a)))?
+        scope_folder(&base, &app_scope(t, a))?
     } else if args.cluster {
         base.clone().join(CLUSTER)
     } else {
@@ -99,7 +99,7 @@ pub async fn recent(
 ) -> anyhow::Result<Vec<Value>> {
     let base = root(prefix);
     let scope = app.map_or_else(|| CLUSTER.to_owned(), |(t, a)| app_scope(t, a));
-    let folder = Path::parse(format!("{base}/{scope}"))?;
+    let folder = scope_folder(&base, &scope)?;
     let start = at
         .checked_sub_months(Months::new(13))
         .context("invalid date")?;
@@ -112,6 +112,40 @@ pub async fn recent(
         true,
     )
     .await
+}
+
+// Only the intent names the actor. Do not read outcomes or print operator names.
+pub(crate) async fn copies(
+    bucket: &Arc<dyn ObjectStore>,
+    root: &wasmkeep_cluster::state_root::StateRoot,
+    actor: &wasmkeep_runtime::ActorAddress,
+) -> anyhow::Result<crate::actor_copies::Found> {
+    let scope = app_scope(root.tenant(), root.app());
+    let folder = scope_folder(&super::root(root.prefix()), &scope)?;
+    let mut listed = bucket.list(Some(&folder));
+    let mut found = crate::actor_copies::Found::default();
+    let mut intents = Vec::new();
+    while let Some(meta) = listed.try_next().await? {
+        let Some((ms, id)) = meta.location.filename().and_then(key_parts) else {
+            continue;
+        };
+        if intents.len() == 1000 {
+            return Ok(crate::actor_copies::Found::unknown(
+                "Over 1000 intents. Check app changes.",
+            ));
+        }
+        intents.push((ms, id.to_owned(), meta));
+    }
+    for (ms, id, meta) in intents {
+        let intent = get(bucket, &meta.location, LIMIT)
+            .await?
+            .context("change disappeared")?;
+        let row = parse(&intent, ms, &id, &scope).context("unreadable change")?;
+        if row["class"] == actor.class() && row["actor"] == actor.name() {
+            found.object(&meta);
+        }
+    }
+    Ok(found)
 }
 
 async fn records(

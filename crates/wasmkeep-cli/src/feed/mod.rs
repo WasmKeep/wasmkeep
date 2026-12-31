@@ -1,6 +1,11 @@
 //! ADR 0039: one read-only poll with durable, resumable batches.
 //! Kinds describe replacement labels, incarnations and retained ancestry.
 mod compact;
+pub(crate) use compact::copies;
+const LOCK: &str = "lock";
+const STATES: &str = "_wk_states";
+const STATE_DB: &str = "state.db";
+const IDENTITY: &str = "_wk_feed.json";
 mod listing;
 mod postgres;
 pub mod rights;
@@ -189,6 +194,27 @@ async fn poll_inner(
     let keys = crate::load_secrets_keys(&args.secrets_keys)?;
     let opener = crate::history_opener(store, &root, keys).await?;
     if matches!(args.to, Target::Postgres) {
+        let app =
+            wasmkeep_server::apps::AppRef::new(store.clone(), prefix, &args.app.0, &args.app.1);
+        match app.check_not_deleted().await {
+            Err(wasmkeep_server::apps::DeployError::Deleted(_)) => {
+                eprintln!("{}", postgres::NOTHING_TO_READ);
+                return Ok(2);
+            }
+            stands => stands?,
+        }
+        // An empty deployment could be a trial whose copy has not published
+        // current yet. Only the implicit app has no deploy or restore fence.
+        if args.app.0 != "default" || args.app.1 != "default" {
+            let current = app
+                .current()
+                .await?
+                .context("cannot confirm the app has a deploy")?;
+            ensure!(
+                current.trial.is_none(),
+                "a trial cannot send a change feed to PostgreSQL"
+            );
+        }
         return postgres::poll(
             args, store, prefix, &opener, checkpoint, max_actors, max_rows,
         )
@@ -210,7 +236,7 @@ async fn poll_inner(
         .write(true)
         .create(true)
         .truncate(false)
-        .open(state_path.join("lock"))?;
+        .open(state_path.join(LOCK))?;
     lock.try_lock().context("feed state is locked")?;
     durable_directory(out_path, rights)?;
     let out = out_path.canonicalize()?;
@@ -221,7 +247,7 @@ async fn poll_inner(
     );
     // SQLite takes the rights of a database that is there, and gives them to
     // its journals: the file is created here, empty.
-    let database = state.join("state.db");
+    let database = state.join(STATE_DB);
     rights
         .options()
         .write(true)
@@ -284,13 +310,13 @@ async fn poll_inner(
             old == &binding,
             "state belongs to another bucket, app or output"
         );
-        if !out.join("_wk_feed.json").exists() {
+        if !out.join(IDENTITY).exists() {
             let reserved: i64 = db.query_row("SELECT reserved FROM feed", [], |r| r.get(0))?;
             ensure!(reserved == 0, "output identity missing after publication");
             publish_identity(&out, &binding, rights)?;
         }
         ensure!(
-            std::fs::read_to_string(out.join("_wk_feed.json"))? == binding,
+            std::fs::read_to_string(out.join(IDENTITY))? == binding,
             "output identity differs from state"
         );
     } else {
@@ -375,7 +401,7 @@ async fn poll_inner(
     {
         // Both scans use the bucket's byte ordering, including the slash after
         // each class/name. Only one recorded head is held ahead of the listing.
-        let scan = Connection::open(state.join("state.db"))?;
+        let scan = Connection::open(state.join(STATE_DB))?;
         let mut statement = scan.prepare("SELECT class || '/' || name || '/', class, generation, txid, identity, label, kind, incarnation FROM heads ORDER BY class || '/' || name || '/'")?;
         let mut rows = statement.query([])?;
         let saved = next_saved(&mut rows)?;
@@ -540,10 +566,7 @@ fn commit_batch_inner(
     }
     let mut column_updates = Vec::new();
     for ((class, table), actors) in tables {
-        let dir = out
-            .join("tables")
-            .join(encode_segment(&class))
-            .join(encode_segment(&table));
+        let dir = class_folder(out, &class).join(encode_segment(&table));
         durable_directory(&dir, rights)?;
         let previous = db
             .prepare("SELECT name,kind FROM columns WHERE class=?1 AND table_name=?2")?
@@ -570,7 +593,7 @@ fn commit_batch_inner(
         }
     }
     checkpoint("data_complete")?;
-    let states_dir = out.join("_wk_states");
+    let states_dir = out.join(STATES);
     durable_directory(&states_dir, rights)?;
     let states = changed.iter().map(|c| &c.state).collect::<Vec<_>>();
     writer::write_states(
@@ -774,7 +797,7 @@ fn publish_identity(out: &std::path::Path, binding: &str, rights: Rights) -> any
     file.write_all(binding.as_bytes())?;
     file.sync_all()?;
     drop(file);
-    tempfile::TempPath::try_from_path(partial)?.persist_noclobber(out.join("_wk_feed.json"))?;
+    tempfile::TempPath::try_from_path(partial)?.persist_noclobber(out.join(IDENTITY))?;
     std::fs::File::open(out)?.sync_all()?;
     Ok(())
 }
@@ -818,10 +841,7 @@ fn recover(out: &std::path::Path, committed: u64) -> anyhow::Result<()> {
             let seq: u64 = stem.parse().context("invalid feed sequence")?;
             if partial
                 || (seq > committed
-                    && !out
-                        .join("_wk_states")
-                        .join(format!("{seq:020}.parquet"))
-                        .exists())
+                    && !out.join(STATES).join(format!("{seq:020}.parquet")).exists())
             {
                 std::fs::remove_file(&path)?;
                 std::fs::File::open(dir)?.sync_all()?;
@@ -837,7 +857,11 @@ fn recover(out: &std::path::Path, committed: u64) -> anyhow::Result<()> {
         }
     }
     sweep(&out.join("tables"), out, committed)?;
-    sweep(&out.join("_wk_states"), out, committed)
+    sweep(&out.join(STATES), out, committed)
+}
+
+fn class_folder(out: &std::path::Path, class: &str) -> PathBuf {
+    out.join("tables").join(encode_segment(class))
 }
 
 /// The name of an actor as the bucket lists it, which is how the recorded heads
@@ -877,7 +901,7 @@ fn recover_visible(
         record::RowAccessor,
     };
     forget_unlisted(db)?;
-    let dir = out.join("_wk_states");
+    let dir = out.join(STATES);
     if !dir.exists() {
         return Ok(());
     }
@@ -915,9 +939,7 @@ fn recover_visible(
             }
         }
         for (class, table) in tables {
-            let file = out
-                .join("tables")
-                .join(encode_segment(&class))
+            let file = class_folder(out, &class)
                 .join(encode_segment(&table))
                 .join(format!("{seq:020}.parquet"));
             let reader = SerializedFileReader::new(std::fs::File::open(file)?)?;

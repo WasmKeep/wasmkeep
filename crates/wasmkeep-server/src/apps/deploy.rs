@@ -71,6 +71,7 @@ impl AppRef {
         read: Option<UpdateVersion>,
         version: &str,
         seq: u64,
+        trial: Option<Box<super::Trial>>,
     ) -> Result<(), DeployError> {
         let mode = match read {
             None => PutMode::Create,
@@ -86,6 +87,7 @@ impl AppRef {
             seq,
             marked: true,
             rooted: true,
+            trial,
         }
         .format();
         let body = PutPayload::from(body.into_bytes());
@@ -204,7 +206,7 @@ impl AppRef {
         runtime: &Runtime,
         changes: Changes,
     ) -> Result<Deployed, DeployError> {
-        self.write(runtime, changes, None, &mut |_| true).await
+        Box::pin(self.write(runtime, changes, None, &mut |_| true)).await
     }
 
     /// [`Self::deploy_changes`], showing `plan` what the deploy changes
@@ -1141,7 +1143,11 @@ impl AppRef {
                 marker.switching(&version, seq);
             }
             self.step(Step::Switching);
-            if let Err(e) = self.swap_current(read.map(|(_, v)| v), &version, seq).await {
+            let trial = read.as_ref().and_then(|(c, _)| c.trial.clone());
+            if let Err(e) = self
+                .swap_current(read.map(|(_, v)| v), &version, seq, trial.clone())
+                .await
+            {
                 // The write may have landed without its answer, or have been
                 // answered as a conflict with itself once the client sent it
                 // again. `current` tells: only this command makes this id.
@@ -1252,6 +1258,7 @@ impl AppRef {
                 // Rooted (ADR 0022), so marked.
                 marked: true,
                 rooted: true,
+                trial,
             });
         }
     }

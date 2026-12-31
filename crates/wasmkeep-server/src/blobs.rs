@@ -34,9 +34,10 @@ use wasmkeep_wit::wasmkeep::actor::blobs::{BlobError, BlobInfo, Condition};
 
 pub use downloads::{DEFAULT_OPEN_DOWNLOADS, limit_open_downloads};
 pub(crate) use keys::Namespace;
-pub use keys::epoch;
+pub use keys::{actor_folder, epoch};
 pub use late::{FileRequests, Proven};
 use sealed::NodeLinks;
+pub use sweep::sweep_folder;
 
 /// A whole file through `get` or `put`, as a call's body: 16 MiB.
 pub(crate) const MAX_BUFFERED: u64 = 16 * 1024 * 1024;

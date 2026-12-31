@@ -434,12 +434,17 @@ fn check_actor(root: &StateRoot, class: &str, name: &str) -> Result<(), InvalidI
     Ok(())
 }
 
+/// Folder shared by a request, its outcome and any staged data.
+pub fn request_folder(root: &StateRoot, family: Family, class: &str, name: &str) -> String {
+    root.key(family, &format!("{class}/{}", hex(name.as_bytes())))
+        .into()
+}
+
 fn delete_key(root: &StateRoot, class: &str, name: &str, id: &str) -> String {
-    root.key(
-        Family::Deletes,
-        &format!("{class}/{}/{id}", hex(name.as_bytes())),
+    format!(
+        "{}/{id}",
+        request_folder(root, Family::Deletes, class, name)
     )
-    .into()
 }
 
 /// Checked key for a restore request (exactly 16 lowercase hex digits).
@@ -527,11 +532,10 @@ pub async fn restore_pending<K: Keys>(
 }
 
 fn restore_key(root: &StateRoot, class: &str, name: &str, id: &str) -> String {
-    root.key(
-        Family::Restores,
-        &format!("{class}/{}/{id}", hex(name.as_bytes())),
+    format!(
+        "{}/{id}",
+        request_folder(root, Family::Restores, class, name)
     )
-    .into()
 }
 
 fn move_key(root: &StateRoot, class: &str, name: &str, target: &str, id: Option<&str>) -> String {
@@ -539,11 +543,10 @@ fn move_key(root: &StateRoot, class: &str, name: &str, target: &str, id: Option<
         Some(id) => format!("{target}.{id}"),
         None => target.to_owned(),
     };
-    root.key(
-        Family::Moves,
-        &format!("{class}/{}/{last}", hex(name.as_bytes())),
+    format!(
+        "{}/{last}",
+        request_folder(root, Family::Moves, class, name)
     )
-    .into()
 }
 
 /// The move requests that count, one per actor (ADR 0017), and the others,

@@ -25,7 +25,8 @@ mod batched;
 #[cfg(test)]
 mod snapshot_tests;
 pub use batched::{
-    BoundaryChanges, BoundaryPlan, DEFAULT_SEGMENT_BYTES, WalBoundary, estimated_segment_bytes,
+    BoundaryChanges, BoundaryPlan, CaptureReader, DEFAULT_SEGMENT_BYTES, WalBoundary,
+    estimated_segment_bytes,
 };
 
 const WAL_HEADER: usize = 32;
@@ -172,6 +173,44 @@ pub struct WalCapture {
     running: (u32, u32),
     session: u64,
     scan: batched::BoundaryScan,
+    /// The batched hold under which a [`CaptureReader`] may capture, and the byte cap of
+    /// what it plans. `None`: nobody but the connection captures.
+    reader: Option<(std::sync::Weak<()>, u64)>,
+    /// How far the log is committed, as the connection last saw it: what every
+    /// scan for commits ends at.
+    limit: Limit,
+    /// The wal-index's count of commits as of the captured position, once known.
+    change: Option<u32>,
+}
+
+/// What a scan for commits takes for committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Limit {
+    /// The file alone: salts and the checksum chain. Wrong after a commit that
+    /// failed once its frames were written; only for a log no connection of
+    /// this process writes (tests and tools on a file).
+    #[default]
+    File,
+    /// The connection's wal-index header ([`crate::wal_index`]).
+    Index(crate::wal_index::WalIndex),
+    /// The connection has no wal-index header to read: a commit found in the
+    /// file cannot be told from one that failed.
+    Unknown,
+}
+
+/// How far a scan from a position goes.
+#[derive(Debug, Clone, Copy)]
+enum Reach {
+    /// Nothing was committed after the position.
+    Nothing,
+    /// As far as the file's frames chain.
+    File,
+    /// As [`Self::File`], and a commit found there is not to be trusted.
+    Unknown,
+    /// Exactly to the end of the wal-index's last frame, at this offset.
+    To(u64, crate::wal_index::WalIndex),
+    /// The log was restarted behind the position: its header says how.
+    Restarted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,7 +271,108 @@ impl WalCapture {
             header: None,
             running: (0, 0),
             scan: batched::BoundaryScan::default(),
+            reader: None,
+            limit: Limit::File,
+            change: None,
         })
+    }
+
+    /// The connection's view of how far the log is committed, before a scan.
+    pub(crate) fn set_limit(&mut self, limit: Limit) {
+        self.limit = limit;
+    }
+
+    /// Takes the wal-index's count of commits as the captured position's:
+    /// call with every commit captured (a capture just started).
+    pub(crate) fn note_change(&mut self) {
+        if let Limit::Index(index) = self.limit {
+            self.change = Some(index.change);
+        }
+    }
+
+    /// How far a scan from `offset` goes, where the running checksum is
+    /// `running` under `header` and the wal-index counted `change` commits.
+    fn reach(
+        &self,
+        offset: u64,
+        header: Option<WalHeader>,
+        running: (u32, u32),
+        change: Option<u32>,
+    ) -> Result<Reach, CaptureError> {
+        let index = match self.limit {
+            Limit::File => return Ok(Reach::File),
+            Limit::Unknown => return Ok(Reach::Unknown),
+            Limit::Index(index) => index,
+        };
+        let frame = (FRAME_HEADER as u64) + u64::from(self.page_size);
+        let consumed = offset.saturating_sub(WAL_HEADER as u64) / frame;
+        let last = u64::from(index.mx_frame);
+        // A log restarted by SQLite after a checkpoint that moved everything
+        // has new salts, and frames from its start again once one is written.
+        if header.is_some_and(|h| h.salt != index.salt) {
+            if last > 0 {
+                return Ok(Reach::Restarted);
+            }
+            // The index has begun the new log and nothing is in it: whatever the
+            // file still holds after the position, a commit that failed left it.
+            return match change {
+                Some(c) if c != index.change => Err(CaptureError::Lost(GONE)),
+                _ => Ok(Reach::Nothing),
+            };
+        }
+        if last < consumed {
+            return Err(CaptureError::Lost("the log was emptied behind the capture"));
+        }
+        if last == consumed {
+            // Commits the count has and the log has not were checkpointed away
+            // by someone else before they were captured.
+            if change.is_some_and(|c| c != index.change) {
+                return Err(CaptureError::Lost(GONE));
+            }
+            if consumed > 0 && running != index.frame_sum {
+                return Err(CaptureError::Lost("the log differs from its index"));
+            }
+            return Ok(Reach::Nothing);
+        }
+        Ok(Reach::To(WAL_HEADER as u64 + last * frame, index))
+    }
+
+    /// Whether a scan that was to reach `reach` did: `found` is where its last
+    /// commit ends, the running checksum there and the database's size after
+    /// it; it passed `commits` commit frames from a position where the
+    /// wal-index counted `change`. Returns the count at its end.
+    fn arrived(
+        reach: Reach,
+        found: Option<(u64, (u32, u32), u32)>,
+        commits: u32,
+        change: Option<u32>,
+    ) -> Result<Option<u32>, CaptureError> {
+        match (reach, found) {
+            (Reach::To(end, index), Some((offset, running, pages))) => {
+                if offset != end || running != index.frame_sum || pages != index.pages {
+                    return Err(CaptureError::Lost("the log differs from its index"));
+                }
+                // Each commit counts once and has at least one commit frame
+                // (more where SQLite pads the log to a sector's end).
+                let counted = change.map(|c| index.change.wrapping_sub(c));
+                if counted.is_some_and(|n| n == 0 || n > commits) {
+                    return Err(CaptureError::Lost(GONE));
+                }
+                Ok(Some(index.change))
+            }
+            (Reach::To(..), None) => Err(CaptureError::Lost(
+                "the log does not hold what its index says",
+            )),
+            (Reach::Unknown, Some(_)) => Err(CaptureError::Lost(
+                "a commit in the log, and no wal-index to say that it is one",
+            )),
+            // The file still has the header from before the restart: nothing
+            // was written since, so nothing in it is new.
+            (Reach::Restarted, Some(_)) => {
+                Err(CaptureError::Lost("the log differs from its index"))
+            }
+            _ => Ok(change),
+        }
     }
 
     /// The database checksum as of the last capture.
@@ -285,37 +425,59 @@ impl WalCapture {
         if self.has_pending_boundaries() {
             return Err(CaptureError::BoundariesPending);
         }
+        let reach = self.reach(self.offset, self.header, self.running, self.change)?;
+        if matches!(reach, Reach::Nothing) {
+            return Ok(None);
+        }
+        let Some((changes, found, commits)) = self.capture_to(reach)? else {
+            Self::arrived(reach, None, 0, self.change)?;
+            return Ok(None);
+        };
+        // Nothing is consumed before the scan is known to have ended where
+        // the wal-index says the log ends.
+        self.change = Self::arrived(reach, Some(found), commits, self.change)?;
+        Ok(Some(self.consume(changes, found)))
+    }
+
+    /// Scans from the captured position as far as `reach` says, and reads the
+    /// newest version of each committed page. Consumes nothing.
+    #[allow(clippy::type_complexity)]
+    fn capture_to(
+        &self,
+        reach: Reach,
+    ) -> Result<Option<(Scanned, (u64, (u32, u32), u32), u32)>, CaptureError> {
         let io = |source| CaptureError::Io {
             path: self.wal_path.to_path_buf(),
             source,
         };
+        let (mut offset, mut running, mut header) = (self.offset, self.running, self.header);
         let mut file = match File::open(&self.wal_path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.offset == 0 => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && offset == 0 => {
                 return Ok(None);
             }
             Err(e) => return Err(io(e)),
         };
         let len = file.metadata().map_err(io)?.len();
-        if len < self.offset {
+        if len < offset {
             return Err(CaptureError::Lost("the WAL shrank"));
         }
-        if self.offset == 0 {
+        if offset == 0 {
             if len < WAL_HEADER as u64 {
                 return Ok(None);
             }
             let mut h = [0u8; WAL_HEADER];
             file.read_exact(&mut h).map_err(io)?;
-            let header = parse_header(&h, self.page_size)?;
-            self.running = checksum(header.big_endian, (0, 0), &h[..24]);
-            if self.running != (be32(&h[24..]), be32(&h[28..])) {
+            let read = parse_header(&h, self.page_size)?;
+            running = checksum(read.big_endian, (0, 0), &h[..24]);
+            if running != (be32(&h[24..]), be32(&h[28..])) {
                 // A header still being written; try again after the next commit.
                 return Ok(None);
             }
-            self.header = Some(header);
-            self.offset = WAL_HEADER as u64;
+            header = Some(read);
+            offset = WAL_HEADER as u64;
         }
-        let Some(header) = self.header else {
+        let Some(header) = header else {
             return Err(CaptureError::Lost("no WAL header"));
         };
         // A WAL restarted by someone else has a new header with new salts.
@@ -332,19 +494,30 @@ impl WalCapture {
             }
             return Err(CaptureError::Lost("the WAL header changed"));
         }
+        if let Reach::To(_, index) = reach
+            && index.salt != header.salt
+        {
+            return Err(CaptureError::Lost("the log differs from its index"));
+        }
 
         // Frame by frame: memory holds one frame, plus where the newest
         // version of each page is, never the whole WAL.
         let size = self.page_size as usize;
         let mut reader = std::io::BufReader::with_capacity((FRAME_HEADER + size) * 16, &mut file);
-        reader.seek(SeekFrom::Start(self.offset)).map_err(io)?;
+        reader.seek(SeekFrom::Start(offset)).map_err(io)?;
         let mut f = vec![0u8; FRAME_HEADER + size];
-        let mut running = self.running;
         // Page number -> offset of its page data in the WAL.
         let mut pending: BTreeMap<u32, u64> = BTreeMap::new();
         let mut committed: Option<Committed> = None;
-        let mut at = self.offset;
-        while at + f.len() as u64 <= len {
+        let mut commits = 0u32;
+        let mut at = offset;
+        // Frames after the wal-index's last are not committed, whatever
+        // their salts and checksums say: a commit that failed left them.
+        let end = match reach {
+            Reach::To(end, _) => end.min(len),
+            _ => len,
+        };
+        while at + f.len() as u64 <= end {
             if let Err(e) = reader.read_exact(&mut f) {
                 if e.kind() == std::io::ErrorKind::UnexpectedEof {
                     break;
@@ -367,6 +540,7 @@ impl WalCapture {
                 let mut pages = committed.take().map(|c| c.0).unwrap_or_default();
                 pages.append(&mut pending);
                 committed = Some((pages, commit, at, running));
+                commits = commits.wrapping_add(1);
             }
         }
         drop(reader);
@@ -389,7 +563,20 @@ impl WalCapture {
         if crate::faults::take("capture") {
             return Err(io(std::io::Error::other("injected failure")));
         }
+        Ok(Some((
+            (data, commit, Some(header)),
+            (consumed_to, running, commit),
+            commits,
+        )))
+    }
 
+    /// Moves the captured position over what [`Self::capture_to`] read.
+    fn consume(
+        &mut self,
+        (data, commit, header): Scanned,
+        (consumed_to, running, _): (u64, (u32, u32), u32),
+    ) -> Changes {
+        self.header = header;
         let pre_apply = self.db;
         let lock = lock_pgno(self.page_size);
         // The database shrank: pages past the end leave the checksum.
@@ -411,13 +598,13 @@ impl WalCapture {
         }
         self.offset = consumed_to;
         self.running = running;
-        Ok(Some(Changes {
+        Changes {
             commit,
             page_size: self.page_size,
             pages: out,
             pre_apply,
             post_apply: self.db,
-        }))
+        }
     }
 
     /// Every page of the main file, which must be up to date (just
@@ -519,6 +706,11 @@ impl WalCapture {
 /// newest version), the database size, where they end, and the running
 /// checksum there.
 type Committed = (BTreeMap<u32, u64>, u32, u64, (u32, u32));
+/// The newest version of each committed page, the database's size after the
+/// last commit, and the log's header.
+type Scanned = (BTreeMap<u32, Vec<u8>>, u32, Option<WalHeader>);
+
+const GONE: &str = "commits left the log before they were captured";
 
 fn be32(b: &[u8]) -> u32 {
     u32::from_be_bytes([b[0], b[1], b[2], b[3]])

@@ -88,6 +88,9 @@ pub(super) struct Held {
     /// The tenure as `wasmkeep_witness_tenures` counts it (ADR 0046), once
     /// restored: dropped with the hold.
     tenure: Option<std::sync::Arc<crate::replica::TenureMark>>,
+    /// The replica's count of events not acknowledged, read without its
+    /// lock: the upload task has the replica oftener than the mailbox.
+    marked: Option<crate::replica::Unacknowledged>,
 }
 
 impl Held {
@@ -101,6 +104,7 @@ impl Held {
             capture: None,
             peer_held: false,
             tenure: None,
+            marked: None,
         }
     }
 
@@ -153,6 +157,7 @@ impl Held {
     /// acknowledging on a witness if `peer_held` (ADR 0046).
     pub(super) fn restored(&mut self, replica: SharedReplica, peer_held: bool) {
         debug_assert!(self.replica.is_none(), "a hold restored twice");
+        self.marked = replica.try_lock().ok().map(|r| r.unacknowledged());
         self.replica = Some(replica);
         self.peer_held = peer_held;
     }
@@ -337,14 +342,17 @@ impl Held {
     /// strict-shaped hold acknowledges each event before the next starts
     /// (at the bucket or on its witness): none.
     /// A batched one's replica counts them (marked and uncaptured, and in
-    /// flight); one in use at the moment counts as one.
+    /// flight), in a count read without its lock, so that a replica the
+    /// upload task has at the moment still tells how many.
     fn unacknowledged(&self) -> u64 {
         if self.strict_shaped() {
             return 0;
         }
-        match &self.replica {
-            None => 0,
-            Some(r) => r.try_lock().map_or(1, |r| r.unacknowledged_events()),
+        match (&self.marked, &self.replica) {
+            (_, None) => 0,
+            (Some(marked), Some(_)) => marked.events(),
+            // Restored while in use, which nothing does: one, as before.
+            (None, Some(r)) => r.try_lock().map_or(1, |r| r.unacknowledged_events()),
         }
     }
 }

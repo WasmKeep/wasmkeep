@@ -10,7 +10,7 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["serialize"] }
 rustix.workspace = true
 thiserror.workspace = true
 sha2.workspace = true

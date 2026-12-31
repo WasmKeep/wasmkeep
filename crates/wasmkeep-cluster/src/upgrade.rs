@@ -462,6 +462,12 @@ pub const FORMATS: &[Format] = &[
         "malformed_job_lines_name_the_job",
     ),
     row(
+        "wasmkeep-trial 1",
+        m(0, 30),
+        Rule::Gate(&[]),
+        "trial_current_requires_the_run_and_time",
+    ),
+    row(
         "current",
         m(0, 4),
         Rule::Frozen,

@@ -62,7 +62,7 @@ pub use manifest::{
     AllowConnection, CONNECTION_KINDS, Changes, Connection, Current, DEFAULT_POOL,
     DEFAULT_TRANSACTION_TIMEOUT_MS, DeployedVersion, FrontChange, MAX_ALLOW_CONNECTION, MAX_BYTES,
     MAX_CONNECTIONS, MAX_MASTER_NAME, MAX_POOL, MAX_POOL_TOTAL, MAX_ROWS,
-    MAX_TRANSACTION_TIMEOUT_MS, Manifest, Part, Pooler, RedisMode, StartupSnapshot, Version,
+    MAX_TRANSACTION_TIMEOUT_MS, Manifest, Part, Pooler, RedisMode, StartupSnapshot, Trial, Version,
     VersionFront, allow_connection_from_text, allow_connection_text, format_config,
 };
 #[cfg(test)]
@@ -1406,6 +1406,10 @@ impl AppRef {
     /// Load the already selected deploy without rereading `current`. Its sequence
     /// remains paired with the manifest and components in that version directory.
     pub async fn deployed_version(&self, current: Current) -> Result<DeployedVersion, DeployError> {
+        // A server may have waited for its first deploy since before the fence.
+        if current.trial.is_some() {
+            self.check_not_deleted().await?;
+        }
         let version = self.version(&current.version).await?;
         version
             .manifest

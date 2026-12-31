@@ -21,7 +21,7 @@ async fn exists(store: &Arc<dyn ObjectStore>, key: &object_store::path::Path) ->
 
 /// Waits (up to `within`) until the request at `key` is done: its key gone,
 /// its outcome `.done` written beside it.
-async fn done_within(
+pub(super) async fn done_within(
     store: &Arc<dyn ObjectStore>,
     key: &object_store::path::Path,
     within: Duration,

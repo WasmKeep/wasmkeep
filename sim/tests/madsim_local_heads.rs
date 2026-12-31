@@ -1280,6 +1280,7 @@ async fn restored(hold: &Hold, keys: &[String]) -> Option<Position> {
         sum: |id: SegmentId| id.txid * 31,
         rng: Rng::new(0),
         listings: 0,
+        gate: None,
     };
     Restores::of(&view).restore(&mut on).await.ok()?;
     view.acknowledged_head()

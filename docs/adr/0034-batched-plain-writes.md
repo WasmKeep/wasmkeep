@@ -227,6 +227,17 @@ flight wait in the WAL, uncaptured, and the next segment takes them all.
   an event: a restore therefore always gives the state after some event
   or flush point of one owner, as today (`exec-durable` already cut
   events at its call).
+  *Amended:* the scan, like strict capture's, ends at the last frame of
+  the connection's wal-index header (its frame count, running checksum,
+  database size, salts), read from the connection's own mapping, and not
+  at what the file's salts and checksums alone show. SQLite writes a
+  commit's frames before it enters them in the index; a commit that
+  fails in between (a sync, the growth of the `-shm` file, memory) is
+  rolled back and leaves frames that look committed, which the next
+  commit overwrites at the same place. A log that does not reach the
+  index's last frame, or whose commits the index counted and the log no
+  longer holds (someone else's checkpoint), is a lost capture, never
+  "nothing new".
 - **Capture when the uploader is idle.** At a boundary, if nothing is in
   flight and something is uncaptured, the node captures up to the last
   boundary within the byte cap, encodes the segment at the next txid on
@@ -389,7 +400,11 @@ trip at the time and `e` the longest event:
   starts just before the age bound commits for `e` more, its commits
   then wait for the segment in flight. The node does not cut it short;
   a class with long events and a tight loss bound flushes inside them
-  (section 4);
+  (section 4). (Amended 2026-12-30, [ADR 0067](0067-answers-held-until-their-write-is-durable.md#as-built):
+  the `e` is now the rest of the write's own event only. Once an event
+  has ended, its commits go up when the segment in flight lands,
+  whatever event runs then, because the task that uploads captures
+  them itself);
 - at worst, under a bucket that stalls, the writes committed from
   about `r` before the stall began (the segment then in flight) to
   `--max-unsent-age + 2e` after it: rule 1 counts from the oldest

@@ -53,6 +53,9 @@ impl ActorService {
         if op == "run" && (body.is_empty() || body.len() > 128) {
             return Err("request id must contain 1 to 128 UTF-8 bytes".into());
         }
+        if op == "run" && self.inner.trial {
+            return Err("this app is a trial: its schedules are off, and a job is not run".into());
+        }
         if op == "run" && self.inner.no_alarms {
             return Err("this node cannot run a job with --no-alarms".into());
         }

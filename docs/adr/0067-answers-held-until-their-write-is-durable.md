@@ -1,7 +1,9 @@
 # 0067. Answers held until their write is durable
 
-- Status: proposed, 2026-12-29. **Nothing is built.** There is a model of it, `sim/tests/madsim_gated.rs`, and it
-  [changed the design](#what-the-model-changed). The code comes in 0.28 at the earliest.
+- Status: proposed, 2026-12-29. **Its first step is built** (2026-12-30): the capture by the upload task of
+  [section 4](#4-a-capture-does-not-wait-for-the-running-event), for `batched` classes, [as written below](#as-built). The mode
+  `gated` and the held answers are not built. There is a model of it, `sim/tests/madsim_gated.rs`, and it
+  [changed the design](#what-the-model-changed).
 - Issue: [#816](https://github.com/WasmKeep/wasmkeep/issues/816)
 - Follows: [ADR 0007](0007-replication-protocol.md) (the acknowledgement rule),
   [ADR 0034](0034-batched-plain-writes.md) (one segment in flight; it reserved the name
@@ -175,6 +177,54 @@ actor next looks.
 This part is useful alone. In a `batched` class it takes the longest event out of the loss
 bound: `2r` in place of `2r + e` (ADR 0034, section 3).
 
+#### As built
+
+For `batched` classes, encrypted ones included (a segment is sealed where it is captured, which needs
+neither the connection nor the mailbox). Nothing to set, no new mode, no stored form, no change of an
+interface. `strict` and `peer-held` classes never reach this code.
+
+- **The task that waited for a segment takes the next one.** When the segment lands, and the bucket has
+  it, the task claims the outcome, moves the acknowledged head in memory, plans the boundaries marked
+  since, reserves their room in the node's budget and puts the next segment in flight. That is one step
+  under the replica's lock, and nothing in it waits. Then, with no lock of the replica, on a blocking
+  thread, it reads the frames, encodes, seals and starts the upload.
+- **It acknowledges nothing.** The sidecar and the waiters of a flush stay with the mailbox, which finds
+  the sidecar due at its next step, as after an apply that was cut. A wait of the mailbox is ready at once while a
+  sidecar is due, and a flush with nothing to wait for writes it before it answers. So a barrier waits as before, and a
+  hold that ended can leave a PUT under way, as before, but nobody who records it.
+- **What it cannot take at once, it leaves to the mailbox,** which captures as before: no room in the
+  budget now, a periodic snapshot due (it starts at an idle uploader), the connection at work on the
+  capture, a boundary the replica was not told of yet, a failed or abandoned segment.
+- **The sums are not the task's own.** The text above says the task keeps them. In the code the capture
+  (the position in the log, the page sums, the marks) is one object behind one lock, shared by the
+  connection and the task's reader. The connection still scans and marks; the reader only plans and
+  captures marked boundaries, so it never reads a frame above one, nor an open or rolled back
+  transaction. What is committed is decided at the mark, by the connection, from its wal-index header
+  (ADR 0034, section 3, amended): the reader has no connection and takes only marked prefixes.
+- **The event's end looks at the database first, then at the replica.** The task puts a segment in
+  flight, under the replica's lock, before it takes its events out of the database's marks. So an
+  event the first look no longer finds marked is in flight or acknowledged at the second, and an event
+  over the cap is waited for whichever of the two captured it.
+- **A hold that is given up waits for no capture.** Whether commits follow the last mark is asked
+  without waiting for the task's read; while it reads, the answer is "cannot tell", counted as one
+  event more. The count of events not acknowledged is kept beside the marks and read without the
+  replica's lock.
+- **The checkpoint** holds that lock from its look for uncaptured commits to the new log, and so does
+  the close of the database under a hold that lives; once the hold is over the close does not wait.
+  It is refused while any commit is not captured, marked or not: stricter
+  than the sentence above, and as before. After its reads a capture checks that the log is still the
+  one that was marked.
+- **A reader is of one hold.** It captures nothing once the hold's token is dropped (which every end of
+  a hold does first), batched capture ended at a barrier, the capture started again or the database
+  closed. A hold that ends while a capture reads gets an error from it, and nothing is uploaded.
+
+**What the bound is now.** A write of an event that has ended, or that flushed, goes up when the
+segment in flight lands: `2r`, whatever runs then. Measured on two nodes with uploads of 300 ms and a
+5 s event behind the write: 5.3 s before, 0.61 s after
+(`a_write_behind_a_long_event_goes_up_within_two_uploads`). A commit of an event that still runs is not
+marked before its end, so it waits for that end as before: marks where an answer is set come with the
+next step. Where the task leaves a capture to the mailbox, the bound is the one of before.
+
 ### 5. Bounds
 
 - The rules for starting an event stay (ADR 0034, section 3): 500 ms of age, one full
@@ -320,7 +370,7 @@ anybody. If the hold is lost, the version is given again, and nobody knew the fi
 ## The smallest first step
 
 1. **The capture leaves the mailbox** ([section 4](#4-a-capture-does-not-wait-for-the-running-event)),
-   for `batched` classes. No new mode, nothing to ask for. Useful alone.
+   for `batched` classes. No new mode, nothing to ask for. Useful alone. **Built,** [as written there](#as-built).
 2. **`gated`, with answers held and nothing else.** All other ways out flush in place. This is
    the first step that answers the issue. A shard of a key-value store, a counter, a ledger
    and a queue that is polled only answer, and get all of it. A room gets nothing yet.
@@ -342,7 +392,10 @@ One case is left, an answer set inside a transaction: section 1 has the rule for
 
 It is written: `sim/tests/madsim_gated.rs`, on three nodes and two actors. It calls the server's code for the node lease and its fences,
 the acknowledgement under a hold's cell, the choice of what a restore reads, the keys and the alarm entries. The gate, the upload task that
-captures and the order of a hold's end are written in the model, because the server has none yet. When they are built, the model has to call them.
+captures and the order of a hold's end are written in the model, because the server had none. When they are built, the model has to call them.
+(The upload task's capture is built now, and the model cannot call it: the simulations link the cluster crate only, and the capture is
+file reads of SQLite's log under the server's own runtime. It is tested on the real code instead, in the storage, the replica, the
+actor's state and on two nodes.)
 It has no snapshots, no frames of the log, no checkpoint and no transaction inside an event. The sharded map's fourth kind (below) is not written.
 
 At 20,000 seeds (release build, 2026-12-29) the five checks held and every order below occurred. Each broken rule was found within the first 18 seeds.

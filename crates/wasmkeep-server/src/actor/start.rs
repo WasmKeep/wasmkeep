@@ -24,6 +24,10 @@ fn prepared<T>(
 }
 
 impl ActorService {
+    pub(crate) fn is_trial(&self) -> bool {
+        self.inner.trial
+    }
+
     /// The tenant, app and node id this node's metrics page names
     /// ([`crate::metrics::render_for`]).
     pub fn metrics_identity(&self) -> &crate::metrics::Identity {
@@ -53,13 +57,13 @@ impl ActorService {
         classes: Vec<(String, Component, Vec<u8>)>,
         snapshot: crate::apps::StartupSnapshot,
     ) -> Result<Self, Error> {
-        Self::from_deployed(
+        Box::pin(Self::from_deployed(
             runtime,
             config,
             classes,
             snapshot,
             wasmkeep_cluster::membership::RUNS_JOBS.then(scheduler::component_bytes),
-        )
+        ))
         .await
     }
 
@@ -76,6 +80,12 @@ impl ActorService {
             .manifest
             .check_job_sequence(snapshot.current.seq)
             .map_err(Error::Config)?;
+        if let Some(trial) = &snapshot.current.trial {
+            tracing::info!(tenant = %config.tenant, app = %config.app, "trial of {}", trial.run);
+            config.no_alarms = true;
+            config.egress.trial = true;
+            config.connect.trial = true;
+        }
         config.deploy_seq = snapshot.current.seq;
         let scheduler = if let Some(bytes) = scheduler_bytes {
             let compiled = match config.component_cache.clone() {
@@ -255,6 +265,8 @@ impl ActorService {
             c.data_dir_held = held;
             crate::data_home::before_a_cluster(&app_dir).map_err(Error::LocalLayout)?;
         }
+        crate::data_home::keep_trials_apart(&app_dir, config.egress.trial)
+            .map_err(Error::LocalLayout)?;
         // The data directory's marker first: a layout written by a later
         // version refuses the start before anything reads it.
         crate::local_layout::mark(&config.storage.data_dir)?;
@@ -605,6 +617,7 @@ impl ActorService {
                 app_name,
                 _shares: shares,
                 witness,
+                trial: config.egress.trial,
                 no_alarms: config.no_alarms,
                 restoring: Default::default(),
                 restore_waits: Default::default(),
@@ -701,7 +714,9 @@ impl ActorService {
             config.resident_pool.clone(),
             config.idle_memory_trim,
         );
-        if config.no_alarms {
+        if service.is_trial() {
+            tracing::info!("outbound calls, alarms and schedules are off for this trial");
+        } else if config.no_alarms {
             tracing::info!(
                 "alarms are off (--no-alarms): this node fires no alarm and sweeps none; \
                  they stay pending for a node without the flag"

@@ -699,6 +699,8 @@ stopped during it): the actor's next request, or the next pass, finishes it.
 
 ## Deleting one actor
 
+To check what remains, see [Delete a person's data](delete-a-persons-data.md).
+
 ```bash
 wasmkeep actor delete --app acme/shop cart/u-1842 --bucket s3://acme-wasmkeep/prod
 ```
@@ -742,7 +744,7 @@ Every node of the app reads the requests once per heartbeat (3 s):
   fence` makes that sooner.
 - **The delete** is the one `delete-self` writes: the database and the
   alarm go, the bucket records an empty database at the head of the
-  actor's history, and its older history is erased. A request read twice
+  actor's history, and the node tries to erase older history. A request read twice
   (its key could not be deleted, or two nodes acted) is carried out once:
   the empty database records the request. One that has ended, for whatever
   reason, deletes nothing any more. If the command answers "no such actor ...
@@ -754,8 +756,8 @@ it still counts as existing ([ADR 0010](adr/0010-who-may-create-an-actor.md))
 until its record is removed, a day after its last write
 ([ADR 0054](adr/0054-ownership-records-that-are-removed.md)):
 then the name is unknown again, as on a single node.
-A delete cannot be undone, except from a bucket that keeps old
-versions ([backup and restore](deploy/backup-and-restore.md)).
+An [older backup](deploy/backup-and-restore.md) or an old bucket version
+can bring the actor back. Repeat the delete after a restore.
 
 ## A witness with an older disk
 

@@ -71,6 +71,11 @@ const START: Duration = Duration::from_secs(60);
 const LAPSED: &str = "this node's lease ran out";
 /// What it says when somebody took its port between the choice and the start.
 const TAKEN: &str = "another program uses port";
+/// The same, where both had bound it and the other was the first to listen.
+const TAKEN_LATE: &str = "listening on 127.0.0.1:";
+/// How many ports are tried. The choice is a guess: a node takes its port a second after it,
+/// and other tests' nodes choose theirs meanwhile.
+const PORTS: u32 = 10;
 
 pub(crate) fn run(args: Args) -> anyhow::Result<()> {
     let project = project::discover(args.project.as_deref(), false, false)?
@@ -229,6 +234,8 @@ impl Home {
 struct Kit {
     project: Project,
     serve: Vec<OsString>,
+    /// The id of each of its nodes, one after the other.
+    name: String,
     bucket: Arc<Server>,
     springs: mpsc::UnboundedReceiver<Sprung>,
     secret: String,
@@ -281,6 +288,9 @@ impl Kit {
         let (target, _) = watch::channel(None);
         let url = proxy(target.subscribe()).await?;
         let heard = Arc::new(Heard::default());
+        let mut own = [0; 4];
+        getrandom::fill(&mut own).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
+        let name = format!("test-kit-{:08x}", u32::from_be_bytes(own));
         let spec = Spec {
             project: &project,
             serve: &serve,
@@ -288,6 +298,7 @@ impl Kit {
             data: &dir.path.join("data"),
             cache: &cache,
             values: &values,
+            name: &name,
             heard: &heard,
         };
         let (node, node_input, addr) = spec.start().await?;
@@ -295,6 +306,7 @@ impl Kit {
         Ok(Self {
             project,
             serve,
+            name,
             bucket,
             springs,
             secret,
@@ -640,6 +652,7 @@ impl Kit {
             data: &data,
             cache: &self.cache,
             values: &self.values,
+            name: &self.name,
             heard: &self.heard,
         };
         let (node, input, addr) = spec.start().await?;
@@ -840,6 +853,8 @@ struct Spec<'a> {
     data: &'a Path,
     cache: &'a Path,
     values: &'a [PathBuf],
+    /// The node's id, which no other kit's node has.
+    name: &'a str,
     heard: &'a Arc<Heard>,
 }
 
@@ -850,7 +865,8 @@ impl Spec<'_> {
         loop {
             tries += 1;
             match self.start_once().await {
-                Err(_) if tries < 3 && self.heard.port_taken.swap(false, Ordering::Relaxed) => {}
+                Err(_) if tries < PORTS && self.heard.port_taken.swap(false, Ordering::Relaxed) => {
+                }
                 started => return started,
             }
         }
@@ -862,7 +878,7 @@ impl Spec<'_> {
         let app = format!("{}/{}", self.project.tenant, self.project.name);
         command
             .args(["test-kit-node", "--app", &app, "--bucket", BUCKET_URL])
-            .args(["--node-id", "test-kit", "--cluster-plaintext", "accept"])
+            .args(["--node-id", self.name, "--cluster-plaintext", "accept"])
             .args(["--listen", &addr.to_string()])
             .args(["--advertise", &format!("http://{addr}")])
             .arg("--data-dir")
@@ -900,13 +916,13 @@ impl Spec<'_> {
         input.flush().await?;
         let log = node.stderr.take().context("the node's log")?;
         let heard = Arc::clone(self.heard);
-        tokio::spawn(async move {
+        let mut read = tokio::spawn(async move {
             let mut lines = BufReader::new(log).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if line.contains(LAPSED) {
                     heard.stalls.fetch_add(1, Ordering::Relaxed);
                 }
-                if line.contains(TAKEN) {
+                if line.contains(TAKEN) || line.contains(TAKEN_LATE) && line.contains("in use") {
                     heard.port_taken.store(true, Ordering::Relaxed);
                 }
                 eprintln!("{line}");
@@ -918,13 +934,18 @@ impl Spec<'_> {
         let mut said = "it does not listen".to_owned();
         loop {
             if let Some(status) = node.try_wait()? {
+                // Its last lines say whether another port helps.
+                let _ = tokio::time::timeout(Duration::from_secs(5), &mut read).await;
                 anyhow::bail!("the node ended before it was ready ({status}): its log is above");
             }
-            if let Ok(answer) = client.get(&ready).timeout(START).send().await {
-                if answer.status().is_success() {
-                    return Ok((node, input, addr));
+            match who_is_ready(&client, &ready, self.name).await {
+                Asked::Ready => return Ok((node, input, addr)),
+                Asked::Stranger => {
+                    self.heard.port_taken.store(true, Ordering::Relaxed);
+                    anyhow::bail!("another node answers at {addr}");
                 }
-                said = answer.text().await.unwrap_or_default().trim().to_owned();
+                Asked::NotYet(Some(why)) => said = why,
+                Asked::NotYet(None) => {}
             }
             anyhow::ensure!(
                 started.elapsed() < START,
@@ -933,6 +954,33 @@ impl Spec<'_> {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+}
+
+/// What a node said that was asked whether it is ready.
+#[derive(Debug, PartialEq, Eq)]
+enum Asked {
+    Ready,
+    /// Why not, if it said so.
+    NotYet(Option<String>),
+    /// It is ready, and is not the node called `name`: that of another test, which had the
+    /// same port in mind. Taken for this kit's, it would answer for an app that has nothing.
+    Stranger,
+}
+
+async fn who_is_ready(client: &reqwest::Client, ready: &str, name: &str) -> Asked {
+    let Ok(answer) = client.get(ready).timeout(START).send().await else {
+        return Asked::NotYet(None);
+    };
+    if !answer.status().is_success() {
+        let why = answer.text().await.unwrap_or_default();
+        return Asked::NotYet(Some(why.trim().to_owned()));
+    }
+    let of = answer.headers().get("x-wasmkeep-node");
+    if of.is_some_and(|of| of.as_bytes() == name.as_bytes()) {
+        Asked::Ready
+    } else {
+        Asked::Stranger
     }
 }
 
@@ -955,7 +1003,9 @@ async fn proxy(target: watch::Receiver<Option<SocketAddr>>) -> anyhow::Result<St
                     };
                     let Some(addr) = addr else { continue };
                     match tokio::net::TcpStream::connect(addr).await {
-                        Ok(node) => break node,
+                        // Not if its node died meanwhile: another test's may have the port.
+                        Ok(node) if *target.borrow() == Some(addr) => break node,
+                        Ok(_) => {}
                         // It died just now: the next one is on its way.
                         Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
                     }
@@ -972,6 +1022,36 @@ async fn proxy(target: watch::Receiver<Option<SocketAddr>>) -> anyhow::Result<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two tests at once can have the same port in mind. The node of the other one is ready
+    /// there, and is not taken for this kit's.
+    #[tokio::test]
+    async fn a_node_of_another_test_is_not_taken_for_its_own() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (status, of, wanted) in [
+            ("200 OK", "x-wasmkeep-node: test-kit-1\r\n", Asked::Ready),
+            ("200 OK", "x-wasmkeep-node: test-kit-2\r\n", Asked::Stranger),
+            ("200 OK", "", Asked::Stranger),
+            ("503 No", "", Asked::NotYet(Some("wait".into()))),
+        ] {
+            let answers = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = stream.read(&mut [0; 4096]).await.unwrap();
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\n{of}content-length: 5\r\nconnection: close\r\n\r\nwait\n"
+                );
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            };
+            let (said, ()) = tokio::join!(who_is_ready(&client, &url, "test-kit-1"), answers);
+            assert_eq!(said, wanted, "{status} {of}");
+        }
+        drop(listener);
+        let said = who_is_ready(&client, &url, "test-kit-1").await;
+        assert_eq!(said, Asked::NotYet(None));
+    }
 
     /// Two actors that work at once save in one order and in the other. Each save has
     /// its deaths all the same, and none has them twice.

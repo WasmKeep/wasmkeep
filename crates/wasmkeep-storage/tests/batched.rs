@@ -4,8 +4,8 @@
 use rusqlite::Connection;
 use std::path::Path;
 use wasmkeep_storage::wal::{
-    BoundaryChanges, CaptureError, Changes, DEFAULT_SEGMENT_BYTES, Restorer, WalCapture,
-    estimated_segment_bytes,
+    BoundaryChanges, CaptureError, Changes, DEFAULT_SEGMENT_BYTES, Restorer, WalBoundary,
+    WalCapture, estimated_segment_bytes,
 };
 use wasmkeep_storage::{ActorDb, CaptureHold, SqlValue, StateDir, Storage, StorageConfig};
 
@@ -1251,4 +1251,399 @@ fn snapshot_at_captured_refuses_a_main_file_ahead_of_the_capture() {
         c.snapshot_at_captured(),
         Err(CaptureError::Lost(_))
     ));
+}
+
+// ADR 0067, section 4: the capture by the task that uploads, beside the connection.
+
+/// One event on `db`: a committed row of `bytes` bytes, then its boundary.
+fn event(db: &mut ActorDb, bytes: usize) {
+    db.exec(&format!("INSERT INTO t VALUES (zeroblob({bytes}))"), &[])
+        .unwrap();
+    db.mark_boundary().unwrap().unwrap();
+}
+
+#[test]
+fn a_reader_captures_the_bytes_the_connection_would_capture() {
+    // Two databases given the same statements: one captured by its connection, as
+    // before, one by its reader. Every segment is the same bytes, sums and chain.
+    let (old_dir, new_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut old, old_hold) = actor(old_dir.path(), 1 << 30);
+    let (mut new, new_hold) = actor(new_dir.path(), 1 << 30);
+    let reader = new.capture_reader().unwrap();
+    let mut seed = 7;
+    let mut segments = 0;
+    for round in 0..40 {
+        for _ in 0..=next(&mut seed) % 3 {
+            let bytes = usize::try_from(next(&mut seed) % 30_000).unwrap();
+            event(&mut old, bytes);
+            event(&mut new, bytes);
+        }
+        if round % 5 == 4 {
+            let sql = "DELETE FROM t WHERE rowid % 3 = 0";
+            old.exec(sql, &[]).unwrap();
+            new.exec(sql, &[]).unwrap();
+            old.mark_boundary().unwrap().unwrap();
+            new.mark_boundary().unwrap().unwrap();
+        }
+        // The reader's plan is its connection's, and the other connection's but for the
+        // capture's session, which names the process's captures apart.
+        let plan = old.next_bounded_capture().unwrap();
+        let read = reader.try_next_bounded_capture().unwrap().unwrap();
+        assert_eq!(Some(read), new.next_bounded_capture());
+        let same = |a: WalBoundary, b: WalBoundary| {
+            WalBoundary {
+                session: b.session,
+                ..a
+            } == b
+        };
+        assert!(same(read.boundary, plan.boundary), "round {round}");
+        let by_connection = old.take_bounded_changes(plan).unwrap();
+        let by_reader = reader.take_bounded_changes(read).unwrap();
+        assert_eq!(by_reader.changes, by_connection.changes, "round {round}");
+        assert!(same(by_reader.boundary, by_connection.boundary));
+        assert_eq!(by_reader.boundaries, by_connection.boundaries);
+        assert_eq!(by_reader.oversize, by_connection.oversize);
+        segments += 1;
+        let txid = segments + 1;
+        assert_eq!(
+            by_reader.changes.to_ltx(txid, txid, 0).unwrap(),
+            by_connection.changes.to_ltx(txid, txid, 0).unwrap()
+        );
+        assert_eq!(new.captured_checksum(), old.captured_checksum());
+        if round % 9 == 8 && !old.has_pending_boundaries() {
+            // A checkpoint between two captures: the reader goes on in the new log.
+            old.checkpoint_batched_capture().unwrap();
+            new.checkpoint_batched_capture().unwrap();
+        }
+    }
+    drop((old_hold, new_hold));
+}
+
+#[test]
+fn a_reader_never_captures_above_a_marked_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut db, hold) = actor(dir.path(), 1 << 30);
+    let reader = db.capture_reader().unwrap();
+    assert_eq!(reader.try_next_bounded_capture(), Some(None));
+    event(&mut db, 20_000);
+    let marked = db.boundaries().last().unwrap();
+    // A commit of an event that has not ended, then a transaction that spills into the
+    // log and stays open.
+    db.exec("INSERT INTO t VALUES ('unmarked')", &[]).unwrap();
+    db.exec("PRAGMA cache_size=5", &[]).ok();
+    db.exec("BEGIN", &[]).unwrap();
+    db.exec("INSERT INTO t VALUES (zeroblob(1000000))", &[])
+        .unwrap();
+    let plan = reader.try_next_bounded_capture().unwrap().unwrap();
+    assert_eq!(plan.boundary, marked);
+    let got = reader.take_bounded_changes(plan).unwrap();
+    assert_eq!(got.boundary, marked);
+    assert_eq!(reader.try_next_bounded_capture(), Some(None));
+    assert!(db.has_unmarked_commits().unwrap());
+    // Rolled back, the spill is never captured; the unmarked commit is, once marked.
+    db.exec("ROLLBACK", &[]).unwrap();
+    assert_eq!(reader.try_next_bounded_capture(), Some(None));
+    let second = db.mark_boundary().unwrap().unwrap();
+    let plan = reader.try_next_bounded_capture().unwrap().unwrap();
+    assert_eq!(plan.boundary, second);
+    let got = reader.take_bounded_changes(plan).unwrap();
+    assert!(
+        got.changes.pages.len() < 10,
+        "the rolled back megabyte was captured: {} pages",
+        got.changes.pages.len()
+    );
+    assert!(!db.has_unmarked_commits().unwrap());
+    drop(hold);
+}
+
+#[test]
+fn a_checkpoint_is_refused_while_a_marked_boundary_is_not_captured_by_the_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut db, hold) = actor(dir.path(), 1 << 30);
+    let reader = db.capture_reader().unwrap();
+    event(&mut db, 20_000);
+    event(&mut db, 20_000);
+    assert!(matches!(
+        db.checkpoint_batched_capture(),
+        Err(CaptureError::BoundariesPending)
+    ));
+    let plan = reader.try_next_bounded_capture().unwrap().unwrap();
+    reader.take_bounded_changes(plan).unwrap();
+    db.checkpoint_batched_capture().unwrap();
+    // The plan of before the checkpoint names a log that is gone.
+    event(&mut db, 20_000);
+    assert!(matches!(
+        reader.take_bounded_changes(plan),
+        Err(CaptureError::Lost(_))
+    ));
+    drop(hold);
+}
+
+#[test]
+fn a_reader_captures_nothing_once_its_hold_or_its_capture_is_over() {
+    // Each way a hold ends in the storage: the reader of before captures no more.
+    type End = fn(&mut ActorDb, CaptureHold) -> Option<CaptureHold>;
+    let ends: [(&str, End); 5] = [
+        ("the hold is dropped", |_, hold| {
+            drop(hold);
+            None
+        }),
+        ("batched capture ends at a barrier", |db, hold| {
+            db.finish_batched_capture().unwrap();
+            Some(hold)
+        }),
+        ("the database forgets its hold", |db, hold| {
+            db.forget_hold_unrun();
+            Some(hold)
+        }),
+        ("the capture starts again under another hold", |db, hold| {
+            db.finish_batched_capture().unwrap();
+            drop(hold);
+            db.start_capture().unwrap();
+            let next = CaptureHold::default();
+            db.enable_batched_capture(&next).unwrap();
+            Some(next)
+        }),
+        ("another hold takes the capture", |db, hold| {
+            db.finish_batched_capture().unwrap();
+            let next = CaptureHold::default();
+            db.enable_batched_capture(&next).unwrap();
+            drop(hold);
+            Some(next)
+        }),
+    ];
+    for (name, end) in ends {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut db, hold) = actor(dir.path(), 1 << 30);
+        let reader = db.capture_reader().unwrap();
+        event(&mut db, 1000);
+        let plan = reader.try_next_bounded_capture().unwrap().unwrap();
+        reader.take_bounded_changes(plan).unwrap();
+        let kept = end(&mut db, hold);
+        db.exec("INSERT INTO t VALUES ('after')", &[]).unwrap();
+        let after = db.mark_boundary();
+        assert_eq!(reader.try_next_bounded_capture(), Some(None), "{name}");
+        if let Ok(Some(_)) = after
+            && let Some(plan) = db.next_bounded_capture()
+        {
+            assert!(
+                matches!(reader.take_bounded_changes(plan), Err(CaptureError::Sql(_))),
+                "{name}"
+            );
+            // The reader of the hold that lives now captures it.
+            let now = db.capture_reader().unwrap();
+            now.take_bounded_changes(plan).unwrap();
+        }
+        drop(kept);
+    }
+    // A closed database: nothing to read from.
+    let dir = tempfile::tempdir().unwrap();
+    let (mut db, hold) = actor(dir.path(), 1 << 30);
+    let reader = db.capture_reader().unwrap();
+    event(&mut db, 1000);
+    let plan = reader.try_next_bounded_capture().unwrap().unwrap();
+    db.forget_hold_unrun();
+    drop(db);
+    assert_eq!(reader.try_next_bounded_capture(), Some(None));
+    assert!(reader.take_bounded_changes(plan).is_err());
+    drop(hold);
+}
+
+#[test]
+fn no_reader_without_a_live_batched_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut db, hold) = actor(dir.path(), 1 << 30);
+    assert!(db.capture_reader().is_some());
+    drop(hold);
+    assert!(db.capture_reader().is_none());
+    db.forget_hold_unrun();
+    assert!(db.capture_reader().is_none());
+}
+
+/// With a capture stopped between its reads and its position: who waits for whom.
+#[cfg(feature = "fault-injection")]
+mod under_a_capture {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use wasmkeep_storage::faults::{held, hold_next, release};
+
+    const POINT: &str = "capture_read";
+
+    fn wait_held() {
+        let started = Instant::now();
+        while !held(POINT) {
+            assert!(started.elapsed() < Duration::from_secs(10), "never held");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Releases the capture after `after`, on a thread of its own.
+    fn release_after(after: Duration) -> std::thread::JoinHandle<Instant> {
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            let at = Instant::now();
+            release(POINT);
+            at
+        })
+    }
+
+    #[test]
+    fn a_checkpoint_waits_for_a_capture_that_runs_and_the_reader_never_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut db, hold) = actor(dir.path(), 1 << 30);
+        let reader = db.capture_reader().unwrap();
+        event(&mut db, 50_000);
+        let plan = reader.try_next_bounded_capture().unwrap().unwrap();
+        hold_next(POINT);
+        let capturing = {
+            let reader = reader.clone();
+            std::thread::spawn(move || reader.take_bounded_changes(plan))
+        };
+        wait_held();
+        // A plan asked for now answers at once: the capture is busy.
+        let asked = Instant::now();
+        assert_eq!(reader.try_next_bounded_capture(), None);
+        assert!(asked.elapsed() < Duration::from_millis(50));
+        // Statements of the connection run beside the capture.
+        db.exec("INSERT INTO t VALUES ('beside')", &[]).unwrap();
+        let released = release_after(Duration::from_millis(300));
+        // The checkpoint cannot run under the capture: it has to wait for it, and then
+        // finds an unmarked commit, so it is refused.
+        let outcome = db.checkpoint_batched_capture();
+        let returned = Instant::now();
+        assert!(
+            returned >= released.join().unwrap(),
+            "the checkpoint ran under the capture"
+        );
+        assert!(matches!(outcome, Err(CaptureError::BoundariesPending)));
+        let got = capturing.join().unwrap().unwrap();
+        assert_eq!(got.boundary, plan.boundary);
+        drop(hold);
+    }
+
+    #[test]
+    fn a_checkpoint_after_a_capture_that_ran_under_it_truncates_a_log_nobody_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut db, hold) = actor(dir.path(), 1 << 30);
+        let reader = db.capture_reader().unwrap();
+        event(&mut db, 50_000);
+        let plan = reader.try_next_bounded_capture().unwrap().unwrap();
+        hold_next(POINT);
+        let capturing = {
+            let reader = reader.clone();
+            std::thread::spawn(move || reader.take_bounded_changes(plan))
+        };
+        wait_held();
+        let released = release_after(Duration::from_millis(300));
+        // Everything marked is being captured: the checkpoint waits, then runs.
+        db.checkpoint_batched_capture().unwrap();
+        assert!(Instant::now() >= released.join().unwrap());
+        let first = capturing.join().unwrap().unwrap();
+        // The next capture reads the new log and chains to the first.
+        event(&mut db, 50_000);
+        let plan = reader.try_next_bounded_capture().unwrap().unwrap();
+        let second = reader.take_bounded_changes(plan).unwrap();
+        assert_eq!(second.changes.pre_apply, first.changes.post_apply);
+        drop(hold);
+    }
+
+    #[test]
+    fn closing_the_database_waits_for_a_capture_only_under_its_hold() {
+        for hold_lives in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut db, hold) = actor(dir.path(), 1 << 30);
+            let reader = db.capture_reader().unwrap();
+            event(&mut db, 50_000);
+            let plan = reader.try_next_bounded_capture().unwrap().unwrap();
+            hold_next(POINT);
+            let capturing = {
+                let reader = reader.clone();
+                std::thread::spawn(move || reader.take_bounded_changes(plan))
+            };
+            wait_held();
+            let hold = hold_lives.then_some(hold);
+            // What a hold being given up asks before the close: no wait.
+            assert!(db.try_has_unmarked_commits().is_none());
+            let released = release_after(Duration::from_millis(300));
+            let closing = Instant::now();
+            drop(db);
+            if hold_lives {
+                assert!(
+                    Instant::now() >= released.join().unwrap(),
+                    "the database closed under the capture of a hold that lives"
+                );
+            } else {
+                // A hold that is over gets nothing from the capture: the
+                // close does not wait for its read.
+                assert!(
+                    closing.elapsed() < Duration::from_millis(200),
+                    "the close waited for the capture of a hold that is over"
+                );
+                released.join().unwrap();
+            }
+            let got = capturing.join().unwrap();
+            if hold_lives {
+                // The capture ended before the close, under its hold: it is whole.
+                assert_eq!(got.unwrap().boundary, plan.boundary);
+            } else {
+                assert!(matches!(got, Err(CaptureError::Sql(_))));
+            }
+            assert_eq!(reader.try_next_bounded_capture(), Some(None));
+            drop(hold);
+        }
+    }
+
+    #[test]
+    fn a_hold_that_ends_under_a_capture_gets_nothing_from_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut db, hold) = actor(dir.path(), 1 << 30);
+        let reader = db.capture_reader().unwrap();
+        event(&mut db, 50_000);
+        let plan = reader.try_next_bounded_capture().unwrap().unwrap();
+        hold_next(POINT);
+        let capturing = {
+            let reader = reader.clone();
+            std::thread::spawn(move || reader.take_bounded_changes(plan))
+        };
+        wait_held();
+        drop(hold);
+        release(POINT);
+        assert!(matches!(
+            capturing.join().unwrap(),
+            Err(CaptureError::Sql(_))
+        ));
+        db.forget_hold_unrun();
+    }
+
+    #[test]
+    fn a_log_reset_under_a_capture_is_lost_and_consumes_nothing() {
+        // Not by this crate, which locks: by anything else that has the file.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.db");
+        let (conn, c) = raw(&path);
+        let c = std::sync::Arc::new(std::sync::Mutex::new(c));
+        conn.execute("INSERT INTO t VALUES (1, zeroblob(50000))", [])
+            .unwrap();
+        let b = c.lock().unwrap().mark_boundary().unwrap().unwrap();
+        let before = {
+            let c = c.lock().unwrap();
+            (c.checksum(), c.wal_bytes())
+        };
+        hold_next(POINT);
+        let capturing = {
+            let c = std::sync::Arc::clone(&c);
+            std::thread::spawn(move || c.lock().unwrap().capture_bounded(u64::MAX))
+        };
+        wait_held();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        release(POINT);
+        assert!(matches!(
+            capturing.join().unwrap(),
+            Err(CaptureError::Lost(_))
+        ));
+        let c = c.lock().unwrap();
+        assert_eq!(c.boundaries().collect::<Vec<_>>(), vec![b]);
+        assert_eq!((c.checksum(), c.wal_bytes()), before);
+    }
 }

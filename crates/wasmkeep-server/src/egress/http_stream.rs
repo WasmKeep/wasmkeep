@@ -92,6 +92,11 @@ fn failure(kind: Kind, sent: Sent, bytes_read: u32) -> Failure {
 fn head_error(error: Error) -> Failure {
     use Error::*;
     let (kind, sent) = match error {
+        // The stream ABI has no text field.
+        InternalError(Some(why)) if why == TRIAL_DENIED => {
+            tracing::debug!("{why}");
+            (Kind::NotAllowed, Sent::No)
+        }
         DestinationIpProhibited | HttpRequestDenied => (Kind::NotAllowed, Sent::No),
         DnsError { .. }
         | Connect(_)
@@ -614,6 +619,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn trial_streams_never_reach_the_resolver() {
+        let hooks = EgressHooks::new(Arc::new(EgressPolicy {
+            trial: true,
+            ..Default::default()
+        }));
+        // Any lookup would fail with a DNS error instead of the trial refusal.
+        hooks.lookups.close();
+        let failure = hooks
+            .stream_open(
+                "GET".into(),
+                "https://trial.invalid/".into(),
+                vec![],
+                vec![],
+                0,
+                0,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!((failure.kind, failure.sent), (Kind::NotAllowed, Sent::No));
     }
 
     #[tokio::test]

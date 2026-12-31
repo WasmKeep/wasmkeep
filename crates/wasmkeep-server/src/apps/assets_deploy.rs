@@ -541,7 +541,7 @@ mod tests {
                 let app = &app;
                 async move {
                     marker.switching("v1", 1);
-                    app.swap_current(None, "v1", 1).await?;
+                    app.swap_current(None, "v1", 1, None).await?;
                     past_renewal().await;
                     Ok(())
                 }
@@ -568,7 +568,7 @@ mod tests {
 
         // Another deploy took seq 2: this switch lost, it will not land.
         let (_, read) = app.read_current().await.unwrap().unwrap();
-        app.swap_current(Some(read), "v9", 2).await.unwrap();
+        app.swap_current(Some(read), "v9", 2, None).await.unwrap();
         let lost = app
             .with_assets_marker(|marker| async move {
                 marker.switching("v2", 2);

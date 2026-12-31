@@ -303,6 +303,8 @@ actor's rows, including when its new state has no data rows.
 
 ## Compact the local files
 
+[Check for copies](delete-a-persons-data.md) in the feed before and after compaction.
+
 ```sh
 wasmkeep feed compact --out shop-feed --state shop-feed-state
 ```

@@ -302,6 +302,7 @@ async fn version_collection_uses_bucket_clock_not_two_hours_fast_local_clock() {
             seq: 2,
             marked: false,
             rooted: false,
+            trial: None,
         }
         .format()
         .into(),
@@ -539,7 +540,7 @@ async fn assets_are_collected_after_their_last_version_is_collected() {
     a.put_once(&format!("{id}/manifest"), next.format().into_bytes())
         .await
         .unwrap();
-    a.swap_current(Some(read), id, current.seq + 1)
+    a.swap_current(Some(read), id, current.seq + 1, None)
         .await
         .unwrap();
     assert_eq!(a.collect(0, Duration::ZERO).await.unwrap(), (1, 2));

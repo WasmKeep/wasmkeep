@@ -299,6 +299,8 @@ it exits with 1 if no node is live. See
   version and the five before it (see
   [History in the bucket](../cluster.md#history-in-the-bucket)).
 
+[Try a change on a copy](backup-and-restore.md#try-a-change-on-a-copy) with outbound calls and alarms off.
+
 ## One region
 
 All nodes should be in one region, close to the bucket: every durable write

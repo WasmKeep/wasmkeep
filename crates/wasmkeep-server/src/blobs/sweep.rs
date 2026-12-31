@@ -36,9 +36,14 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// Sweep records for all epochs of the app.
+pub fn sweep_folder(root: &str) -> String {
+    format!("{root}blob-sweeps/")
+}
+
 impl Bucket {
     fn records(&self) -> String {
-        format!("{}blob-sweeps/", self.root)
+        sweep_folder(&self.root)
     }
 
     fn record_path(&self, class: &str, name_id: &str, inc: &str) -> Result<Path, String> {

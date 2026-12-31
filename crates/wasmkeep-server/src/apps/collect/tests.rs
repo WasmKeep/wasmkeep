@@ -66,6 +66,7 @@ async fn lineage(n: usize) -> (Arc<dyn ObjectStore>, AppRef) {
         seq: u64::try_from(n).unwrap(),
         marked: false,
         rooted: false,
+        trial: None,
     };
     put("apps/acme/shop/current".into(), current.format()).await;
     (store, app)
@@ -561,7 +562,7 @@ async fn a_rollback_and_an_adopting_deploy_during_the_pass_leave_current_whole()
         .is_ok();
     // The rollback to `v5`, then the deploy that adopts OLD_BRANCH.
     let (read, at) = app.read_current().await.unwrap().unwrap();
-    app.swap_current(Some(at), "v5", read.seq + 1)
+    app.swap_current(Some(at), "v5", read.seq + 1, None)
         .await
         .unwrap();
     for key in ["counter.wasm", "manifest"] {
@@ -570,7 +571,7 @@ async fn a_rollback_and_an_adopting_deploy_during_the_pass_leave_current_whole()
         app.put_once(&path, bytes.to_vec()).await.unwrap();
     }
     let (read, at) = app.read_current().await.unwrap().unwrap();
-    app.swap_current(Some(at), OLD_BRANCH, read.seq + 1)
+    app.swap_current(Some(at), OLD_BRANCH, read.seq + 1, None)
         .await
         .unwrap();
     paused.resume.notify_one();

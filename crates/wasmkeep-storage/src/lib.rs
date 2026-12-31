@@ -7,7 +7,8 @@
 //! This crate is synchronous and knows nothing about Wasm, HTTP or clusters;
 //! callers run it on blocking threads.
 
-#![forbid(unsafe_code)]
+// Denied everywhere but in `wal_index`, which reads SQLite's wal-index header.
+#![deny(unsafe_code)]
 
 mod db;
 mod error;
@@ -21,6 +22,7 @@ mod path;
 pub mod readonly;
 mod value;
 pub mod wal;
+mod wal_index;
 
 pub use db::{
     ActorDb, CaptureHold, DB_FORMAT, DB_FORMAT_KEY, DEFAULT_MAX_CALL_BYTES,

@@ -791,6 +791,9 @@ impl AppConnectors {
         binding: &str,
         kind: ConnectionKind,
     ) -> Result<(Arc<Pool>, Connection), Failure> {
+        if self.policy.trial {
+            return Err(Failure::NotAllowed(crate::egress::TRIAL_DENIED.into()));
+        }
         let mut state = lock(&self.state);
         let Some(connection) = state.bindings.get(binding).cloned() else {
             return Err(Failure::NotAllowed(format!(
@@ -3539,5 +3542,18 @@ impl AppConnectors {
         let state = lock(&self.state);
         let pool = state.pools.get(binding)?;
         Some(lock(&pool.state).waiting)
+    }
+}
+
+#[test]
+fn trial_blocks_all_pools_before_looking_up_the_binding() {
+    let mut policy = ConnectPolicy::allowing(vec![]);
+    policy.trial = true;
+    let app = AppConnectors::new("acme/shop".into(), policy, BTreeMap::new());
+    use ConnectionKind::*;
+    for kind in [Postgres, Redis, Mysql, Nats, S3] {
+        assert!(
+            matches!(app.pool_for("front","db",kind), Err(Failure::NotAllowed(why)) if why.contains("trial"))
+        );
     }
 }

@@ -1545,3 +1545,487 @@ async fn a_periodic_snapshot_uploads_beside_segments_and_counts_from_its_label()
     drop(hold);
     drop(db);
 }
+
+// ADR 0067, section 4: the upload task takes the next segment itself.
+
+/// As [`actor`], its capture given to the replica for the upload task.
+async fn followed(dir: &Path) -> Actor {
+    let mut a = actor(dir, 1 << 30).await;
+    a.r.set_capture_reader(a.db.capture_reader());
+    a
+}
+
+/// One event the replica is told of, as the mailbox's mark does.
+fn noted(r: &mut Replica, db: &mut ActorDb, v: &str) -> WalBoundary {
+    let b = write(db, v);
+    r.note_boundary(b, std::time::Instant::now());
+    b
+}
+
+/// Room in `budget` if there is some now, as the upload task asks.
+fn room_now(
+    budget: &UploadBudget,
+) -> impl FnOnce(&str, u64) -> Option<crate::replica::BudgetPermit> {
+    use futures_util::FutureExt as _;
+    move |_, estimated| budget.reserve(estimated).now_or_never()?.ok()
+}
+
+/// The upload task's turn once the segment in flight landed: `None` if it
+/// took nothing. The capture runs here, where the task uses a blocking thread.
+async fn task_turn(r: &mut Replica, budget: &UploadBudget) -> Option<SegmentId> {
+    let mut landing = r.landing();
+    tokio::time::timeout(PATIENCE, landing.landed())
+        .await
+        .expect("the upload outlasted its budget");
+    let mut claim = landing.claim()?;
+    let next = r.capture_next(&mut claim, room_now(budget))?;
+    next.ticket.hand_off_by(&next.reader).unwrap()
+}
+
+/// The upload task chains segments with no apply of the mailbox between
+/// them: the head moves in memory, the next segment is the next txid on it
+/// and chains by checksum, and nothing is acknowledged to anyone until the
+/// mailbox applies: no sidecar, no waiter.
+///
+/// Model: `sim/tests/support/gated.rs`, `uploads()`.
+#[tokio::test]
+async fn the_upload_task_takes_the_next_segments_and_acknowledges_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let Actor {
+        mut r,
+        store: _store,
+        mut db,
+        hold,
+    } = followed(dir.path()).await;
+    let budget = UploadBudget::node();
+    let sidecar = sidecar_of(&r);
+    let first = noted(&mut r, &mut db, "one");
+    let id1 = start(&mut r, &mut db, &budget).await;
+    // Marked while the first is in flight, as a write that ended then.
+    let second = noted(&mut r, &mut db, "two");
+    let mut waiter = Box::pin(r.wait_acknowledged(first));
+    let id2 = task_turn(&mut r, &budget).await.expect("the task captures");
+    assert_eq!(id2.txid, id1.txid + 1);
+    assert_eq!(r.head(), id1, "the head moved in memory");
+    assert_eq!(sidecar_of(&r), sidecar, "the sidecar is the mailbox's");
+    assert!(!r.acknowledged_covers(first));
+    assert!(pending(&mut waiter).await, "no waiter woke");
+    assert!(!r.nothing_pending() && !r.uploader_idle());
+    // A third, by the task again, before any apply of the mailbox.
+    let third = noted(&mut r, &mut db, "three");
+    let id3 = task_turn(&mut r, &budget).await.expect("the task captures");
+    assert_eq!(id3.txid, id2.txid + 1);
+    assert_eq!(sidecar_of(&r), sidecar);
+    assert!(!r.acknowledged_covers(second));
+    // The mailbox: the third lands and is applied; the sidecar names the
+    // head, and every boundary up to it is acknowledged at once.
+    assert_eq!(land(&mut r).await.unwrap(), Applied::Acknowledged(id3));
+    assert_eq!(sidecar_of(&r), names_head(&r));
+    assert!(r.acknowledged_covers(first) && r.acknowledged_covers(third));
+    waiter.await.unwrap();
+    assert!(r.nothing_pending());
+    assert_eq!(bucket_head(&r).await, id3);
+    assert_eq!(restored(&r, dir.path()).await, r.acknowledged_position().1);
+    assert_eq!(Some(r.acknowledged_position().1), db.captured_checksum());
+    assert_eq!(budget.available(), budget.total());
+    drop(hold);
+    drop(db);
+}
+
+/// The same statements, uploaded once by the mailbox and once by the upload
+/// task: the same segments under the same keys, and the same database
+/// restored from them. (The storage's own test compares the captured bytes;
+/// an encoded segment carries its time.)
+#[tokio::test]
+async fn a_chain_by_the_upload_task_is_the_chain_the_mailbox_would_upload() {
+    let (old_dir, new_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut old = actor(old_dir.path(), 1 << 30).await;
+    let mut new = followed(new_dir.path()).await;
+    let budget = UploadBudget::node();
+    for a in [&mut old, &mut new] {
+        noted(&mut a.r, &mut a.db, "first");
+        start(&mut a.r, &mut a.db, &budget).await;
+    }
+    for round in 0..12 {
+        for a in [&mut old, &mut new] {
+            for n in 0..=round % 3 {
+                noted(&mut a.r, &mut a.db, &format!("{round}-{n}"));
+            }
+        }
+        land(&mut old.r).await.unwrap();
+        let by_mailbox = start(&mut old.r, &mut old.db, &budget).await;
+        let by_task = task_turn(&mut new.r, &budget).await.unwrap();
+        assert_eq!(by_task, by_mailbox, "round {round}");
+        assert_eq!(new.r.captured(), old.r.captured(), "round {round}");
+    }
+    land(&mut old.r).await.unwrap();
+    land(&mut new.r).await.unwrap();
+    assert_eq!(new.r.acknowledged_position(), old.r.acknowledged_position());
+    let keys = |r: &Replica| {
+        let (store, prefix) = (Arc::clone(&r.store), r.prefix.clone());
+        async move { list_with(&store, &prefix, None).await.unwrap() }
+    };
+    assert_eq!(keys(&new.r).await, keys(&old.r).await);
+    assert_eq!(
+        restored(&new.r, new_dir.path()).await,
+        restored(&old.r, old_dir.path()).await
+    );
+    assert_eq!(sidecar_of(&new.r), sidecar_of(&old.r));
+    for a in [old, new] {
+        drop(a.hold);
+        drop(a.db);
+    }
+}
+
+/// Only a segment the bucket has, that nobody applied, is claimed: a
+/// failure, a segment still uploading and one the mailbox applied are not,
+/// so the task takes no lock for them.
+#[tokio::test]
+async fn only_a_landed_unapplied_segment_is_claimed() {
+    let dir = tempfile::tempdir().unwrap();
+    let Actor {
+        mut r,
+        store,
+        mut db,
+        hold,
+    } = followed(dir.path()).await;
+    let budget = UploadBudget::node();
+    assert!(r.landing().claim().is_none(), "nothing in flight");
+    noted(&mut r, &mut db, "one");
+    store.gate_next.store(1, SeqCst);
+    start(&mut r, &mut db, &budget).await;
+    assert!(r.landing().claim().is_none(), "still uploading");
+    store.open_gate();
+    land(&mut r).await.unwrap();
+    assert!(r.landing().claim().is_none(), "applied by the mailbox");
+    // A failed upload is the mailbox's to apply.
+    noted(&mut r, &mut db, "two");
+    store.fail_next.store(u32::MAX, SeqCst);
+    start(&mut r, &mut db, &budget).await;
+    let mut landing = r.landing();
+    tokio::time::timeout(PATIENCE, landing.landed())
+        .await
+        .unwrap();
+    assert!(landing.claim().is_none(), "a failure");
+    assert!(land(&mut r).await.is_err());
+    drop(hold);
+    drop(db);
+}
+
+/// A claimed segment is in flight for the mailbox: not applied twice, the
+/// hold not flushed, a wait not ended. Given back unused, it is applied as
+/// any other.
+#[tokio::test]
+async fn a_claimed_segment_stays_in_flight_until_the_claim_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let Actor {
+        mut r,
+        store: _store,
+        mut db,
+        hold,
+    } = followed(dir.path()).await;
+    let budget = UploadBudget::node();
+    let b = noted(&mut r, &mut db, "one");
+    let id = start(&mut r, &mut db, &budget).await;
+    let mut landing = r.landing();
+    landing.landed().await;
+    let claim = landing.claim().unwrap();
+    assert!(landing.claim().is_none(), "claimed once");
+    assert_eq!(r.apply().await.unwrap(), Applied::Nothing);
+    assert!(!r.uploader_idle() && !r.nothing_pending());
+    assert_eq!(r.captured().0, id);
+    assert!(!r.acknowledged_covers(b));
+    let mut moved = Box::pin(r.moved());
+    let mut landed = Box::pin(r.landed());
+    assert!(pending(&mut moved).await && pending(&mut landed).await);
+    drop(claim);
+    moved.await;
+    landed.await;
+    assert_eq!(r.apply().await.unwrap(), Applied::Acknowledged(id));
+    assert!(r.acknowledged_covers(b) && r.nothing_pending());
+    drop(hold);
+    drop(db);
+}
+
+/// A wait of the mailbox looks again when the upload task's turn ends,
+/// though a segment is in flight and none is to apply: what is captured
+/// changed. A wait for a landing does not end there.
+#[tokio::test]
+async fn a_turn_of_the_upload_task_ends_a_wait_of_the_mailbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let Actor {
+        mut r,
+        store,
+        mut db,
+        hold,
+    } = followed(dir.path()).await;
+    let budget = UploadBudget::node();
+    noted(&mut r, &mut db, "one");
+    start(&mut r, &mut db, &budget).await;
+    let marked = std::time::Instant::now();
+    noted(&mut r, &mut db, "two");
+    assert!(r.oldest_unsent().is_some_and(|at| at >= marked));
+    let mut landing = r.landing();
+    landing.landed().await;
+    let mut claim = landing.claim().unwrap();
+    let mut moved = Box::pin(r.moved());
+    store.gate_next.store(1, SeqCst);
+    let next = r.capture_next(&mut claim, room_now(&budget)).unwrap();
+    assert!(pending(&mut moved).await, "not before the hand-off");
+    assert!(r.oldest_unsent().is_some(), "reserved is not captured");
+    next.ticket.hand_off_by(&next.reader).unwrap().unwrap();
+    drop(claim);
+    moved.await;
+    assert!(r.oldest_unsent().is_none(), "the second is captured");
+    let mut landed = Box::pin(r.landed());
+    assert!(pending(&mut landed).await, "the next is still uploading");
+    store.open_gate();
+    land(&mut r).await.unwrap();
+    drop(hold);
+    drop(db);
+}
+
+/// What the upload task may not take, it leaves: the outcome, applied or
+/// not, and every marked boundary stay for the mailbox, and nothing is
+/// captured.
+#[tokio::test]
+async fn the_upload_task_leaves_what_it_may_not_take() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Case {
+        NoReader,
+        HoldOver,
+        Lapsed,
+        Stopped,
+        NotTold,
+        NoRoom,
+        SnapshotDue,
+        NothingMarked,
+    }
+    use Case::*;
+    for case in [
+        NoReader,
+        HoldOver,
+        Lapsed,
+        Stopped,
+        NotTold,
+        NoRoom,
+        SnapshotDue,
+        NothingMarked,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let Actor {
+            mut r,
+            store,
+            mut db,
+            hold,
+        } = followed(dir.path()).await;
+        let (view, validity) = LeaseView::lapsable(1);
+        r.lease = view;
+        let budget = UploadBudget::node();
+        noted(&mut r, &mut db, "one");
+        let id = start(&mut r, &mut db, &budget).await;
+        let head = r.head();
+        let mut hold = Some(hold);
+        let mut full = None;
+        match case {
+            NothingMarked => {}
+            NotTold => {
+                write(&mut db, "two");
+            }
+            _ => {
+                noted(&mut r, &mut db, "two");
+            }
+        }
+        let pending_before = db.next_bounded_capture();
+        match case {
+            NoReader => r.set_capture_reader(None),
+            HoldOver => drop(hold.take()),
+            Lapsed => validity.invalidate(),
+            Stopped => {
+                r.fail("stopped");
+            }
+            SnapshotDue => r.set_snapshot_bytes(1),
+            NoRoom | NotTold | NothingMarked => {}
+        }
+        let mut landing = r.landing();
+        tokio::time::timeout(PATIENCE, landing.landed())
+            .await
+            .unwrap();
+        let puts = store.puts.load(SeqCst);
+        if case == NoRoom {
+            // Once the first segment gave its room back.
+            full = Some(budget.hold_all());
+        }
+        // A lapse fails the upload itself: nothing to claim.
+        let Some(mut claim) = landing.claim() else {
+            assert_eq!(case, Lapsed);
+            continue;
+        };
+        assert!(
+            r.capture_next(&mut claim, room_now(&budget)).is_none(),
+            "{case:?}"
+        );
+        drop(claim);
+        assert_eq!(db.next_bounded_capture(), pending_before, "{case:?}");
+        assert_eq!(store.puts.load(SeqCst), puts, "{case:?}");
+        // Before the task may act at all, the head has not moved either.
+        if matches!(case, NoReader | HoldOver | Stopped) {
+            assert_eq!(r.head(), head, "{case:?}");
+        }
+        drop(full);
+        // The mailbox finds it as it would have: it applies, or it fails.
+        let applied = r.apply().await;
+        if case == Stopped {
+            assert!(applied.is_err());
+        } else {
+            assert_eq!(r.head(), id, "{case:?}");
+            assert_eq!(sidecar_of(&r), names_head(&r), "{case:?}");
+            assert!(matches!(
+                applied.unwrap(),
+                Applied::Acknowledged(_) | Applied::Nothing
+            ));
+            assert!(r.failed().is_none(), "{case:?}");
+        }
+        if hold.is_none() {
+            db.forget_hold_unrun();
+        }
+        drop(hold);
+        drop(db);
+    }
+}
+
+/// A hold that ends while the upload task's capture reads uploads nothing
+/// from it: the capture is refused once its read ends, replication stops,
+/// and no object is put.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_that_ends_under_the_upload_tasks_capture_uploads_nothing() {
+    use wasmkeep_storage::faults::{held, hold_next, release};
+    #[derive(Debug, Clone, Copy)]
+    enum End {
+        Token,
+        Lease,
+    }
+    for end in [End::Token, End::Lease] {
+        let dir = tempfile::tempdir().unwrap();
+        let Actor {
+            mut r,
+            store,
+            mut db,
+            hold,
+        } = followed(dir.path()).await;
+        let (view, validity) = LeaseView::lapsable(1);
+        r.lease = view;
+        let budget = UploadBudget::node();
+        noted(&mut r, &mut db, "one");
+        let id = start(&mut r, &mut db, &budget).await;
+        noted(&mut r, &mut db, "two");
+        let mut landing = r.landing();
+        landing.landed().await;
+        let mut claim = landing.claim().unwrap();
+        let next = r.capture_next(&mut claim, room_now(&budget)).unwrap();
+        let puts = store.puts.load(SeqCst);
+        hold_next("capture_read");
+        let (ticket, reader) = (next.ticket, next.reader);
+        let capturing = tokio::task::spawn_blocking(move || ticket.hand_off_by(&reader));
+        while !held("capture_read") {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let mut hold = Some(hold);
+        match end {
+            End::Token => drop(hold.take()),
+            End::Lease => validity.invalidate(),
+        }
+        release("capture_read");
+        let handed = capturing.await.unwrap();
+        assert!(handed.is_err(), "{end:?}: {handed:?}");
+        drop(claim);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(store.puts.load(SeqCst), puts, "{end:?}: nothing was put");
+        assert_eq!(bucket_head(&r).await, id, "{end:?}");
+        assert!(r.failure_flag().borrow().is_some(), "{end:?}");
+        assert!(r.apply().await.is_err(), "{end:?}");
+        assert!(r.landing().claim().is_none(), "{end:?}: no further turn");
+        db.forget_hold_unrun();
+        drop(hold);
+        drop(db);
+    }
+}
+
+/// A hold over before the upload task's capture began takes its segment
+/// out of flight: nothing captured, nothing failed.
+#[tokio::test]
+async fn a_hold_over_before_the_upload_tasks_capture_consumes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let Actor {
+        mut r,
+        store,
+        mut db,
+        hold,
+    } = followed(dir.path()).await;
+    let budget = UploadBudget::node();
+    noted(&mut r, &mut db, "one");
+    start(&mut r, &mut db, &budget).await;
+    noted(&mut r, &mut db, "two");
+    let plan = db.next_bounded_capture();
+    let mut landing = r.landing();
+    landing.landed().await;
+    let mut claim = landing.claim().unwrap();
+    let next = r.capture_next(&mut claim, room_now(&budget)).unwrap();
+    let puts = store.puts.load(SeqCst);
+    drop(hold);
+    assert_eq!(next.ticket.hand_off_by(&next.reader).unwrap(), None);
+    drop(claim);
+    assert_eq!(db.next_bounded_capture(), plan);
+    assert_eq!(store.puts.load(SeqCst), puts);
+    assert_eq!(r.apply().await.unwrap(), Applied::Abandoned);
+    assert_eq!(budget.available(), budget.total());
+    db.forget_hold_unrun();
+    drop(db);
+}
+
+/// A wait of the mailbox that starts after the upload task's turn ended is
+/// ready at once while the sidecar of that turn is due: the mailbox's
+/// apply found the segment claimed and did nothing, the task applied it in
+/// memory and handed the next one off, and only then the mailbox looks. It
+/// has a sidecar to write, and with it the waiters to wake, and must not
+/// wait for the next segment first.
+#[tokio::test]
+async fn a_wait_that_starts_after_a_turn_sees_the_sidecar_due() {
+    let dir = tempfile::tempdir().unwrap();
+    let Actor {
+        mut r,
+        store,
+        mut db,
+        hold,
+    } = followed(dir.path()).await;
+    let budget = UploadBudget::node();
+    let first = noted(&mut r, &mut db, "one");
+    let id = start(&mut r, &mut db, &budget).await;
+    noted(&mut r, &mut db, "two");
+    let mut landing = r.landing();
+    landing.landed().await;
+    let mut claim = landing.claim().unwrap();
+    assert_eq!(r.apply().await.unwrap(), Applied::Nothing);
+    store.gate_next.store(1, SeqCst);
+    let next = r.capture_next(&mut claim, room_now(&budget)).unwrap();
+    next.ticket.hand_off_by(&next.reader).unwrap().unwrap();
+    drop(claim);
+    assert_eq!(r.head(), id);
+    assert!(!r.acknowledged_covers(first), "its sidecar is due");
+    let mut moved = Box::pin(r.moved());
+    assert!(
+        !pending(&mut moved).await,
+        "the wait is for the next segment"
+    );
+    // The mailbox's step: the sidecar, the waiters; then the wait is for
+    // the segment in flight, as it should be.
+    assert_eq!(r.apply().await.unwrap(), Applied::Nothing);
+    assert!(r.acknowledged_covers(first));
+    assert_eq!(sidecar_of(&r), names_head(&r));
+    let mut moved = Box::pin(r.moved());
+    assert!(pending(&mut moved).await, "nothing is due any more");
+    store.open_gate();
+    land(&mut r).await.unwrap();
+    drop(hold);
+    drop(db);
+}

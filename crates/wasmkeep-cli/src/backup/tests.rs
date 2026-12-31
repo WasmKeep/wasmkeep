@@ -481,6 +481,10 @@ async fn corrupt_ltx_records_partial_and_never_verifies() {
     let id = latest(&f.dest, "").await.unwrap().unwrap();
     let run = load(&f.dest, "", &id).await.unwrap();
     assert_eq!(array(&run.complete, "failed").unwrap().len(), 1);
+    let actor = wasmkeep_runtime::ActorAddress::new("acme", "counter", "alice").unwrap();
+    let found = copies(&f.dest, "", "shop", &actor).await.unwrap();
+    assert_eq!(found.detail["names_only"], 1);
+    assert_eq!(found.detail["runs"], json!([id]));
     assert!(verify_now(&f.dest, "", &id, None).await.is_err());
 }
 
@@ -1652,6 +1656,7 @@ fn restore_args(id: &str, in_place: bool) -> Restore {
         app: ("acme".into(), "shop".into()),
         bucket: "s3://target".into(),
         in_place,
+        trial: false,
         abort: false,
         deploy: None,
         skip_file_bodies: false,
@@ -3537,6 +3542,9 @@ async fn an_actor_of_any_name_is_found_in_a_backup() {
     }
     f.create().await;
     for (n, name) in names.iter().enumerate() {
+        let actor = wasmkeep_runtime::ActorAddress::new("acme", "counter", *name).unwrap();
+        let found = copies(&f.dest, "", "shop", &actor).await.unwrap();
+        assert_eq!(found.detail["runs"].as_array().unwrap().len(), 1, "{name}");
         let output = f._dir.path().join(format!("{n}.db"));
         let from = export_actor(
             &actor_archive(&f.dest, ""),
@@ -7505,5 +7513,144 @@ async fn scheduler_same_sequence_identity_is_refused_before_restore_mutation() {
         .unwrap_err();
         assert!(format!("{error:#}").contains("same sequence"), "{error:#}");
         assert_eq!(list_bounded(&target.source, "").await.unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn actor_copies_counts_sealed_runs_and_pins_without_a_key() {
+    let app = sealed::App::sealed(wasmkeep_server::state_keys::Use::SealedOnly).await;
+    let first = app.create(&[&app.file]).await.unwrap();
+    prune::pin(&app.f.dest, "", &first).await.unwrap();
+    let second = app.create(&[&app.file]).await.unwrap();
+    let actor = wasmkeep_runtime::ActorAddress::new("acme", "counter", "alice").unwrap();
+    let report = crate::actor_copies::inspect(
+        &app.f.source,
+        &sealed::root(),
+        &actor,
+        Some((&app.f.dest, "")),
+        None,
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(report["failed"], false, "{report:#}");
+    let kinds = &report["kinds"];
+    assert_eq!(kinds["delete_marker"]["verdict"], "not_known");
+    assert!(
+        kinds["delete_marker"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("--secrets-key")
+    );
+    assert_eq!(kinds["history"]["count"], 2);
+    let runs = &kinds["archive"];
+    assert_eq!(runs["count"], 2);
+    assert_eq!(runs["detail"]["names_only"], 0);
+    let mut ids = [&first, &second];
+    ids.sort();
+    assert_eq!(runs["detail"]["runs"], json!(ids));
+    assert_eq!(runs["detail"]["pinned_runs"], json!([first]));
+    assert_eq!(runs["detail"]["latest"], second);
+    assert!(runs["oldest_ms"].as_i64().unwrap() <= runs["newest_ms"].as_i64().unwrap());
+    sealed::flip(&app.f.dest, &Key::from(format!("runs/{first}/complete")), 1).await;
+    assert!(copies(&app.f.dest, "", "shop", &actor).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn trial_never_publishes_an_ordinary_or_partial_deploy() {
+    use parallel::{Traffic, clear_locks, journal, killed, restore_now};
+    let f = Fixture::new().await;
+    let run = f.create().await;
+    let mut args = restore_args(&run, false);
+    args.trial = true;
+    let (mut resumed, mut aborted, mut published) = (false, false, false);
+    for stop in 0.. {
+        let target: Store = Arc::new(object_store::memory::InMemory::new());
+        let app = wasmkeep_server::apps::AppRef::new(target.clone(), "", "acme", "shop");
+        let traffic = Traffic::new(stop as u64, Some(stop), None, false);
+        let died = killed(&args, &f.dest, &target, &traffic).await.unwrap();
+        clear_locks(&f.dest, &target).await;
+        let current = app.current().await.unwrap();
+        if let Some(pointer) = &current {
+            assert_eq!(pointer.trial.as_ref().unwrap().run, run);
+        }
+        if let Some(j) = journal(&target).await {
+            assert_eq!(j["binding"]["trial"], true);
+            let dir = tempfile::tempdir().unwrap();
+            assert!(app.prepare_local(dir.path()).await.is_err());
+            let copying = !list_bounded(&target, "state/acme/shop/actors/")
+                .await
+                .unwrap()
+                .is_empty();
+            if let Some(pointer) = current {
+                assert!(app.deployed_version(pointer).await.is_err());
+                if published {
+                    continue;
+                }
+                published = true;
+            } else if !copying || (resumed && aborted) {
+                continue;
+            }
+            let mut resume = restore_args(&run, false);
+            resume.resume = Some(text(&j, "nonce").unwrap().into());
+            assert!(restore_now(&resume, &f.dest, &target).await.is_err());
+            resume.trial = true;
+            if resumed && !published {
+                resume.abort = true;
+                resume.run = None;
+                restore_now(&resume, &f.dest, &target).await.unwrap();
+                assert!(app.current().await.unwrap().is_none());
+                assert!(journal(&target).await.is_none());
+                aborted = true;
+                continue;
+            }
+            restore_now(&resume, &f.dest, &target).await.unwrap();
+            let installed = app.current().await.unwrap().unwrap().trial.unwrap();
+            assert_eq!(installed.run, run);
+            assert_eq!(
+                floor_at(&target).await,
+                Some(wasmkeep_cluster::upgrade::this_minor().unwrap())
+            );
+            assert_eq!(floor_at(&f.source).await, Some(NINETEEN));
+            assert_eq!(installed.started_ms, number(&j, "started_ms").unwrap());
+            assert!(journal(&target).await.is_none());
+            assert!(app.prepare_local(dir.path()).await.is_ok());
+            let why = restore_now(&restore_args(&run, true), &f.dest, &target)
+                .await
+                .unwrap_err();
+            assert!(
+                why.to_string().contains("cannot restore over a trial"),
+                "{why:#}"
+            );
+            resumed = true;
+        }
+        if !died {
+            break;
+        }
+    }
+    assert!(resumed && aborted && published);
+}
+
+#[tokio::test(start_paused = true)]
+async fn trial_requires_both_roots_empty() {
+    let f = Fixture::new().await;
+    let mut args = restore_args(&f.create().await, false);
+    args.trial = true;
+    for path in [
+        "apps/acme/shop/current",
+        "apps/acme/shop/secrets/current",
+        "state/acme/shop/left",
+    ] {
+        let target: Store = Arc::new(object_store::memory::InMemory::new());
+        set_floor(&target, NINETEEN).await;
+        put(&target, path, b"existing".to_vec(), false)
+            .await
+            .unwrap();
+        let err = parallel::restore_now(&args, &f.dest, &target)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("empty app root"), "{err:#}");
+        assert_eq!(optional(&target, path).await.unwrap().unwrap(), b"existing");
+        assert!(parallel::journal(&target).await.is_none());
     }
 }

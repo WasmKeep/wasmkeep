@@ -309,6 +309,7 @@ function jobLine(j) {
 function appPanel(a,upgrade) {
   const panel=text('article','','panel'), title=text('div','','row');
   title.append(text('h3',a.app),text('span',a.seq?'Deploy '+a.seq:a.error?'Deploy unknown':'No current deploy','meta'));
+  if(a.trial)title.append(text('strong',a.trial,'warn'));
   if(managing && a.app===selectedApp)title.append(changeButton('Roll back',{action:'rollback'}));
   panel.append(title);
   const u=a.usage, r=a.deployment;

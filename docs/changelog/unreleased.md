@@ -6,6 +6,9 @@
 
 ### Added
 
+- [`wasmkeep actor copies`](../delete-a-persons-data.md) shows what remains after an actor is deleted.
+- [Try a change on a copy](../deploy/backup-and-restore.md#try-a-change-on-a-copy) with `backup restore --trial`. It skips sealed secrets and blocks outbound calls, alarms and schedules.
+
 - **A node orders and renews its HTTPS certificates by itself.** Write `[certificates]` with `auto = true` and
   `terms-agreed = true` in the node file, and each hostname gets one of Let's Encrypt, or of another ACME authority. The
   certificate and its sealed private key are in the bucket: one node orders, any node answers the authority on port 80,
@@ -25,9 +28,16 @@
 ### Changed
 
 - A node removes a database that nobody used there for seven days, once the bucket is proven to hold the same data ([unused local copies](../cluster.md#unused-local-copies)). `--local-copy-retention-secs` sets the time, or `never`. `wasmkeep_local_reclaimed_total` and `wasmkeep_local_reclaimed_bytes_total` have a `reason` label now, `removed` or `unused`.
+- In a `batched` class, a write is uploaded about two round trips after its event ended, even while a
+  long event runs behind it. Before, it waited for that event to end.
 
 ### Fixed
 
 - A slow disk or an unread log pipe could stop a node from answering requests
   or renewing its lease. The node now keeps serving and reports how many log
   lines it left out when writing resumes.
+- **Tests with the test kit that run side by side could mix up their nodes.** When two chose the same port, one test asked
+  the other's node: it failed, with an answer such as "not found" for something just saved. Each kit now knows its own node.
+- A write that failed because the disk was full or no memory was left, at one moment of its commit,
+  could be uploaded as if it had succeeded, and the next write then never uploaded: after a restore the
+  failed write was there and later ones were missing. Such a write is now left out.

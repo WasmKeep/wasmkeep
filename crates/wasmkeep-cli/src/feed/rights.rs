@@ -109,7 +109,7 @@ pub(super) fn open_to_others(dirs: &[&Path]) -> Vec<String> {
         if !std::fs::metadata(dir).is_ok_and(|meta| open(&meta)) {
             continue;
         }
-        let quoted = format!("'{}'", dir.display().to_string().replace('\'', r"'\''"));
+        let quoted = crate::shell_word(&dir.display().to_string());
         said.push(if within(dir) {
             format!(
                 "warning: {} is open to other accounts, and so are files in it that hold the \

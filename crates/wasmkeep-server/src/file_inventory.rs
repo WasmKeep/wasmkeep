@@ -87,6 +87,48 @@ pub fn file_epoch(rel: &str) -> Option<&str> {
     (blob_sweep::is_epoch(epoch) && (front || actor) && !key.is_empty()).then_some(epoch)
 }
 
+/// The app's files in all epochs.
+pub fn folder(root: &StateRoot) -> Path {
+    Path::from(root.whole(&format!("{}blobs", root.bucket())))
+}
+
+/// The folders on a node's disk with an actor's files, of a node that ran
+/// without a bucket. Of all epochs and incarnations.
+pub fn attached_on_disk(
+    data: &std::path::Path,
+    root: &StateRoot,
+    actor: &wasmkeep_runtime::ActorAddress,
+) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let blobs = app_folder(data, root).join("blobs");
+    let epochs = match std::fs::read_dir(blobs) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        epochs => epochs?,
+    };
+    let of = crate::blobs::actor_folder(actor.class(), actor.name());
+    let mut found = Vec::new();
+    for epoch in epochs {
+        let dir = epoch?.path().join(&of);
+        if dir.try_exists()? {
+            found.push(dir);
+        }
+    }
+    Ok(found)
+}
+
+/// The folders on a node's disk for uploads, restores and deletes under way.
+/// A process that is killed leaves its files there, in the clear, and their
+/// names do not say of which actor they are.
+pub fn unfinished_on_disk(data: &std::path::Path, root: &StateRoot) -> [std::path::PathBuf; 2] {
+    [
+        data.join(crate::state_dir(root).scratch),
+        app_folder(data, root).join(crate::blobs::SPOOL),
+    ]
+}
+
+fn app_folder(data: &std::path::Path, root: &StateRoot) -> std::path::PathBuf {
+    data.join(root.local_root(wasmkeep_storage::encode_segment))
+}
+
 /// Stream the files of the app. At most `at_once` reads are outstanding.
 /// A failed read stops the caller. A deleted file is counted separately.
 pub fn list<'a>(
@@ -106,7 +148,7 @@ pub fn list_after<'a>(
     after: Option<&Path>,
     at_once: NonZeroUsize,
 ) -> BoxStream<'a, object_store::Result<Entry>> {
-    let base = Path::from(root.whole(&format!("{}blobs", root.bucket())));
+    let base = folder(root);
     let prefix = format!("{base}/");
     let listing = match after {
         Some(after) => store.list_with_offset(Some(&base), after),

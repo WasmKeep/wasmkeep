@@ -854,3 +854,26 @@ async fn null_state_preserves_an_established_dynamic_type() {
     );
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn trial_refuses_postgres_before_reading_the_dsn() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    store
+        .put(
+            &"apps/t/a/current".into(),
+            b"wasmkeep-trial 1 run-1 123 abc 4\n".to_vec().into(),
+        )
+        .await
+        .unwrap();
+    let mut command = args();
+    command.dsn_env = None;
+    let why = crate::feed::poll(&command, &store, "").await.unwrap_err();
+    assert!(why.to_string().contains("trial"), "{why:#}");
+    // An app that is being restored or was deleted is no error, a trial or not.
+    for marker in ["restoring", "deleted"] {
+        let path = object_store::path::Path::from(format!("apps/t/a/{marker}"));
+        store.put(&path, b"x".to_vec().into()).await.unwrap();
+        assert_eq!(crate::feed::poll(&command, &store, "").await.unwrap(), 2);
+        store.delete(&path).await.unwrap();
+    }
+}

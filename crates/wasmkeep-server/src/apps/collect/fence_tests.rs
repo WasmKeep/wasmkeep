@@ -217,6 +217,7 @@ async fn line(n: usize) -> Arc<InMemory> {
         seq: n as u64,
         marked: true,
         rooted: true,
+        trial: None,
     };
     app.put_once("current", current.format().into_bytes())
         .await
@@ -269,7 +270,8 @@ async fn deploy(app: &AppRef) -> Result<(), DeployError> {
         .await?;
     app.put_once(&format!("{id}/counter.wasm"), b"wasm".to_vec())
         .await?;
-    app.swap_current(Some(read), &id, current.seq + 1).await
+    app.swap_current(Some(read), &id, current.seq + 1, None)
+        .await
 }
 
 /// That all of the version `current` names is there.

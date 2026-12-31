@@ -1055,6 +1055,94 @@ async fn verify_target(
     Ok(keepers)
 }
 
+/// Check both before and under the lock. An abort may have left lifecycle keys.
+async fn check_root(args: &Restore, target: &Store, base: &str, state: &str) -> anyhow::Result<()> {
+    if !args.in_place && !list_bounded(target, state).await?.is_empty() {
+        ensure!(
+            !args.trial,
+            "a trial needs an empty app root. Use a fresh prefix"
+        );
+        bail!("non-empty app root requires --in-place");
+    }
+    if args.trial {
+        ensure!(
+            list_bounded(target, &format!("{base}/"))
+                .await?
+                .keys()
+                .all(|k| matches!(k.as_str(), "restore-lock" | "changed" | "restored")),
+            "a trial needs an empty app root"
+        );
+    } else if let Some(bytes) = optional(target, &key(base, "current")).await? {
+        let current = apps::Current::parse(&bytes).context("invalid target current")?;
+        ensure!(
+            current.trial.is_none(),
+            "cannot restore over a trial. Use a fresh prefix"
+        );
+    }
+    Ok(())
+}
+
+/// Names are sealed too. Open only the active set, at its original place.
+async fn missing_in_trial(
+    args: &Restore,
+    archive: &Store,
+    ap: &str,
+    sp: &str,
+    app: &Value,
+    opens: &[wasmkeep_server::secrets::SecretsKey],
+    manifest: &apps::Manifest,
+) -> anyhow::Result<Option<String>> {
+    use wasmkeep_server::secrets::{self, CONNECTION_SCOPE, FRONT_SCOPE};
+    let (tenant, name) = &args.app;
+    let base = key(sp, &format!("apps/{tenant}/{name}/secrets"));
+    let objects = array(app, "objects")?;
+    let find = |tail: &str| objects.iter().find(|o| o["key"] == key(&base, tail));
+    let mut connections: BTreeSet<_> = manifest.connections.keys().cloned().collect();
+    let mut sealed_by = None;
+    if let Some(pointer) = find("current") {
+        let bytes = blob(archive, ap, pointer).await?;
+        let version = std::str::from_utf8(&bytes)?
+            .strip_suffix('\n')
+            .context("invalid secrets pointer")?;
+        let seq = secrets::parse_object_name(version).context("invalid secrets pointer")?;
+        let body = blob(
+            archive,
+            ap,
+            find(version).context("missing sealed secrets")?,
+        )
+        .await?;
+        let place = secrets::Place::new(sp, tenant, name);
+        let set = secrets::open(opens, &place, seq, &body).context(
+            "trial needs the source key to list secret names. Give --from-secrets-key SOURCE --secrets-key TARGET",
+        )?;
+        sealed_by = Some(secrets::sealed_with(&body)?);
+        for (scope, names) in set.names() {
+            if scope == CONNECTION_SCOPE {
+                connections.extend(names);
+                continue;
+            }
+            let flag = if scope == FRONT_SCOPE {
+                "--front".to_owned()
+            } else {
+                format!("--class {scope}")
+            };
+            for secret in names {
+                println!(
+                    "Missing secret. Give a trial value on stdin to wasmkeep secrets set --app {tenant}/{name} --bucket {} --key FILE {flag} {secret}",
+                    args.bucket
+                );
+            }
+        }
+    }
+    for binding in connections {
+        println!(
+            "Missing connection. Give a trial URL on stdin to wasmkeep secrets set --app {tenant}/{name} --bucket {} --key FILE --connection {binding}. Calls stay blocked.",
+            args.bucket
+        );
+    }
+    Ok(sealed_by)
+}
+
 pub(super) async fn execute(
     args: &Restore,
     archive: &Store,
@@ -1313,6 +1401,10 @@ async fn execute_in(
         journal["phase"] != "abort",
         "cleanup in progress; rerun --abort"
     );
+    ensure!(
+        !args.trial || (!args.in_place && args.deploy != Some(DeployChoice::Keep)),
+        "a trial needs an empty app root and --deploy backup"
+    );
     let secrets = args.secrets.load()?;
     let into = Target::new(target, tp, &args.app, secrets.clone());
     let unchanged = |e: anyhow::Error| match &existing {
@@ -1436,6 +1528,11 @@ async fn execute_in(
             Key::parse(tail)?.as_ref() == tail,
             "noncanonical app object"
         );
+        if tail == "current" && choice == DeployChoice::Keep {
+            let bytes = blob(archive, ap, object).await?;
+            let current = apps::Current::parse(&bytes).context("invalid current in backup")?;
+            ensure!(current.trial.is_none(), "a backup of a trial needs --trial");
+        }
         let parts: Vec<_> = tail.split('/').collect();
         ensure!(
             tail == "current"
@@ -1483,7 +1580,11 @@ async fn execute_in(
     // ADR 0043, section 3, "A restore": the floor the restore leaves in the
     // target, and every manifest it will write through the same gate as a
     // deploy, before anything is written.
-    let archived_floor = archived_floor(app)?;
+    let mut required_floor = archived_floor(app)?;
+    if args.trial {
+        let this = wasmkeep_cluster::upgrade::this_minor().map_err(anyhow::Error::msg)?;
+        required_floor = required_floor.max(Some(this));
+    }
     let mut manifests = Vec::new();
     let mut manifest_versions = Vec::new();
     // The backup's components built for WASI 0.3, as (version, class), and
@@ -1510,6 +1611,10 @@ async fn execute_in(
             let bytes = blob(&near, ap, object).await?;
             if tail == "current" {
                 let current = apps::Current::parse(&bytes).context("invalid current in backup")?;
+                ensure!(
+                    current.trial.is_none() || args.trial,
+                    "a backup of a trial needs --trial"
+                );
                 archived_seq = current.seq;
                 served_version = Some(current.version);
             } else if tail.split('/').count() == 2 && tail.ends_with("/manifest") {
@@ -1543,12 +1648,32 @@ async fn execute_in(
             }
         }
         check_scheduler_sequence(required, archived_seq)?;
+        // The mark is in the deploy: without one, a later deploy would be an ordinary one.
+        ensure!(
+            !args.trial || served_version.is_some(),
+            "a trial needs a backup with a deploy"
+        );
         if let Some(served) = &served_version {
             let index = manifest_versions
                 .iter()
                 .position(|version| version == served)
                 .context("current manifest is missing from backup")?;
             reading.check_schedulers(&manifests[index], archived_seq)?;
+            if args.trial {
+                let sealed_by =
+                    missing_in_trial(args, archive, ap, sp, app, &opens, &manifests[index]).await?;
+                let mut live: BTreeSet<_> = sealed_by.into_iter().collect();
+                if let Some(held) = reading.held(&name) {
+                    for item in held.keys.list().await?.into_values() {
+                        live.extend(item.under);
+                    }
+                }
+                if secrets.iter().any(|key| live.contains(key.id())) {
+                    eprintln!(
+                        "Warning: this trial uses a live secrets key. Use a separate target key."
+                    );
+                }
+            }
         }
     }
     let wasi3: Vec<String> = wasi3
@@ -1582,6 +1707,9 @@ async fn execute_in(
         && journal["run"] != id;
     let mut binding = json!({"run":id,"root":digest(&root),"from":args.from,"bucket":args.bucket,
         "app":name,"in_place":args.in_place,"deploy":format!("{choice:?}")});
+    if args.trial {
+        binding["trial"] = json!(true);
+    }
     // Only with `--from-env`: a journal without it stays one that older
     // versions resume; they refuse this one, which they could not go on with.
     if let Some(endpoint) = archive_endpoint {
@@ -1603,7 +1731,7 @@ async fn execute_in(
     // the state root is this restore's, whatever version began it.
     let begun = |journal: &Value| journal["phase"] == "clear" || journal["phase"] == "copy";
     let checked = gated
-        .check_restore(archived_floor, &manifests, begun(&journal), now_ms()?)
+        .check_restore(required_floor, &manifests, begun(&journal), now_ms()?)
         .await;
     let checked = if existing.is_some() && !begun(&journal) {
         checked.context(
@@ -1687,10 +1815,7 @@ async fn execute_in(
             "another restore is fenced here; resume its exact options"
         );
     } else {
-        ensure!(
-            args.in_place || list_bounded(target, &state).await?.is_empty(),
-            "non-empty app root requires --in-place"
-        );
+        check_root(args, target, &base, &state).await?;
     }
     // In place, the files too, while nothing has been removed and, unless a
     // restore was begun, nothing written: what a stop here leaves is what was
@@ -1724,11 +1849,10 @@ async fn execute_in(
     let result = async {
         let clock = BucketClock::of(target, &lock).await?;
         nodes(args, target, tp, clock.now_ms()).await?;
-        gated.check_restore(archived_floor, &manifests, begun(&journal), clock.now_ms()).await?;
+        gated.check_restore(required_floor, &manifests, begun(&journal), clock.now_ms()).await?;
         ensure!(optional(target, &fence).await? == existing, "restore changed while acquiring lock; retry");
         if existing.is_none() {
-            ensure!(args.in_place || list_bounded(target, &state).await?.is_empty(),
-                "non-empty app root requires --in-place");
+            check_root(args, target, &base, &state).await?;
         }
         if undoing {
             ensure!(journal["phase"] == "clear" || journal["phase"] == "copy", "use --abort to cancel prepare");
@@ -1933,12 +2057,12 @@ async fn execute_in(
         // a resume in clear or copy included: the nodes are listed again
         // after it, then the gate runs on the floor the target now has.
         // `--abort` leaves the floor.
-        let checked = gated.check_restore(archived_floor, &manifests, begun(&journal), clock.now_ms()).await?;
+        let checked = gated.check_restore(required_floor, &manifests, begun(&journal), clock.now_ms()).await?;
         gated.settle_restored_floor(checked.raise, clock.now_ms()).await?;
         if let Some(floor) = checked.raise {
             println!("Upgrade floor of {name} set to {floor}: no node of an older version starts for it.{}",
                 floor_note(&checked).map(|note| format!(" So {note}.")).unwrap_or_default());
-            ensure!(gated.check_restore(archived_floor, &manifests, begun(&journal), clock.now_ms()).await?.raise.is_none(),
+            ensure!(gated.check_restore(required_floor, &manifests, begun(&journal), clock.now_ms()).await?.raise.is_none(),
                 "the upgrade floor of {name} changed while it was written; run the restore again");
         }
         // The data keys of a run that is encrypted: before the state it
@@ -2097,10 +2221,17 @@ async fn execute_in(
             let source_app = format!("{}/", key(sp, &format!("apps/{name}")));
             // Versions and sealed payloads, every one of them, before either
             // current pointer.
-            let objects = array(app, "objects")?;
+            // Filter once, including the repair pass after publication.
+            let mut objects = Vec::new();
+            for object in array(app, "objects")? {
+                let tail = text(object, "key")?.strip_prefix(&source_app).context("app object outside app")?;
+                if !args.trial || !tail.starts_with("secrets/") {
+                    objects.push(object);
+                }
+            }
             let mut payloads = Vec::new();
             let mut pointers = Vec::new();
-            for object in objects {
+            for &object in &objects {
                 let tail = text(object, "key")?.strip_prefix(&source_app).context("app object outside app")?;
                 ensure!(tail != "deleted" && tail != "restoring" && tail != "restored"
                     && tail != "restore-lock" && tail != "recreated", "invalid app metadata");
@@ -2120,24 +2251,38 @@ async fn execute_in(
                 }
             }).await?;
             for (tail, object) in pointers {
-                put(target, &key(&base, tail), blob(archive, ap, object).await?, true).await?;
+                let bytes = blob(archive, ap, object).await?;
+                if args.trial {
+                    ensure!(tail == "current", "unexpected trial pointer");
+                    let mut current = apps::Current::parse(&bytes).context("invalid current")?;
+                    current.trial = Some(Box::new(apps::Trial {
+                        run: id.clone(),
+                        started_ms: number(&journal, "started_ms")?,
+                    }));
+                    // One conditional write makes both the deploy and its restrictions visible.
+                    same_or_create(target, &key(&base, tail), current.format().into_bytes()).await?;
+                } else {
+                    put(target, &key(&base, tail), bytes, true).await?;
+                }
             }
             // Then every object `current` now names, as every writer of
             // `current` checks (#563): one gone since is written again.
             let held = list_bounded(target, &format!("{base}/")).await?;
-            for object in objects {
+            for &object in &objects {
                 let tail = text(object, "key")?.strip_prefix(&source_app).context("app object outside app")?;
                 if tail == "current" || tail == "secrets/current" || held.contains_key(tail) { continue; }
                 eprintln!("{name}: {tail} was gone after the restore wrote `current`; writing it again");
                 same_or_create(target, &key(&base, tail), blob(archive, ap, object).await?).await?;
             }
-            if !objects.iter().any(|object| object["key"] == key(&source_app, "secrets/current")) {
+            if args.trial {
+                ensure!(list_bounded(target, &format!("{base}/secrets/")).await?.is_empty(), "unexpected secrets in the trial root");
+            } else if !objects.iter().any(|object| object["key"] == key(&source_app, "secrets/current")) {
                 let current = key(&base, "secrets/current");
                 if optional(target, &current).await?.is_some() {
                     target.delete(&Key::from(current)).await?;
                 }
             }
-            if sp != tp {
+            if !args.trial && sp != tp {
                 println!("Sealed secrets are bound to their prefix: run wasmkeep secrets reset for {name}.");
             }
         }
@@ -2155,7 +2300,11 @@ async fn execute_in(
         // `current` and `secrets/current` were written above, and the fence
         // is gone: then the marker, so nodes serve the app within a period.
         announce_done(target, tp, &args.app, settled.files_are_converted()).await;
-        println!("Restored {name} from {id}; each actor at its own moment. Due alarms may fire again; no ownership or intents restored.");
+        if args.trial {
+            println!("{name} is a trial of {id}. Outbound calls, alarms and schedules are off.");
+        } else {
+            println!("Restored {name} from {id}; each actor at its own moment. Due alarms may fire again; no ownership or intents restored.");
+        }
         for line in says { println!("{line}"); }
         for line in maps_say(&keepers) { println!("{line}"); }
         println!("Start: wasmkeep serve --app {name} --bucket {}", args.bucket);
