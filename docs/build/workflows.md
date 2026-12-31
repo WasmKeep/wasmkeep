@@ -167,7 +167,7 @@ orders.cancel("order-42")?;
 | --- | --- |
 | `unknown` | No such run: never started, or no longer kept |
 | `finished` | An event for a finished run |
-| `call` | No clear answer. It may have been recorded |
+| `call` | No clear answer. It may have been recorded. Ask for the `status`, or start again with the same ID |
 | `refused` | Any other answer, with its status |
 
 In TypeScript, `new workflow.Client("orders")` has `start`, `status`,

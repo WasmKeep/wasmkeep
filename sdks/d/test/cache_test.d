@@ -43,7 +43,12 @@ struct CacheTest {
         size_t n;
         auto q = queueClient("queue/jobs");
         bool ok;
-        if (name == "queue.dead-delete") {
+        if (name.length >= 8 && name[0 .. 8] == "workflow") {
+            // client-error-vectors.txt: each is an error.
+            auto w = workflowClient("orders");
+            WorkflowStatus s;
+            ok = name == "workflow-start" ? w.start("o1", null, s) : name == "workflow-cancel" ? w.cancel("o1", s) : w.status("o1", s);
+        } else if (name == "queue.dead-delete") {
             const(ulong)[3] ids = [2, 9, 4];
             const(bool)[] gone;
             ok = q.deleteDeadLetters(ids[], gone);

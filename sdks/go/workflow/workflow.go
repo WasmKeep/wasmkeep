@@ -36,10 +36,11 @@ const (
 	// Finished: the instance has finished, so it takes no more events.
 	Finished
 	// Call: the call failed (the instance may or may not have recorded
-	// it).
+	// it). A start or a cancel whose 200 cannot be read is one: it was
+	// carried out.
 	Call
-	// Refused: the instance answered with an unexpected status, or a
-	// malformed status.
+	// Refused: the instance answered with an unexpected status, or
+	// Status's 200 cannot be read.
 	Refused
 )
 
@@ -128,11 +129,25 @@ func (c *Client) status(id, method, path string, body []byte) (*Status, error) {
 	return s, nil
 }
 
+// statusAfter is the status after a start or a cancel. The 200 says that it
+// was carried out, so one that cannot be read is no refusal.
+func (c *Client) statusAfter(id, path string, body []byte) (*Status, error) {
+	reply, err := c.do(id, "POST", path, body)
+	if err != nil {
+		return nil, err
+	}
+	s, ok := decodeStatus(reply)
+	if !ok {
+		return nil, &Error{Kind: Call, Detail: "workflow answered 200: malformed status"}
+	}
+	return s, nil
+}
+
 // Start starts instance id with input, or returns its status if it exists
 // (a start is idempotent while the instance is kept). It runs in its own
 // event, soon after: this call only records it.
 func (c *Client) Start(id string, input []byte) (*Status, error) {
-	return c.status(id, "POST", prefix+"/start", input)
+	return c.statusAfter(id, prefix+"/start", input)
 }
 
 // Status is the instance's status; an error of kind Unknown if there is
@@ -152,5 +167,5 @@ func (c *Client) SendEvent(id, name string, payload []byte) error {
 // Cancel cancels the instance: it runs no further step (one running now
 // finishes first). Returns its status; a finished one is unchanged.
 func (c *Client) Cancel(id string) (*Status, error) {
-	return c.status(id, "POST", prefix+"/cancel", nil)
+	return c.statusAfter(id, prefix+"/cancel", nil)
 }

@@ -651,7 +651,9 @@ struct WorkflowClient {
         const(ubyte)[] reply;
         if (!exchange(id, method, path, body, reply)) return false;
         if (!decodeStatus(reply, &arena, s)) {
-            failWith("refused", "refused (200): malformed status");
+            // The 200 of a start or a cancel says that it was carried out: no refusal.
+            if (method == "GET") failWith("refused", "refused (200): malformed status");
+            else failWith("call", "workflow answered 200: malformed status");
             return false;
         }
         return true;

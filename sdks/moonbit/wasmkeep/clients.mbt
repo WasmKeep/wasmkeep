@@ -607,6 +607,10 @@ fn WorkflowClient::with_status(
   body : Bytes,
 ) -> WorkflowStatus raise ClientError {
   guard @wire.decode_status(self.exchange(id, verb, path, body)) is Some(s) else {
+    // The 200 of a start or a cancel says that it was carried out: no refusal.
+    if verb != "GET" {
+      raise CallFailed("workflow answered 200: malformed status")
+    }
     raise Refused(200, "refused (200): malformed status")
   }
   s

@@ -1117,12 +1117,14 @@ static void test_workflow_client(void) {
   CHECK_STR(err.message, "refused (403): only actors may call this");
   CHECK(!wk_workflow_cancel(&orders, B("x"), &s, NULL)); /* no error wanted */
 
-  /* A malformed (or empty) 200 is refused with status 200. */
+  /* A malformed (or empty) 200: a start or a cancel was carried out, a status is refused with 200. */
   fake_reset(200);
-  CHECK(!wk_workflow_start(&orders, B("x"), B(""), &s, &err) && err.kind == WK_WORKFLOW_REFUSED && err.status == 200);
-  CHECK_STR(err.message, "refused (200): malformed status");
+  CHECK(!wk_workflow_start(&orders, B("x"), B(""), &s, &err) && err.kind == WK_WORKFLOW_CALL);
+  CHECK_STR(err.message, "workflow answered 200: malformed status");
+  CHECK(!wk_workflow_cancel(&orders, B("x"), &s, &err) && err.kind == WK_WORKFLOW_CALL);
   fake_reply_text("garbage");
-  CHECK(!wk_workflow_get_status(&orders, B("x"), &s, &err) && err.status == 200);
+  CHECK(!wk_workflow_get_status(&orders, B("x"), &s, &err) && err.kind == WK_WORKFLOW_REFUSED && err.status == 200);
+  CHECK_STR(err.message, "refused (200): malformed status");
   /* ... but not for an event, whose answer is not read. */
   CHECK(wk_workflow_send_event(&orders, B("x"), B("e"), B(""), &err));
 

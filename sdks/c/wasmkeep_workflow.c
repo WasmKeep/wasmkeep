@@ -89,7 +89,9 @@ static bool status_call(const wk_workflow *wf, wk_bytes id, const char *method, 
   bool ok = wk_workflow_decode_status(r.body.ptr, r.body.len, &s);
   wk_call_response_free(&r);
   if (!ok) {
-    fail(err, WK_WORKFLOW_REFUSED, 200, "refused (200): malformed status");
+    /* The 200 of a start or a cancel says that it was carried out: no refusal. */
+    if (strcmp(method, "GET") == 0) fail(err, WK_WORKFLOW_REFUSED, 200, "refused (200): malformed status");
+    else fail(err, WK_WORKFLOW_CALL, 0, "workflow answered 200: malformed status");
     return false;
   }
   if (out) *out = s;

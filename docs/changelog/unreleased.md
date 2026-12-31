@@ -42,6 +42,9 @@
   it. The command names the actors that are missing.
 - **`backup restore` says which secrets key the restored secrets need,** unless
   you gave that key.
+- **A workflow's `start` or `cancel` whose answer cannot be read is a `call`
+  error, no longer `refused`.** `refused` says that nothing was done, and here it
+  was. The same in every SDK. A `status` that cannot be read stays `refused`.
 - **Messages that named the wrong thing, or nothing:**
   - `access` in an app's table of a node file is refused where it stands, with
     where the rule belongs. The node never started with it, and the error named

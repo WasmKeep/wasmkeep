@@ -57,11 +57,14 @@ fn of_queue(a: &str) -> queue::Error {
         .unwrap_err()
 }
 
-fn of_workflow(a: &str) -> workflow::Error {
+fn of_workflow(client: &str, a: &str) -> workflow::Error {
     known("orders/o1", a)
         .map_err(workflow::Error::Call)
         .and_then(workflow::answered)
-        .and_then(|b| workflow::Client::status_of(&b))
+        .and_then(|b| match client {
+            "workflow" => workflow::Client::status_of(&b),
+            _ => workflow::Client::status_after(&b),
+        })
         .unwrap_err()
 }
 
@@ -97,8 +100,8 @@ fn every_error_has_its_kind_and_its_text() {
                 };
                 (kind, e.to_string())
             }
-            "workflow" => {
-                let e = of_workflow(a);
+            "workflow" | "workflow-start" | "workflow-cancel" => {
+                let e = of_workflow(client, a);
                 let kind = match e {
                     workflow::Error::Unknown => "unknown",
                     workflow::Error::Finished => "finished",

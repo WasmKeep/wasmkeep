@@ -2,7 +2,8 @@
 // Only the first read may call the shard. The second must hit the cache. Then the
 // queue's lines of conformance/patterns/helpers-0.27.0.txt: the actor asks
 // `vectors/next` for a case, makes its call, and tells `vectors/said` what it read
-// or which error it got, as the file writes them.
+// or which error it got, as the file writes them. The workflow lines of
+// client-error-vectors.txt with a plain answer follow, in the same way.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
@@ -21,7 +22,15 @@ const replies = [entry(65), Buffer.alloc(0), version, version];
 const vectors = readFileSync(new URL("../../conformance/patterns/helpers-0.27.0.txt", import.meta.url), "utf8")
   .split("\n").filter((l) => l.includes("|queue.")).map((l) => l.split("|"));
 const sent = Object.fromEntries(vectors.filter((v) => v[0] === "request").map((v) => [v[1], `${v[2]}|${v[4]}`]));
-const cases = vectors.filter((v) => v[0] !== "request");
+const errors = readFileSync(new URL("../../crates/wasmkeep-sdk/src/client-error-vectors.txt", import.meta.url), "utf8")
+  .split("\n").map((l) => /^(workflow[a-z-]*)\|(\d+) ([^|]*)\|(.*)$/.exec(l)).filter(Boolean)
+  .map(([, name, status, body, said]) => ["error", name, status, Buffer.from(body).toString("hex"), said]);
+const asked = {
+  workflow: "GET /wasmkeep-workflow/v1/status",
+  "workflow-start": "POST /wasmkeep-workflow/v1/start",
+  "workflow-cancel": "POST /wasmkeep-workflow/v1/cancel",
+};
+const cases = [...vectors.filter((v) => v[0] !== "request"), ...errors];
 let turn = 0;
 /** One of the three calls of a case. */
 function vector(address, line, body) {
@@ -29,6 +38,10 @@ function vector(address, line, body) {
   if (address === "vectors/next") return Buffer.from(v ? v[1] : "");
   if (address === "queue/jobs") {
     assert.equal(`${line}|${body.toString("hex")}`, sent[v[1]] ?? "GET /wasmkeep-queue/v1/dead?limit=100|");
+    return { status: Number(v[2]), body: Buffer.from(v[3], "hex") };
+  }
+  if (address === "orders/o1") {
+    assert.equal(line, asked[v[1]]);
     return { status: Number(v[2]), body: Buffer.from(v[3], "hex") };
   }
   assert.equal(address, "vectors/said");
@@ -84,4 +97,5 @@ exports._initialize?.();
 const ret = exports["on-init"]();
 assert.equal(view().getUint8(ret), 0, `KV failed after ${calls} calls`);
 assert.equal(turn, cases.length);
-assert.equal(turn, 33);
+assert.equal(turn - errors.length, 33);
+assert.equal(errors.length, 9);

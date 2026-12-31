@@ -6,6 +6,8 @@
 # client: kv        put of `v` at `k`, through kv.Client("kv", 1)
 #         queue     send of `m`, through queue.Client("queue/jobs")
 #         workflow  status of `o1`, through workflow.Client("orders")
+#         workflow-start, workflow-cancel
+#                   start (no input) and cancel of `o1`, through the same
 #         aggregate read of the root of tree `t`, one leaf
 #         db        query of `SELECT 1`, through db.Client("db/main")
 #         shard     summary() of the map `m` of the class `kv`: its keeper answers.
@@ -44,6 +46,10 @@ workflow|503? late|call|call to orders/o1 answered 503 of unknown outcome: late
 workflow|call:too-large|call|call to orders/o1: body too large
 workflow|501 too old|refused|refused (501): too old
 workflow|200 x|refused|refused (200): malformed status
+workflow-start|503 busy|refused|refused (503): busy
+workflow-start|200 x|call|workflow answered 200: malformed status
+workflow-cancel|404 |unknown|no such workflow instance
+workflow-cancel|200 x|call|workflow answered 200: malformed status
 aggregate|400 |invalid|invalid aggregation request or reply
 aggregate|400 a name over 128 bytes|invalid|a name over 128 bytes
 aggregate|403 |forbidden|forbidden

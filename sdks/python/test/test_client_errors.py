@@ -36,6 +36,8 @@ CLIENTS = {
     "kv": of_kv,
     "queue": lambda *_: queue.Client("queue/jobs").send("m"),
     "workflow": lambda *_: workflow.Client("orders").status("o1"),
+    "workflow-start": lambda *_: workflow.Client("orders").start("o1"),
+    "workflow-cancel": lambda *_: workflow.Client("orders").cancel("o1"),
     "aggregate": lambda *_: aggregate.Client("t").read(["s"]),
     "db": lambda *_: db.Client("db/main").query("SELECT 1"),
     "shard": lambda *_: shard.Admin("kv", "m").summary(),

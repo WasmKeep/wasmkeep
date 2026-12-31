@@ -101,6 +101,10 @@ func TestEveryClientErrorHasItsKindAndItsText(t *testing.T) {
 			_, err = queue.New("queue/jobs", call.Plain(c)).Send([]byte("m"))
 		case "workflow":
 			_, err = workflow.New("orders", call.Plain(c)).Status("o1")
+		case "workflow-start":
+			_, err = workflow.New("orders", call.Plain(c)).Start("o1", nil)
+		case "workflow-cancel":
+			_, err = workflow.New("orders", call.Plain(c)).Cancel("o1")
 		case "aggregate":
 			_, err = aggregate.New("t", c).Read([]string{"s"})
 		case "db":
