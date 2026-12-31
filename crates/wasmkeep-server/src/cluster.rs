@@ -171,7 +171,7 @@ const SECRET_KEY: &str = "cluster/secret";
 /// bounds how long after it was sent a call may still start at its callee,
 /// its wait in the callee's queue included ([`StartBy`]; the sender has given
 /// up by then). [`Cluster::restore_wait`] rests on it.
-const FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How this node joins a cluster.
 #[derive(Debug, Clone)]
@@ -2122,7 +2122,9 @@ impl Cluster {
             }
             let revocation = self.revocation(&base, owner);
             let upgrade = self.clients().upgrade.clone();
-            match tokio::time::timeout(FORWARD_TIMEOUT, upgrade.request(out)).await {
+            match tokio::time::timeout(FORWARD_TIMEOUT, crate::cluster_tls::send(&upgrade, out))
+                .await
+            {
                 Ok(Ok(r)) => break (base, revocation, r),
                 // As for `actors.call` (`Cluster::call`): never read by
                 // the owner, which refused the handshake, or whose new TLS
@@ -2644,7 +2646,7 @@ impl Cluster {
         self.check_tls_target(&base)
             .map_err(|e| format!("node {owner}: {e}"))?;
         let call = self.clients().call.clone();
-        match tokio::time::timeout(FORWARD_TIMEOUT, call.request(req)).await {
+        match tokio::time::timeout(FORWARD_TIMEOUT, crate::cluster_tls::send(&call, req)).await {
             Ok(Ok(response)) => self
                 .trusted_response(&base, owner, response)
                 .ok_or_else(|| CallFailure::Other(format!("node {owner} is no longer trusted"))),

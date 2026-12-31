@@ -185,7 +185,7 @@ impl FailoverWait {
     /// the request that found it out has its answer. A wrong mark on a
     /// live node costs those requests a few seconds, until a listing shows
     /// its next lease write.
-    pub(super) fn connect_failed(&self, node: &str, error: &hyper_util::client::legacy::Error) {
+    pub(super) fn connect_failed(&self, node: &str, error: &crate::cluster_tls::SendError) {
         if self.enabled() && error.is_connect() {
             self.watch().connect_failed(node, now_ms());
         }
