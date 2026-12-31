@@ -1,8 +1,8 @@
 # The kill test of 0.30.0
 
 Nodes on three servers and a real S3-compatible bucket, on 2026-12-31, with the published
-0.30.0. **Six of the seven cells passed; the seventh, a node and its witness, runs again (PAIRS2-PENDING).** Two of the six
-were judged a second time, because [our scripts had mixed their logs](#what-our-scripts-did-wrong) with those of the test before.
+0.30.0. **All seven cells passed.** Two of them
+were judged a second time and one was run a second time, because of [two faults of our scripts](#what-our-scripts-did-wrong).
 The [plan](../../kill/PLAN.md) says what each cell is for. The [gates](gates.md) were committed before the first cell and did
 not change. Two smaller cells that they name have [no result](#not-covered).
 
@@ -10,7 +10,7 @@ not change. Two smaller cells that they name have [no result](#not-covered).
 | --- | --- | --- |
 | Many deaths | Two hours, 39 SIGKILLs, upgrade from 0.29.0 under load | PASS ([verdict](verdict-many.txt)), by this run's own lines |
 | Apps that begin with this version | 38 minutes, 12 SIGKILLs; one plain and one encrypted app with jobs, files and limits | PASS ([verdict](verdict-apps.txt)), by this run's own lines |
-| A node and its witness | 12 rounds, four of each ending | PAIRS2-PENDING |
+| A node and its witness | 12 rounds, four of each ending | PASS ([verdict](verdict-pairs.txt)), the second run |
 | Uploads that hang, and what a read said | Six rounds and four | PASS ([verdict](verdict-hung.txt)) |
 | Starts | Six stops, three SIGKILLs | PASS ([verdict](verdict-starts.txt)) |
 | Six nodes, two on each server | One node killed, then both of one server at once | PASS ([verdict](verdict-six.txt)) |
@@ -38,7 +38,7 @@ begins, left out 400 readings of the old run's actors, and ran the same judge wi
 - **What it cannot repair** is the speed of the first 24 minutes.
 
 *A node and its witness* is another matter: its nodes began with the data directories of the test before. It passed, but we do not
-count it, and it runs again with new ones. The other four cells began with new folders.
+count it: it was run again with new ones, after all the others, and that run is the one on this page. The other four cells began with new folders.
 
 ## Many deaths
 
@@ -68,8 +68,8 @@ Six kills in a row, from 10:13 to 10:29 UTC, had a median of 19.8 to 21.9 s. Onl
 was as slow. That was after the clearing had ended. **What took longer was reading the actor from the bucket:** in the lives of
 the nodes that cover those minutes a restore took 2.6 s in the mean, against 1.3 s in the same part of 0.29.0's test, on all three
 servers alike. Before it both versions took 0.5 s, and at the end 2.0 s and 1.8 s, 0.30.0 with 29 % more objects in the
-bucket by then ([the parts](pause.txt)). It came and went while the version and the load stayed,
-which speaks for something outside, such as the bucket. But the mean of all the nodes' reads rose far less than that of the restores,
+bucket by then ([the parts](pause.txt)). It came and went while the version and the two-hour load stayed
+(the cell beside it changed at 10:21, in the middle), which speaks for something outside, such as the bucket. But the mean of all the nodes' reads rose far less than that of the restores,
 and we did not run the two versions by turns as we did last time: **the cause is open.** About 14 of these seconds are the lease of the dead node,
 which has to run out first.
 
@@ -98,8 +98,10 @@ faster: 55 ms in the median (59 before).
 
 ## A node and its witness
 
-**PAIRS2-PENDING.** This cell loses both holders of a peer-held write before the bucket has it, which is more than that mode
-protects from.
+This cell loses both holders of a peer-held write before the bucket has it, which is more than that mode
+protects from. **Seven of the eight rounds in which the second holder was gone, or came back too late, lost acknowledged writes:**
+138 in all, of 102,817 acknowledged in the cell, none older than 1.9 s. Later writes were given 109 of their numbers again.
+The four rounds in which the second holder came back in time lost none ([pairs.csv](pairs.csv)).
 
 ## Uploads that hang
 

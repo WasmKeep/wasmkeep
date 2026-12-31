@@ -691,7 +691,7 @@ losing one server from losing both copies of a [peer-held write](what-saved-mean
 | 39 process kills in two hours, upgrading from 0.29.0 under load | 896,175 acknowledged durable writes, none lost or duplicated. No stale takeover reads or missed alarms. The ledgers lost 1 of 240,363 plain writes. |
 | Six nodes, two on each server: one killed, then both of one server at once | 94,524 acknowledged writes, none lost. One actor had its owner and its witness on that server: it answered again after 66 s, once they were back. |
 | Two new apps, one encrypted, 12 kills | 26,083 acknowledged writes survived, 1,640 files were intact and 765 scheduled runs were recorded once per ID. Kills interrupted 10 runs that were delivered again. The apps missed 138 dates. Only the latest missed date runs after an outage. |
-| A node and its witness killed together | PAIRS2-PENDING |
+| A node and its witness killed together | No loss in four rounds when the second holder returned in time. **138 acknowledged writes lost** across eight rounds when the second holder was lost or returned too late. |
 | Uploads stalled for six rounds | 996 acknowledged writes held only by a peer when the owner gave up its actors. None lost. |
 | Uploads of a dead node that land after a read, four rounds | What the read had answered stood for all 64 actors, through each node and in the bucket. |
 | Six stops and three kills | All three stops within 40 s of startup completed. One other stop was incomplete under load. |
@@ -700,11 +700,15 @@ losing one server from losing both copies of a [peer-held write](what-saved-mean
 
 Two of the tests were [judged a second time](../bench/results/2026-12-31-v0.30.0-kill-test/README.md#what-our-scripts-did-wrong):
 our scripts had written their logs after those of an earlier test. We cut the logs where this test began.
+The test of a node and its witness was run twice, for the same reason: this is the second run.
 Whether the restore of a sleeping actor failed was looked at in the test with 300 s retention only. In the others no node had gone
 through its sleeping actors, which one node does every half hour.
 
-**Losing both copies can also cause a number to be issued twice.**
-PAIRS2-PENDING
+**Losing both copies can also cause a number to be issued twice.** In
+the [double failures](../bench/results/2026-12-31-v0.30.0-kill-test/pairs.csv),
+14 actors lost writes. Later writes received 109 sequence numbers that
+had already been acknowledged. The oldest lost write was 1.9 s old at
+the first kill. The lost writes of any one actor spanned at most 1.8 s.
 
 An actor that needs a missing witness returns `503`. Use `wasmkeep cluster verify`
 to identify affected actors. Wait for the witness to return with its data

@@ -146,7 +146,7 @@ In the [2026-12-31 kill test](docs/benchmarks.md#three-nodes-against-a-real-buck
 on WasmKeep 0.30.0, three servers underwent 39 process kills in two hours,
 including an upgrade under load. All 896,175 acknowledged durable writes
 survived exactly once. The ledgers lost one plain write. A separate test
-lost acknowledged peer-held writes when both holders failed. <!-- PAIRS2-PENDING: true once the pairs cell of 0.30.0 says so --> These tests
+lost acknowledged peer-held writes when both holders failed. These tests
 did not cut power to the servers or test AWS S3.
 
 A backup lets you undo changes that replication faithfully copied. A

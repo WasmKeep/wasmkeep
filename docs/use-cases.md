@@ -199,5 +199,5 @@ WasmKeep is alpha. See the [roadmap](../ROADMAP.md) and [benchmarks](benchmarks.
 The [2026-12-31 test on 0.30.0](benchmarks.md#three-nodes-against-a-real-bucket)
 killed a process every three minutes on three servers. In 39 kills no
 acknowledged durable write was lost. One plain ledger write was lost.
-A separate test lost peer-held writes when both holders failed. <!-- PAIRS2-PENDING: true once the pairs cell of 0.30.0 says so --> WasmKeep has not
+A separate test lost peer-held writes when both holders failed. WasmKeep has not
 yet carried real users' traffic.
