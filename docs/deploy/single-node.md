@@ -24,15 +24,15 @@ counters to try) and the C and Zig SDKs. `SHA256SUMS` names every file, and it
 is what is signed, in `SHA256SUMS.sigstore.json`. CI builds and signs
 (`.github/workflows/release.yml`); no key is involved, the signature's
 certificate names the workflow and the tag. To check a download with cosign 3
-(the version that signs), here for `v0.29.0`:
+(the version that signs), here for `v0.30.0`:
 
 ```bash
-f=wasmkeep-0.29.0-x86_64-unknown-linux-gnu.tar.gz
+f=wasmkeep-0.30.0-x86_64-unknown-linux-gnu.tar.gz
 for file in "$f" SHA256SUMS SHA256SUMS.sigstore.json; do
-  curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v0.29.0/$file"
+  curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v0.30.0/$file"
 done
 cosign verify-blob --bundle SHA256SUMS.sigstore.json \
-  --certificate-identity https://github.com/WasmKeep/wasmkeep/.github/workflows/release.yml@refs/tags/v0.29.0 \
+  --certificate-identity https://github.com/WasmKeep/wasmkeep/.github/workflows/release.yml@refs/tags/v0.30.0 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS &&
   grep "  $f\$" SHA256SUMS | sha256sum -c - &&
   tar xzf "$f" && cd "${f%.tar.gz}" && sudo install -m 755 wasmkeep /usr/local/bin/wasmkeep
