@@ -346,7 +346,7 @@ class ReleaseNotes(unittest.TestCase):
         # What WasmKeep is and where to begin, then the notes.
         what, links, blank, text = whole.split('\n', 3)
         self.assertTrue(what.startswith('WasmKeep runs stateful actors'), what)
-        self.assertIn(f'/blob/v{version}/README.md#start-here)', links)
+        self.assertIn(f'/blob/v{version}/README.md#install)', links)
         self.assertEqual(blank, '')
         return text
 
