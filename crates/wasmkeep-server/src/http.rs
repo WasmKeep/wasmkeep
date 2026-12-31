@@ -81,6 +81,7 @@ pub const HEALTH_PATH: &str = "/_wasmkeep/health";
 /// `200 ready` when the node should get traffic, `503 not ready` otherwise
 /// (shutting down, bucket unreachable, disk nearly full: the reason is on the
 /// metrics page); for load balancers that should route around a sick node.
+/// A node of a cluster names itself there (`x-wasmkeep-node`), as in an actor's answer.
 pub const READY_PATH: &str = "/_wasmkeep/ready";
 
 impl App {
@@ -129,7 +130,16 @@ impl App {
                     }
                 }
                 READY_PATH if get => match self.actors.as_ref().and_then(ActorService::not_ready) {
-                    None => text_response(StatusCode::OK, "ready\n"),
+                    None => {
+                        let mut ready = text_response(StatusCode::OK, "ready\n");
+                        // Whose answer it is: who started this node may find another
+                        // at the port it chose.
+                        let node = self.actors.as_ref().and_then(ActorService::traced_node);
+                        if let Some(node) = node.and_then(|n| n.parse().ok()) {
+                            ready.headers_mut().insert(crate::cluster::SERVED_BY, node);
+                        }
+                        ready
+                    }
                     // Why stays on the private metrics page: this port faces
                     // clients.
                     Some(why) => {

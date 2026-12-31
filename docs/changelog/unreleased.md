@@ -34,3 +34,5 @@
 - A slow disk or an unread log pipe could stop a node from answering requests
   or renewing its lease. The node now keeps serving and reports how many log
   lines it left out when writing resumes.
+- **Tests with the test kit that run side by side could mix up their nodes.** When two chose the same port, one test asked
+  the other's node: it failed, with an answer such as "not found" for something just saved. Each kit now knows its own node.

@@ -120,7 +120,11 @@ async fn a_request_right_after_ready_on_a_fresh_node_runs() {
         assert!(started.elapsed() < Duration::from_secs(10), "never ready");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    // It says which node it is, as in an actor's answer.
+    let ready = send(node.addr, "GET", "/_wasmkeep/ready", "").await;
     let r = send(node.addr, "POST", "/actor/t/first/durable", "").await;
+    assert_eq!((ready.status, &ready.node), (200, &r.node));
+    assert!(ready.node.is_some());
     assert_eq!(
         (r.status, r.body.trim()),
         (200, "1"),
