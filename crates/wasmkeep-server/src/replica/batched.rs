@@ -1165,6 +1165,10 @@ impl Replica {
                 let (path, head, sum) = (self.db_path.clone(), self.head, self.checksum);
                 // Due only once the bucket acknowledged its segment
                 // ([`Self::apply`]).
+                // Not cancelled when the hold ends: a write that lands late
+                // names an acknowledged head of a hold that is over, which at
+                // worst makes the next restore download instead of reusing
+                // the local file.
                 let write = tokio::task::spawn_blocking(move || {
                     super::write_sidecar(&path, head, sum, super::AckedBy::Bucket, false)
                 });
