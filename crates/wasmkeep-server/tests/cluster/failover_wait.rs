@@ -932,7 +932,8 @@ async fn taken_over_with_a_long_history(store: Arc<dyn ObjectStore>, more: u64) 
     let mut duo = duo_on(shared, KEPT, 100, "t", test_actor_wasm(), false, lease).await;
     let path = "/actor/t/early/durable";
     for _ in 0..5 {
-        let r = send(duo.a(), "POST", path, "").await;
+        // A slow bucket and these short leases: refused before it ran, it may be sent again.
+        let r = send_runnable(duo.a(), "POST", path, "").await;
         assert_eq!(r.status, 200, "{}", r.body);
     }
     let history = test_key(Family::History, "t/early");
