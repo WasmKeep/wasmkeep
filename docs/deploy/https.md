@@ -280,6 +280,9 @@ have not tried certbot itself or a real authority yet: if something differs, ple
 - **Port 80 sends clients on** to the same address over HTTPS (308), and answers a
   certificate authority's challenges. Behind an address that maps ports, as a
   container's, say the port that clients see: `--https-public-port 443`.
+  The answers for a name whose certificate is ordered here are looked up in the bucket,
+  four times a second at most: whoever asks with made-up tokens, from however many
+  addresses, does not keep the authority from its answer.
 - **The app learns where a client comes from.** The node drops what the client
   says in `Forwarded`, `X-Forwarded-*` and `X-Real-IP`, and sets
   `X-Forwarded-Proto`, `X-Forwarded-For` and `X-Forwarded-Host` itself. So

@@ -77,6 +77,9 @@ pub enum TlsError {
     /// A hostname, token or attempt that no object is named by.
     #[error("{0:?} cannot be a part of an object's name here")]
     BadName(String),
+    /// So many are never there: they are not counted to the end.
+    #[error("{0} has more than {1} objects")]
+    TooMany(String, usize),
     /// Others kept taking the next number.
     #[error("{0}: other nodes keep storing certificates")]
     Busy(String),
@@ -622,6 +625,28 @@ impl CertificateStore {
         answer.ok_or(TlsError::Unknown(name)).map(Some)
     }
 
+    /// The tokens of `host` that there is an answer to.
+    ///
+    /// # Errors
+    /// The bucket's: a listing that is not whole is none. More than `most` are too many to go
+    /// on with.
+    pub async fn challenges(
+        &self,
+        host: &str,
+        most: usize,
+    ) -> Result<std::collections::HashSet<String>, TlsError> {
+        let folder = of_host(host, "challenge")?;
+        let mut listed = self.store.list(Some(&self.path(&folder)));
+        let mut tokens = std::collections::HashSet::new();
+        while let Some(meta) = listed.try_next().await.map_err(bucket)? {
+            if tokens.len() >= most {
+                return Err(TlsError::TooMany(folder, most));
+            }
+            tokens.extend(meta.location.filename().map(str::to_owned));
+        }
+        Ok(tokens)
+    }
+
     /// Stores the answer to `token`. `false`: there is another.
     ///
     /// # Errors
@@ -918,6 +943,11 @@ fn seq_of(name: &str) -> Option<u64> {
 
 fn certificate_name(host: &str, seq: u64) -> Result<String, TlsError> {
     of_host(host, &format!("cert/{}", object_name(seq)))
+}
+
+/// Whether an authority may have made `token`: no object is named by another.
+pub(super) fn is_token(token: &str) -> bool {
+    word(token, 16).is_ok()
 }
 
 fn challenge_name(host: &str, token: &str) -> Result<String, TlsError> {

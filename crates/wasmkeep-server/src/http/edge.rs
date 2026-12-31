@@ -56,17 +56,13 @@ pub(crate) struct ToHttps {
 
 impl ToHttps {
     /// The answer to `req`, if it is not one for the process itself (its health).
-    pub(super) async fn answer<B>(
-        &self,
-        req: &Request<B>,
-        from: IpAddr,
-    ) -> Option<Response<HyperOutgoingBody>> {
+    pub(super) async fn answer<B>(&self, req: &Request<B>) -> Option<Response<HyperOutgoingBody>> {
         let path = req.uri().path();
         if matches!(path, super::HEALTH_PATH | super::READY_PATH) {
             return None;
         }
         let challenge = match path.strip_prefix(CHALLENGES) {
-            Some(token) => self.challenge(req, token, from).await,
+            Some(token) => self.challenge(req, token).await,
             None => None,
         };
         let mut response = challenge.unwrap_or_else(|| self.sent_on(req));
@@ -83,11 +79,10 @@ impl ToHttps {
         &self,
         req: &Request<B>,
         token: &str,
-        from: IpAddr,
     ) -> Option<Response<HyperOutgoingBody>> {
         let read = matches!(*req.method(), Method::GET | Method::HEAD);
         let ordered = match super::apps::authority(req) {
-            Ok(host) if read => self.certificates.answer(&host, token, client(from)).await,
+            Ok(host) if read => self.certificates.answer(&host, token).await,
             _ => None,
         };
         if let Some(Answer::Text(text)) = &ordered {

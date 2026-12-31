@@ -1190,7 +1190,7 @@ async fn serve_connection<I>(
         async move {
             if let Some(to) = &to_https {
                 apps::strip_node_headers(req.headers_mut());
-                if let Some(answer) = to.answer(&req, peer.ip()).await {
+                if let Some(answer) = to.answer(&req).await {
                     return Ok(answer.map(|b| CountBody::new(b, None)));
                 }
             }
