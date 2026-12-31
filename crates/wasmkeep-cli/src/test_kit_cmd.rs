@@ -930,30 +930,57 @@ impl Spec<'_> {
         });
         let ready = format!("http://{addr}{}", wasmkeep_server::READY_PATH);
         let client = reqwest::Client::builder().no_proxy().build()?;
-        let started = Instant::now();
-        let mut said = "it does not listen".to_owned();
-        loop {
-            if let Some(status) = node.try_wait()? {
+        match until_ready(&client, &ready, self.name, START, || node.try_wait()).await? {
+            First::Ready => Ok((node, input, addr)),
+            First::Stranger => {
+                self.heard.port_taken.store(true, Ordering::Relaxed);
+                anyhow::bail!("another node answers at {addr}");
+            }
+            First::Ended(status) => {
                 // Its last lines say whether another port helps.
                 let _ = tokio::time::timeout(Duration::from_secs(5), &mut read).await;
                 anyhow::bail!("the node ended before it was ready ({status}): its log is above");
             }
-            match who_is_ready(&client, &ready, self.name).await {
-                Asked::Ready => return Ok((node, input, addr)),
-                Asked::Stranger => {
-                    self.heard.port_taken.store(true, Ordering::Relaxed);
-                    anyhow::bail!("another node answers at {addr}");
-                }
-                Asked::NotYet(Some(why)) => said = why,
-                Asked::NotYet(None) => {}
-            }
-            anyhow::ensure!(
-                started.elapsed() < START,
-                "the node was not ready in {} s: {said}",
-                START.as_secs()
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+}
+
+/// What came first of a node that was started.
+#[derive(Debug)]
+enum First {
+    Ready,
+    Stranger,
+    Ended(std::process::ExitStatus),
+}
+
+/// Asks until the node called `name` is ready, for `limit` in all, however long one request
+/// takes.
+async fn until_ready(
+    client: &reqwest::Client,
+    ready: &str,
+    name: &str,
+    limit: Duration,
+    mut ended: impl FnMut() -> std::io::Result<Option<std::process::ExitStatus>>,
+) -> anyhow::Result<First> {
+    let started = Instant::now();
+    let mut said = "it does not listen".to_owned();
+    loop {
+        if let Some(status) = ended()? {
+            return Ok(First::Ended(status));
+        }
+        let left = limit.saturating_sub(started.elapsed());
+        match who_is_ready(client, ready, name, left).await {
+            Asked::Ready => return Ok(First::Ready),
+            Asked::Stranger => return Ok(First::Stranger),
+            Asked::NotYet(Some(why)) => said = why,
+            Asked::NotYet(None) => {}
+        }
+        anyhow::ensure!(
+            started.elapsed() < limit,
+            "the node was not ready in {} s: {said}",
+            limit.as_secs()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -968,8 +995,13 @@ enum Asked {
     Stranger,
 }
 
-async fn who_is_ready(client: &reqwest::Client, ready: &str, name: &str) -> Asked {
-    let Ok(answer) = client.get(ready).timeout(START).send().await else {
+async fn who_is_ready(
+    client: &reqwest::Client,
+    ready: &str,
+    name: &str,
+    within: Duration,
+) -> Asked {
+    let Ok(answer) = client.get(ready).timeout(within).send().await else {
         return Asked::NotYet(None);
     };
     if !answer.status().is_success() {
@@ -1023,6 +1055,36 @@ async fn proxy(target: watch::Receiver<Option<SocketAddr>>) -> anyhow::Result<St
 mod tests {
     use super::*;
 
+    /// A node that said for most of its time that it is not ready, and then hangs: the last
+    /// request has what is left of the time, not the whole of it again.
+    #[tokio::test]
+    async fn a_node_that_hangs_has_no_longer_than_the_limit() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let limit = Duration::from_secs(2);
+        let node = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 4096]).await.unwrap();
+            tokio::time::sleep(limit * 3 / 4).await;
+            let wait = b"HTTP/1.1 503 No\r\ncontent-length: 4\r\nconnection: close\r\n\r\nwait";
+            stream.write_all(wait).await.unwrap();
+            drop(stream);
+            let _hangs = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        };
+        let started = Instant::now();
+        let said = tokio::select! {
+            said = until_ready(&client, &url, "test-kit-1", limit, || Ok(None)) => said,
+            () = node => unreachable!(),
+        };
+        let took = started.elapsed();
+        assert!(took < limit * 3 / 2, "{took:?}");
+        let said = said.unwrap_err().to_string();
+        assert_eq!(said, "the node was not ready in 2 s: wait");
+    }
+
     /// Two tests at once can have the same port in mind. The node of the other one is ready
     /// there, and is not taken for this kit's.
     #[tokio::test]
@@ -1045,11 +1107,12 @@ mod tests {
                 );
                 stream.write_all(answer.as_bytes()).await.unwrap();
             };
-            let (said, ()) = tokio::join!(who_is_ready(&client, &url, "test-kit-1"), answers);
+            let (said, ()) =
+                tokio::join!(who_is_ready(&client, &url, "test-kit-1", START), answers);
             assert_eq!(said, wanted, "{status} {of}");
         }
         drop(listener);
-        let said = who_is_ready(&client, &url, "test-kit-1").await;
+        let said = who_is_ready(&client, &url, "test-kit-1", START).await;
         assert_eq!(said, Asked::NotYet(None));
     }
 
