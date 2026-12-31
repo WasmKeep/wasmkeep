@@ -96,7 +96,7 @@ A load balancer can send a 504 of its own. Its timeout must be longer than
 | 404 | `not found` | No such path under `/_wasmkeep/`, or a new name in a class with `existing` access | [Access rules](../reference/project-file.md) |
 | 404 | `no such actor class` | The class is not deployed, or its name is wrong | `wasmkeep cluster status` shows the version |
 | 408 | A file upload link | Nothing arrived for 60 s, or it was slower than 16 KiB/s after the first 30 s, or it ended more than an hour after the link expired | Send steadily, with a new link ([files](../build/files.md#limits)) |
-| 409 | A file upload link | The link is in use | Wait, or ask for a new link |
+| 409 | A file upload link | Another upload of the same file is under way on this node | Wait until it has ended |
 | 409 | `this node is draining` | The node takes no actors | Use another node, or [undrain it](cluster-operations.md#draining-a-node) |
 | 409 | With `x-wasmkeep-holder` | Another node has the actor | The header names it |
 | 409 | A workflow event, `finished` | The workflow has ended | [Workflows](../build/workflows.md) |

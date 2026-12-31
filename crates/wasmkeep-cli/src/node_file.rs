@@ -693,20 +693,16 @@ pub(crate) fn parse_any(text: &str, path: &Path) -> Result<NodeFile, String> {
                 }
             }
         }
-        if let Some(access) = table(&src, t, "access")? {
-            for (class, mode) in access {
-                let class_str = class.get_ref().as_ref();
-                let DeValue::String(spec) = mode.get_ref() else {
-                    return src.err(
-                        mode.span(),
-                        format!("{what} access {class_str}: expected a mode (open, existing, existing:NAME,..., internal)"),
-                    );
-                };
-                if let Err(e) = crate::parse_access(&format!("{class_str}={spec}")) {
-                    return src.err(mode.span(), format!("{what} access {class_str}: {e}"));
-                }
-                a.access.push((class_str.to_owned(), spec.to_string()));
-            }
+        // No node starts with it: an app that is served by its name has its deploy's rules.
+        if let Some((key, _)) = get(t, "access") {
+            return src.err(
+                key.span(),
+                format!(
+                    "{what} access: the access rules of an app come with its deploys (ADR 0013), \
+                     not from the node. Set `access` in the class's table of the project file, or \
+                     deploy with --access CLASS=MODE, and remove this key"
+                ),
+            );
         }
         for (range, span) in crate::project::strings(&src, t, "allow-connection", what)? {
             match range.parse() {

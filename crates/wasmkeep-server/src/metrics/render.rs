@@ -1772,7 +1772,7 @@ pub(super) fn render_page(
         &mut out,
         "wasmkeep_admission_refused_total",
         "counter",
-        "Requests, WebSocket upgrades and actor calls refused before their event ran, by reason.",
+        "Requests, WebSocket upgrades and actor calls that the node refused, by reason. An actor call that is unavailable may have run in part.",
     );
     for (reason, n) in Refusal::ALL.iter().zip(&m.admission_refused) {
         let _ = writeln!(

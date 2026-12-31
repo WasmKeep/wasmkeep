@@ -413,7 +413,7 @@ configuration, `requires` and `[limits]`. These keys are different:
 | `expire-after-idle` | The start is refused: no idle actor would be deleted. Delete old data in the class, on an alarm |
 | `writes = "peer-held"` | The start is refused: there is no second node to hold a write |
 | `writes = "batched"` or `"gated"`, `apart-from`, `spread` | No effect on one node. The log says so once |
-| `encrypt`, `[jobs]` | No effect: the disk is not encrypted, and no scheduled job runs |
+| `encrypt`, `[jobs]` | No effect: the disk is not encrypted, and no scheduled job runs. The log says so |
 | `[assets]` | Served from the directory, without compressed variants |
 | `[connections]` | Give each URL with `--connection NAME=FILE` |
 | `build`, `watch`, `[dev]` | Not used |

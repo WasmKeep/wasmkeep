@@ -900,8 +900,7 @@ pub(crate) struct Metrics {
     /// `actors.call` from the front, by outcome (`ok`, `busy`, `timeout`,
     /// `failed`); rendered with the node's tenant and app.
     pub(crate) front_calls: Family<AtomicU64>,
-    /// Requests, WebSocket upgrades and actor calls refused before their
-    /// event ran, by [`Refusal`].
+    /// Requests, WebSocket upgrades and actor calls refused, by [`Refusal`].
     pub(crate) admission_refused: [AtomicU64; Refusal::ALL.len()],
     /// Of those, the events the node could not run now, by
     /// [`Unavailable`] cause (#663).
@@ -1156,8 +1155,9 @@ pub(crate) fn connect_rollback(app: &str, binding: &str, reason: &str) {
         .get_in(app, &[("binding", binding), ("reason", reason)]));
 }
 
-/// Why an event was refused before it ran: the fixed `reason` label of
-/// `wasmkeep_admission_refused_total`.
+/// Why an event was refused: the fixed `reason` label of
+/// `wasmkeep_admission_refused_total`. Before it ran, but for an actor call that is
+/// `Unavailable`: that one may have ended in the middle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Refusal {
     /// The class's access rule (ADR 0010): an internal class reached from

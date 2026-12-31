@@ -42,6 +42,21 @@
   it. The command names the actors that are missing.
 - **`backup restore` says which secrets key the restored secrets need,** unless
   you gave that key.
+- **Messages that named the wrong thing, or nothing:**
+  - `access` in an app's table of a node file is refused where it stands, with
+    where the rule belongs. The node never started with it, and the error named
+    a flag.
+  - `serve --project` warns that `encrypt = true` and `[jobs]` have no effect
+    without a bucket.
+  - `serve --usage-ping` warns when it has no effect: a node file with several
+    apps or hostnames.
+  - `actor restore` of an actor of which nothing is left says how to bring it
+    back from a backup.
+  - "nothing to deploy" names `[assets]` too.
+  - The `409` of an upload link says that the same file is being uploaded. It is
+    the file that counts, not the link.
+  - The help of `wasmkeep_admission_refused_total` says that a call between
+    actors may have run in part.
 
 - **A request forwarded to a node that refused the connection could wait 30 s
   and then get `504`.** It happened, rarely, when the connection ended at the

@@ -512,7 +512,7 @@ where
         crate::metrics::blob_node_link(blobs.labels(), "busy");
         return refuse(
             StatusCode::CONFLICT,
-            "an upload to this link is already under way\n",
+            "an upload of this file is already under way; retry once it has ended\n",
         );
     };
     // Everything from here, the commit included, ends by the link's expiry

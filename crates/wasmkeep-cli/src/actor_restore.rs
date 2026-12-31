@@ -220,7 +220,9 @@ async fn execute_in(
             .list_keys(&wasmkeep_server::history_folder(&root, &class, &name))
             .await?
             .is_empty(),
-        "no such actor"
+        "no such actor: nothing of {class}/{name} is in the bucket. That is so a day or more after \
+         a delete. To bring it back from a backup, send it a request that writes something first, \
+         then run this again with --from"
     );
     // How the app stands, before anything is read of it: what is staged for an
     // encrypted app is encrypted, so not to know is no reason to go on.

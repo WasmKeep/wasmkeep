@@ -148,7 +148,7 @@ One table for each app:
 | `no-secrets` | `--no-secrets` | `true`: runs without the app's secrets |
 | `env` | `--env` | Table: `CLASS = [files]` |
 | `front-env` | `--front-env` | Files for the front |
-| `access` | `--access` | Do not set it: the node does not start. Access rules come [with a deploy](project-file.md#front-and-classesname) |
+| `access` | `--access` | Refused. Access rules come [with a deploy](project-file.md#front-and-classesname) |
 | `connection` | `--connection` | Table: `NAME = "FILE"`, the file with the URL of a [connection](../connect/connections.md) |
 | `allow-connection` | `--allow-connection` | [Addresses that connections may reach](../connect/connections.md#which-addresses-a-node-may-reach), besides public ones |
 | `allow-outbound` | `--allow-outbound` | Addresses that outbound HTTP may reach, besides public ones. **It also opens the node's own addresses if they are in the range** |

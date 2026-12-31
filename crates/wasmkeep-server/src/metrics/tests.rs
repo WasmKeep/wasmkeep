@@ -356,6 +356,7 @@ fn series_with_a_class_label_carry_the_tenant_and_app() {
     for line in [
         "\nwasmkeep_bucket_requests_total{operation=\"get\",status=\"ok\",family=\"nodes\"} 1\n",
         "\nwasmkeep_admission_refused_total{reason=\"access\"} 0\n",
+        "An actor call that is unavailable may have run in part.\n",
         "\nwasmkeep_actors_resident 0\n",
         "\nwasmkeep_websockets_open 0\n",
     ] {

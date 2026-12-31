@@ -856,6 +856,28 @@ async fn emergency_commands_try_once_before_the_first_write() {
     assert_eq!(bucket.taken().len(), before + 1);
 }
 
+/// Nothing is left of an actor a day after its delete: the way back is told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_of_an_actor_that_is_gone_says_the_way() {
+    use wasmkeep_cluster::app_format::floor;
+    let bucket = s3::S3::start("example", "us-east-1").await;
+    let at = floor::relative_key("acme", "shop");
+    let body = floor::encode(floor::OLDEST);
+    bucket.store.put(&at.into(), body.into()).await.unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
+        .env_clear()
+        .envs(bucket.settings())
+        .args(["actor", "restore", "cart/gone", "--app", "acme/shop"])
+        .args(["--bucket", "s3://example", "--at", "-1m"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    for says in ["no such actor", "cart/gone", "send it a request", "--from"] {
+        assert!(err.contains(says), "{says}: {err}");
+    }
+}
+
 /// Without a terminal nobody answers the question: only `--yes` gives writes up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accept_loss_without_a_terminal_needs_yes() {

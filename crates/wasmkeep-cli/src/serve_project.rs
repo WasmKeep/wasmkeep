@@ -25,6 +25,9 @@ pub(crate) fn read(path: &Path) -> anyhow::Result<Project> {
     for note in notes(&project) {
         tracing::info!("{note}");
     }
+    for warning in warnings(&project) {
+        tracing::warn!("{warning}");
+    }
     Ok(project)
 }
 
@@ -72,6 +75,26 @@ fn notes(project: &Project) -> Vec<String> {
         ));
     }
     notes
+}
+
+/// What the file asks for that somebody may count on, and that does not happen here.
+fn warnings(project: &Project) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if project.encrypt {
+        warnings.push(
+            "[app] encrypt = true changes nothing without a bucket: the data on this machine's \
+             disk is not encrypted"
+                .to_owned(),
+        );
+    }
+    if !project.jobs.is_empty() {
+        let jobs: Vec<_> = project.jobs.keys().map(String::as_str).collect();
+        warnings.push(format!(
+            "scheduled jobs do not run without a bucket: {}. Deploy the app to run them",
+            jobs.join(", ")
+        ));
+    }
+    warnings
 }
 
 /// Sets `config` to run the project as a deployed version runs: its name,
@@ -167,8 +190,26 @@ mod tests {
             assert_eq!(notes.len(), 1, "{notes:?}");
             assert!(notes[0].contains(word), "{notes:?}");
         }
+        let text = r#"
+[app]
+tenant = "acme"
+name = "shop"
+encrypt = true
+[classes.reports]
+component = "r.wasm"
+access = "internal"
+[jobs.nightly]
+cron = "0 3 * * *"
+actor = "reports/main"
+path = "/daily"
+"#;
+        let project = project::parse(text, Path::new("/p/wasmkeep.toml")).unwrap();
+        check(&project).unwrap();
+        let said = warnings(&project).join("\n");
+        assert!(said.contains("not encrypted"), "{said}");
+        assert!(said.contains("nightly"), "{said}");
         let plain = parse("access = \"open\"\nwrites = \"strict\"");
         check(&plain).unwrap();
-        assert!(notes(&plain).is_empty());
+        assert!(notes(&plain).is_empty() && warnings(&plain).is_empty());
     }
 }

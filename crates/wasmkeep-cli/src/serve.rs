@@ -650,6 +650,12 @@ fn serve_on(
             )
             .map_err(anyhow::Error::msg)?;
             if file.several() {
+                if args.usage_ping {
+                    tracing::warn!(
+                        "--usage-ping has no effect with a node file that has several apps or \
+                         hostnames: no usage report is sent"
+                    );
+                }
                 tracing::info!(file = %path.display(), apps = file.apps.len(), "node file read");
                 return serve_many::serve_many(&file, &args);
             }

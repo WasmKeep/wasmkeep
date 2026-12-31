@@ -717,7 +717,7 @@ fn parse_inner(text: &str, path: &Path, app_only: bool) -> Result<Project, Strin
     let connections = connections(&src, root, front.is_some(), &classes)?;
     if front.is_none() && classes.is_empty() && assets.is_none() {
         return Err(format!(
-            "{}: nothing to deploy: give [front] or at least one [classes.<name>]",
+            "{}: nothing to deploy: give [front], [assets] or at least one [classes.<name>]",
             src.at(0..0)
         ));
     }
