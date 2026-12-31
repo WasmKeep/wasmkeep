@@ -29,8 +29,7 @@ A new app gets the setting at its first deploy or first node, and a restored
 app at its whole-app restore, if the resulting floor is at least 0.28. An encrypted
 app needs the setting too. Otherwise use
 [`wasmkeep app format --enable`](../cluster-upgrades.md#the-recorded-head-ownership-format).
-Run no backup during this one-way switch. A live switch requires the floor and
-every live node at 0.28 or later. With every node stopped, wait 40 s after the last
+Run no backup during this one-way switch. With every node stopped, wait 40 s after the last
 lease write. On exit code 3 the switch is made. Repeat `--enable` to wait again.
 
 The setting is the object `formats/<tenant>/<app>/recorded-head` with exactly this body:
