@@ -147,9 +147,15 @@ older than the 300 s that the bucket kept.
 got five writes each and were then left alone. By the nodes' logs the copies of all 60 were removed. All 300 writes were there in
 each of five readings: from the bucket twice and through each node.
 
-## Not covered
+## Paused owner and moving clock
 
-**Paused owner and moving clock:** two cells that run on one workstation. We have no run of them with 0.32.0.
+Two cells that run [on one workstation](../../kill/README.md#paused-owners-and-moving-clocks), three nodes and a simulated bucket, on the same day
+with the same version. Both passed: none of the 519 and 1,297 acknowledged writes was lost or doubled.
+
+- **Paused owner:** the node that owns the actors is stopped four times, for 4 to 32 s, and then goes on.
+- **Moving clock:** in eight rounds the clock of that node jumps, runs at another speed, or is set back. Its alarm rang once each time.
+
+## Not covered
 
 Encrypting the files of an existing app. Changing a class's mode under load: the release's own tests do that. Machines that lose
 power (the processes were killed, the servers ran on), a network cut between nodes, a bucket that is slow or refuses on purpose, other
