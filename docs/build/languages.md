@@ -10,10 +10,10 @@ different languages work together in one app, and call each other.
 | [Rust](#rust) | **Supported**, recommended | `cargo add wasmkeep-sdk` | Speed, low memory, every feature |
 | [TypeScript, JavaScript](#typescript) | **Supported** | `npm install @wasmkeep/sdk` | Web developers, typed clients, code shared with a page |
 | [Python](#python) | **Supported** | `pip install wasmkeep` | Python code you have, a small number of actors |
-| [Go (TinyGo)](#go) | **Supported** | `go get github.com/wasmkeep/wasmkeep/sdks/go@v0.31.0` | Go with small components |
+| [Go (TinyGo)](#go) | **Supported** | `go get github.com/wasmkeep/wasmkeep/sdks/go@v0.31.1` | Go with small components |
 | [Go (standard)](#standard-go) | **Supported**, by exception until 2027-03-10 | The same module | Go packages that TinyGo cannot build |
-| [C, C++](#c-and-c) | **Supported** | `wasmkeep-c-sdk-0.31.0.tar.gz` from the [release](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.31.0) | C libraries, low memory |
-| [Zig](#zig) | **Supported** | `wasmkeep-zig-sdk-0.31.0.tar.gz` from the release | The smallest components |
+| [C, C++](#c-and-c) | **Supported** | `wasmkeep-c-sdk-0.31.1.tar.gz` from the [release](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.31.1) | C libraries, low memory |
+| [Zig](#zig) | **Supported** | `wasmkeep-zig-sdk-0.31.1.tar.gz` from the release | The smallest components |
 | [D](#d), [MoonBit](#moonbit), [C#](#c-and-net), [Blood](#blood), [Goose](#goose) | Experimental | The repository, at the release's tag | Trying the language |
 
 - **Supported**: a full SDK, tested before every release. A breaking change to
