@@ -31,18 +31,20 @@ This is the biggest difference with several nodes.
 
 ## The numbers
 
-WasmKeep 0.31.0 against celld 0.6.3 on one machine, each write confirmed once
-the bucket had it. Medians of five rounds, 2026-12-31
-([all products, and how it was measured](benchmarks.md)). Each ran as one server;
+WasmKeep 0.32.0 against celld 0.6.3 on one machine, each write confirmed once
+the bucket had it. Medians of five rounds, 2027-01-01
+([all products, and how it was measured](benchmarks.md)); the last two rows of
+celld are from the evening before. Each ran as one server;
 three ran for the row in which one is killed.
 
 | | WasmKeep | celld |
 | --- | --- | --- |
-| Writes per second, 100 actors | **1,043** | 552 |
-| Writes per second, one actor | 198 | **361** |
-| A room's message at the last of 100 sockets, slowest | **8.5 ms** | 33.6 ms |
-| First read of an actor that slept, median | **14.3 ms** | 35.9 ms |
-| Server killed, until its last actor takes writes again | 14.6 s | **9.8 s** |
+| Writes per second, 100 actors | **1,107** | 509 |
+| Writes per second, one actor | 205 | **367** |
+| The same, with [`gated` writes](../build/what-saved-means.md#gated-writes) (preview) | **841** | 367 |
+| A room's message at the last of 100 sockets, slowest | **9.5 ms** | 32.4 ms |
+| First read of an actor that slept, median | **14.5 ms** | 35.9 ms |
+| Server killed, until its last actor takes writes again | 15.5 s | **9.8 s** |
 
 **Neither lost a confirmed write** when a server was killed. Each took over in
 about the time of its default lease: 15 s and 10 s.

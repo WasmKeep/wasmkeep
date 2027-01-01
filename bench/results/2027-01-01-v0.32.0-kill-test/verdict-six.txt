@@ -1,0 +1,155 @@
+six nodes: ['kill a 60', 'kill cd 60']
+gate a, signals and exits: PASS: ['start', 'kill', -9, 'start', 'stop', 0]
+gate b, signals and exits: PASS: ['start', 'stop', 0]
+gate c, signals and exits: PASS: ['start', 'kill', -9, 'start', 'stop', 0]
+gate d, signals and exits: PASS: ['start', 'kill', -9, 'start', 'stop', 0]
+gate e, signals and exits: PASS: ['start', 'stop', 0]
+gate f, signals and exits: PASS: ['start', 'stop', 0]
+gate both on one machine killed together: PASS: 1 ms apart
+gate a back before the machine dies: PASS: {'a': 1798830171940, 'c': 1798830531870, 'd': 1798830531870}
+gate ownership before a: PASS: 72 actors
+valid all modes on a: yes: {'strict': 2, 'batched': 2, 'peer-held': 8}, 8 witnessed
+gate ownership before cd: PASS: 72 actors
+valid all modes on c: yes: {'strict': 2, 'batched': 2, 'peer-held': 9}, 9 witnessed
+valid all modes on d: yes: {'strict': 2, 'batched': 2, 'peer-held': 9}, 9 witnessed
+gate ownership sampled while a was down: PASS: 12 actors
+of five survivors, 4 took actors of a: {'f': 9, 'b': 1, 'c': 1, 'd': 1}
+valid owner and witness on the dead machine: yes: 2 ['ledgerh/a3', 'ledgerh/a16']
+gate a takeover waits for its witness: PASS: answered while both down: []
+valid ledger, all written to: yes: 6 of 6
+gate ledger, one more write through every node: PASS: 36 of 36 acknowledged
+gate ledger answers, bucket at once: PASS: every actor
+gate ledger, bucket at once: PASS: 7883 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledger answers, nodes a: PASS: every actor
+gate ledger, nodes a: PASS: 7883 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledger answers, nodes b: PASS: every actor
+gate ledger, nodes b: PASS: 7883 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledger answers, nodes c: PASS: every actor
+gate ledger, nodes c: PASS: 7883 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledger answers, nodes d: PASS: every actor
+gate ledger, nodes d: PASS: 7883 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledger answers, nodes e: PASS: every actor
+gate ledger, nodes e: PASS: 7883 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledger answers, nodes f: PASS: every actor
+gate ledger, nodes f: PASS: 7883 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledger answers, bucket after the stop: PASS: every actor
+gate ledger, bucket after the stop: PASS: 7919 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledger, every actor acknowledges within 120 s after a: PASS: last after 14.28 s
+gate ledger, every actor acknowledges within 120 s after cd: PASS: last after 16.69 s
+gate ledger, every write acknowledged within 120 s: PASS: the longest took 16.2 s
+soak_metric tenures/ledger/acked 7883 count
+soak_metric tenures/ledger/ack_p50 38144827 ns
+soak_metric tenures/ledger/ack_p99 375357866 ns
+soak_metric tenures/ledger/ack_max 16164069891 ns
+valid hledger, all written to: yes: 6 of 6
+gate hledger, one more write through every node: PASS: 36 of 36 acknowledged
+gate hledger answers, bucket at once: PASS: every actor
+gate hledger, bucket at once: PASS: 7882 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate hledger answers, nodes a: PASS: every actor
+gate hledger, nodes a: PASS: 7882 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate hledger answers, nodes b: PASS: every actor
+gate hledger, nodes b: PASS: 7882 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate hledger answers, nodes c: PASS: every actor
+gate hledger, nodes c: PASS: 7882 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate hledger answers, nodes d: PASS: every actor
+gate hledger, nodes d: PASS: 7882 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate hledger answers, nodes e: PASS: every actor
+gate hledger, nodes e: PASS: 7882 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate hledger answers, nodes f: PASS: every actor
+gate hledger, nodes f: PASS: 7882 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate hledger answers, bucket after the stop: PASS: every actor
+gate hledger, bucket after the stop: PASS: 7918 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate hledger, every actor acknowledges within 120 s after a: PASS: last after 14.34 s
+gate hledger, every actor acknowledges within 120 s after cd: PASS: last after 16.77 s
+gate hledger, every write acknowledged within 120 s: PASS: the longest took 16.0 s
+soak_metric tenures/hledger/acked 7882 count
+soak_metric tenures/hledger/ack_p50 38762808 ns
+soak_metric tenures/hledger/ack_p99 438712120 ns
+soak_metric tenures/hledger/ack_max 15999710083 ns
+valid ledgerb, all written to: yes: 6 of 6
+gate ledgerb, one more write through every node: PASS: 36 of 36 acknowledged
+gate ledgerb answers, bucket at once: PASS: every actor
+gate ledgerb, bucket at once: PASS: 7884 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerb answers, nodes a: PASS: every actor
+gate ledgerb, nodes a: PASS: 7884 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerb answers, nodes b: PASS: every actor
+gate ledgerb, nodes b: PASS: 7884 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerb answers, nodes c: PASS: every actor
+gate ledgerb, nodes c: PASS: 7884 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerb answers, nodes d: PASS: every actor
+gate ledgerb, nodes d: PASS: 7884 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerb answers, nodes e: PASS: every actor
+gate ledgerb, nodes e: PASS: 7884 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerb answers, nodes f: PASS: every actor
+gate ledgerb, nodes f: PASS: 7884 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerb answers, bucket after the stop: PASS: every actor
+gate ledgerb, bucket after the stop: PASS: 7920 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerb, every actor acknowledges within 120 s after a: PASS: last after 14.07 s
+gate ledgerb, every actor acknowledges within 120 s after cd: PASS: last after 16.69 s
+gate ledgerb, every write acknowledged within 120 s: PASS: the longest took 16.6 s
+soak_metric tenures/ledgerb/acked 7884 count
+soak_metric tenures/ledgerb/ack_p50 45804977 ns
+soak_metric tenures/ledgerb/ack_p99 402027845 ns
+soak_metric tenures/ledgerb/ack_max 16582110882 ns
+valid hledgerb, all written to: yes: 6 of 6
+gate hledgerb, one more write through every node: PASS: 36 of 36 acknowledged
+gate hledgerb answers, bucket at once: PASS: every actor
+gate hledgerb, bucket at once: PASS: 7881 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate hledgerb answers, nodes a: PASS: every actor
+gate hledgerb, nodes a: PASS: 7881 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate hledgerb answers, nodes b: PASS: every actor
+gate hledgerb, nodes b: PASS: 7881 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate hledgerb answers, nodes c: PASS: every actor
+gate hledgerb, nodes c: PASS: 7881 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate hledgerb answers, nodes d: PASS: every actor
+gate hledgerb, nodes d: PASS: 7881 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate hledgerb answers, nodes e: PASS: every actor
+gate hledgerb, nodes e: PASS: 7881 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate hledgerb answers, nodes f: PASS: every actor
+gate hledgerb, nodes f: PASS: 7881 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate hledgerb answers, bucket after the stop: PASS: every actor
+gate hledgerb, bucket after the stop: PASS: 7917 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate hledgerb, every actor acknowledges within 120 s after a: PASS: last after 14.33 s
+gate hledgerb, every actor acknowledges within 120 s after cd: PASS: last after 17.02 s
+gate hledgerb, every write acknowledged within 120 s: PASS: the longest took 17.0 s
+soak_metric tenures/hledgerb/acked 7881 count
+soak_metric tenures/hledgerb/ack_p50 45356035 ns
+soak_metric tenures/hledgerb/ack_p99 412272930 ns
+soak_metric tenures/hledgerb/ack_max 16979727030 ns
+valid ledgerh, all written to: yes: 48 of 48
+gate ledgerh, bucket at once: PASS: 0 unreadable or different prefixes, 0 still to upload
+gate ledgerh, one more write through every node: PASS: 288 of 288 acknowledged
+gate ledgerh answers, nodes a: PASS: every actor
+gate ledgerh, nodes a: PASS: 62923 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerh answers, nodes b: PASS: every actor
+gate ledgerh, nodes b: PASS: 62923 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerh answers, nodes c: PASS: every actor
+gate ledgerh, nodes c: PASS: 62923 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerh answers, nodes d: PASS: every actor
+gate ledgerh, nodes d: PASS: 62923 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerh answers, nodes e: PASS: every actor
+gate ledgerh, nodes e: PASS: 62923 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerh answers, nodes f: PASS: every actor
+gate ledgerh, nodes f: PASS: 62923 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerh answers, bucket after the stop: PASS: every actor
+gate ledgerh, bucket after the stop: PASS: 63211 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate ledgerh, every actor acknowledges within 120 s after a: PASS: last after 14.39 s
+gate ledgerh, every actor acknowledges within 120 s after cd: PASS: last after 64.53 s
+gate ledgerh, every write acknowledged within 120 s: PASS: the longest took 64.3 s
+soak_metric tenures/ledgerh/acked 62923 count
+soak_metric tenures/ledgerh/ack_p50 5180836 ns
+soak_metric tenures/ledgerh/ack_p99 50369978 ns
+soak_metric tenures/ledgerh/ack_max 64344007969 ns
+gate no actor that a node does not open: PASS: 72 actors through each node
+gate kill/held goes by its ownership records: PASS: from 0 s on, 24 looks, 0 later ones with a node that did not say so
+gate kill/main goes by its ownership records: PASS: from 0 s on, 24 looks, 0 later ones with a node that did not say so
+gate final metrics from every node: PASS: a, b, c, d, e, f
+gate no sleeping actor whose restore failed: PASS: not tried: no node went through them in this cell
+gate records written before an actor ran: PASS: ownership_anchors_total/written 2
+gate cluster verify --deep: PASS: verify-exit=0
+gate whatever verify calls whole answered: PASS: every actor
+gate no node stopped by itself: PASS: none
+valid deaths: yes: 3 of 3 SIGKILLs, 2 of 2 actions done
+gate every start ready within 120 s: PASS: all
+valid run not cut short: yes: whole
+RESULT PASS
