@@ -26,6 +26,21 @@ impl Ended {
     pub(super) fn trapped(trap: &wasmtime::Error) -> Self {
         Self::Trapped(trap.root_cause().to_string().replace('\n', " "))
     }
+
+    /// What it tells of the guest's.
+    pub(super) fn words(&self) -> &str {
+        match self {
+            Self::Trapped(why) => why,
+            Self::Cut(_) | Self::NoResponse => "",
+        }
+    }
+
+    /// Its words, cut to what a place in the gates has for them.
+    pub(super) fn cut_words(&mut self) {
+        if let Self::Trapped(why) = self {
+            super::gated::answer::cut_words(why);
+        }
+    }
 }
 
 /// Why a call got no answer from its callee's event (#814), as a

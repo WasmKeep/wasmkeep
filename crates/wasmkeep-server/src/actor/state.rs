@@ -1430,21 +1430,27 @@ impl ActorState {
             // What the host says itself, of a start that failed before
             // guest code ran, goes at once.
             match self.guest_ran.take() {
-                Some(GuestRan { gate, ended }) => {
-                    let carried = super::gated::carry(gate, self.left(), response_tx);
-                    if let Some(ended) = ended {
-                        drop(carried.answer);
-                        let _ = carried.ended.send(Some(ended));
-                    } else {
-                        let _ = carried.answer.send(outcome);
-                    }
-                }
+                Some(ran) => Box::pin(self.start_told(ran, outcome, response_tx)).await,
                 None => {
                     let _ = response_tx.send(outcome);
                 }
             }
             return None;
         }
+        // Under a gated hold what the event answers needs room first (ADR
+        // 0067, amendment of 2027-01-01): the event waits for it here,
+        // before it starts and before its time does.
+        let mut response_tx = response_tx;
+        let room = match self.held.as_ref().and_then(Held::gate) {
+            Some(gate) => match self.place_at_gate(&gate, "start", &mut response_tx).await {
+                Ok(place) => Some(super::gated::answer::AnswerRoom::new(gate, place)),
+                Err(why) => {
+                    Box::pin(self.not_placed(why, response_tx)).await;
+                    return None;
+                }
+            },
+            None => None,
+        };
         self.install_call_context().await;
         self.stamp_incarnation(&mut req);
         // And last, just before the guest: so can an activation be.
@@ -1462,18 +1468,23 @@ impl ActorState {
         // (ADR 0067, section 2): a task of its own carries it to the
         // caller, piece by piece, and is told how the event ended if it
         // answered nothing.
-        let (response_tx, carried) = match self.held.as_ref().and_then(Held::gate) {
-            Some(gate) => {
-                let carried = super::gated::carry(gate, self.left(), response_tx);
+        let (response_tx, carried) = match &room {
+            Some(room) => {
+                let carried = super::gated::carry(room.clone(), self.left(), response_tx);
                 (carried.answer, Some(carried.ended))
             }
             None => (response_tx, None),
         };
+        // Its side of the room ends here, however the event does.
+        let room = room.map(super::gated::answer::EventRoom);
         let admission = self.job_guard(&req);
         let Some(live) = self.live.as_mut() else {
             let _ = response_tx.send(Outcome::Failed("actor not ready".into()));
             return None;
         };
+        if let Some(batched) = live.store.data_mut().batched.as_mut() {
+            batched.room = room.as_ref().map(|room| room.0.clone());
+        }
         live.start_event("request", self.limits.wall);
         let ends = live.ends;
         let waits = live.waits();
@@ -1514,14 +1525,20 @@ impl ActorState {
                 .new_incoming_request(Scheme::Http, crate::http::CappedBody::of(req))?;
             let (out_tx, out_rx) = oneshot::channel();
             let out = live.store.data_mut().response_outparam(out_tx)?;
+            let words = room.as_ref().map(|room| room.0.clone());
             let forward = async move {
-                let result = match out_rx.await {
+                let mut result = match out_rx.await {
                     #[cfg(feature = "test-hooks")]
                     Ok(Ok(_)) if panic_after_guest => request_panic_for_tests(),
                     Ok(Ok(response)) => Outcome::Served(response),
                     Ok(Err(code)) => Outcome::Failed(format!("guest error code: {code:?}")),
                     Err(_) => Outcome::Failed("guest did not set a response".to_owned()),
                 };
+                if let (Some(room), Outcome::Failed(text)) = (&words, &mut result) {
+                    super::gated::answer::cut_words(text);
+                    // Without room its carrier waits for it.
+                    room.words(text.len());
+                }
                 let _ = response_tx.send(result);
             };
             let handle = proxy
@@ -1547,7 +1564,7 @@ impl ActorState {
             }
         };
         let limited = limit(ends, waits, self.held.as_ref(), outcome).await;
-        let (result, ended) = match limited {
+        let (result, mut ended) = match limited {
             Ok(Ok(())) => (Ok(()), (!answered).then_some(Ended::NoResponse)),
             Ok(Err(e)) => {
                 log_table_full(&self.app_name, &self.address, "fetch", &e);
@@ -1565,6 +1582,14 @@ impl ActorState {
         if let Err(e) = &result {
             crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %crate::logging::text(e), "guest trapped; instance discarded");
         }
+        // What the event had of its room and its answer does not need goes
+        // back before anything is waited for (rule 5). The host's words for
+        // an event that answered nothing take the place.
+        if let (Some(room), Some(ended)) = (&room, &mut ended) {
+            ended.cut_words();
+            room.0.ended_without(ended.words().len());
+        }
+        drop(room);
         self.finish_event(result.is_err()).await;
         // The host's answer for an event that ran and set none is held as
         // the guest's would be, behind the event's own writes.
@@ -1573,6 +1598,73 @@ impl ActorState {
             return None;
         }
         ended
+    }
+
+    /// Tells the caller of a start that failed once guest code ran, under a
+    /// gated hold: what was said of it waits at the gate as an answer does.
+    /// The actor waits here for the room of its words, so that no more than
+    /// one such text of an actor is ever without.
+    async fn start_told<B: Send + 'static>(
+        &mut self,
+        ran: GuestRan,
+        mut outcome: Outcome<B>,
+        mut to: oneshot::Sender<Outcome<B>>,
+    ) {
+        let GuestRan { gate, mut ended } = ran;
+        if let Some(ended) = &mut ended {
+            ended.cut_words();
+        }
+        if let Outcome::Failed(text) = &mut outcome {
+            super::gated::answer::cut_words(text);
+        }
+        let place = match self.place_at_gate(&gate, "words", &mut to).await {
+            Ok(place) => place,
+            Err(super::uploads::NoPlace::CallerLeft) => return,
+            // The hold ended meanwhile: not known to be saved, and never
+            // "not run" (G7).
+            Err(why) => {
+                crate::metrics::gated_answer_unknown(match &why {
+                    super::uploads::NoPlace::Shut(why) => why.reason,
+                    _ => "hold_ended",
+                });
+                let _ = to.send(Outcome::Unknown);
+                return;
+            }
+        };
+        let room = super::gated::answer::AnswerRoom::new(gate, place);
+        let carried = super::gated::carry(room.clone(), self.left(), to);
+        let room = super::gated::answer::EventRoom(room);
+        if let Some(ended) = ended {
+            room.0.ended_without(ended.words().len());
+            drop(carried.answer);
+            let _ = carried.ended.send(Some(ended));
+        } else {
+            if let Outcome::Failed(text) = &outcome {
+                room.0.ended_without(text.len());
+            }
+            let _ = carried.answer.send(outcome);
+        }
+    }
+
+    /// An event that got no place in the gates does not start. Finished as
+    /// one that is late is: the start before it may have run `on-init`.
+    async fn not_placed<B>(
+        &mut self,
+        why: super::uploads::NoPlace,
+        to: oneshot::Sender<Outcome<B>>,
+    ) {
+        self.finish_event(false).await;
+        let (reason, why) = match why {
+            super::uploads::NoPlace::CallerLeft => {
+                self.abandoned(&to);
+                return;
+            }
+            super::uploads::NoPlace::Shut(why) => {
+                (crate::metrics::Unavailable::Ownership, why.to_string())
+            }
+            super::uploads::NoPlace::Stopped(why) => (crate::metrics::Unavailable::Stopping, why),
+        };
+        let _ = to.send(Outcome::Refused(NotNow::new(reason, why)));
     }
 
     /// Switches to the current version of this actor's class if it was
@@ -1695,6 +1787,7 @@ impl ActorState {
             completion: self.completion(),
             gate: self.held.as_ref().and_then(Held::gate),
             answer_set: false,
+            room: None,
         });
         (stop, batched)
     }

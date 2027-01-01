@@ -43,6 +43,10 @@ An event is one request, message or alarm that an actor handles.
 | Host objects held at once | 4,096, then the event fails | Fixed |
 | Actors and front requests in memory, for the node | 1,000 | `--max-instances` |
 | Time before an idle actor leaves memory | 30 s | `--idle-timeout-secs` |
+| Answers that a node holds in [gated classes](../build/what-saved-means.md#gated-writes) | 64 MiB, and for one actor 4 MiB and 1,024 answers. Then the next requests wait | Fixed |
+| Body of one such answer | 1 MiB while it waits, then the write waits | Fixed |
+| Time for a caller to take what is ready of it | 30 s, then the body breaks off | Fixed |
+| Text of an error in a gated class | 3,840 bytes, the rest is cut | Fixed |
 | Wait before a failed alarm runs again | 1 s, doubled each time, 5 min at most | Fixed |
 | Log lines per second | 50 for an actor, 1,000 for an app, 5,000 for the node, 4,096 bytes each | `--guest-log-rate`, for an actor |
 

@@ -9,9 +9,9 @@
   [page in the guide](../build/what-saved-means.md#gated-writes). It stays a preview until it has run under kills on
   a real cluster and a mixed-version run. Not built: a component of WASI 0.3 in such a class. There is
   a model of it, `sim/tests/madsim_gated.rs`, and it [changed the design](#what-the-model-changed).
-- Amendment proposed, 2027-01-01, **not built**: [room for held answers](#amendment-of-2027-01-01-room-for-held-answers).
-  The limits of section 5 are looked at after an answer is there, so they can be passed. The amendment makes them a
-  bound, and has a model, `sim/tests/madsim_gated_room.rs`.
+- Amendment **built**, 2027-01-01: [room for held answers](#amendment-of-2027-01-01-room-for-held-answers).
+  The limits of section 5 were looked at after an answer was there, so they could be passed. The amendment makes them a
+  bound, and has a model, `sim/tests/madsim_gated_room.rs`. [What the code does otherwise](#as-built-the-room).
 - Issue: [#816](https://github.com/WasmKeep/wasmkeep/issues/816)
 - Follows: [ADR 0007](0007-replication-protocol.md) (the acknowledgement rule),
   [ADR 0034](0034-batched-plain-writes.md) (one segment in flight; it reserved the name
@@ -239,6 +239,8 @@ next step. Where the task leaves a capture to the mailbox, the bound is the one 
   segment, the node's budget.
 - Held answers: 1,024 and 4 MiB for an actor, 64 MiB for a process. Without room the event
   waits at its end. So a slow bucket ends in the queue, as today, and not in memory.
+  **Amended 2027-01-01:** the next event waits before it starts, and these are
+  [a bound](#amendment-of-2027-01-01-room-for-held-answers).
 - A body has 1 MiB in the gate. After that the guest waits in its write.
   **Amended, as built.** This is checked with a real component: the host reads no further, the runtime gives the guest
   no more room, and the gate never holds the whole body. A guest that waits in its write does not end its event, so
@@ -456,10 +458,7 @@ once the gate is open to its position, in order (G9). The caller's sender is use
   code ran goes at once.
 - A failed answer is the host's `503` with `x-wasmkeep-outcome: unknown` (G7). A body that had begun breaks off after
   the frames that went.
-- The bounds of section 5 count an answer from the moment when the host takes it until its body has ended, with its header
-  bytes and 256 bytes more, and the frames that wait. While they are reached the event waits at its end, and captures what
-  the upload task left to the mailbox. An event that deletes its actor does not wait for room (2027-01-01): its own answer
-leaves only after the reset, which is the step after that wait.
+- The bounds of section 5: [room for held answers](#as-built-the-room).
 
 **`exec-durable`** commits, marks a boundary and starts its upload. `flush` is not changed. **A change of mode** between
 `batched` and `gated` waits for a flushed barrier, as one to `strict` does. A flush that does not end within one upload's
@@ -783,14 +782,13 @@ more shards.
 
 ## Amendment of 2027-01-01: room for held answers
 
-Proposed. Not built. It replaces the second bullet of [section 5](#5-bounds), and the sentence on these bounds under
-"As built: the mode and the gate".
+Built ([as built](#as-built-the-room)). It replaces the second bullet of [section 5](#5-bounds), and the sentence on
+these bounds under "As built: the mode and the gate".
 
-### What is so today
+### What was so before
 
-Section 5 says 1,024 answers and 4 MiB for an actor, 64 MiB for a process. As built these are looked at **after** an
-answer is there: at the end of an event, the actor's next event waits while one of them is reached
-(`hold_for_gate_room`). So they say when to stop adding, not how much can be held.
+"Today", here and in the tables below, is before this amendment was built. Section 5 says 1,024 answers and 4 MiB for an actor, 64 MiB for a process. As built these are looked at **after** an
+answer is there: at the end of an event, the actor's next event waits while one of them is reached. So they say when to stop adding, not how much can be held.
 
 | What is held | Counted today | Where |
 | --- | --- | --- |
@@ -863,8 +861,8 @@ one answer         <=  256 + 64 KiB of head + 1 MiB of body
 the head, frames that wait for the bucket, frames that wait for the caller, the words of errors, and 256 bytes for
 each answer. Places of events that run are inside the 64 MiB: 4 MiB of it for 1,000 events at once.
 
-Not in it, as in every class: the 32 KiB that the runtime keeps between the guest and the host for an open body, and
-what an actor that called has read of an answer (16 MiB for a call).
+Not in it, as in every class: the 64 KiB that the runtime keeps between the guest and the host for an open body (two
+pieces of 32 KiB), and what an actor that called has read of an answer (16 MiB for a call).
 
 ### Why nothing waits for good
 
@@ -949,6 +947,37 @@ asserts that 27 orders occurred, and that the room was full to its last unit.
 
 Not in it: a failed upload and a hold that ends (`madsim_gated` has them; they free room at once), transactions, an
 event cut by its time limit, and two chains of calls that cross.
+
+### As built: the room
+
+`replica/gate/room.rs` has the books (one lock for the actor's part and the process's, and one line of those who wait),
+`actor/gated/answer.rs` what an event and its carrier share of one answer, `actor/gated/handed.rs` the body that the
+caller reads, and `place_at_gate` in `actor/uploads.rs` the wait before an event. The rules are as written. What the
+words above leave open, or say otherwise:
+
+- **One line, and an actor that is full of its own does not stop the others in it.** Who waits for the room of its own
+  actor is passed by other actors, never by its own. Who waits for the process's room stops everybody behind it, and a
+  frame, or an answer that grows, finds no room while somebody waits for it.
+- **The place before an event** costs one lock that is free, one addition and a comparison for each of the three
+  limits. An event of a class that is not gated has no part in it.
+- **A frame needs 32 KiB of room before it is read,** since its size is not known before, and the end of a body is read
+  in the same way. What it does not use goes back at once. So a small body can stand for a moment on a node that is
+  full. A body that waits for its own event's end (rule 9) is the exception: its next piece is looked at without that
+  room, and stays if it fits what is free.
+- **Trailers** count as a frame does. They can be larger than 32 KiB: if that finds no room, the body breaks off.
+- **The start functions of an actor** run before the event has its place. If one fails, the host's words for it wait for
+  room in the mailbox, before the actor does anything else.
+- **The words of an event that ended without a place** (it was in a call) stand in the line for one from its end on, in
+  front of the actor's next event. While they wait they are in no sum: at most 3,840 bytes, once for each actor.
+- **A wait before an event** ends also when the actor's hold ends, and at a clean stop's deadline. The event is then
+  told as not run, and can be sent again. Its time limit has not started.
+- **The answer of an event that called out after it answered** keeps what is held of it, and no place.
+- **The limit of 64 KiB for a head** is the one of a head that the guest builds. One that it passes on from a request
+  can be larger (88 KiB between nodes). It is counted as it is.
+
+Tested on the code, beside the model: a room that is full under chains of calls that meet in one actor, deletes and
+large heads (`tests/cluster/gated_room.rs`); transactions; every other way out; and each way in which an event, its
+caller and its hold can end (`actor/gated_room_tests.rs`).
 
 ### Open
 

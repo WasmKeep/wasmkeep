@@ -1408,6 +1408,7 @@ async fn sql_queue_a_durable_wait_never_holds_the_replica_lock() {
                     completion: s.completion(),
                     gate: None,
                     answer_set: false,
+                    room: None,
                 });
                 let busy = queue.acquire().await.unwrap();
                 let lock = replica.lock().await;

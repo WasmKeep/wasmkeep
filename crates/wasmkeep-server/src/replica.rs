@@ -40,10 +40,11 @@ pub(crate) use batched::{
 };
 #[cfg(test)]
 pub(crate) use batched::{Applied, UploadFailure};
-#[cfg(test)]
-pub(crate) use gate::{ACTOR_ANSWERS, ACTOR_BYTES};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use gate::Limits as GatedRoomLimits;
 pub(crate) use gate::{
-    BODY_BYTES, Gate, HeldBytes, Position as GatePosition, SHUT_REASONS, Shut, held_by_process,
+    BODY_BYTES, FRAME_BYTES, Gate, PLACE_BYTES, Place, PlaceAsked, Position as GatePosition, Room,
+    SHUT_REASONS, Shut,
 };
 mod collect;
 mod early;

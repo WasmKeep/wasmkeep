@@ -488,7 +488,11 @@ These cover classes with `batched` writes, and their uploads in all modes.
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
 | `wasmkeep_gated_answers` | gauge | none | Answers held until the bucket has their writes. Only growing: the bucket is slower than the callers. |
-| `wasmkeep_gated_answer_bytes` | gauge | none | Bytes of those answers. Past 64 MiB for the node, or 4 MiB or 1,024 answers for an actor, its next event waits. |
+| `wasmkeep_gated_answer_bytes` | gauge | none | Bytes of those answers, until the caller's side has taken them. Never above 64 MiB. |
+| `wasmkeep_gated_room_bytes` | gauge | none | Room taken for answers, of 64 MiB for the node: the bytes held, and a small place for each request that runs. Near 64 MiB: the next requests wait. |
+| `wasmkeep_gated_room_waits_total` | counter | `at` (`start`, `head`, `words`) | Waits for that room. `start`: a request before it ran. `head`: an answer with large headers. `words`: the text of an error. Rising: the bucket or the callers are too slow. |
+| `wasmkeep_gated_room_wait_seconds` | histogram | none | How long those waits took. |
+| `wasmkeep_gated_bodies_cut_total` | counter | `reason` (`reader`, `delete`, `transaction`) | Answers whose body was cut. `reader`: the caller did not take what was ready within 30 s. `delete`, `transaction`: no room for a body behind `delete-self` or an open transaction. Change the app: answer before, or commit before. |
 | `wasmkeep_gated_answer_wait_seconds` | histogram | none | How long an answer was held: about one upload, or two. |
 | `wasmkeep_gated_answers_unknown_total` | counter | `reason` (`hold_ended`, `upload_failed`, `lease_lost`, `capture_restarted`) | Answers replaced by "unknown" (503 with `x-wasmkeep-outcome: unknown`). **The write may or may not be kept.** The caller decides whether to send it again. |
 

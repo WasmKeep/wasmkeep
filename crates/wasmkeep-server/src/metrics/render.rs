@@ -1197,7 +1197,8 @@ pub(super) fn render_page(
     );
     m.flush_seconds
         .render(&mut out, "wasmkeep_flush_seconds", "");
-    let (answers, bytes) = crate::replica::held_by_process();
+    let room = crate::replica::Room::process();
+    let (answers, bytes) = room.held();
     gauge(
         &mut out,
         "wasmkeep_gated_answers",
@@ -1207,8 +1208,14 @@ pub(super) fn render_page(
     gauge(
         &mut out,
         "wasmkeep_gated_answer_bytes",
-        "Bytes of the answers of gated actors held on this node now.",
+        "Bytes of the answers of gated actors held on this node now. Never above 64 MiB.",
         usize::try_from(bytes).unwrap_or(usize::MAX),
+    );
+    gauge(
+        &mut out,
+        "wasmkeep_gated_room_bytes",
+        "Room taken for the answers of gated actors on this node now: what is held, and the places of events that run.",
+        usize::try_from(room.taken()).unwrap_or(usize::MAX),
     );
     head(
         &mut out,
@@ -1223,6 +1230,26 @@ pub(super) fn render_page(
         "wasmkeep_gated_answers_unknown_total",
         "Answers of gated actors told \"unknown\" in place of what the guest answered, by reason (hold_ended, upload_failed, lease_lost, capture_restarted).",
         &m.gated_answers_unknown,
+    );
+    family(
+        &mut out,
+        "wasmkeep_gated_room_waits_total",
+        "Waits for room to hold an answer of a gated actor, by where (start: before the event, head: for a head larger than its place, words: for the host's words of an event that failed).",
+        &m.gated_room_waits,
+    );
+    head(
+        &mut out,
+        "wasmkeep_gated_room_wait_seconds",
+        "histogram",
+        "How long the waits for room to hold an answer of a gated actor took.",
+    );
+    m.gated_room_wait_seconds
+        .render(&mut out, "wasmkeep_gated_room_wait_seconds", "");
+    family(
+        &mut out,
+        "wasmkeep_gated_bodies_cut_total",
+        "Bodies of gated answers that broke off or were refused, by reason (reader: not taken within 30 s, delete: no room behind the actor's own delete, transaction: no room behind an open transaction).",
+        &m.gated_bodies_cut,
     );
     gauge(
         &mut out,
