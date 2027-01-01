@@ -2327,7 +2327,15 @@ async fn files_end_to_end(store: Arc<dyn ObjectStore>) {
         .await
         .unwrap();
     settle().await;
-    let r = call(b.addr, "GET", "/actor/blob/x/b/small", "", b"").await;
+    // On a slow bucket b may say first that it cannot run the actor yet.
+    let began = std::time::Instant::now();
+    let r = loop {
+        let r = call(b.addr, "GET", "/actor/blob/x/b/small", "", b"").await;
+        if r.status != 503 || began.elapsed() > Duration::from_secs(30) {
+            break r;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
     assert_eq!((r.status, &r.body), (200, &small));
     let whole = (String::new(), 0, large);
     for (query, from, len) in [whole, ("?start=65500&len=100".into(), 65_500, 100)] {

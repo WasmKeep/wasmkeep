@@ -84,7 +84,8 @@ cargo nextest run --no-fail-fast --build-jobs 4 --test-threads "$threads" -p was
   --test actor_list --test state_keys --test sealed_readers --test sealed_backup --test serve_project \
   --test recreate_encrypted --test https
 
-cargo nextest run --no-fail-fast --build-jobs 4 --test-threads "$threads" -p wasmkeep-server --test cluster --locked -E 'test(::s3_)'
+# Two at a time: each runs several nodes whose leases need the one server to answer in time.
+cargo nextest run --no-fail-fast --build-jobs 4 --test-threads "$((threads > 2 ? 2 : threads))" -p wasmkeep-server --test cluster --locked -E 'test(::s3_)'
 # The connector's own client, on an app's bucket.
 cargo nextest run --no-fail-fast --build-jobs 4 --test-threads "$threads" -p wasmkeep-server --lib --locked -E 'test(/connect::s3::tests::s3_/)'
 # An app's encrypted files, read and written with the ranges, conditions and parts of a real client.

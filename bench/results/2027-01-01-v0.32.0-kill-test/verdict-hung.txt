@@ -1,0 +1,21 @@
+round,ending,pair,verdict,actors_that_lost_both,actors_that_lost_writes,writes_lost,oldest_lost_ms,widest_loss_ms,numbers_given_twice
+0,hung-lost,ab,FAIL: given_up 4, of_the_third 2, only_kept 168, refused_writes 4, slowest_answer_ms 3483
+  gate 6: witness dead, node a: ledgerh/r0-10: 503 the actor waits for a node that may have its last writes; retry
+  gate 6: witness dead, node c: ledgerh/r0-10: 503 the actor waits for a node that may have its last writes; retry
+  gate 6: witness dead, written to again: ledgerh/r0-10: 503 the actor waits for a node that may have its last writes; retry
+  gate 6: ledgerh/r0-10: no write accepted while the witness was dead
+1,hung-late,bc,PASS: given_up 6, of_the_third 3, only_kept 145, refused_writes 6, slowest_answer_ms 7496
+2,hung-lost,ca,PASS: given_up 5, of_the_third 2, only_kept 181, refused_writes 5, slowest_answer_ms 5222
+3,hung-late,ba,PASS: given_up 6, of_the_third 3, only_kept 181, refused_writes 6, slowest_answer_ms 4714
+4,hung-lost,cb,PASS: given_up 4, of_the_third 1, only_kept 102, refused_writes 4, slowest_answer_ms 3990
+5,hung-late,ac,PASS: given_up 8, of_the_third 6, only_kept 292, refused_writes 8, slowest_answer_ms 6246
+6,told-kill,ab,PASS: about 16, anchors 16, late_left_out 16
+7,told-stop,bc,PASS: about 16, anchors 16, late_left_out 16
+8,told-kill,ca,PASS: about 16, anchors 16, late_left_out 16
+9,told-stop,ba,PASS: about 16, anchors 16, late_left_out 16
+totals: given_up 33, of_the_third 17, only_kept 1069, refused_writes 33, acknowledged 43340, about 64, anchors 64, late_left_out 64
+kill/held goes by its ownership records: yes: from 0 s on, 24 looks, 0 later ones with a node that did not say so
+kill/main goes by its ownership records: yes: from 0 s on, 24 looks, 0 later ones with a node that did not say so
+no sleeping actor whose restore failed: yes: not tried: no node went through them in this cell
+records written before an actor ran: yes: ownership_anchors_total/written 53, restore_late_objects_total 96
+RESULT FAIL: 1 rounds, 0 problems at the end

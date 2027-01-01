@@ -231,6 +231,9 @@ impl App {
             assert!(started.elapsed() < Duration::from_secs(60), "never let go");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        // The hold is gone before its release is written: the record's version is still to come.
+        let landed = self.cluster.releases_done(Duration::from_secs(60)).await;
+        assert!(landed, "a release never landed");
     }
 
     async fn history(&self) -> Vec<Object> {
