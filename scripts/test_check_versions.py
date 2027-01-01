@@ -132,7 +132,7 @@ class Versions(unittest.TestCase):
 
     def test_exception_covers_only_the_measurement(self):
         name = 'docs/about/compared-with-workers.md'
-        self.page(name, 'We measured WasmKeep 0.2.0 code.\nSince 0.19, use this.\n')
+        self.page(name, 'WasmKeep 0.31.0 against workerd.\nSince 0.19, use this.\n')
         result = self.check()
         self.assertIn(name + ':2: stale', result.stderr)
         self.assertNotIn(name + ':1: stale', result.stderr)
