@@ -1148,7 +1148,7 @@ fn fails_to_start(
 /// A start that fails after long SQL leaves neither its turn nor its budget
 /// to the next one.
 #[tokio::test]
-async fn a_failed_start_ends_its_sql() {
+async fn a_failed_start_gives_its_turn_back() {
     let data = tempfile::tempdir().unwrap();
     let turns = wasmkeep_storage::LongTurns::new(1);
     let (service, started) = fails_to_start(data.path(), &turns, Duration::from_secs(30));
