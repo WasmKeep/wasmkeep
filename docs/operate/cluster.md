@@ -13,7 +13,7 @@ few settings you have to choose.
 
 We test failover in simulations and on Cloudflare R2 and OVHcloud Object
 Storage, with nodes killed under load: [no acknowledged durable write was
-lost](../about/benchmarks.md#three-nodes-against-a-real-bucket). AWS
+lost](../about/benchmarks.md#when-a-server-dies). AWS
 S3 is not in these tests yet. Keep [backups](backup-and-restore.md), and try a
 restore once.
 
@@ -196,7 +196,7 @@ cluster** ([ADR 0011](../adr/0011-node-to-node-mtls.md)).
   its fingerprint.
 - The port takes 1,024 connections, fewer if the limit of open files is low.
 - TLS adds about 9 to 12 µs to a forwarded request
-  ([measured](../about/benchmarks.md#between-nodes-plain-http-against-mutual-tls)).
+  ([measured](../about/measurements.md#between-nodes-plain-http-against-mutual-tls)).
 
 **Without a cluster port a node does not start**, unless you give
 `--cluster-plaintext accept`. Then nodes also talk over plain HTTP. Calls

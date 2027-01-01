@@ -69,7 +69,7 @@ choose.
 - **No locks.** An actor handles one event at a time, so two people cannot take
   the last seat.
 - **It survives a dead server.** Every database is copied to your S3 bucket. In
-  our [latest test](docs/about/benchmarks.md#three-nodes-against-a-real-bucket)
+  our [latest test](docs/about/benchmarks.md#when-a-server-dies)
   we killed servers 39 times in two hours: all 896,175 confirmed durable writes
   were still there.
 - **Idle actors sleep.** After 30 seconds without an event, an actor leaves

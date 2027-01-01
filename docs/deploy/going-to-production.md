@@ -6,7 +6,7 @@ the next.
 
 This list takes you from a cluster that works to one that you can rely on. We
 test clusters by [killing nodes under
-load](../about/benchmarks.md#three-nodes-against-a-real-bucket). Read the [known
+load](../about/benchmarks.md#when-a-server-dies). Read the [known
 gaps](../reference/security.md#known-gaps) first, and [where WasmKeep
 stands](../../README.md#where-it-stands).
 

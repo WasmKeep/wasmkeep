@@ -98,6 +98,7 @@
 - [Compared with Cloudflare Workers](about/compared-with-workers.md)
 - [Compared with celld](about/compared-with-celld.md)
 - [Benchmarks](about/benchmarks.md)
+  - [More measurements](about/measurements.md)
 - [The project]()
   - [How WasmKeep is made](about/how-it-is-made.md)
   - [How we release](about/releasing.md)

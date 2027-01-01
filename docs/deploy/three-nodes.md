@@ -21,7 +21,7 @@ You need:
   [DNS alone](front-door.md#without-a-separate-load-balancer).
 
 Clusters are tested in simulation, with real processes, and on real buckets with
-nodes [killed under load](../about/benchmarks.md#three-nodes-against-a-real-bucket).
+nodes [killed under load](../about/benchmarks.md#when-a-server-dies).
 
 To try it first, use [three nodes on your machine](one-node-to-three.md) or
 [in containers](../../deploy/compose/README.md).

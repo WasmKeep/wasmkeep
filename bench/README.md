@@ -8,7 +8,7 @@ from a file there.
 | --- | --- |
 | [`measure.py`](#release-comparison) | Four workloads for a tagged release |
 | `run.sh`, `bucket.sh`, `cluster.sh` ([below](#reproduce)) | The suites on one machine, and the comparisons with workerd and celld |
-| `soak.sh` | Three nodes on a real bucket, killed in turn ([what it does](../docs/about/benchmarks.md#three-nodes-against-a-real-bucket)) |
+| `soak.sh` | Three nodes on a real bucket, killed in turn ([what it does](../docs/about/benchmarks.md#when-a-server-dies)) |
 | [`kill/`](kill/README.md), [`ledger/`](ledger/README.md) | The kill test, and writes that each carry an id |
 | `room.sh` ([below](#one-big-room)) | One room actor and its sockets |
 | `room-group.mjs` ([below](#reconnecting-room-harness)) | A room past one actor, through the SDK's client |
@@ -288,7 +288,7 @@ where it starts, fails when a key is more than one read away from its share.
 
 `./bench/room.sh` writes `bench/results/<date>-<commit>-room-<label>.csv`, a row per
 measure, named `room/n<sockets>/<mode>/r<rate>/<measure>`. What the room does, and
-what was measured: [One big room](../docs/about/benchmarks.md#one-big-room).
+what was measured: [One big room](../docs/about/measurements.md#one-big-room).
 
 **The load** (`bench/roomload`): `roomload run` opens N sockets, at most
 `--ramp` new ones a second, over the `--source-ip` addresses; its first
@@ -486,5 +486,5 @@ Output goes only to the explicitly supplied `--out`, written through a
 partial file on completion. Keep raw runs in scratch storage. Publish only
 reviewed, redacted evidence under `bench/results/`, named
 `<date>-<commit>-room-group-<label>.json`, following the publication-path rules
-[above](#reproduce). See the [three-node test on 0.10.0](../docs/about/benchmarks.md#a-big-room-on-three-nodes-0100)
+[above](#reproduce). See the [three-node test on 0.10.0](../docs/about/measurements.md#a-big-room-on-three-nodes-0100)
 from 2026-11-30.

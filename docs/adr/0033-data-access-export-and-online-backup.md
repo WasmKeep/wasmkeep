@@ -149,7 +149,7 @@ What the code gives us to build on:
 - **The alarm index is derivable.** Each database records the exact
   entry it is indexed under (`alarm_indexed` in `_wasmkeep_meta`,
   ADR 0009), and its alarm in `_wasmkeep_alarm`.
-- **Requests at rest cost money** ([benchmarks](../about/benchmarks.md#bucket-requests-at-rest),
+- **Requests at rest cost money** ([benchmarks](../about/measurements.md#bucket-requests-at-rest),
   measured on 0.4.1, before ADR 0014's amendment of 2026-11-14 cut the
   intents' listings; not measured since): on R2 and S3 a LIST is billed
   like a PUT, and listings page by 1,000 keys. Whatever a tool lists per actor, per run, multiplies by the
@@ -1266,7 +1266,7 @@ app's actors and `K` its history objects. A listing is one LIST per
 more for oversized records). These are derived from the code, not measured. The
 measured floor they add to is three idle nodes of 0.4.1 making 8.6
 million LISTs and 13 million GETs a month
-([at rest](../about/benchmarks.md#bucket-requests-at-rest)). 0.4.2 lists the
+([at rest](../about/measurements.md#bucket-requests-at-rest)). 0.4.2 lists the
 intents far less (ADR 0014, amendment of 2026-11-14) and has not been
 measured at rest, so the shares of that floor given below are lower
 bounds: against 0.4.2's floor these tools weigh more.

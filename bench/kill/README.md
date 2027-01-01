@@ -5,7 +5,7 @@ every few minutes, and afterwards every acknowledged durable write looked for,
 through each node and in the bucket alone. See the [test criteria](../results/2026-12-31-v0.30.0-kill-test/gates.md)
 and [results for 0.30.0 on 2026-12-31](../results/2026-12-31-v0.30.0-kill-test/README.md).
 
-- `crates/wasmkeep-cli/tests/soak.rs` drives the [main load and kills](../../docs/about/benchmarks.md#what-the-soak-measures).
+- `crates/wasmkeep-cli/tests/soak.rs` drives the [main load and kills](../../docs/about/measurements.md#what-the-soak-measures).
 - `bench/ledgerload` and `extra.py` add writes that carry an id, in a strict, a
   batched and a `peer-held` class, plain writes told apart, and WebSocket
   rooms.

@@ -327,7 +327,7 @@ Errors are raised as `ClientError`: `Unknown`, `Finished`, `CallFailed` or
   raise `--cpu-budget-ms`, or use StarlingMonkey.
 - **A long history costs CPU and memory** at each move, as all of it is read
   again. Rust took 7.53 ms for 5,000 steps [in one
-  measurement](../about/benchmarks.md#workflow-replay-against-recorded-steps),
+  measurement](../about/measurements.md#workflow-replay-against-recorded-steps),
   with an older way to read it.
 - **There is no list of workflows.** Keep the IDs in a [key-value
   store](kv-and-queues.md) if you need one.

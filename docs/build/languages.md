@@ -50,10 +50,10 @@ memory for each actor is often the number that matters.
 | Go (standard) | 2.75 MB | 526 µs, on another machine | 1.89 MB |
 
 CPU and memory are
-[measurements](../about/benchmarks.md#the-same-counter-in-every-language) of
+[measurements](../about/measurements.md#the-same-counter-in-every-language) of
 2026-11-10 (WasmKeep 0.2.0 code, build `e3856a5`). C was measured with an older
 build method. Standard Go was measured [in another
-run](../about/benchmarks.md#standard-go-against-tinygo-and-rust), on a 4-vCPU
+run](../about/measurements.md#standard-go-against-tinygo-and-rust), on a 4-vCPU
 VM: there it used 1.5 times the CPU of Rust and 1.3 times that of TinyGo. Sizes
 are those of the current examples.
 
@@ -204,7 +204,7 @@ default: a smaller component, less memory and less CPU for each request. Take
 **StarlingMonkey** (`wasmkeep-ts build --engine starlingmonkey`) when your code
 or an npm package needs its Web APIs, or computes for milliseconds in each
 event. The same plain JavaScript took 3.8 ms there, and 5.8 ms on QuickJS
-([measured](../about/benchmarks.md#typescript-on-quickjs-against-starlingmonkey)).
+([measured](../about/measurements.md#typescript-on-quickjs-against-starlingmonkey)).
 
 On QuickJS:
 

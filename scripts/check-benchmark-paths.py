@@ -157,7 +157,7 @@ REVIEWED_PATHS = {
     "bench/celld/cluster.js": {"/ledger/", "/ledger/{name}"},
     "bench/workerd/config.capnp": {"/workerd/workerd.capnp"},
     "bench/workerd/counter.js": {"/counter/", "/counter/{name}"},
-    "docs/about/benchmarks.md": {"/work"},
+    "docs/about/measurements.md": {"/work"},
     "docs/build/concepts.md": {"/history?limit=20", "/book/A1"},
     # A route of the examples of a sharded map.
     "docs/build/sharded-maps.md": {"/setup"},

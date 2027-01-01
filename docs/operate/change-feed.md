@@ -180,7 +180,7 @@ actors stay even then: to remove them, build a new feed in new directories. See
 - **Each changed actor is read in full.** Unchanged ones cost nothing more.
 - In the 2026-11-18 measurement on 0.6.0, listing 100,000 actors with two
   objects each took 51.4 s, one listing at a time
-  ([benchmarks](../about/benchmarks.md#the-change-feed-at-100000-actors)).
+  ([benchmarks](../about/measurements.md#the-change-feed-at-100000-actors)).
   Several listings at once are used from the second Parquet poll on. That is not
   measured on a real bucket. PostgreSQL always lists one at a time.
 - **Disk:** the state directory needs room for the list of all objects, and for

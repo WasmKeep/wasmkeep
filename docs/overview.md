@@ -83,7 +83,7 @@ start on another one about 15 seconds later. [Kill a node
 yourself](start/kill-a-node.md), or read [what your callers
 see](operate/failover-and-scaling.md).
 
-We [test this](about/benchmarks.md#three-nodes-against-a-real-bucket) by killing
+We [test this](about/benchmarks.md#when-a-server-dies) by killing
 servers under load. Keep [backups](operate/backup-and-restore.md) all the same.
 [Where it stands](../README.md#status): alpha today, beta next.
 

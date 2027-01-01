@@ -8,7 +8,7 @@ stopped acknowledging after 0.23 s of writes, as it should, and those were 8 s o
 when it was killed. And the clients first wrote without a pause: on the servers
 the backlog reached its 2 s within seconds, the next write waited, as documented,
 and nobody was writing when the nodes died.) In the
-[two hours on 0.18.2](../../../docs/about/benchmarks.md#two-hours-on-0182-killing-a-node-every-three-minutes)
+[two hours on 0.18.2](../../../docs/about/benchmarks.md#when-a-server-dies)
 one node died at a time, and in 387 of 388 takeovers of `peer-held` actors the
 bucket already had everything. This test kills the node and its witness
 together, while writes are acknowledged that only those two hold.

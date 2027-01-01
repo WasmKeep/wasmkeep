@@ -4,7 +4,7 @@
 run: three nodes on three servers and a real bucket, 7,202 s, 39 nodes killed
 with SIGKILL, and none of the acknowledged durable writes lost or doubled.
 What it means, beside 0.4.2 and 0.6.0, and what it does not cover, is in
-[the benchmarks](../../../docs/about/benchmarks.md#two-hours-on-0182-killing-a-node-every-three-minutes).
+[the benchmarks](../../../docs/about/benchmarks.md#when-a-server-dies).
 The harness is in [`bench/kill`](../../kill/README.md).
 
 | Run | Kills | Verdict | Files |

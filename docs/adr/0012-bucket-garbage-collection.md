@@ -25,7 +25,7 @@ history (a delete only adds a segment resetting the database).
 Periodic snapshots bound what a restore *replays* (fewer than 64 segments),
 but not what it *lists*: restore lists the whole prefix, twice when there
 are segments to download (once since 2026-11-07, ADR 0007). Measured in
-memory ([benchmarks](../about/benchmarks.md#restore-against-history-length)),
+memory ([benchmarks](../about/measurements.md#restore-against-history-length)),
 a restore at 10,000 writes takes 6.1 ms against 2.6 ms at 1,000
 while replaying fewer segments; against S3 or R2, which page listings by
 1,000 keys, each listing of 10,158 objects is 11 requests. Storage grows
@@ -565,7 +565,7 @@ One PR each, with tests that fail before it:
    recorded in `bench/results/2026-11-05-4c8b21a.csv`: at 10,000 writes a
    restore takes 1.23 ms after collection against 6.13 ms before, and the
    listing 1.7 µs against 1.72 ms; the collected prefix holds at most 65
-   objects. [Benchmarks](../about/benchmarks.md#restore-against-history-length).)
+   objects. [Benchmarks](../about/measurements.md#restore-against-history-length).)
 
 ## Decisions on the open questions (2026-11-05)
 

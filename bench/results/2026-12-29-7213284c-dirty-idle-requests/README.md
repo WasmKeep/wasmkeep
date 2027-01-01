@@ -118,7 +118,7 @@ cargo nextest run --offline --locked --build-jobs 8 -p wasmkeep-server \
 | Sleep after writing / clean / parked | 3 / 1 / 2 | none |
 | Wake released here / elsewhere / parked | 4 / 5 / 3 | none |
 
-The [0.18 measurements](../../../docs/about/benchmarks.md#single-operations-behind-a-delay)
+The [0.18 measurements](../../../docs/about/measurements.md#single-operations-behind-a-delay)
 still describe the seven-turn create and both released wakes. The first
 create now waits for 16 turns. Its two format checks start together
 (`cluster/lease_hold.rs:854`). The seventeenth turn in the trace is after

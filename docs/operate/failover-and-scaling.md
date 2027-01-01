@@ -104,7 +104,7 @@ These are totals, not a proof of the limit for one actor.
 
 An alarm whose node died fires on another node: 24 s late at the median and 36 s
 at worst, with nodes near their bucket
-([measured](../about/benchmarks.md#three-nodes-against-a-real-bucket)). This
+([measured](../about/benchmarks.md#when-a-server-dies)). This
 also holds for an actor that slept on the dead node. If the owner is alive but
 does not fire it, it can take 75 s. Alarms fire at least once, so a handler that
 had started may

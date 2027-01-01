@@ -70,7 +70,7 @@ not saved.** Set an alarm when the first one arrives, limit how many you keep,
 and tell clients "saved" only after the commit. Do not keep a transaction open
 between events.
 
-In [a trial on one workstation](../about/benchmarks.md#a-workstation-trial), a
+In [a trial on one workstation](../about/measurements.md#a-workstation-trial), a
 room that did this every 50 ms sent 1,000 messages a second to 1,000 sockets,
 with a p99 of 66 ms.
 

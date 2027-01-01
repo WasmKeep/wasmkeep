@@ -297,7 +297,7 @@ million LISTs in all. The table below predates it and leaves it out.
 
 The 0.6.0 ten-minute loopback measurement on `14f7ea2` reported
 3.1–3.3 GET/s. The source-attributed repeat and its raw key/status counts
-are in [Bucket requests at rest](../about/benchmarks.md#bucket-requests-at-rest).
+are in [Bucket requests at rest](../about/measurements.md#bucket-requests-at-rest).
 Not-found GETs are included when summing all status labels; do not add
 them again. The table below recomputes the request arithmetic using this
 corrected model and the original quoted prices, not a new price survey.

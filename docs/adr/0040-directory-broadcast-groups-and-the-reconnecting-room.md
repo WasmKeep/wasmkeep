@@ -4,7 +4,7 @@
   room core, edges, browser client, scaling, one relay layer, the large-room
   example, the 300-client cluster proof and the remote benchmark harness.
   R8, the 10,000-client benchmark, ran on 2026-11-19 at 3,000 to 10,000
-  clients ([results](../about/benchmarks.md#a-big-room-on-three-nodes-preview)):
+  clients ([results](../about/measurements.md#a-big-room-on-three-nodes-preview)):
   the room holds its sockets without wedging, but its publish path keeps
   delivery p99 at 5 to 15 s, so the room ships as a preview in 0.6.0. The
   publish path comes before the optional host "send to all my sockets"
@@ -2225,6 +2225,6 @@ close reasons and sampled topology/optional node metrics. Results require an
 explicit output file; no measurements are published by this slice.
 `scripts/check-room-bench.py` checks 24 clients against a temporary local node,
 including forced reconnects and one dropped frame recovered over HTTP, within
-30 seconds. See the [harness contract](../about/benchmarks.md#reconnecting-room-harness)
+30 seconds. See the [harness contract](../about/measurements.md#reconnecting-room-harness)
 and [room design guide](../build/live-rooms.md).
 R8 still owns real-bucket load, grow/shrink, slow-client and node-loss evidence.

@@ -73,7 +73,7 @@ numerical target in this record has been met.
 ### Per process and per app
 
 Source-accounted on three local processes, exact keys and statuses
-([Bucket requests at rest](../about/benchmarks.md#bucket-requests-at-rest)).
+([Bucket requests at rest](../about/measurements.md#bucket-requests-at-rest)).
 Per process and second, default 3 s periods:
 
 | Source | One app | Two apps | Note |
