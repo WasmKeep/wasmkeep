@@ -1,0 +1,31 @@
+kills counted: 37 of 39, and 37 of 39
+
+| Seconds | Before: 0.30.0 | After: 0.31.0 |
+| --- | ---: | ---: |
+| Ledgers, median | 17.4 | 16.4 |
+| Ledgers, 90th percentile | 20.6 | 17.7 |
+| Ledgers, slowest | 22.1 | 20.9 |
+| Ledgers, mean the 15 s of the lease, from the kill | 14.11 | 14.12 |
+| Ledgers, mean until the node is fenced | 0.14 | 0.11 |
+| Ledgers, mean until the actor is taken | 0.89 | 0.53 |
+| Ledgers, mean until it is restored | 1.80 | 1.26 |
+| Ledgers, mean until its first answer | 0.80 | 0.39 |
+| Rooms, median | 18.4 | 17.6 |
+| Rooms, 90th percentile | 20.7 | 18.9 |
+| Rooms, slowest | 22.7 | 20.8 |
+| Rooms, mean the 15 s of the lease, from the kill | 14.09 | 14.15 |
+| Rooms, mean until the node is fenced | 0.14 | 0.12 |
+| Rooms, mean until the actor is taken | 1.41 | 0.85 |
+| Rooms, mean until it is restored | 2.62 | 2.30 |
+| Rooms, mean until its first answer | 0.37 | 0.18 |
+| Bucket, mean delete, ms | 18 | 18 |
+| Bucket, mean get, ms | 18 | 17 |
+| Bucket, mean head, ms | 21 | 21 |
+| Bucket, mean list, ms | 0 | 0 |
+| Bucket, mean multipart, ms | 38 | 39 |
+| Bucket, mean put, ms | 68 | 61 |
+
+ledgers, the whole pause, by kill: -1.36 s (95 %: -1.99 to -0.76)
+ledgers, after the 15 s of the lease, by kill: -1.43 s (95 %: -2.01 to -0.87)
+rooms, the whole pause, by kill: -1.02 s (95 %: -1.58 to -0.49)
+rooms, after the 15 s of the lease, by kill: -1.08 s (95 %: -1.57 to -0.61)

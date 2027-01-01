@@ -21,9 +21,9 @@ which you can run yourself. Much of what makes Workers strong is the platform.
 
 - **Failover on your own servers.** Each actor's SQLite database is copied to
   your bucket. When a node dies, another takes over. In the [2026-12-31 test on
-  0.30.0](benchmarks.md#when-a-server-dies), 39 process kills in
-  two hours lost no confirmed durable write, and one plain write. A separate
-  test lost writes held by a peer when both holders failed.
+  0.31.0](benchmarks.md#when-a-server-dies), 39 process kills in
+  two hours lost no confirmed durable write. A separate test lost writes held by
+  a peer when both holders failed.
 - **More languages.** Actors are WebAssembly components: Rust, TypeScript,
   Python, C, Zig and Go. What each SDK can do [varies](../build/languages.md).
   On Workers, languages other than JavaScript run inside a JavaScript isolate.
