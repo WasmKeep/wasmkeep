@@ -22,6 +22,9 @@
 //! - A store that does not answer, or answers with an error or as another
 //!   store (`takeover::Silence`): what this very node kept of the tenure is uploaded instead, if it was the owner
 //!   (`cluster::owner_tails`).
+//!   If that store was asked to hold a write after these that was never acknowledged,
+//!   the hold writes its record anew, without the tail, before its actor runs (its
+//!   anchor, `Replica::unanchored`): no later hold then brings that write back.
 //! - Without that, or from a store that keeps refusing: nothing is restored,
 //!   the hold keeps its tail (its release keeps it in the record), and the
 //!   actor's acquisitions wait the cooldown of the recorded-head visibility
@@ -92,11 +95,11 @@ impl TailCalls for Calls<'_> {
             .await
     }
 
-    fn kept(&mut self, tail: &Tail, head: wire::Position) -> Option<Sealed> {
+    fn kept(&mut self, tail: &Tail, head: wire::Position) -> Option<(Sealed, bool)> {
         let tails = &self.cluster.owner_tails;
         let entry = tails.of(self.address, tail, self.cluster.life())?;
         self.kept = true;
-        Some(entry.kept.above(head))
+        Some((entry.kept.above(head), entry.kept.more()))
     }
 
     async fn carried(&mut self, tail: &Tail) -> Result<bool, String> {
@@ -127,20 +130,21 @@ fn store_hex(tail: &Tail) -> String {
 impl Replica {
     /// Resolves the tail the hold carries, if any and not resolved yet
     /// (see the module documentation): the position the restore must then
-    /// list, if any.
+    /// list, if any, and whether the hold's record must let go of the tail
+    /// before its actor runs (`Resolved::Uploaded`, `more`).
     pub(super) async fn resolve_tail(
         cluster: &Cluster,
         address: &ActorAddress,
         lease: &LeaseView,
         recorded: Option<Requirement>,
-    ) -> Result<Option<wire::Position>, ReplicaError> {
+    ) -> Result<(Option<wire::Position>, bool), ReplicaError> {
         let Some(peers) = lease.peers() else {
             return Err(ReplicaError::Late);
         };
         let Some(tail) = peers.tail.filter(|_| !peers.tail_resolved) else {
             // The record this hold was acquired over asks for no tail.
             cluster.owner_tails.forget(address);
-            return Ok(None);
+            return Ok((None, false));
         };
         let app = crate::logging::named(cluster.serves());
         let actor_log = crate::logging::actor(address);
@@ -177,34 +181,36 @@ impl Replica {
             Ok(Resolved::Covered { head }) => {
                 crate::metrics::witness_tail("covered", 0);
                 tracing::info!(app = %app, actor = %actor_log, witness = %tail.node.as_str(), store = %store, generation = tail.generation, "the actor's tail is covered by a later generation in the bucket: resolved without its witness");
-                Ok(Some(head))
+                Ok((Some(head), false))
             }
             Ok(Resolved::Uploaded {
                 count: 0,
                 top,
                 kept: true,
+                more,
                 ..
             }) => {
                 crate::metrics::witness_tail("kept", 0);
                 tracing::info!(app = %app, actor = %actor_log, witness = %tail.node.as_str(), store = %store, generation = tail.generation, elapsed = ?started.elapsed(), "resolved the actor's tail without its witness, which gives no answer that counts: this node owned the actor then, and the bucket had every acknowledged write");
-                Ok(Some(top))
+                Ok((Some(top), more))
             }
             Ok(Resolved::Uploaded {
                 count,
                 top,
                 kept: true,
+                more,
                 ..
             }) => {
                 crate::metrics::witness_tail("kept", count);
                 tracing::warn!(app = %app, actor = %actor_log, witness = %tail.node.as_str(), store = %store, generation = tail.generation, segments = count, elapsed = ?started.elapsed(), "resolved the actor's tail without its witness, which gives no answer that counts: this node owned the actor then, and uploaded what it had kept");
-                Ok(Some(top))
+                Ok((Some(top), more))
             }
             Ok(Resolved::Uploaded {
                 count, top, landed, ..
             }) => {
                 crate::metrics::witness_tail("uploaded", count);
                 tracing::info!(app = %app, actor = %actor_log, witness = %tail.node.as_str(), store = %store, generation = tail.generation, segments = count, landed, elapsed = ?started.elapsed(), "resolved the actor's tail: sealed its witness and uploaded what it held");
-                Ok(Some(top))
+                Ok((Some(top), false))
             }
             Err(Unresolved::Late) => Err(ReplicaError::Late),
             Err(why) => {

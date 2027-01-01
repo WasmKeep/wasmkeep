@@ -153,6 +153,11 @@ pub struct Queue<T> {
     /// The hold is not drained since an acknowledgement on the witness, as its
     /// cell says, and as it stays once the hold ended ([`Self::leaves_tail`]).
     tail: bool,
+    /// The newest segment that the witness was asked to hold.
+    asked: Option<u64>,
+    /// The hold ended with a segment queued that the witness was asked to hold
+    /// and that was not acknowledged ([`Self::leaves_more`]).
+    more: bool,
     /// Raised each time the level comes back.
     naming: u64,
     #[cfg(madsim)]
@@ -177,6 +182,8 @@ impl<T> Queue<T> {
             owed: None,
             bucket_head: None,
             tail: false,
+            asked: None,
+            more: false,
             naming: 0,
             #[cfg(madsim)]
             fault: Fault::None,
@@ -225,6 +232,10 @@ impl<T> Queue<T> {
     pub fn freeze(&mut self, reason: impl Into<String>) -> (Option<u64>, Vec<T>) {
         self.stop(reason);
         let entries = std::mem::take(&mut self.entries);
+        let asked = self.asked;
+        self.more = entries
+            .iter()
+            .any(|e| !e.acknowledged && asked.is_some_and(|asked| e.txid <= asked));
         debug_assert!(
             entries
                 .iter()
@@ -249,6 +260,21 @@ impl<T> Queue<T> {
     /// after that leaves the record as it is.
     pub fn leaves_tail(&self) -> bool {
         self.tail
+    }
+
+    /// The witness is about to be asked to hold segment `txid`, which is queued:
+    /// said under the lock that queued it, so that a hold that ends meanwhile
+    /// knows of it.
+    pub fn asking(&mut self, txid: u64) {
+        self.asked = self.asked.max(Some(txid));
+    }
+
+    /// Of a hold that ended ([`Self::freeze`]): whether its witness may hold a
+    /// write that was never acknowledged, and that is not in what was kept. It
+    /// was asked to hold a segment that was still queued then; its answer was no
+    /// acknowledgement, came too late, or never.
+    pub fn leaves_more(&self) -> bool {
+        self.more
     }
 
     /// Marks the hold drained. Not one that ended ([`Late`]): its release has

@@ -32,6 +32,10 @@
 //! - **Only acknowledged writes come back.** The queue is cut after the last
 //!   segment acknowledged on the witness. What follows was answered with an
 //!   error, and must not appear long after.
+//! - **Nor from the witness, once the actor ran without them.** If the witness
+//!   was asked to hold one of those ([`Kept::more`]), the hold that takes the
+//!   queue in its place writes its record anew, without the tail, before its
+//!   actor runs. So what its reads show is what every later hold finds.
 //!
 //! [ADR 0046]: ../../../docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md
 
@@ -47,6 +51,7 @@ pub struct Kept {
     life: String,
     landed: Option<u64>,
     entries: Vec<Append>,
+    more: bool,
 }
 
 impl Kept {
@@ -61,7 +66,26 @@ impl Kept {
             life,
             landed,
             entries,
+            more: false,
         }
+    }
+
+    /// The same, of a hold whose witness may hold `more`: a write after these
+    /// that was never acknowledged ([`crate::backlog::Queue::leaves_more`]).
+    #[must_use]
+    pub fn with_more(mut self, more: bool) -> Self {
+        self.more = more;
+        self
+    }
+
+    /// Whether the witness may hold a write of the tenure that is not here,
+    /// and that nobody was promised. A hold that takes this in the witness's
+    /// place restores without that write, and the record goes on pointing at
+    /// the witness: it lets go of the tail before its actor runs
+    /// ([`crate::takeover::Resolved::Uploaded`]), or a later hold would bring
+    /// back what this one's reads did not show.
+    pub fn more(&self) -> bool {
+        self.more
     }
 
     /// The tail its hold's release wrote.

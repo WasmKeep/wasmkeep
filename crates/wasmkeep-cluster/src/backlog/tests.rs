@@ -329,11 +329,15 @@ fn a_frozen_queue_has_the_acknowledged_writes_only() {
         let _ = q.landed(&c, || true, 1).unwrap().unwrap();
         q.push(4, at(4), 10, 5, (4, Rc::clone(&token)));
         if let Some((reply, now)) = last {
+            q.asking(4);
             let decision = q.answered(&c, || true, 4, reply, ms, now);
             assert_eq!(decision, Decision::Wait, "{last:?}");
         }
         q.push(5, at(5), 10, 6, (5, Rc::clone(&token)));
+        assert!(!q.leaves_more(), "the hold has not ended");
         let (landed, kept) = q.freeze("given up");
+        // The witness may hold the fourth only if it was asked for it.
+        assert_eq!(q.leaves_more(), last.is_some(), "{last:?}");
         assert_eq!(landed, Some(1));
         let txids: Vec<u64> = kept.iter().map(|(n, _)| *n).collect();
         assert_eq!(txids, [2, 3], "{last:?}");

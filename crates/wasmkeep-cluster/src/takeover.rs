@@ -232,8 +232,10 @@ pub trait TailCalls {
     /// What this process kept of the tenure that `tail` names, its own, as a
     /// store would answer a seal at `head` ([`crate::owner_tail`]): asked only
     /// when the store named gives no answer that counts ([`Silence`]).
+    /// With it, whether the store may hold a write after these that was never
+    /// acknowledged ([`crate::owner_tail::Kept::more`]).
     /// `None`: nothing. By default nothing is.
-    fn kept(&mut self, tail: &Tail, head: Position) -> Option<Sealed> {
+    fn kept(&mut self, tail: &Tail, head: Position) -> Option<(Sealed, bool)> {
         let _ = (tail, head);
         None
     }
@@ -274,6 +276,12 @@ pub enum Resolved {
         landed: bool,
         /// Whether they are what this process kept, its witness silent.
         kept: bool,
+        /// Then, whether that witness may hold a write after them that was
+        /// never acknowledged. The restore is without it. So the hold writes
+        /// its record anew, without the tail, before its actor runs: a later
+        /// hold that asked the witness would bring the write back after this
+        /// one's reads did not show it.
+        more: bool,
     },
 }
 
@@ -380,7 +388,7 @@ async fn resolve_inner<C: TailCalls + Send>(
     fault: Fault,
 ) -> Result<Resolved, Unresolved> {
     let mut tries = 0;
-    let (head, entries, kept) = loop {
+    let (head, entries, kept, more) = loop {
         let listing = calls.listing().await.map_err(Unresolved::Bucket)?;
         let head = listed_head(&listing).map_err(Unresolved::Bucket)?;
         #[cfg(madsim)]
@@ -397,16 +405,16 @@ async fn resolve_inner<C: TailCalls + Send>(
         }
         // The witness first, at each takeover: what this process kept is for
         // one whose answer counts as none.
-        let (sealed, kept) = match calls.seal(tail, head).await {
-            Ok(sealed) => (sealed, false),
+        let (sealed, kept, more) = match calls.seal(tail, head).await {
+            Ok(sealed) => (sealed, false, false),
             Err(silence) => match calls.kept(tail, head) {
-                Some(sealed) => (sealed, true),
+                Some((sealed, more)) => (sealed, true, more),
                 None => return Err(Unresolved::Silent(silence)),
             },
         };
         match sealed {
             Sealed::Tail(entries) => match chain(tail, actor, &listing, head, &entries) {
-                Ok(()) => break (head, entries, kept),
+                Ok(()) => break (head, entries, kept, more),
                 // Its base is not in this listing: one behind the bucket.
                 Err(Chain::Unlisted) => {}
                 Err(Chain::Broken(why)) => return Err(Unresolved::NotAChain(why)),
@@ -446,6 +454,7 @@ async fn resolve_inner<C: TailCalls + Send>(
         top,
         landed,
         kept,
+        more,
     })
 }
 
