@@ -1,11 +1,11 @@
-"""Every node stopped, and the app started again by a version more than one minor
-version ahead (ADR 0043): what the bucket and the nodes' own disks then hold. A
+"""Every node stopped, and the app started again by a later minor
+version (ADR 0043): what the bucket and the nodes' own disks then hold. A
 phase of scripts/mixed-version.sh, which gives it the binaries and the S3 server.
 
 Two apps: one on the nodes a, b and c, and one of node d alone, whose records carry
 no head, or whose state and files are encrypted from the start where the old release
-can do that. Actors of `strict`, `batched` and `peer-held` classes are written to by
-bench/ledger without a pause, also while the nodes are away: each write has an id,
+can do that. The ledger writes to `strict`, `batched`, `peer-held` and (from 0.31)
+`gated` classes even while the nodes are away. Each write has an id,
 sent again until it is acknowledged. Beside them are plain writes, alarms (one that
 fires at once, one that falls due while no node runs, one much later), files, rooms,
 secrets, a configuration, actors that are deleted, and actors that sleep from the
@@ -71,6 +71,14 @@ def check(what, held, more=''):
 
 
 # ------------------------------------------------------------------ pure parts
+def ledger_classes(label, held):
+    major, minor = map(int, label.split('.')[:2])
+    classes = ['strict', 'batch'] + (['held'] if held else [])
+    if (major, minor) >= (0, 31):
+        classes.append('gated')
+    return classes
+
+
 def judge(sent, acked, exports):
     """What is wrong in `exports` (HELD.missing), in words, or nothing."""
     lost, other = HELD.missing(sent, acked, exports)
@@ -112,7 +120,7 @@ class App(HELD.Cluster):
         self.proxy = {n: HELD.Proxy(self.upstream) for n in nodes}
         self.sealed = False
         self.key = []
-        self.classes = ['strict', 'batch'] + (['held'] if held else [])
+        self.classes = ledger_classes(args.old_label, held)
         # What was written, and what is to be read of it.
         self.durable, self.plain, self.published = {}, {}, 0
         self.files, self.alarms, self.gone, self.secrets = {}, {}, [], {}
@@ -175,7 +183,7 @@ class App(HELD.Cluster):
         path = self.dir / 'config'
         path.write_text(f'MV_CONFIG={config}\n')
         actors = [('strict', a.ledger), ('batch', a.ledger), ('t', a.test_actor), ('fast', a.test_actor), ('files', a.blob_actor)]
-        actors += [('held', a.ledger)] if self.held else []
+        actors += [(name, a.ledger) for name in self.classes if name in ('held', 'gated')]
         words = [w for name, wasm in actors for w in ('--actor', f'{name}={wasm}', '--access', f'{name}=open')]
         words += ['--writes', 'batch=batched', '--writes', 'fast=batched', '--config', f't={path}']
         if self.held:
@@ -183,6 +191,8 @@ class App(HELD.Cluster):
             for name in ('room', 'pusher', 'edge', 'directory', 'relay'):
                 words += ['--actor', f'{name}={a.room}']
                 words += ['--access', f'{name}=internal'] if name != 'pusher' else []
+        if 'gated' in self.classes:
+            words += ['--writes', 'gated=gated']
         self.cli(side, 'deploy', '--no-project', '--app', self.app, *words, *more)
         self.config = config
 
@@ -288,7 +298,7 @@ class App(HELD.Cluster):
         acked = {op: v for op, v in acked.items() if v[0] in actors}
         for where, exports in HELD.read_all(self, actors).items():
             wrong = judge(sent, acked, exports)
-            self.check(f'{where}: all {len(acked)} acknowledged writes of {len(actors)} actors are there, each once '
+            self.check(f'{where}: all {len(acked)} acknowledged writes of {len(actors)} actors ({", ".join(self.classes)}) are there, each once '
                   f'({len(woken)} of them asleep since)', not wrong, wrong)
         self.load_goes(True)
         self.reads += 1
@@ -478,9 +488,9 @@ def restored(app, archive, then):
     what was acknowledged before it began is there, once."""
     sent, acked = then
     target = f'{app.args.bucket}-restored-{app.nodes}'
-    if app.held:
+    if app.held or 'gated' in app.classes:
         # A restore makes an app that records heads only under a floor of its own version, and
-        # a `peer-held` class needs them.
+        # both `peer-held` and `gated` need them.
         app.cli_at('new', 'app', 'format', '--app', app.app, '--bucket', target, '--enable')
     code, text = app.cli_at('new', 'backup', 'restore', '--from', archive, '--app', app.app, '--bucket', target)
     if not check(f'{app.app}: the backup of {app.labels["old"]} is restored by the new CLI', code == 0, text[-600:]):
@@ -718,6 +728,8 @@ def each(apps, do):
 
 def run(args, apps):
     kept = {}
+    if 'gated' not in apps[0].classes:
+        say('NOTE', f'stopped upgrade from {args.old_label}: no gated class before 0.31')
     if args.race:
         race(args)
     for app in apps:

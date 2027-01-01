@@ -71,7 +71,7 @@ suite.
 | Check | When |
 | --- | --- |
 | [The mixed-version check](#the-mixed-version-check), on the release commit | The release changes how nodes behave in a cluster: the protocol, a format in the bucket, or the cluster code |
-| [The three runs with stopped nodes](#an-upgrade-with-every-node-stopped) | Every minor release |
+| [The four runs with stopped nodes](#an-upgrade-with-every-node-stopped) | Every minor release |
 | `./scripts/drills/old-app.sh` | The release removes a reader or moves the oldest floor |
 
 They must pass. For any other release (SDK, docs, tools, local fixes), run the
@@ -298,6 +298,7 @@ with a table of passes, failures and times.
 | --- | --- | --- |
 | Durable writes, calls between nodes, alarms, secrets, rooms and both CLIs, after each step | Yes | Yes |
 | Writes held by a peer, with nodes killed. `MIXED_VERSION_ONLY=peer-held` runs it alone, in five minutes; **that is no pass** | Yes | Yes |
+| Gated writes from 0.31 on. Kill an old and a new owner with answers held. `MIXED_VERSION_ONLY=gated` alone is **no pass** | Yes | Yes |
 | One node goes back to the old release, and up again | Yes | Yes |
 | A node's start, a room's stored position, a pusher kept apart, a drain with a room | Yes | Yes |
 | New formats are refused before `cluster upgrade finalize`, and accepted after | Yes | No |
@@ -318,11 +319,12 @@ the release**: correct it on `main` first.
 
 ### An upgrade with every node stopped
 
-A stopped cluster may skip minor versions. These three runs take fifteen to
-twenty-five minutes each, **and all three must pass before the tag of a minor
-version:**
+A stopped cluster may skip minor versions. **All four runs must pass before a
+minor release.** The first, 0.31 to 0.32, starts with a gated class and runs
+0.31 again before finalizing.
 
 ```bash
+MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.32.0 ./scripts/mixed-version.sh v0.31.0
 MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.32.0 ./scripts/mixed-version.sh v0.30.0
 MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.32.0 ./scripts/mixed-version.sh v0.19.1
 MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.32.0 MIXED_VERSION_THROUGH=v0.31.0 \
@@ -333,8 +335,8 @@ Once the checkout reports 0.32.0, leave out `MIXED_VERSION_NEW_VERSION`.
 `MIXED_VERSION_THROUGH` is a pinned release between the two.
 
 Each run writes every kind of state with the old release, stops the nodes,
-starts this checkout, and reads everything back. The old release must then
-refuse to start.
+starts this checkout, and reads everything back. A release two or more minor
+versions behind must then refuse to start.
 
 ### An app older than that
 

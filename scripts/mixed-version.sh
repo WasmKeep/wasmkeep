@@ -42,6 +42,9 @@
 #   that only a witness holds, of either version, and a node of the other
 #   version takes over from it. Every acknowledged write is there once, on each
 #   node and in the bucket; then a tail is given up, and the check must miss it;
+# - gated writes (ADR 0067), from an old side of 0.31: on three fresh nodes,
+#   kill an old and a new owner with answers held. Retry the same ids and
+#   check every write through each node and from the bucket alone;
 # - incarnations and `actor restore` (ADR 0049, amendment of 2026-12-22,
 #   from a new side of 0.18): beside a node of the old release, a call
 #   between two new nodes carries the caller's incarnation and one to or
@@ -126,11 +129,11 @@
 #   MIXED_VERSION_PORT_BASE (default 18100): client ports BASE+1..4,
 #   cluster ports BASE+11..14, metrics BASE+21..24 (the fourth: node d,
 #   of the side app), moto BASE+50, BASE+60 for the env file probe,
-#   BASE+70 for the trace collector and BASE+81..89 for the peer-held nodes.
+#   BASE+70 for the trace collector and BASE+81..89 for the peer-held and gated nodes in turn.
 #   MIXED_VERSION_IDLE_SECS (default 15): the nodes' --idle-timeout-secs,
 #   short so that a room and its pusher leave memory within a minute.
-#   MIXED_VERSION_ONLY=peer-held, sealed-files or restore-counts: that phase alone, about five
-#   minutes. It is no pass of the check.
+#   MIXED_VERSION_ONLY=peer-held, gated, sealed-files or restore-counts runs
+#   that phase alone. It is no pass of the check.
 #   MIXED_VERSION_ONLY=stopped: the check of a pair whose nodes are all stopped in between
 #   (scripts/mixed-version/stopped-pair.py), about fifteen minutes. OLD_VERSION is 0.19 or later,
 #   and may be several minor versions below the new side. The old release is then shut out once the
@@ -225,8 +228,8 @@ moto_port=$((base + 50))
 sink_port=$((base + 70))
 held_base=$((base + 80))
 only=${MIXED_VERSION_ONLY:-}
-case $only in ''|peer-held|sealed-files|restore-counts|stopped) ;;
-  *) echo "MIXED_VERSION_ONLY is peer-held, sealed-files, restore-counts, stopped or unset, not '$only'" >&2; exit 2 ;; esac
+case $only in ''|peer-held|gated|sealed-files|restore-counts|stopped) ;;
+  *) echo "MIXED_VERSION_ONLY is peer-held, gated, sealed-files, restore-counts, stopped or unset, not '$only'" >&2; exit 2 ;; esac
 for p in "${port[@]}" "${cport[@]}" "${mport[@]}" "$moto_port" $((base + 60)) "$sink_port" \
   $(seq $((held_base + 1)) $((held_base + 9))); do
   if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
@@ -1801,7 +1804,7 @@ if [ "$only" = stopped ]; then
 fi
 
 # Before the three nodes start, use the first two ports of the peer check.
-if [ "$old_minor" = 0.25 ] && [ "$only" != peer-held ]; then
+if [ "$old_minor" = 0.25 ] && [ "$only" != peer-held ] && [ "$only" != gated ]; then
   phase=files
   begin sealed-files
   python3 -I scripts/mixed-version/sealed-files.py --old "$old_bin" --new "$new_bin" \
@@ -1823,30 +1826,41 @@ if [ "$old_minor" = 0.25 ] && [ "$only" != peer-held ]; then
   if [ "$only" = sealed-files ]; then only_ends; fi
 fi
 
-# ---------------------------------------------------------------- writes held by a peer
-# Its lines are counted here; one that ends without `END` was cut short.
-phase=held
-mkdir -m 700 "$run/held"
-: > "$run/held.txt"
-held_args=()
-[ $gated = 0 ] || held_args=(--finalize)
-python3 -I scripts/mixed-version/peer-held.py --old "$old_bin" --old-label "$old_short" --new "$new_bin" \
-  --endpoint "$AWS_ENDPOINT" --bucket "$BUCKET/held" --guest "$ledger" --secrets-key "$run/etc/secrets.key" \
-  --port-base "$held_base" --dir "$run/held" "${held_args[@]}" > "$run/held.txt" 2>&1 &
-held_pid=$!
-held_ended=0
-while IFS= read -r line; do
-  case $line in
-    'STEP '*) begin "${line#STEP }" ;;
-    'PASS '*) pass "${line#PASS }" ;;
-    'FAIL '*) fail "${line#FAIL }" ;;
-    'NOTE '*) note "${line#NOTE }" ;;
-    END) held_ended=1 ;;
-    *) note "$line" ;;
-  esac
-done < <(tail -n +1 -f --pid="$held_pid" "$run/held.txt")
-wait "$held_pid"; held_rc=$?; held_pid=
-[ $held_ended = 1 ] || fail "peer-held.py ended before its end (exit $held_rc)"
+# ---------------------------------------------------------------- rolling ledgers
+ledger_phase() {
+  phase=$1
+  mkdir -m 700 "$run/$phase"
+  : > "$run/$phase.txt"
+  local held_args=() held_ended=0 held_rc line
+  [ $gated = 0 ] || held_args=(--finalize)
+  python3 -I "scripts/mixed-version/$2.py" --old "$old_bin" --old-label "$old_short" --new "$new_bin" \
+    --endpoint "$AWS_ENDPOINT" --bucket "$BUCKET/$phase" --guest "$ledger" --secrets-key "$run/etc/secrets.key" \
+    --port-base "$held_base" --dir "$run/$phase" "${held_args[@]}" > "$run/$phase.txt" 2>&1 &
+  held_pid=$!
+  while IFS= read -r line; do
+    case $line in
+      'STEP '*) begin "${line#STEP }" ;;
+      'PASS '*) pass "${line#PASS }" ;;
+      'FAIL '*) fail "${line#FAIL }" ;;
+      'NOTE '*) note "${line#NOTE }" ;;
+      END) held_ended=1 ;;
+      *) note "$line" ;;
+    esac
+  done < <(tail -n +1 -f --pid="$held_pid" "$run/$phase.txt")
+  wait "$held_pid"; held_rc=$?; held_pid=
+  if [ "$held_rc" != 0 ] || [ $held_ended != 1 ]; then
+    fail "$2.py did not finish cleanly (exit $held_rc)"
+  fi
+}
+
+ledger_phases() {
+  if [ "$only" != gated ]; then ledger_phase held peer-held; fi
+  if [ "$only" != peer-held ]; then
+    if minor_ge "$old_minor" 0.31; then ledger_phase gated gated
+    else note "rolling upgrade from $old_minor: no gated class before 0.31"; fi
+  fi
+}
+ledger_phases
 if [ -n "$only" ]; then only_ends; fi
 
 phase=upgrade

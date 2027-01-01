@@ -16,6 +16,36 @@ class MixedVersion(unittest.TestCase):
             return subprocess.run(['bash', '-eu', '-c', body[0] + '\n' + commands],
                                   cwd=tmp, text=True, capture_output=True)
 
+    def test_rolling_ledgers_by_old_version(self):
+        for old, only, expected in [
+            ('0.25', 'gated', ['NOTE']),
+            ('0.30', '', ['held', 'NOTE']),
+            ('0.30', 'gated', ['NOTE']),
+            ('0.31', '', ['held', 'gated']),
+            ('0.31', 'gated', ['gated']),
+            ('0.32', 'peer-held', ['held']),
+            ('0.100', '', ['held', 'gated']),
+        ]:
+            with self.subTest(old=old, only=only):
+                result = self.helper('ledger_phases', re.search(r'(?m)^minor_ge\(\).*', SCRIPT)[0] + f"""
+ledger_phase() {{ echo "$1"; }}
+note() {{ echo NOTE; }}
+old_minor={old} only='{only}' ledger_phases
+""")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), expected)
+
+    def test_gated_alone_is_no_pass_of_the_whole_check(self):
+        result = self.helper('only_ends', """
+log() { echo "$*"; }
+OLD_VERSION=v0.31.0 new_label=0.32.0 only=gated fails=0 only_ends
+echo "ran the next phase"
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('gated alone', result.stdout)
+        self.assertIn('no pass of the check', result.stdout)
+        self.assertNotIn('ran the next phase', result.stdout)
+
     def test_through_is_strictly_between_the_two_releases(self):
         for through, expected in [('0.26.0', 2), ('0.27.0', 2), ('0.28.0', 0), ('0.29.0', 2), ('0.30.0', 2)]:
             result = self.helper('check_through', f'check_through 0.27.0 {through} 0.29.0+test.abc')

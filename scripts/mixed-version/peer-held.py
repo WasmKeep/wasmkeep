@@ -111,7 +111,8 @@ def read_between(reads, actor, start, end):
 def missing(sent, acked, exports):
     """The acknowledged ids that `exports` lacks, and whether anything else is
     wrong in it (a write there twice, one never sent, a number skipped)."""
-    lost = {op for op, (actor, _) in acked.items() if op not in {i for _, i in exports.get(actor, [])}}
+    present = {(actor, op) for actor, rows in exports.items() for _, op in rows}
+    lost = {op for op, (actor, _) in acked.items() if (actor, op) not in present}
     summary, _ = LEDGER['check'](sent, acked, exports)
     other = {k: summary[k] for k in ('acknowledged_wrong_seq', 'present_never_sent', 'duplicates', 'sequence_holes') if summary[k]}
     return lost, other
@@ -249,9 +250,12 @@ class Load:
 class Writer(threading.Thread):
     """One actor's writes, one after another, through the nodes of `targets`."""
 
-    def __init__(self, load, actor, targets):
+    def __init__(self, load, actor, targets, lane=None):
         super().__init__(daemon=True)
         self.load, self.actor, self.targets, self.stopping = load, actor, targets, threading.Event()
+        self.prefix = actor.replace('/', '.')
+        if lane is not None:
+            self.prefix += f'-{lane}'
         self.going, self.between = threading.Event(), threading.Event()
         self.going.set()
         self.start()
@@ -282,7 +286,7 @@ class Writer(threading.Thread):
             self.between.clear()
             if self.stopping.is_set():
                 return
-            n, op = n + 1, f'{self.actor.replace("/", ".")}-{n + 1}'
+            n, op = n + 1, f'{self.prefix}-{n + 1}'
             self.load.line('sent', self.actor, op)
             while True:
                 targets = self.targets
@@ -332,7 +336,7 @@ class Cluster:
         for part in ('data', 'cache'):
             (self.dir / node / part).mkdir(mode=0o700, parents=True, exist_ok=True)
         (self.dir / node).chmod(0o700)
-        command = [self.binary[side], 'serve', '--app', APP, '--bucket', self.args.bucket, '--node-id', node,
+        command = [self.binary[side], 'serve', '--app', self.app, '--bucket', self.args.bucket, '--node-id', node,
                    '--data-dir', self.dir / node / 'data', '--cache-dir', self.dir / node / 'cache',
                    '--listen', f'127.0.0.1:{base + i}', '--advertise', f'http://127.0.0.1:{base + i}',
                    '--cluster-listen', f'127.0.0.1:{base + 3 + i}', '--cluster-advertise', f'https://127.0.0.1:{base + 3 + i}',
@@ -465,8 +469,8 @@ def levels(c, when):
         say('FAIL', f'{text}; records that name no witness: {left or "none"}')
 
 
-def roll(c, node):
-    say('STEP', f'peer-held-roll-{node}')
+def roll(c, node, phase='peer-held'):
+    say('STEP', f'{phase}-roll-{node}')
     before = len(c.load.copy()[1])
     c.cli('new', 'cluster', 'drain', node)
     if not until(lambda: c.state(node) == 'drained', 120, 1):
@@ -475,8 +479,12 @@ def roll(c, node):
     c.cli('new', 'cluster', 'undrain', node, '--force')
     c.start(node, 'new')
     c.ready(node)
-    say('PASS', f'node {node} drained, stopped and replaced under load: {len(c.load.copy()[1]) - before} writes acknowledged meanwhile')
-    levels(c, f'after {node}')
+    count = len(c.load.copy()[1]) - before
+    if phase == 'gated' and not count:
+        raise Stop(f'no writes acknowledged while replacing {node}')
+    say('PASS', f'node {node} drained, stopped and replaced under load: {count} writes acknowledged meanwhile')
+    if phase == 'peer-held':
+        levels(c, f'after {node}')
 
 
 def find(c, prefix, owner, cases):
@@ -709,9 +717,9 @@ def run(c):
     planted(c)
 
 
-def main():
+def main(phase=run, description=__doc__):
     import os
-    p = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    p = argparse.ArgumentParser(description=description.split('\n\n')[0])
     p.add_argument('--old', required=True, help='the old release\'s binary')
     p.add_argument('--old-label', required=True)
     p.add_argument('--new', required=True, help='this checkout\'s binary')
@@ -732,7 +740,7 @@ def main():
     signal.signal(signal.SIGTERM, leave)
     signal.signal(signal.SIGINT, leave)
     try:
-        run(cluster)
+        phase(cluster)
     except Stop as why:
         say('FAIL', f'the phase stopped: {why}')
     finally:
