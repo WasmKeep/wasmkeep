@@ -4,7 +4,7 @@
 //! Each statement below runs once to count its looks (one before each
 //! opcode here), then again and again, stopped at one look each time: the
 //! first ones, the last ones and some between. `WASMKEEP_EVERY_STOP=1`
-//! stops at every one (about 100,000 stops).
+//! stops at every one (about 140,000 stops).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
@@ -203,29 +203,35 @@ fn a_statement_stopped_anywhere_leaves_what_an_interrupt_leaves() {
     for &sql in STATEMENTS {
         let runs = [(false, "memory"), (true, "memory"), (true, "file")];
         for (in_transaction, temp_store) in runs {
-            let db = open_with(temp_store);
+            let mut db = open_with(temp_store);
             let before = dump(&db.c);
             // Its looks: a number no statement reaches, less what is left.
+            // Fewer the second time: a full text table keeps the statements
+            // it has prepared.
             let many = 1 << 40;
-            db.left.store(many, Ordering::Relaxed);
-            db.c.execute_batch("SAVEPOINT s").unwrap();
-            let start = db.left.load(Ordering::Relaxed);
-            db.c.prepare(sql)
-                .and_then(|mut s| {
-                    let mut rows = s.query([])?;
-                    while rows.next()?.is_some() {}
-                    Ok(())
-                })
-                .unwrap_or_else(|e| panic!("{sql}: {e}"));
-            let looks = start - db.left.swap(NEVER, Ordering::Relaxed);
-            db.c.execute_batch("ROLLBACK TO s; RELEASE s").unwrap();
-            assert_eq!(dump(&db.c), before, "{sql}: rolled back");
+            let [first, looks] = [(); 2].map(|()| {
+                db.c.execute_batch("SAVEPOINT s").unwrap();
+                db.left.store(many, Ordering::Relaxed);
+                db.c.prepare(sql)
+                    .and_then(|mut s| {
+                        let mut rows = s.query([])?;
+                        while rows.next()?.is_some() {}
+                        Ok(())
+                    })
+                    .unwrap_or_else(|e| panic!("{sql}: {e}"));
+                let looks = many - db.left.swap(NEVER, Ordering::Relaxed);
+                db.c.execute_batch("ROLLBACK TO s; RELEASE s").unwrap();
+                assert_eq!(dump(&db.c), before, "{sql}: rolled back");
+                looks
+            });
             assert!(looks > 0, "{sql}: SQLite never looked");
+            // One that has prepared none yet, so that this is stopped too.
+            db = open_with(temp_store);
 
             let step = if every { 1 } else { (looks / 12).max(1) };
             // A cursor or a page kept from the time before saves a few looks.
             let ends = |at: u64| at < 4 || at + 12 >= looks;
-            for at in (0..looks).filter(|&at| at % step == 0 || ends(at)) {
+            for at in (0..first).filter(|&at| at % step == 0 || ends(at)) {
                 let what = format!(
                     "{sql}: look {at} of {looks}, transaction {in_transaction}, {temp_store}"
                 );
@@ -351,6 +357,76 @@ fn a_stop_as_a_query_is_expanded_is_the_answer() {
     assert!(told > 0);
 }
 
+/// The words of a statement are looked at as it is prepared, but not those of a
+/// schema that is read, or read again by `ALTER TABLE`: what depends on the
+/// table whose reading was stopped would be said to be malformed.
+#[test]
+fn a_stop_as_the_schema_is_read_is_no_damage() {
+    if as_published() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("x.db");
+    let many = (1..=60).map(|i| i.to_string()).collect::<Vec<_>>();
+    let many = many.join(", ");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TABLE made (a CHECK (a IN ({many})), b, c DEFAULT 1);
+             CREATE INDEX mi ON made (b) WHERE b IN ({many});
+             CREATE TRIGGER mt AFTER INSERT ON made BEGIN
+                 SELECT 1 WHERE new.a IN ({many});
+             END;
+             CREATE VIEW mv AS SELECT b FROM made WHERE a IN ({many});"
+        ))
+        .unwrap();
+    let mut stops = 0;
+    for sql in [
+        "ALTER TABLE made RENAME COLUMN b TO bb",
+        "ALTER TABLE made RENAME TO other",
+        "ALTER TABLE made ADD COLUMN d CHECK (d > 1)",
+        "ALTER TABLE made DROP COLUMN c",
+        "DROP TABLE made",
+        "INSERT INTO made VALUES (7, 1, 2)",
+        "SELECT * FROM mv",
+    ] {
+        for (period, once) in [
+            (1, true),
+            (10, true),
+            (10, false),
+            (100, true),
+            (100, false),
+        ] {
+            let n = Arc::new(AtomicU64::new(0));
+            // Each time the schema is read first.
+            let stop_at = |at: u64| {
+                let mut c = Connection::open(&path).unwrap();
+                n.store(0, Ordering::Relaxed);
+                let asked = Arc::clone(&n);
+                let look = move || match asked.fetch_add(1, Ordering::Relaxed) {
+                    n if once => n == at,
+                    n => n >= at,
+                };
+                c.execute_batch("BEGIN").unwrap();
+                c.progress_handler(period, Some(look)).unwrap();
+                rows_of(&c, sql)
+            };
+            stop_at(u64::MAX).unwrap();
+            let looks = n.load(Ordering::Relaxed);
+            for at in (0..looks).step_by(usize::try_from(looks / 40).unwrap().max(1)) {
+                let (_, err) = stop_at(at).unwrap_err();
+                assert_eq!(
+                    err.sqlite_error_code(),
+                    Some(ErrorCode::OperationInterrupted),
+                    "{sql}: look {at} of {looks}, each {period}, once {once}: {err}"
+                );
+                stops += 1;
+            }
+        }
+    }
+    assert!(stops > 300, "{stops} stops");
+}
+
 /// What the queries of [`places`] read.
 fn places_db() -> Connection {
     let numbers = |n: u32| {
@@ -386,6 +462,33 @@ fn places_db() -> Connection {
         numbers(40),
         numbers(150_000),
     ))
+    .unwrap();
+    c.execute_batch(
+        "CREATE VIRTUAL TABLE f5 USING fts5(a);
+         INSERT INTO f5 VALUES (replace(printf('%.*c', 5000, '~'), '~', 'a b '));
+         CREATE VIRTUAL TABLE f4 USING fts4(a);
+         INSERT INTO f4 VALUES (replace(printf('%.*c', 50000, '~'), '~', 'a b '));
+         CREATE VIRTUAL TABLE none5 USING fts5(a, detail = none);
+         INSERT INTO none5 VALUES (replace(printf('%.*c', 1000, '~'), '~', 'a b '));
+         CREATE VIRTUAL TABLE dots5 USING fts5(a);
+         INSERT INTO dots5 VALUES (replace(printf('%.*c', 20000, '~'), '~', 'b. ')
+             || replace(printf('%.*c', 60, '~'), '~', 'a '));
+         CREATE VIRTUAL TABLE rows5 USING fts5(a);
+         CREATE VIRTUAL TABLE rows4 USING fts4(a);
+         INSERT INTO rows5 SELECT 'a b ' || rowid FROM t;
+         INSERT INTO rows4 SELECT 'a b ' || rowid FROM t;
+         CREATE VIRTUAL TABLE apart4 USING fts4(a);
+         INSERT INTO apart4 SELECT iif(rowid < 5000, 'a', 'b') FROM t;
+         INSERT INTO apart4 VALUES ('a b');
+         CREATE TABLE rt (id, x0, x1);
+         CREATE TABLE rt_node (nodeno INTEGER PRIMARY KEY, data);
+         CREATE TABLE rt_parent (nodeno INTEGER PRIMARY KEY, parentnode);
+         CREATE TABLE rt_rowid (rowid INTEGER PRIMARY KEY, nodeno);
+         INSERT INTO rt_node VALUES (1, CAST(x'00010014' || (SELECT group_concat(
+             unhex(printf('%016x', rowid + 1)) || zeroblob(8), '') FROM t WHERE rowid <= 20)
+             || zeroblob(100000) AS BLOB));
+         INSERT INTO rt_node SELECT rowid + 1, zeroblob(100000) FROM t WHERE rowid <= 20;",
+    )
     .unwrap();
     for i in 1..=9 {
         let below = i - 1;
@@ -750,6 +853,262 @@ fn places() -> Vec<(&'static str, i32, String, u64)> {
             "SELECT v FROM (SELECT 1 FROM t LIMIT 1000) CROSS JOIN big".to_owned(),
             14,
         ),
+        // Search text, which a visitor may write: a look for about 1,000 of its
+        // words, 65,536 comparisons or as many bytes of lists of places.
+        (
+            "fts5: the words of a query",
+            billion,
+            "SELECT count(*) FROM f5 WHERE f5 MATCH replace(printf('%.*c', 20000, '~'), \
+             '~', 'a ')"
+                .to_owned(),
+            12,
+        ),
+        (
+            "fts5: the words of an OR",
+            billion,
+            "SELECT count(*) FROM f5 WHERE f5 MATCH replace(printf('%.*c', 20000, '~'), \
+             '~', 'a OR ') || 'a'"
+                .to_owned(),
+            25,
+        ),
+        (
+            "fts5: a phrase in a long row",
+            billion,
+            "SELECT count(*) FROM f5 WHERE f5 MATCH '\"' || replace(printf('%.*c', 500, \
+             '~'), '~', 'a b ') || '\"'"
+                .to_owned(),
+            35,
+        ),
+        (
+            "fts5: words near each other",
+            billion,
+            "SELECT count(*) FROM f5 WHERE f5 MATCH 'NEAR(' || replace(printf('%.*c', 50, \
+             '~'), '~', 'a b ') || ', 100)'"
+                .to_owned(),
+            1147,
+        ),
+        (
+            "fts5: many words in many rows",
+            billion,
+            "SELECT count(*) FROM rows5 WHERE rows5 MATCH replace(printf('%.*c', 100, \
+             '~'), '~', 'a ')"
+                .to_owned(),
+            244,
+        ),
+        (
+            "fts5: any of many words in many rows",
+            billion,
+            "SELECT count(*) FROM rows5 WHERE rows5 MATCH replace(printf('%.*c', 100, \
+             '~'), '~', 'a OR ') || 'a'"
+                .to_owned(),
+            124,
+        ),
+        (
+            "fts5: a phrase in many rows",
+            billion,
+            "SELECT count(*) FROM rows5 WHERE rows5 MATCH '\"' || replace(printf('%.*c', \
+             50, '~'), '~', 'a b ') || '\"'"
+                .to_owned(),
+            130,
+        ),
+        (
+            "fts5: matches in order",
+            billion,
+            "SELECT rank FROM f5 WHERE f5 MATCH replace(printf('%.*c', 50, '~'), '~', 'a \
+             OR ') || 'a'"
+                .to_owned(),
+            4213,
+        ),
+        (
+            "fts5: highlight of a long row",
+            billion,
+            "SELECT highlight(f5, 0, '<', '>') FROM f5('a')".to_owned(),
+            309,
+        ),
+        (
+            "fts5: words found again",
+            billion,
+            "SELECT highlight(none5, 0, '<', '>') FROM none5 WHERE none5 MATCH \
+             replace(printf('%.*c', 50, '~'), '~', 'a OR ') || 'a'"
+                .to_owned(),
+            926,
+        ),
+        (
+            "fts5: the sentences of a snippet",
+            billion,
+            "SELECT snippet(dots5, 0, '<', '>', '', 60) FROM dots5('a')".to_owned(),
+            8,
+        ),
+        // The same in fts4.
+        (
+            "fts4: the words of a phrase",
+            billion,
+            "SELECT count(*) FROM f4 WHERE f4 MATCH '\"' || replace(printf('%.*c', 5000, \
+             '~'), '~', 'z ') || '\"'"
+                .to_owned(),
+            1257,
+        ),
+        (
+            "fts4: the words of a query",
+            billion,
+            "SELECT count(*) FROM f4 WHERE f4 MATCH replace(printf('%.*c', 4000, '~'), \
+             '~', 'z ')"
+                .to_owned(),
+            406,
+        ),
+        (
+            "fts4: a phrase in a long row",
+            billion,
+            "SELECT count(*) FROM f4 WHERE f4 MATCH '\"' || replace(printf('%.*c', 100, \
+             '~'), '~', 'a b ') || '\"'"
+                .to_owned(),
+            51,
+        ),
+        (
+            "fts4: words near each other",
+            billion,
+            "SELECT count(*) FROM f4 WHERE f4 MATCH replace(printf('%.*c', 4, '~'), '~', \
+             'a NEAR b NEAR ') || 'a'"
+                .to_owned(),
+            17,
+        ),
+        (
+            "fts4: two words in many rows",
+            billion,
+            "SELECT count(*) FROM rows4 WHERE rows4 MATCH '\"b a\"'".to_owned(),
+            7,
+        ),
+        (
+            "fts4: two words in no row together",
+            billion,
+            "SELECT count(*) FROM apart4 WHERE apart4 MATCH '\"a b\"'".to_owned(),
+            2,
+        ),
+        (
+            "fts4: a phrase in many rows",
+            billion,
+            "SELECT count(*) FROM rows4 WHERE rows4 MATCH '\"' || replace(printf('%.*c', \
+             5, '~'), '~', 'a b ') || '\"'"
+                .to_owned(),
+            10,
+        ),
+        (
+            "fts4: many words in many rows",
+            billion,
+            "SELECT count(*) FROM rows4 WHERE rows4 MATCH replace(printf('%.*c', 50, '~'), \
+             '~', 'a b ')"
+                .to_owned(),
+            1345,
+        ),
+        (
+            "fts4: the words that begin so",
+            billion,
+            "SELECT count(*) FROM rows4 WHERE rows4 MATCH '1* 2* 3* 4* 5* 6* 7* 8* 9*'".to_owned(),
+            14,
+        ),
+        (
+            "fts4: phrases of words that begin so",
+            billion,
+            "SELECT count(*) FROM f4 WHERE f4 MATCH '\"a* b* a* b* a* b* a* b* a* b* a* b* \
+             a* b*\"'"
+                .to_owned(),
+            4,
+        ),
+        (
+            "fts4: a rare word with common ones",
+            billion,
+            "SELECT count(*) FROM rows4 WHERE rows4 MATCH '777 ' || replace(printf('%.*c', \
+             100, '~'), '~', 'a b ')"
+                .to_owned(),
+            4,
+        ),
+        (
+            "fts4: snippet",
+            billion,
+            "SELECT snippet(f4, '<', '>', '', -1, 64) FROM f4 WHERE f4 MATCH 'a'".to_owned(),
+            99,
+        ),
+        (
+            "fts4: offsets",
+            billion,
+            "SELECT offsets(f4) FROM f4 WHERE f4 MATCH 'a b'".to_owned(),
+            259,
+        ),
+        (
+            "fts4: offsets of an OR",
+            billion,
+            "SELECT offsets(apart4) FROM apart4 WHERE apart4 MATCH 'a OR b' AND docid + 0 \
+             = 9000"
+                .to_owned(),
+            14,
+        ),
+        (
+            "fts4: offsets of an OR, backwards",
+            billion,
+            "SELECT offsets(apart4) FROM apart4 WHERE apart4 MATCH 'a OR b' AND docid + 0 \
+             = 100 ORDER BY docid DESC"
+                .to_owned(),
+            10,
+        ),
+        (
+            "fts4: matchinfo, a long format",
+            billion,
+            "SELECT length(matchinfo(f4, printf('%.*c', 20000, 'p'))) FROM f4 WHERE f4 \
+             MATCH 'a'"
+                .to_owned(),
+            21,
+        ),
+        (
+            "fts4: matchinfo, all rows",
+            billion,
+            "SELECT length(matchinfo(rows4, 'x')) FROM rows4 WHERE rows4 MATCH 'a b' LIMIT \
+             1"
+            .to_owned(),
+            10,
+        ),
+        (
+            "fts4: matchinfo, hits",
+            billion,
+            "SELECT length(matchinfo(f4, printf('%.*c', 100, 'y'))) FROM f4 WHERE f4 MATCH \
+             'a b'"
+                .to_owned(),
+            52,
+        ),
+        (
+            "fts4: matchinfo, all hits",
+            billion,
+            "SELECT length(matchinfo(f4, printf('%.*c', 100, 'x'))) FROM f4 WHERE f4 MATCH \
+             'a b'"
+                .to_owned(),
+            54,
+        ),
+        (
+            "fts4: matchinfo, runs of words",
+            billion,
+            "SELECT length(matchinfo(f4, 'ssssssssss')) FROM f4 WHERE f4 MATCH 'a b'".to_owned(),
+            184,
+        ),
+        // A look each 64 words, if each step is to have one.
+        (
+            "the words of a statement",
+            1,
+            format!("SELECT 1 {}", "/**/".repeat(20_000)),
+            163,
+        ),
+        // Two steps for each: as names are looked up, and for its code.
+        (
+            "the values of an IN",
+            10,
+            format!("SELECT 1 IN ({})", many("1", 20_000)),
+            9095,
+        ),
+        // A table that is not rtree's own, 21 nodes of 100 kB.
+        (
+            "rtreecheck of large nodes",
+            billion,
+            "SELECT length(rtreecheck('main', 'rt'))".to_owned(),
+            11,
+        ),
     ]
 }
 
@@ -863,7 +1222,12 @@ fn a_stop_in_each_place_is_answered_and_frees_all() {
                 let ran = stop_at(at, false);
                 let hit = looks.load(Ordering::Relaxed);
                 let Err(err) = ran else {
-                    panic!("{place}, {temp_store}: look {at} of {n} not answered ({hit})");
+                    // Steps left from the statement before: a look less here.
+                    assert!(
+                        hit <= at,
+                        "{place}, {temp_store}: look {at} of {n} not answered"
+                    );
+                    continue;
                 };
                 assert_eq!(
                     err.sqlite_error_code(),
@@ -915,6 +1279,15 @@ const LONG_WRITES: &[(&str, u64)] = &[
         50,
     ),
     ("INSERT INTO g SELECT words FROM text", 20),
+    // Rows found by a long query.
+    (
+        "DELETE FROM f WHERE f MATCH replace(printf('%.*c', 5000, '~'), '~', 'common ')",
+        4,
+    ),
+    (
+        "UPDATE g SET a = 'other' WHERE g MATCH replace(printf('%.*c', 1000, '~'), '~', 'common ')",
+        4,
+    ),
     // A table made for the statement is cleared for each row of `p`.
     (
         "INSERT INTO log SELECT (SELECT count(*) FROM (SELECT DISTINCT v, p.id FROM wide)), 1
@@ -1048,6 +1421,95 @@ fn a_long_write_that_is_stopped_changes_nothing() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// fts5 and fts4 hold the words of new rows, and write them in a savepoint, a
+/// query of fts5vocab or a check, which SQLite takes for statements that only
+/// read. Stopped there, the transaction is undone, as by any other write that
+/// is stopped, and no later statement answers for it.
+#[test]
+fn a_stop_as_words_are_saved_is_of_that_statement_alone() {
+    if as_published() {
+        return;
+    }
+    let mut db = cleared_db();
+    db.c.execute_batch("CREATE VIRTUAL TABLE temp.words USING fts5vocab(main, f, row)")
+        .unwrap();
+    let before = digest(dump(&db.c).as_bytes());
+    let n = Arc::new(AtomicU64::new(0));
+    let stop_at = |db: &mut Db, at: u64, once: bool| {
+        n.store(0, Ordering::Relaxed);
+        let n = Arc::clone(&n);
+        let look = move || match n.fetch_add(1, Ordering::Relaxed) {
+            n if once => n == at,
+            n => n >= at,
+        };
+        // Only the looks of the places themselves: no period ends.
+        db.c.progress_handler(1_000_000_000, Some(look)).unwrap();
+    };
+    let mut wrong = Vec::new();
+    for (table, begin, sql) in [
+        ("f", "BEGIN", "SAVEPOINT s"),
+        ("g", "BEGIN", "SAVEPOINT s"),
+        ("f", "BEGIN; SAVEPOINT s", "RELEASE s"),
+        ("f", "SAVEPOINT s", "RELEASE s"),
+        ("g", "SAVEPOINT s", "RELEASE s"),
+        ("f", "BEGIN", "COMMIT"),
+        ("f", "BEGIN", "SELECT count(*) FROM temp.words"),
+        ("f", "BEGIN", "PRAGMA integrity_check"),
+    ] {
+        let fill = format!(
+            "{begin}; INSERT INTO log (x) VALUES ('mine');
+             INSERT INTO {table} SELECT words FROM text"
+        );
+        db.c.execute_batch(&fill).unwrap();
+        stop_at(&mut db, u64::MAX, false);
+        rows_of(&db.c, sql).unwrap();
+        let looks = n.load(Ordering::Relaxed);
+        assert!(looks > 0, "{table}, {begin}: {sql} never looked");
+        db = cleared_db();
+        db.c.execute_batch("CREATE VIRTUAL TABLE temp.words USING fts5vocab(main, f, row)")
+            .unwrap();
+        for once in [false, true] {
+            for at in (0..looks).step_by(usize::try_from(looks / 6).unwrap().max(1)) {
+                let what = format!("{table}, {begin}: {sql}, look {at} of {looks}, once {once}");
+                db.c.execute_batch(&fill).unwrap();
+                stop_at(&mut db, at, once);
+                let ran = rows_of(&db.c, sql);
+                stop_at(&mut db, u64::MAX, false);
+                let Err((_, err)) = ran else {
+                    panic!("{what}: not answered");
+                };
+                assert_eq!(
+                    err.sqlite_error_code(),
+                    Some(ErrorCode::OperationInterrupted),
+                    "{what}: {err}"
+                );
+                // The index can be open still: a check reads it after all.
+                let open = !db.c.is_autocommit();
+                if open && !sql.starts_with("PRAGMA") {
+                    wrong.push(format!("{what}: a transaction is left"));
+                }
+                // The next write is not answered with that stop.
+                let later = format!("SAVEPOINT later; INSERT INTO {table} VALUES ('a later row')");
+                let later = db.c.execute_batch(&later).and_then(|()| {
+                    db.c.execute_batch(
+                        "SAVEPOINT more; RELEASE more; ROLLBACK TO later; RELEASE later",
+                    )
+                });
+                if let Err(e) = later {
+                    wrong.push(format!("{what}: later, {e}"));
+                }
+                if !db.c.is_autocommit() {
+                    db.c.execute_batch("ROLLBACK").unwrap();
+                }
+                assert_eq!(digest(dump(&db.c).as_bytes()), before, "{what}");
+                let check = format!("INSERT INTO {table}({table}) VALUES ('integrity-check')");
+                db.c.execute_batch(&check).unwrap();
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// What a query or a write gives, as one number. The numbers are those of
 /// SQLite as published (`WASMKEEP_UPSTREAM_SQLITE=1` runs the same test).
 #[test]
@@ -1061,6 +1523,17 @@ fn what_is_not_stopped_gives_what_sqlite_gives() {
         }
     }
     for sql in [
+        // The tree of a query, whose order its matches show.
+        "SELECT highlight(f5, 0, '<', '>') FROM f5('a b OR (b OR a OR \"a b\") OR (a AND \
+         b AND (a AND b)) a')",
+        "SELECT rowid, rank FROM rows5('(1 OR 2 OR 3) OR (4 OR 5 OR 77) OR 78 NOT 5 OR \
+         (b AND 9 AND a)') ORDER BY rank, rowid",
+        "SELECT rowid FROM rows5('a AND (b AND 1 AND a) AND b OR (1 AND 2) OR (a b AND 4)')",
+        "SELECT count(*) FROM rows5 WHERE rows5 MATCH replace(printf('%.*c', 255, '~'), \
+         '~', 'a AND (b OR ') || 'a' || printf('%.*c', 255, ')')",
+        "SELECT count(*) FROM rows5 WHERE rows5 MATCH replace(printf('%.*c', 256, '~'), \
+         '~', 'a AND (b OR ') || 'a' || printf('%.*c', 256, ')')",
+        "SELECT count(*) FROM rows5 WHERE rows5 MATCH 'a OR b OR (a AND'",
         "SELECT json_valid(a || ']') || json_error_position(a || ']') FROM d",
         "SELECT json(a || ']') FROM d",
         "SELECT json_error_position(substr(o, 1, 1200000)) FROM d",

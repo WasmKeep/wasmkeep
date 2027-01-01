@@ -662,12 +662,43 @@ fn others(dir: &TempDir, max: usize) {
             [200, 500, 900, 1300, 1900],
         );
     }
+
+    // Search text as long as a visitor may send, and one row of one word.
+    let mut db = setup(dir);
+    let row = [V::Text("a ".repeat(max / 2 - 64))];
+    for fts in ["fts5", "fts4"] {
+        db.exec(
+            &format!("CREATE VIRTUAL TABLE {fts}_row USING {fts}(v)"),
+            &[],
+        )
+        .unwrap();
+        db.exec(&format!("INSERT INTO {fts}_row VALUES(?1)"), &row)
+            .unwrap();
+        db.end_event().unwrap();
+    }
+    drop(db);
+    let phrase = format!("\"{}\"", "a ".repeat(2000));
+    for (name, fts, text) in [
+        ("words", "fts5", "a ".repeat(80_000)),
+        ("OR", "fts5", format!("{}a", "a OR ".repeat(80_000))),
+        ("phrase", "fts5", phrase.clone()),
+        ("phrase", "fts4", phrase),
+    ] {
+        let sql = format!("SELECT count(*) FROM {fts}_row WHERE {fts}_row MATCH ?1");
+        let size = format!("{} kB of text", text.len() / 1000);
+        let name = format!("{fts} MATCH {name}");
+        probe(dir, &name, "", &size, &sql, &[V::Text(text)], early);
+    }
 }
 
 /// What a guest meets: a long write and a long function of its event end as
 /// any statement over its budget, the rows are all there, and the actor goes on.
 #[test]
 fn one_long_step_ends_with_the_event_budget() {
+    if option_env!("WASMKEEP_UPSTREAM_SQLITE") == Some("1") {
+        println!("SKIPPED, SQLite as published: {}:{}", file!(), line!());
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let mut db = setup(&dir);
     db.exec("CREATE TABLE wide(k INTEGER PRIMARY KEY, v TEXT)", &[])

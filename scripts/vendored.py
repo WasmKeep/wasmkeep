@@ -17,6 +17,10 @@
                                        release of the crate has yet
   scripts/vendored.py record           write UPSTREAM.sha256 again, after an
                                        update (then run compare)
+  scripts/vendored.py mark NEW         give the changes of stops.rs another mark
+                                       (four characters, as `alt4`), which the
+                                       source id of SQLite ends with, once they
+                                       are others than those it was given to
   scripts/vendored.py built FILE       a binary has the SQLite that every build
                                        is to have (.cargo/config.toml)
   scripts/vendored.py sbom FILE        in an SBOM of cargo-cyclonedx, name the
@@ -45,6 +49,8 @@ OURS = {'AMALGAMATION', 'README.md', 'UPSTREAM.sha256', 'build.rs', 'stops.rs'}
 # What `amalgamation` replaces.
 SQLITE = ['sqlite3.c', 'sqlite3.h', 'sqlite3ext.h']
 CHANGES = f'vendor/{NAME}/stops.rs'
+# Where the host has the mark too.
+HOST = 'crates/wasmkeep-storage/src/db.rs'
 
 
 class Wrong(Exception):
@@ -153,7 +159,46 @@ def check(root):
     if read == source_id and unchanged(root):
         raise Wrong(f'.cargo/config.toml builds SQLite as published, and {CHANGES} was read '
                     'against this one: put WASMKEEP_UPSTREAM_SQLITE back to "0"')
+    check_mark(root)
     return version
+
+
+def stops(text):
+    """The digest of the changes in stops.rs: the texts, and what puts them in
+    place, without our comments."""
+    _, found, rest = text.partition('\nconst STOPS: ')
+    if not found:
+        raise Wrong(f'{CHANGES}: no STOPS')
+    lines = [line for line in rest.splitlines() if not line.lstrip().startswith('//')]
+    return digest('\n'.join(lines).encode())
+
+
+def check_mark(root):
+    """A binary says by its mark which changes it has: others need another."""
+    path = root / CHANGES
+    mark = one(r'^const MARK: &str = "([^"]+)";', path)
+    given, to = one(r'^// MARK "([^"]+)" is for the changes ([0-9a-f]{64})\.$', path)
+    if (mark, stops(path.read_text())) != (given, to):
+        raise Wrong(f'{CHANGES}: the changes are others than those that got the mark "{given}". '
+                    'Give them a new one: scripts/vendored.py mark NEW')
+    host = one(r'^const SQLITE_MARK: &str = "([^"]+)";', root / HOST)
+    if host != mark:
+        raise Wrong(f'{HOST}: SQLITE_MARK is "{host}", and MARK of {CHANGES} "{mark}"')
+
+
+def give_mark(root, new):
+    path = root / CHANGES
+    text, old = path.read_text(), one(r'^const MARK: &str = "([^"]+)";', path)
+    if not re.fullmatch('[a-z0-9]{4}', new) or new == old:
+        raise Wrong(f'{new}: not four other characters than "{old}"')
+    text = text.replace(f'const MARK: &str = "{old}";', f'const MARK: &str = "{new}";')
+    text = re.sub(r'^// MARK "[^"]+" is for the changes [0-9a-f]{64}\.$',
+                  f'// MARK "{new}" is for the changes {stops(text)}.', text, flags=re.M)
+    path.write_text(text)
+    host = root / HOST
+    host.write_text(re.sub(r'^const SQLITE_MARK: &str = "[^"]+";',
+                           f'const SQLITE_MARK: &str = "{new}";', host.read_text(), flags=re.M))
+    check_mark(root)
 
 
 def fetched(root):
@@ -296,6 +341,8 @@ def main(args):
                 amalgamation(ROOT, pathlib.Path(archive), sha3)
             case ['record']:
                 record(ROOT)
+            case ['mark', new]:
+                give_mark(ROOT, new)
             case ['built', file]:
                 built(ROOT, pathlib.Path(file))
                 print(f'{file}: the SQLite it is to have')

@@ -51,6 +51,46 @@ a7a086395e0ef8a1 large values: another
 a7a086395e0ef8a1 large values: two truths
 a54c7c121b272712 large values: a step of an aggregate
 cbf312baa9723a45 large values: a column
+c7e8c04e2c253433 fts5: the words of a query
+c7e8c04e2c253433 fts5: the words of an OR
+c7e8c04e2c253433 fts5: a phrase in a long row
+c7e8c04e2c253433 fts5: words near each other
+7721b414c48fce53 fts5: many words in many rows
+7721b414c48fce53 fts5: any of many words in many rows
+d08b6f4e31076c8c fts5: a phrase in many rows
+b7168873293f615f fts5: matches in order
+d664b6ea435ca47f fts5: highlight of a long row
+e36efb393b9d64ff fts5: words found again
+9076816c8449ed07 fts5: the sentences of a snippet
+d08b6f4e31076c8c fts4: the words of a phrase
+d08b6f4e31076c8c fts4: the words of a query
+c7e8c04e2c253433 fts4: a phrase in a long row
+c7e8c04e2c253433 fts4: words near each other
+d08b6f4e31076c8c fts4: two words in many rows
+c7e8c04e2c253433 fts4: two words in no row together
+d08b6f4e31076c8c fts4: a phrase in many rows
+7721b414c48fce53 fts4: many words in many rows
+d08b6f4e31076c8c fts4: the words that begin so
+c7e8c04e2c253433 fts4: phrases of words that begin so
+c7e8c04e2c253433 fts4: a rare word with common ones
+f26fd1340ea28e05 fts4: snippet
+e52dab0553c4c15d fts4: offsets
+2957aad79602d055 fts4: offsets of an OR
+340c4a8983ff17bc fts4: offsets of an OR, backwards
+bbba0dedb6970b24 fts4: matchinfo, a long format
+3b09e6cc1f2ab7f8 fts4: matchinfo, all rows
+895cf1a18867f96c fts4: matchinfo, hits
+6190e9e9de1df6d0 fts4: matchinfo, all hits
+f3255aba4c315c32 fts4: matchinfo, runs of words
+c7e8c04e2c253433 the words of a statement
+c7e8c04e2c253433 the values of an IN
+6114a086fc684ca1 rtreecheck of large nodes
+88d8d9f409db825b SELECT highlight(f5, 0, '<', '>') FROM f5('a b OR (b OR a OR "a b") OR (a AND b AND (a AND b)) a')
+31ef93db787b472d SELECT rowid, rank FROM rows5('(1 OR 2 OR 3) OR (4 OR 5 OR 77) OR 78 NOT 5 OR (b AND 9 AND a)') ORDER BY rank, rowid
+beda179ea8551266 SELECT rowid FROM rows5('a AND (b AND 1 AND a) AND b OR (1 AND 2) OR (a b AND 4)')
+1f0ac30ce6fd54c4 SELECT count(*) FROM rows5 WHERE rows5 MATCH replace(printf('%.*c', 255, '~'), '~', 'a AND (b OR ') || 'a' || printf('%.*c', 255, ')')
+1f0ac30ce6fd54c4 SELECT count(*) FROM rows5 WHERE rows5 MATCH replace(printf('%.*c', 256, '~'), '~', 'a AND (b OR ') || 'a' || printf('%.*c', 256, ')')
+c7f1c6f5f7c82d8e SELECT count(*) FROM rows5 WHERE rows5 MATCH 'a OR b OR (a AND'
 4e7b9c181d5e2f4e SELECT json_valid(a || ']') || json_error_position(a || ']') FROM d
 8c2bc810765fb87c SELECT json(a || ']') FROM d
 69f41332ac3b881a SELECT json_error_position(substr(o, 1, 1200000)) FROM d
@@ -81,4 +121,6 @@ db959d0fe6b19f20 concat of 20
 19281f478f19cfb7 INSERT INTO f SELECT words FROM text
 b3abd6ca9ec08dda INSERT INTO f VALUES ('last'), ((SELECT words FROM text)), ('first')
 54e94ff7587f4cd4 INSERT INTO g SELECT words FROM text
+1ec1a20d8485a464 DELETE FROM f WHERE f MATCH replace(printf('%.*c', 5000, '~'), '~', 'common ')
+caec45d971b2e663 UPDATE g SET a = 'other' WHERE g MATCH replace(printf('%.*c', 1000, '~'), '~', 'common ')
 e2a96f0d5cf72c2d INSERT INTO log SELECT (SELECT count(*) FROM (SELECT DISTINCT v, p.id FROM wide)), 1 FROM p WHERE id < 4

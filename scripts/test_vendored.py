@@ -26,6 +26,8 @@ class Vendored(unittest.TestCase):
         shutil.copytree(vendored.ROOT / 'vendor', self.root / 'vendor')
         shutil.copy(vendored.ROOT / 'Cargo.lock', self.root)
         shutil.copytree(vendored.ROOT / '.cargo', self.root / '.cargo')
+        (self.root / vendored.HOST).parent.mkdir(parents=True)
+        shutil.copy(vendored.ROOT / vendored.HOST, self.root / vendored.HOST)
         self.crate = self.root / 'vendor' / NAME
         self.version = vendored.check(self.root)
 
@@ -75,6 +77,24 @@ class Vendored(unittest.TestCase):
         self.change(f'vendor/{NAME}/stops.rs', 'const SOURCE_ID: &str =\n    "20',
                     'const SOURCE_ID: &str =\n    "19')
         self.refused('was read against another SQLite')
+
+    def test_other_changes_need_another_mark(self):
+        stops = f'vendor/{NAME}/stops.rs'
+        mark = vendored.one(r'^const MARK: &str = "([^"]+)";', self.crate / 'stops.rs')
+        # A comment is no change.
+        self.change(stops, '    // Whether the running statement must stop.\n', '    // Other words.\n')
+        vendored.check(self.root)
+        self.change(stops, 'nLook<65536', 'nLook<65535')
+        self.refused(f'others than those that got the mark "{mark}"')
+        # The name alone, or the one it has, is not enough.
+        with self.assertRaises(vendored.Wrong):
+            vendored.give_mark(self.root, mark)
+        self.change(stops, f'const MARK: &str = "{mark}"', 'const MARK: &str = "alt0"')
+        self.refused('others than those')
+        vendored.give_mark(self.root, 'new1')
+        self.assertIn('const MARK: &str = "new1";', (self.crate / 'stops.rs').read_text())
+        self.change(vendored.HOST, 'const SQLITE_MARK: &str = "', 'const SQLITE_MARK: &str = "x')
+        self.refused('SQLITE_MARK is')
 
     def published(self, change=None):
         """A .crate file of the vendored files, whose digest the lock has."""
@@ -131,8 +151,9 @@ class Vendored(unittest.TestCase):
         text = (self.crate / 'sqlite3/sqlite3.c').read_text()
         source_id = vendored.re.search(r'#define SQLITE_SOURCE_ID +"([^"]+)"', text)[1]
         file = self.root / 'binary'
-        for end, switched, fits in [('alt2', 0, True), (source_id[-4:], 0, False),
-                                    ('alt2', 1, False), (source_id[-4:], 1, True)]:
+        mark = vendored.one(r'^const MARK: &str = "([^"]+)";', self.crate / 'stops.rs')
+        for end, switched, fits in [(mark, 0, True), (source_id[-4:], 0, False),
+                                    (mark, 1, False), (source_id[-4:], 1, True)]:
             # fts5 has the id as it was, changed or not.
             file.write_bytes(f'\0{source_id[:-4]}{end}\0fts5: {source_id}\0'.encode())
             if switched and not vendored.unchanged(self.root):

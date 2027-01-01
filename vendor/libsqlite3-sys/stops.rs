@@ -9,13 +9,18 @@
 // more; in a sort, in memory and where it reads its file back; for each page of
 // a `count(*)`, and every 64 pages that a cleared or dropped table gives back;
 // in JSON, for each 64 KiB read, looked through, changed or written; in the
-// words of a text that fts5 and fts4 index, their hash table and its sort; in a
-// long format of `printf`; where a view's text is copied into a query being
-// prepared (as one is folded into the query, the host's authorizer is asked,
-// and looks); in the calls whose time grows with the square of their input
-// (`json_patch`, fts5's `highlight` and `snippet`); and in those that go
+// words of a text that fts5 and fts4 index, their hash table and its sort; in
+// the words of a query for them, and as its lists of places are read, merged
+// and compared, by a row or by `snippet` and its like; in a long format of
+// `printf`; in the words of a statement being prepared, and where a view's text
+// is copied into it (as one is folded into the query, the host's authorizer is
+// asked, and looks); in the calls whose time grows with the square of their
+// input (`json_patch`, fts5's `highlight` and `snippet`); in those that go
 // through a large value once for each argument (`max`, `concat`, `json_extract`
-// and its like).
+// and its like); and in the nodes that `rtreecheck` copies.
+//
+// One change takes time away: fts5 makes the tree of a query of many words in
+// place, and no more by copying it for each. The tree is the same.
 //
 // Memory is freed without a look: a stop would leak it. A sort of millions of
 // rows and a hash table of millions of words take longest, about a tenth of
@@ -31,7 +36,10 @@ const SOURCE_ID: &str =
 /// What the last four digits of the source id become, as SQLite asks of an
 /// edited copy. The host checks it as it starts (`wasmkeep_storage::check_sqlite`):
 /// a build with another SQLite is not to go unnoticed.
-const MARK: &str = "alt2";
+// Other changes need another mark, or a binary with the old ones would pass for
+// one with these: `scripts/vendored.py mark NEW` gives it, and `check` looks.
+// MARK "alt3" is for the changes 05e4058f35e24427b3753bc8ef28dc35ba226b72aafe8630ae747a5e9388334d.
+const MARK: &str = "alt3";
 
 const STOPS: &[(&str, &str)] = &[
     // Whether the running statement must stop.
@@ -101,9 +109,19 @@ SQLITE_PRIVATE void sqlite3SystemError(sqlite3 *db, int rc){\n",
 /* Opcode: ClrSubtype",
     ),
     (
-        "  memcpy(&pOut->z[pIn2->n], pIn1->z, pIn1->n);
+        "  if( pOut!=pIn2 ){
+    memcpy(pOut->z, pIn2->z, pIn2->n);
+    assert( (pIn2->flags & MEM_Dyn) == (flags2 & MEM_Dyn) );
+    pIn2->flags = flags2;
+  }
+  memcpy(&pOut->z[pIn2->n], pIn1->z, pIn1->n);
 ",
-        "  memcpy(&pOut->z[pIn2->n], pIn1->z, pIn1->n);
+        "  if( pOut!=pIn2 ){
+    memcpy(pOut->z, pIn2->z, pIn2->n);
+    assert( (pIn2->flags & MEM_Dyn) == (flags2 & MEM_Dyn) );
+    pIn2->flags = flags2;
+  }
+  memcpy(&pOut->z[pIn2->n], pIn1->z, pIn1->n);
   COUNT_BYTES(pIn1);
   COUNT_BYTES(pIn2);
 ",
@@ -143,15 +161,23 @@ SQLITE_PRIVATE void sqlite3SystemError(sqlite3 *db, int rc){\n",
 ",
     ),
     (
-        "        iA = sqlite3VdbeIntValue(pIn1);
+        "      default: {
+        iA = sqlite3VdbeIntValue(pIn1);
         iB = sqlite3VdbeIntValue(pIn2);
+        if( iA==0 ) goto arithmetic_result_is_null;
+        if( iA==-1 ) iA = 1;
+        rB = (double)(iB % iA);
 ",
-        "        if( nLeft==1 && sqlite3Stopped(db) ){
+        "      default: {
+        if( nLeft==1 && sqlite3Stopped(db) ){
           rc = SQLITE_INTERRUPT;
           goto abort_due_to_error;
         }
         iA = sqlite3VdbeIntValue(pIn1);
         iB = sqlite3VdbeIntValue(pIn2);
+        if( iA==0 ) goto arithmetic_result_is_null;
+        if( iA==-1 ) iA = 1;
+        rB = (double)(iB % iA);
 ",
     ),
     (
@@ -163,16 +189,34 @@ SQLITE_PRIVATE void sqlite3SystemError(sqlite3 *db, int rc){\n",
     ),
     (
         "  iA = sqlite3VdbeIntValue(pIn2);
+  iB = sqlite3VdbeIntValue(pIn1);
+  op = pOp->opcode;
+  if( op==OP_BitAnd ){
 ",
         "  COUNT_BYTES(pIn1);
   COUNT_BYTES(pIn2);
   iA = sqlite3VdbeIntValue(pIn2);
+  iB = sqlite3VdbeIntValue(pIn1);
+  op = pOp->opcode;
+  if( op==OP_BitAnd ){
 ",
     ),
     (
-        "    pOut->u.i = ~sqlite3VdbeIntValue(pIn1);
+        "case OP_BitNot: {             /* same as TK_BITNOT, in1, out2 */
+  pIn1 = &aMem[pOp->p1];
+  pOut = &aMem[pOp->p2];
+  sqlite3VdbeMemSetNull(pOut);
+  if( (pIn1->flags & MEM_Null)==0 ){
+    pOut->flags = MEM_Int;
+    pOut->u.i = ~sqlite3VdbeIntValue(pIn1);
 ",
-        "    COUNT_BYTES(pIn1);
+        "case OP_BitNot: {             /* same as TK_BITNOT, in1, out2 */
+  pIn1 = &aMem[pOp->p1];
+  pOut = &aMem[pOp->p2];
+  sqlite3VdbeMemSetNull(pOut);
+  if( (pIn1->flags & MEM_Null)==0 ){
+    pOut->flags = MEM_Int;
+    COUNT_BYTES(pIn1);
     pOut->u.i = ~sqlite3VdbeIntValue(pIn1);
 ",
     ),
@@ -185,10 +229,14 @@ SQLITE_PRIVATE void sqlite3SystemError(sqlite3 *db, int rc){\n",
     ),
     (
         "  v1 = sqlite3VdbeBooleanValue(&aMem[pOp->p1], 2);
+  v2 = sqlite3VdbeBooleanValue(&aMem[pOp->p2], 2);
+  if( pOp->opcode==OP_And ){
 ",
         "  COUNT_BYTES(&aMem[pOp->p1]);
   COUNT_BYTES(&aMem[pOp->p2]);
   v1 = sqlite3VdbeBooleanValue(&aMem[pOp->p1], 2);
+  v2 = sqlite3VdbeBooleanValue(&aMem[pOp->p2], 2);
+  if( pOp->opcode==OP_And ){
 ",
     ),
     (
@@ -201,37 +249,101 @@ SQLITE_PRIVATE void sqlite3SystemError(sqlite3 *db, int rc){\n",
 ",
     ),
     (
-        "    sqlite3VdbeMemSetInt64(pOut, !sqlite3VdbeBooleanValue(pIn1,0));
+        "case OP_Not: {                /* same as TK_NOT, in1, out2 */
+  pIn1 = &aMem[pOp->p1];
+  pOut = &aMem[pOp->p2];
+  if( (pIn1->flags & MEM_Null)==0 ){
+    sqlite3VdbeMemSetInt64(pOut, !sqlite3VdbeBooleanValue(pIn1,0));
 ",
-        "    COUNT_BYTES(pIn1);
+        "case OP_Not: {                /* same as TK_NOT, in1, out2 */
+  pIn1 = &aMem[pOp->p1];
+  pOut = &aMem[pOp->p2];
+  if( (pIn1->flags & MEM_Null)==0 ){
+    COUNT_BYTES(pIn1);
     sqlite3VdbeMemSetInt64(pOut, !sqlite3VdbeBooleanValue(pIn1,0));
 ",
     ),
     (
-        "  c = sqlite3VdbeBooleanValue(&aMem[pOp->p1], pOp->p3);
+        "case OP_If:  {               /* jump, in1 */
+  int c;
+  c = sqlite3VdbeBooleanValue(&aMem[pOp->p1], pOp->p3);
 ",
-        "  COUNT_BYTES(&aMem[pOp->p1]);
+        "case OP_If:  {               /* jump, in1 */
+  int c;
+  COUNT_BYTES(&aMem[pOp->p1]);
   c = sqlite3VdbeBooleanValue(&aMem[pOp->p1], pOp->p3);
 ",
     ),
     (
-        "  c = !sqlite3VdbeBooleanValue(&aMem[pOp->p1], !pOp->p3);
+        "case OP_IfNot: {            /* jump, in1 */
+  int c;
+  c = !sqlite3VdbeBooleanValue(&aMem[pOp->p1], !pOp->p3);
 ",
-        "  COUNT_BYTES(&aMem[pOp->p1]);
+        "case OP_IfNot: {            /* jump, in1 */
+  int c;
+  COUNT_BYTES(&aMem[pOp->p1]);
   c = !sqlite3VdbeBooleanValue(&aMem[pOp->p1], !pOp->p3);
 ",
     ),
     (
-        "      applyAffinity(pIn1, SQLITE_AFF_NUMERIC, encoding);
+        "case OP_MustBeInt: {            /* jump0, in1 */
+  pIn1 = &aMem[pOp->p1];
+  if( (pIn1->flags & MEM_Int)==0 ){
+    if( (pIn1->flags & MEM_Real)!=0 ){
+      sqlite3_int64 ix;
+      if( pIn1->u.r>=-9223372036854775808.0
+       && pIn1->u.r<+9223372036854775808.0
+       && (double)(ix = sqlite3RealToI64(pIn1->u.r))==pIn1->u.r
+      ){
+        pIn1->u.i = ix;
+        MemSetTypeFlag(pIn1, MEM_Int);
+      }
+    }else{
+      applyAffinity(pIn1, SQLITE_AFF_NUMERIC, encoding);
 ",
-        "      COUNT_BYTES(pIn1);
+        "case OP_MustBeInt: {            /* jump0, in1 */
+  pIn1 = &aMem[pOp->p1];
+  if( (pIn1->flags & MEM_Int)==0 ){
+    if( (pIn1->flags & MEM_Real)!=0 ){
+      sqlite3_int64 ix;
+      if( pIn1->u.r>=-9223372036854775808.0
+       && pIn1->u.r<+9223372036854775808.0
+       && (double)(ix = sqlite3RealToI64(pIn1->u.r))==pIn1->u.r
+      ){
+        pIn1->u.i = ix;
+        MemSetTypeFlag(pIn1, MEM_Int);
+      }
+    }else{
+      COUNT_BYTES(pIn1);
       applyAffinity(pIn1, SQLITE_AFF_NUMERIC, encoding);
 ",
     ),
     (
-        "    applyAffinity(pIn1, zAffinity[0], encoding);
+        "case OP_Affinity: {
+  const char *zAffinity;   /* The affinity to be applied */
+
+  zAffinity = pOp->p4.z;
+  assert( zAffinity!=0 );
+  assert( pOp->p2>0 );
+  assert( zAffinity[pOp->p2]==0 );
+  pIn1 = &aMem[pOp->p1];
+  while( 1 /*exit-by-break*/ ){
+    assert( pIn1 <= &p->aMem[(p->nMem+1 - p->nCursor)] );
+    assert( zAffinity[0]==SQLITE_AFF_NONE || memIsValid(pIn1) );
+    applyAffinity(pIn1, zAffinity[0], encoding);
 ",
-        "    COUNT_BYTES(pIn1);
+        "case OP_Affinity: {
+  const char *zAffinity;   /* The affinity to be applied */
+
+  zAffinity = pOp->p4.z;
+  assert( zAffinity!=0 );
+  assert( pOp->p2>0 );
+  assert( zAffinity[pOp->p2]==0 );
+  pIn1 = &aMem[pOp->p1];
+  while( 1 /*exit-by-break*/ ){
+    assert( pIn1 <= &p->aMem[(p->nMem+1 - p->nCursor)] );
+    assert( zAffinity[0]==SQLITE_AFF_NONE || memIsValid(pIn1) );
+    COUNT_BYTES(pIn1);
     applyAffinity(pIn1, zAffinity[0], encoding);
 ",
     ),
@@ -253,18 +365,30 @@ SQLITE_PRIVATE void sqlite3SystemError(sqlite3 *db, int rc){\n",
 /* Opcode: Count ",
     ),
     (
-        "  if( !pOp->p3 ) Deephemeralize(pOut);
+        "  testcase( n==0 );
+  rc = sqlite3VdbeMemFromBtreeZeroOffset(pCrsr, n, pOut);
+  if( rc ) goto abort_due_to_error;
+  if( !pOp->p3 ) Deephemeralize(pOut);
 ",
-        "  if( !pOp->p3 ) Deephemeralize(pOut);
+        "  testcase( n==0 );
+  rc = sqlite3VdbeMemFromBtreeZeroOffset(pCrsr, n, pOut);
+  if( rc ) goto abort_due_to_error;
+  if( !pOp->p3 ) Deephemeralize(pOut);
   COUNT_BYTES(pOut);
 ",
     ),
     (
-        "  pC->deferredMoveto = 0;
+        "      (pOp->p5 & (OPFLAG_APPEND|OPFLAG_SAVEPOSITION|OPFLAG_PREFORMAT)),
+      seekResult
+  );
+  pC->deferredMoveto = 0;
   pC->cacheStatus = CACHE_STALE;
   colCacheCtr++;
 ",
-        "  pC->deferredMoveto = 0;
+        "      (pOp->p5 & (OPFLAG_APPEND|OPFLAG_SAVEPOSITION|OPFLAG_PREFORMAT)),
+      seekResult
+  );
+  pC->deferredMoveto = 0;
   pC->cacheStatus = CACHE_STALE;
   COUNT_BYTES(pData);
   colCacheCtr++;
@@ -364,15 +488,31 @@ op_column_out:
   nSet = nLeft = nPeriod - (p->aCounter[SQLITE_STMTSTATUS_VM_STEP] % nPeriod);\n",
     ),
     (
-        "    nVmStep++;\n",
-        "    if( (--nLeft)==0 ){
+        "#endif
+  for(pOp=&aOp[p->pc]; 1; pOp++){
+    /* Errors are detected by individual opcodes, with an immediate
+    ** jumps to abort_due_to_error. */
+    assert( rc==SQLITE_OK );
+
+    assert( pOp>=aOp && pOp<&aOp[p->nOp]);
+    nVmStep++;
+",
+        "#endif
+  for(pOp=&aOp[p->pc]; 1; pOp++){
+    /* Errors are detected by individual opcodes, with an immediate
+    ** jumps to abort_due_to_error. */
+    assert( rc==SQLITE_OK );
+
+    assert( pOp>=aOp && pOp<&aOp[p->nOp]);
+    if( (--nLeft)==0 ){
       nVmStep += nSet;
       nSet = nLeft = nPeriod;
       if( sqlite3Stopped(db) ){
         rc = SQLITE_INTERRUPT;
         goto abort_due_to_error;
       }
-    }\n",
+    }
+",
     ),
     (
         "check_for_interrupt:
@@ -513,11 +653,23 @@ op_column_out:
 ",
     ),
     (
-        "      aSlot[i] = 0;
+        "    for(i=0; aSlot[i]; i++){
+      p = vdbeSorterMerge(pTask, p, aSlot[i]);
+      /* ,--Each aSlot[] holds twice as much as the previous. So we cannot use
+      ** |  up all 64 aSlots[] with only a 64-bit address space.
+      ** v                                                                */
+      assert( i<ArraySize(aSlot) );
+      aSlot[i] = 0;
     }
     aSlot[i] = p;
 ",
-        "      aSlot[i] = 0;
+        "    for(i=0; aSlot[i]; i++){
+      p = vdbeSorterMerge(pTask, p, aSlot[i]);
+      /* ,--Each aSlot[] holds twice as much as the previous. So we cannot use
+      ** |  up all 64 aSlots[] with only a 64-bit address space.
+      ** v                                                                */
+      assert( i<ArraySize(aSlot) );
+      aSlot[i] = 0;
       if( pTask->pSorter->bStopped ){
         pList->pList = pNext;
         goto sort_stopped;
@@ -670,11 +822,13 @@ sort_stopped:
 ",
     ),
     (
-        "    nPath = sqlite3Strlen30(zPath);
+        "    if( zPath==0 ) goto json_extract_error;
+    nPath = sqlite3Strlen30(zPath);
     if( zPath[0]=='$' ){
       j = jsonLookupStep(p, 0, zPath+1, 0);
 ",
-        "    nPath = sqlite3Strlen30(zPath);
+        "    if( zPath==0 ) goto json_extract_error;
+    nPath = sqlite3Strlen30(zPath);
     if( ((i&15)==15 || nPath>=65536 || p->nBlob>=65536)
      && sqlite3Stopped(p->db)
     ){
@@ -841,12 +995,18 @@ static SQLITE_NOINLINE int jsonStringLook(JsonString *p){
     // jsonAppendString, which makes six bytes of one; jsonAppendSqlValue, for
     // each value of json_array, json_object and the aggregates.
     (
-        "    z++;
+        "      if( (p->nUsed+N+7 > p->nAlloc) && jsonStringGrow(p,N+7)!=0 ) return;
+      jsonAppendControlChar(p, c);
+    }
+    z++;
     N--;
   }
   p->zBuf[p->nUsed++] = '\"';
 ",
-        "    z++;
+        "      if( (p->nUsed+N+7 > p->nAlloc) && jsonStringGrow(p,N+7)!=0 ) return;
+      jsonAppendControlChar(p, c);
+    }
+    z++;
     N--;
     if( JSTRING_STOPS(p) ) return;
   }
@@ -1052,9 +1212,23 @@ static SQLITE_NOINLINE int jsonStringLook(JsonString *p){
     // jsonTranslateBlobToText: an escape, an array's element, an object's
     // label or value. jsonPrettyIndent comes before each element too.
     (
-        "      while( sz2>0 ){
+        "    }
+    case JSONB_TEXT5: {
+      const char *zIn;
+      u32 k;
+      u32 sz2 = sz;
+      zIn = (const char*)&pParse->aBlob[i+n];
+      jsonAppendChar(pOut, '\"');
+      while( sz2>0 ){
 ",
-        "      while( sz2>0 ){
+        "    }
+    case JSONB_TEXT5: {
+      const char *zIn;
+      u32 k;
+      u32 sz2 = sz;
+      zIn = (const char*)&pParse->aBlob[i+n];
+      jsonAppendChar(pOut, '\"');
+      while( sz2>0 ){
         if( JSTRING_STOPS(pOut) ) break;
 ",
     ),
@@ -1068,9 +1242,13 @@ static SQLITE_NOINLINE int jsonStringLook(JsonString *p){
 ",
     ),
     (
-        "        jsonAppendChar(pOut, (x++ & 1) ? ',' : ':');
+        "      while( j<iEnd && pOut->eErr==0 ){
+        j = jsonTranslateBlobToText(pParse, j, pOut);
+        jsonAppendChar(pOut, (x++ & 1) ? ',' : ':');
 ",
-        "        jsonAppendChar(pOut, (x++ & 1) ? ',' : ':');
+        "      while( j<iEnd && pOut->eErr==0 ){
+        j = jsonTranslateBlobToText(pParse, j, pOut);
+        jsonAppendChar(pOut, (x++ & 1) ? ',' : ':');
         if( JSTRING_STOPS(pOut) ) break;
 ",
     ),
@@ -1093,9 +1271,19 @@ static SQLITE_NOINLINE int jsonStringLook(JsonString *p){
     ),
     // jsonbArrayCount, and who asks it.
     (
-        "  for(i=iRoot+n; n>0 && i<iEnd; i+=sz+n, k++){
+        "static u32 jsonbArrayCount(JsonParse *pParse, u32 iRoot){
+  u32 n, sz, i, iEnd;
+  u32 k = 0;
+  n = jsonbPayloadSize(pParse, iRoot, &sz);
+  iEnd = iRoot+n+sz;
+  for(i=iRoot+n; n>0 && i<iEnd; i+=sz+n, k++){
 ",
-        "  for(i=iRoot+n; n>0 && i<iEnd; i+=sz+n, k++){
+        "static u32 jsonbArrayCount(JsonParse *pParse, u32 iRoot){
+  u32 n, sz, i, iEnd;
+  u32 k = 0;
+  n = jsonbPayloadSize(pParse, iRoot, &sz);
+  iEnd = iRoot+n+sz;
+  for(i=iRoot+n; n>0 && i<iEnd; i+=sz+n, k++){
     if( JSON_STOPS(pParse, i) ) return JSON_COUNT_STOPPED;
 ",
     ),
@@ -1107,10 +1295,12 @@ static SQLITE_NOINLINE int jsonStringLook(JsonString *p){
 ",
     ),
     (
-        "    cnt = jsonbArrayCount(p, i);
+        "  if( (p->aBlob[i] & 0x0f)==JSONB_ARRAY ){
+    cnt = jsonbArrayCount(p, i);
   }
 ",
-        "    cnt = jsonbArrayCount(p, i);
+        "  if( (p->aBlob[i] & 0x0f)==JSONB_ARRAY ){
+    cnt = jsonbArrayCount(p, i);
     if( cnt==JSON_COUNT_STOPPED ){
       sqlite3_result_error_code(ctx, SQLITE_INTERRUPT);
       eErr = 1;
@@ -1124,21 +1314,35 @@ static SQLITE_NOINLINE int jsonStringLook(JsonString *p){
         "#define JSON_LOOKUP_ISERROR(x) ((x)>=JSON_LOOKUP_STOPPED)",
     ),
     (
-        "    while( j<iEnd ){
+        "    if( (x & 0x0f)!=JSONB_OBJECT ) return JSON_LOOKUP_NOTFOUND;
+    n = jsonbPayloadSize(pParse, iRoot, &sz);
+    j = iRoot + n;  /* j is the index of a label */
+    iEnd = j+sz;
+    while( j<iEnd ){
       int rawLabel;
       const char *zLabel;
 ",
-        "    while( j<iEnd ){
+        "    if( (x & 0x0f)!=JSONB_OBJECT ) return JSON_LOOKUP_NOTFOUND;
+    n = jsonbPayloadSize(pParse, iRoot, &sz);
+    j = iRoot + n;  /* j is the index of a label */
+    iEnd = j+sz;
+    while( j<iEnd ){
       int rawLabel;
       const char *zLabel;
       if( JSON_STOPS(pParse, j) ) return JSON_LOOKUP_STOPPED;
 ",
     ),
     (
-        "    while( j<iEnd ){
+        "    }
+    j = iRoot+n;
+    iEnd = j+sz;
+    while( j<iEnd ){
       if( kk==0 ){
 ",
-        "    while( j<iEnd ){
+        "    }
+    j = iRoot+n;
+    iEnd = j+sz;
+    while( j<iEnd ){
       if( JSON_STOPS(pParse, j) ) return JSON_LOOKUP_STOPPED;
       if( kk==0 ){
 ",
@@ -1156,11 +1360,17 @@ static SQLITE_NOINLINE int jsonStringLook(JsonString *p){
 ",
     ),
     (
-        "          p->iEnd = 0;
+        "        if( i==JSON_LOOKUP_NOTFOUND ){
+          p->i = 0;
+          p->eType = 0;
+          p->iEnd = 0;
           return SQLITE_OK;
         }
 ",
-        "          p->iEnd = 0;
+        "        if( i==JSON_LOOKUP_NOTFOUND ){
+          p->i = 0;
+          p->eType = 0;
+          p->iEnd = 0;
           return SQLITE_OK;
         }
         if( i==JSON_LOOKUP_STOPPED ){
@@ -1285,13 +1495,21 @@ static SQLITE_NOINLINE int jsonStringLook(JsonString *p){
     // concat and concat_ws: an argument copied, one look if it is large. A
     // result that is too large is refused, as it would be, before it is made.
     (
-        "  n += (argc-1)*(i64)nSep;
+        "  for(i=0; i<argc; i++){
+    n += sqlite3_value_bytes(argv[i]);
+  }
+  n += (argc-1)*(i64)nSep;
+  z = sqlite3_malloc64(n+1);
 ",
-        "  if( n>sqlite3_context_db_handle(context)->aLimit[SQLITE_LIMIT_LENGTH] ){
+        "  for(i=0; i<argc; i++){
+    n += sqlite3_value_bytes(argv[i]);
+  }
+  if( n>sqlite3_context_db_handle(context)->aLimit[SQLITE_LIMIT_LENGTH] ){
     sqlite3_result_error_toobig(context);
     return;
   }
   n += (argc-1)*(i64)nSep;
+  z = sqlite3_malloc64(n+1);
 ",
     ),
     (
@@ -1658,6 +1876,1154 @@ SQLITE_PRIVATE void sqlite3Fts3HashClear(Fts3Hash *pH){
       rc = SQLITE_RANGE;
     }else{
       *piPhrase = ",
+    ),
+    // fts5 holds the words of new rows, and writes them as it must: also in a
+    // SAVEPOINT, a RELEASE, a query of fts5vocab or an integrity_check, which
+    // SQLite takes for statements that only read, whose stop undoes nothing. The
+    // words would be half written, and the table would answer the next write with
+    // the stop of that statement. So such a stop has the transaction rolled back,
+    // as that of any other write (`sqlite3VdbeHalt`).
+    (
+        "  u8 isTransactionSavepoint;    /* True if the outermost savepoint is a TS */
+",
+        "  u8 isTransactionSavepoint;    /* True if the outermost savepoint is a TS */
+  u8 bHalfDone;                 /* A stop has left a write half done */
+",
+    ),
+    (
+        "    }else if( p->nPendingData || p->nContentlessDelete ){
+      p->flushRc = p->rc;
+",
+        "    }else if( p->nPendingData || p->nContentlessDelete ){
+      if( p->rc==SQLITE_INTERRUPT ) p->pConfig->db->bHalfDone = 1;
+      p->flushRc = p->rc;
+",
+    ),
+    (
+        "      if( !p->readOnly || mrc!=SQLITE_INTERRUPT ){
+",
+        "      if( !p->readOnly || mrc!=SQLITE_INTERRUPT || db->bHalfDone ){
+",
+    ),
+    (
+        "  int schemaChange;
+  assert( sqlite3_mutex_held(db->mutex) );
+  sqlite3BeginBenignMalloc();
+",
+        "  int schemaChange;
+  assert( sqlite3_mutex_held(db->mutex) );
+  db->bHalfDone = 0;
+  sqlite3BeginBenignMalloc();
+",
+    ),
+    // The RELEASE of the first savepoint, which is a COMMIT: it is stopped like
+    // one, with no transaction left open.
+    (
+        "        rc = p->rc;
+        if( rc ){
+          db->autoCommit = 0;
+        }else{
+          db->isTransactionSavepoint = 0;
+",
+        "        rc = p->rc;
+        if( rc==SQLITE_INTERRUPT ){
+          sqlite3CloseSavepoints(db);
+        }else if( rc ){
+          db->autoCommit = 0;
+        }else{
+          db->isTransactionSavepoint = 0;
+",
+    ),
+    // sqlite3RunParser: 64 words of the SQL being prepared, one step as SQLite
+    // counts others while it prepares; then each part of it whose names
+    // are looked up, and each value of an IN. Not as the schema is read, where
+    // what follows would be said to be malformed, nor for what ALTER TABLE reads
+    // again or the columns that a virtual table declares, where a stop would be
+    // said to be another error.
+    (
+        "  int lastTokenParsed = -1;       /* type of the previous token */
+  sqlite3 *db = pParse->db;       /* The database connection */
+",
+        "  int lastTokenParsed = -1;       /* type of the previous token */
+  u32 nToken = 0;                 /* Number of tokens */
+  sqlite3 *db = pParse->db;       /* The database connection */
+",
+    ),
+    (
+        "      pParse->rc = SQLITE_TOOBIG;
+      pParse->nErr++;
+      break;
+    }
+#ifndef SQLITE_OMIT_WINDOWFUNC
+    if( tokenType>=TK_WINDOW ){
+",
+        "      pParse->rc = SQLITE_TOOBIG;
+      pParse->nErr++;
+      break;
+    }
+    if( RARELY((++nToken&63)==0)
+     && pParse->eParseMode==PARSE_MODE_NORMAL && db->init.busy==0
+    ){
+      sqlite3ProgressCheck(pParse);
+      if( pParse->rc!=SQLITE_OK ) break;
+    }
+#ifndef SQLITE_OMIT_WINDOWFUNC
+    if( tokenType>=TK_WINDOW ){
+",
+    ),
+    (
+        "  pParse = pNC->pParse;
+  assert( pParse==pWalker->pParse );
+
+#ifndef NDEBUG
+  if( pNC->pSrcList && pNC->pSrcList->nAlloc>0 ){
+",
+        "  pParse = pNC->pParse;
+  assert( pParse==pWalker->pParse );
+  if( pParse->eParseMode==PARSE_MODE_NORMAL && pParse->db->init.busy==0 ){
+    sqlite3ProgressCheck(pParse);
+    if( pParse->rc==SQLITE_INTERRUPT ) return WRC_Abort;
+  }
+
+#ifndef NDEBUG
+  if( pNC->pSrcList && pNC->pSrcList->nAlloc>0 ){
+",
+    ),
+    (
+        "    for(i=pList->nExpr, pItem=pList->a; i>0; i--, pItem++){
+      Expr *pE2 = pItem->pExpr;
+",
+        "    for(i=pList->nExpr, pItem=pList->a; i>0; i--, pItem++){
+      Expr *pE2 = pItem->pExpr;
+      sqlite3ProgressCheck(pParse);
+      if( pParse->rc==SQLITE_INTERRUPT ) break;
+",
+    ),
+    // rtreecheck: a node, which a table that is not one of rtree's can make of
+    // any size. It is copied.
+    (
+        "    if( sqlite3_step(pCheck->pGetNode)==SQLITE_ROW ){
+      int nNode = sqlite3_column_bytes(pCheck->pGetNode, 0);
+      const u8 *pNode = (const u8*)sqlite3_column_blob(pCheck->pGetNode, 0);
+      pRet = sqlite3_malloc64(nNode);
+      if( pRet==0 ){
+",
+        "    if( sqlite3_step(pCheck->pGetNode)==SQLITE_ROW ){
+      int nNode = sqlite3_column_bytes(pCheck->pGetNode, 0);
+      const u8 *pNode = (const u8*)sqlite3_column_blob(pCheck->pGetNode, 0);
+      int bStop = (nNode>=65536 && sqlite3Stopped(pCheck->db));
+      pRet = bStop ? 0 : sqlite3_malloc64(nNode);
+      if( bStop ){
+        pCheck->rc = SQLITE_INTERRUPT;
+      }else if( pRet==0 ){
+",
+    ),
+    // fts5, where it goes through a query's words, or the places where they
+    // are in a row: steps are counted for the table, a few nanoseconds each,
+    // and a look is taken every 65536.
+    (
+        "  int bLock;                      /* True when table is preparing statement */
+
+
+  /* Values loaded from the %_config table */
+",
+        "  int bLock;                      /* True when table is preparing statement */
+  i64 nLook;                      /* Steps since sqlite3Stopped() was called */
+
+
+  /* Values loaded from the %_config table */
+",
+    ),
+    (
+        "/* Current expected value of %_config table 'version' field. And
+** the expected version if the 'secure-delete' option has ever been
+",
+        "static int fts5Look(Fts5Config *p, i64 nStep){
+  p->nLook += nStep;
+  if( p->nLook<65536 ) return SQLITE_OK;
+  p->nLook = 0;
+  return sqlite3Stopped(p->db) ? SQLITE_INTERRUPT : SQLITE_OK;
+}
+static int fts5LookContext(Fts5Context*, i64);
+
+/* Current expected value of %_config table 'version' field. And
+** the expected version if the 'secure-delete' option has ever been
+",
+    ),
+    (
+        "static int fts5ApiInst(
+  Fts5Context *pCtx,
+  int iIdx,
+  int *piPhrase,
+",
+        "static int fts5LookContext(Fts5Context *pCtx, i64 nStep){
+  Fts5Cursor *pCsr = (Fts5Cursor*)pCtx;
+  return fts5Look(((Fts5Table*)pCsr->base.pVtab)->pConfig, nStep);
+}
+
+static int fts5ApiInst(
+  Fts5Context *pCtx,
+  int iIdx,
+  int *piPhrase,
+",
+    ),
+    // sqlite3Fts5ExprNew: a word of the query.
+    (
+        "  do {
+    t = fts5ExprGetToken(&sParse, &z, &token);
+    sqlite3Fts5Parser(pEngine, t, token, &sParse);
+  }while( sParse.rc==SQLITE_OK && t!=FTS5_EOF );
+",
+        "  do {
+    t = fts5ExprGetToken(&sParse, &z, &token);
+    sqlite3Fts5Parser(pEngine, t, token, &sParse);
+    if( sParse.rc==SQLITE_OK ) sParse.rc = fts5Look(pConfig, 64);
+  }while( sParse.rc==SQLITE_OK && t!=FTS5_EOF );
+",
+    ),
+    // sqlite3Fts5ParseNode: one more word under the AND or the OR that holds
+    // those before it. Upstream makes that node again for each, and copies the
+    // words there are, so its time grows with the square of their number. Here
+    // it is given room for twice as many; the tree is the same.
+    (
+        "  /* Child nodes. For a NOT node, this array always contains 2 entries. For
+  ** AND or OR nodes, it contains 2 or more entries.  */
+  int nChild;                     /* Number of child nodes */
+",
+        "  /* Child nodes. For a NOT node, this array always contains 2 entries. For
+  ** AND or OR nodes, it contains 2 or more entries.  */
+  int nAlloc;                     /* Room in apChild[], or 0 if not known */
+  int nChild;                     /* Number of child nodes */
+",
+    ),
+    (
+        "     && pNear->apPhrase[0]->nTerm>1
+    ){
+      pRet = fts5ParsePhraseToAnd(pParse, pNear);
+    }else{
+",
+        "     && pNear->apPhrase[0]->nTerm>1
+    ){
+      pRet = fts5ParsePhraseToAnd(pParse, pNear);
+    }else if( (eType==FTS5_AND || eType==FTS5_OR) && pLeft->eType==eType ){
+      int nAdd = (pRight->eType==eType ? pRight->nChild : 1);
+      if( pLeft->nChild+nAdd>pLeft->nAlloc ){
+        i64 nNew = 2*((i64)pLeft->nChild+nAdd);
+        pRet = (Fts5ExprNode*)sqlite3_realloc64(pLeft, SZ_FTS5EXPRNODE(nNew));
+        if( pRet==0 ){
+          pParse->rc = SQLITE_NOMEM;
+        }else{
+          pRet->nAlloc = (int)nNew;
+        }
+      }else{
+        pRet = pLeft;
+      }
+      if( pRet ){
+        fts5ExprAddChildren(pRet, pRight);
+        pLeft = pRight = 0;
+        if( pRet->iHeight>SQLITE_FTS5_MAX_EXPR_DEPTH ){
+          sqlite3Fts5ParseError(pParse,
+              \"fts5 expression tree is too large (maximum depth %d)\",
+              SQLITE_FTS5_MAX_EXPR_DEPTH
+          );
+          sqlite3Fts5ParseNodeFree(pRet);
+          pRet = 0;
+        }
+      }
+    }else{
+",
+    ),
+    // A phrase looked for in a row: for each place of each word.
+    (
+        "static int fts5ExprPhraseIsMatch(
+  Fts5ExprNode *pNode,            /* Node pPhrase belongs to */
+  Fts5ExprPhrase *pPhrase,        /* Phrase object to initialize */
+  int *pbMatch                    /* OUT: Set to true if really a match */
+){
+  Fts5PoslistWriter writer = {0};
+",
+        "static int fts5ExprPhraseIsMatch(
+  Fts5Config *pConfig,
+  Fts5ExprNode *pNode,            /* Node pPhrase belongs to */
+  Fts5ExprPhrase *pPhrase,        /* Phrase object to initialize */
+  int *pbMatch                    /* OUT: Set to true if really a match */
+){
+  u32 nLook = 0;
+  Fts5PoslistWriter writer = {0};
+",
+    ),
+    (
+        "    do {
+      bMatch = 1;
+      for(i=0; i<pPhrase->nTerm; i++){
+",
+        "    do {
+      bMatch = 1;
+      nLook += pPhrase->nTerm;
+      if( RARELY(nLook>=65536) ){
+        nLook = 0;
+        if( sqlite3Stopped(pConfig->db) ){
+          rc = SQLITE_INTERRUPT;
+          goto ismatch_out;
+        }
+      }
+      for(i=0; i<pPhrase->nTerm; i++){
+",
+    ),
+    (
+        "        i64 iAdj = iPos + i;
+        if( pPos->iPos!=iAdj ){
+          bMatch = 0;
+          while( pPos->iPos<iAdj ){
+            if( sqlite3Fts5PoslistReaderNext(pPos) ) goto ismatch_out;
+          }
+",
+        "        i64 iAdj = iPos + i;
+        int iWas = pPos->i;
+        if( pPos->iPos!=iAdj ){
+          bMatch = 0;
+          while( pPos->iPos<iAdj ){
+            if( sqlite3Fts5PoslistReaderNext(pPos) ){
+              nLook += pPos->i - iWas;
+              goto ismatch_out;
+            }
+          }
+          nLook += pPos->i - iWas;
+",
+    ),
+    (
+        "        int bMatch = 0;
+        rc = fts5ExprPhraseIsMatch(pNode, pPhrase, &bMatch);
+        if( bMatch==0 ) break;
+      }else{
+        Fts5IndexIter *pIter = pPhrase->aTerm[0].pIter;
+        fts5BufferSet(&rc, &pPhrase->poslist, pIter->nData, pIter->pData);
+      }
+    }
+
+    *pRc = rc;
+    if( i==pNear->nPhrase && (i==1 || fts5ExprNearIsMatch(pRc, pNear)) ){
+",
+        "        int bMatch = 0;
+        rc = fts5ExprPhraseIsMatch(pExpr->pConfig, pNode, pPhrase, &bMatch);
+        if( bMatch==0 ) break;
+      }else{
+        Fts5IndexIter *pIter = pPhrase->aTerm[0].pIter;
+        fts5BufferSet(&rc, &pPhrase->poslist, pIter->nData, pIter->pData);
+      }
+      if( rc==SQLITE_OK ){
+        rc = fts5Look(pExpr->pConfig, 16 + (i64)pPhrase->poslist.n);
+      }
+    }
+
+    *pRc = rc;
+    if( i==pNear->nPhrase
+     && (i==1 || fts5ExprNearIsMatch(pExpr->pConfig, pRc, pNear))
+    ){
+",
+    ),
+    (
+        "  *pbMatch = (pPhrase->poslist.n>0);
+  for(i=0; i<pPhrase->nTerm; i++){
+",
+        "  pConfig->nLook += nLook;
+  *pbMatch = (pPhrase->poslist.n>0);
+  for(i=0; i<pPhrase->nTerm; i++){
+",
+    ),
+    (
+        "    int bRet = a[0].pOut->n>0;
+    *pRc = rc;
+",
+        "    int bRet = a[0].pOut->n>0;
+    pConfig->nLook += nLook;
+    *pRc = rc;
+",
+    ),
+    // Phrases near each other in a row: for each place of each.
+    (
+        "static int fts5ExprNearIsMatch(int *pRc, Fts5ExprNearset *pNear){
+  Fts5NearTrimmer aStatic[4];
+",
+        "static int fts5ExprNearIsMatch(
+  Fts5Config *pConfig, int *pRc, Fts5ExprNearset *pNear
+){
+  u32 nLook = 0;
+  Fts5NearTrimmer aStatic[4];
+",
+    ),
+    (
+        "    do {
+      bMatch = 1;
+      for(i=0; i<pNear->nPhrase; i++){
+",
+        "    do {
+      bMatch = 1;
+      nLook += pNear->nPhrase;
+      if( RARELY(nLook>=65536) ){
+        nLook = 0;
+        if( sqlite3Stopped(pConfig->db) ){
+          rc = SQLITE_INTERRUPT;
+          goto ismatch_out;
+        }
+      }
+      for(i=0; i<pNear->nPhrase; i++){
+",
+    ),
+    (
+        "        iMin = iMax - pNear->apPhrase[i]->nTerm - pNear->nNear;
+        if( pPos->iPos<iMin || pPos->iPos>iMax ){
+          bMatch = 0;
+          while( pPos->iPos<iMin ){
+            if( fts5LookaheadReaderNext(pPos) ) goto ismatch_out;
+          }
+",
+        "        iMin = iMax - pNear->apPhrase[i]->nTerm - pNear->nNear;
+        if( pPos->iPos<iMin || pPos->iPos>iMax ){
+          int iWas = pPos->i;
+          bMatch = 0;
+          while( pPos->iPos<iMin ){
+            if( fts5LookaheadReaderNext(pPos) ){
+              nLook += pPos->i - iWas;
+              goto ismatch_out;
+            }
+          }
+          nLook += pPos->i - iWas;
+",
+    ),
+    // Words, and parts of a query, that are to be in the same row: for each.
+    (
+        "      Fts5ExprPhrase *pPhrase = pNear->apPhrase[i];
+      for(j=0; j<pPhrase->nTerm; j++){
+        Fts5ExprTerm *pTerm = &pPhrase->aTerm[j];
+        if( pTerm->pSynonym ){
+          i64 iRowid = fts5ExprSynonymRowid(pTerm, bDesc, 0);
+",
+        "      Fts5ExprPhrase *pPhrase = pNear->apPhrase[i];
+      for(j=0; j<pPhrase->nTerm; j++){
+        Fts5ExprTerm *pTerm = &pPhrase->aTerm[j];
+        rc = fts5Look(pExpr->pConfig, 8);
+        if( rc!=SQLITE_OK ) return rc;
+        if( pTerm->pSynonym ){
+          i64 iRowid = fts5ExprSynonymRowid(pTerm, bDesc, 0);
+",
+    ),
+    (
+        "  for(i=0; i<pNode->nChild; i++){
+    Fts5ExprNode *p1 = pNode->apChild[i];
+    assert( p1->bEof || fts5RowidCmp(pExpr, p1->iRowid, iLast)>=0 );
+",
+        "  for(i=0; i<pNode->nChild; i++){
+    Fts5ExprNode *p1 = pNode->apChild[i];
+    if( fts5Look(pExpr->pConfig, 16)!=SQLITE_OK ){
+      pNode->bNomatch = 0;
+      return SQLITE_INTERRUPT;
+    }
+    assert( p1->bEof || fts5RowidCmp(pExpr, p1->iRowid, iLast)>=0 );
+",
+    ),
+    (
+        "      Fts5ExprNode *pChild = pAnd->apChild[iChild];
+      int cmp = fts5RowidCmp(pExpr, iLast, pChild->iRowid);
+",
+        "      Fts5ExprNode *pChild = pAnd->apChild[iChild];
+      int cmp = fts5RowidCmp(pExpr, iLast, pChild->iRowid);
+      if( fts5Look(pExpr->pConfig, 16)!=SQLITE_OK ){
+        pAnd->bNomatch = 0;
+        return SQLITE_INTERRUPT;
+      }
+",
+    ),
+    (
+        "    rc = fts5ExprNodeNext(p, pRoot, 0, 0);
+    assert( pRoot->bNomatch==0 || (rc==SQLITE_OK && pRoot->bEof==0) );
+  }while( pRoot->bNomatch );
+",
+        "    rc = fts5ExprNodeNext(p, pRoot, 0, 0);
+    assert( pRoot->bNomatch==0 || (rc==SQLITE_OK && pRoot->bEof==0) );
+  }while( pRoot->bNomatch && rc==SQLITE_OK );
+",
+    ),
+    // fts5ExprPopulatePoslistsCb: a word of a row, compared with each of the
+    // query, where the table does not keep places.
+    (
+        "  Fts5Expr *pExpr = p->pExpr;
+  int i;
+  int nQuery = nToken;
+  i64 iRowid = pExpr->pRoot->iRowid;
+
+  UNUSED_PARAM2(iUnused1, iUnused2);
+",
+        "  Fts5Expr *pExpr = p->pExpr;
+  int i;
+  int nQuery = nToken;
+  i64 iRowid = pExpr->pRoot->iRowid;
+
+  UNUSED_PARAM2(iUnused1, iUnused2);
+  if( fts5Look(pExpr->pConfig, 16 + 8*(i64)pExpr->nPhrase)!=SQLITE_OK ){
+    return SQLITE_INTERRUPT;
+  }
+",
+    ),
+    // fts5CacheInstArray: the matches of a row put in order, for `rank`,
+    // `highlight` and `snippet`.
+    (
+        "        sqlite3Fts5PoslistReaderInit(a, n, &aIter[i]);
+      }
+    }
+
+    if( rc==SQLITE_OK ){
+      while( 1 ){
+        int *aInst;
+        int iBest = -1;
+",
+        "        sqlite3Fts5PoslistReaderInit(a, n, &aIter[i]);
+      }
+    }
+
+    if( rc==SQLITE_OK ){
+      while( 1 ){
+        int *aInst;
+        int iBest = -1;
+        rc = fts5LookContext((Fts5Context*)pCsr, 16 + 2*(i64)nIter);
+        if( rc!=SQLITE_OK ) break;
+",
+    ),
+    // fts5HighlightAppend: copies all that is written for each match.
+    (
+        "  if( *pRc==SQLITE_OK && z ){
+    if( n<0 ) n = (int)strlen(z);
+    p->zOut = sqlite3_mprintf(\"%z%.*s\", p->zOut, n, z);
+    if( p->zOut==0 ) *pRc = SQLITE_NOMEM;
+",
+        "  if( *pRc==SQLITE_OK && z ){
+    if( n<0 ) n = (int)strlen(z);
+    p->nOut += n;
+    *pRc = fts5LookContext(p->iter.pFts, 64 + (p->nOut>>4));
+    if( *pRc!=SQLITE_OK ) return;
+    p->zOut = sqlite3_mprintf(\"%z%.*s\", p->zOut, n, z);
+    if( p->zOut==0 ) *pRc = SQLITE_NOMEM;
+",
+    ),
+    (
+        "  int bOpen;                      /* True if highlight is open */
+  char *zOut;                     /* Output value */
+",
+        "  int bOpen;                      /* True if highlight is open */
+  i64 nOut;                       /* Bytes of it */
+  char *zOut;                     /* Output value */
+",
+    ),
+    // fts5SnippetFunction: a stop is not lost at the next column; and for each
+    // match, the sentences before it.
+    (
+        "  memset(&sFinder, 0, sizeof(Fts5SFinder));
+  for(i=0; i<nCol; i++){
+    if( iCol<0 || iCol==i ){
+",
+        "  memset(&sFinder, 0, sizeof(Fts5SFinder));
+  for(i=0; i<nCol && rc!=SQLITE_INTERRUPT; i++){
+    if( iCol<0 || iCol==i ){
+",
+    ),
+    (
+        "          for(jj=0; jj<(sFinder.nFirst-1); jj++){
+            if( sFinder.aFirst[jj+1]>io ) break;
+          }
+",
+        "          for(jj=0; jj<(sFinder.nFirst-1); jj++){
+            if( sFinder.aFirst[jj+1]>io ) break;
+          }
+
+          rc = fts5LookContext(pFts, (i64)jj + (nPhrase>>4));
+          if( rc!=SQLITE_OK ) break;
+",
+    ),
+    // fts4, in the same way: a byte of a list of places is a step.
+    (
+        "  sqlite3_blob *pSegments;        /* Blob handle open on %_segments table */
+  int iSavepoint;
+",
+        "  sqlite3_blob *pSegments;        /* Blob handle open on %_segments table */
+  int iSavepoint;
+  i64 nLook;                      /* Steps since sqlite3Stopped() was called */
+",
+    ),
+    (
+        "static int fts3EvalNext(Fts3Cursor *pCsr);
+static int fts3EvalStart(Fts3Cursor *pCsr);
+",
+        "static int fts3EvalNext(Fts3Cursor *pCsr);
+static int fts3EvalStart(Fts3Cursor *pCsr);
+
+static int fts3Look(Fts3Table *p, i64 nStep){
+  if( p==0 ) return SQLITE_OK;
+  p->nLook += nStep;
+  if( p->nLook<65536 ) return SQLITE_OK;
+  p->nLook = 0;
+  return sqlite3Stopped(p->db) ? SQLITE_INTERRUPT : SQLITE_OK;
+}
+
+",
+    ),
+    // sqlite3Fts3ExprParse: a word of the query.
+    (
+        "SQLITE_PRIVATE int sqlite3Fts3ExprParse(sqlite3_tokenizer *, int,
+  char **, int, int, int, const char *, int, Fts3Expr **, char **
+);
+",
+        "SQLITE_PRIVATE int sqlite3Fts3ExprParse(
+  Fts3Table *, sqlite3_tokenizer *, int,
+  char **, int, int, int, const char *, int, Fts3Expr **, char **
+);
+",
+    ),
+    (
+        "  int isNot;                          /* True if getNextNode() sees a unary - */
+  sqlite3_context *pCtx;              /* Write error message here */
+",
+        "  int isNot;                          /* True if getNextNode() sees a unary - */
+  Fts3Table *pTab;                    /* Whose query this is, or 0 */
+  sqlite3_context *pCtx;              /* Write error message here */
+",
+    ),
+    (
+        "static int fts3ExprParseUnbalanced(
+  sqlite3_tokenizer *pTokenizer,      /* Tokenizer module */
+",
+        "static int fts3ExprParseUnbalanced(
+  Fts3Table *pTab,                    /* Whose query this is, or 0 */
+  sqlite3_tokenizer *pTokenizer,      /* Tokenizer module */
+",
+    ),
+    (
+        "  memset(&sParse, 0, sizeof(ParseContext));
+  sParse.pTokenizer = pTokenizer;
+",
+        "  memset(&sParse, 0, sizeof(ParseContext));
+  sParse.pTab = pTab;
+  sParse.pTokenizer = pTokenizer;
+",
+    ),
+    (
+        "SQLITE_PRIVATE int sqlite3Fts3ExprParse(
+  sqlite3_tokenizer *pTokenizer,      /* Tokenizer module */
+",
+        "SQLITE_PRIVATE int sqlite3Fts3ExprParse(
+  Fts3Table *pTab,                    /* Whose query this is, or 0 */
+  sqlite3_tokenizer *pTokenizer,      /* Tokenizer module */
+",
+    ),
+    (
+        "  int rc = fts3ExprParseUnbalanced(
+      pTokenizer, iLangid, azCol, bFts4, nCol, iDefaultCol, z, n, ppExpr
+",
+        "  int rc = fts3ExprParseUnbalanced(
+      pTab, pTokenizer, iLangid, azCol, bFts4, nCol, iDefaultCol, z, n, ppExpr
+",
+    ),
+    (
+        "    rc = sqlite3Fts3ExprParse(p->pTokenizer, pCsr->iLangid,
+",
+        "    rc = sqlite3Fts3ExprParse(p, p->pTokenizer, pCsr->iLangid,
+",
+    ),
+    (
+        "    rc = sqlite3Fts3ExprParse(
+        pTokenizer, 0, azCol, 0, nCol, nCol, zExpr, nExpr, &pExpr, &zDummy
+",
+        "    rc = sqlite3Fts3ExprParse(
+        0, pTokenizer, 0, azCol, 0, nCol, nCol, zExpr, nExpr, &pExpr, &zDummy
+",
+    ),
+    (
+        "    rc = fts3ExprParseUnbalanced(
+        pTokenizer, 0, azCol, 0, nCol, nCol, zExpr, nExpr, &pExpr
+",
+        "    rc = fts3ExprParseUnbalanced(
+        0, pTokenizer, 0, azCol, 0, nCol, nCol, zExpr, nExpr, &pExpr
+",
+    ),
+    (
+        "    Fts3Expr *p = 0;
+    int nByte = 0;
+
+    rc = getNextNode(pParse, zIn, nIn, &p, &nByte);
+",
+        "    Fts3Expr *p = 0;
+    int nByte = 0;
+
+    rc = fts3Look(pParse->pTab, 128);
+    if( rc!=SQLITE_OK ) break;
+    rc = getNextNode(pParse, zIn, nIn, &p, &nByte);
+",
+    ),
+    (
+        "        if( !zTemp || !p ){
+          rc = SQLITE_NOMEM;
+          goto getnextstring_out;
+        }
+",
+        "        if( !zTemp || !p ){
+          rc = SQLITE_NOMEM;
+          goto getnextstring_out;
+        }
+        rc = fts3Look(pParse->pTab, 64 + (i64)nByte);
+        if( rc!=SQLITE_OK ) goto getnextstring_out;
+",
+    ),
+    // The rows and places of a word of the query, read and merged, and the
+    // choice of those to read last.
+    (
+        "        pTC->iCol = pPhrase->iColumn;
+        *pRc = sqlite3Fts3MsrOvfl(pCsr, pTC->pToken->pSegcsr, &pTC->nOvfl);
+",
+        "        pTC->iCol = pPhrase->iColumn;
+        *pRc = sqlite3Fts3MsrOvfl(pCsr, pTC->pToken->pSegcsr, &pTC->nOvfl);
+        if( *pRc==SQLITE_OK ){
+          *pRc = fts3Look((Fts3Table*)pCsr->base.pVtab, 64);
+        }
+",
+    ),
+    (
+        "    assert( pTC );
+
+    if( ii && pTC->nOvfl>=((nMinEst+(nLoad4/4)-1)/(nLoad4/4))*nDocSize ){
+",
+        "    assert( pTC );
+    rc = fts3Look(pTab, 64 + 4*(i64)nTC);
+    if( rc!=SQLITE_OK ) break;
+
+    if( ii && pTC->nOvfl>=((nMinEst+(nLoad4/4)-1)/(nLoad4/4))*nDocSize ){
+",
+    ),
+    (
+        "  rc = sqlite3Fts3SegReaderStart(p, pSegcsr, &filter);
+  while( SQLITE_OK==rc
+      && SQLITE_ROW==(rc = sqlite3Fts3SegReaderStep(p, pSegcsr))
+",
+        "  rc = sqlite3Fts3SegReaderStart(p, pSegcsr, &filter);
+  if( rc==SQLITE_OK ) rc = fts3Look(p, 256);
+  while( SQLITE_OK==rc
+      && SQLITE_ROW==(rc = sqlite3Fts3SegReaderStep(p, pSegcsr))
+",
+    ),
+    (
+        "        fts3SegReaderNextDocid(p, apSegment[0], &pList, &nList);
+        j = 1;
+        while( j<nMerge
+",
+        "        fts3SegReaderNextDocid(p, apSegment[0], &pList, &nList);
+        rc = fts3Look(p, 16 + (i64)nList);
+        if( rc!=SQLITE_OK ) return rc;
+        j = 1;
+        while( j<nMerge
+",
+    ),
+    (
+        "static int fts3DoclistOrMerge(
+  int bDescDoclist,               /* True if arguments are desc */
+",
+        "static int fts3DoclistOrMerge(
+  Fts3Table *pTab,
+  int bDescDoclist,               /* True if arguments are desc */
+",
+    ),
+    (
+        "  while( p1 || p2 ){
+    sqlite3_int64 iDiff = DOCID_CMP(i1, i2);
+
+    if( p2 && p1 && iDiff==0 ){
+",
+        "  while( p1 || p2 ){
+    sqlite3_int64 iDiff = DOCID_CMP(i1, i2);
+    rc = fts3Look(pTab, 8 + (p-pLook));
+    if( rc!=SQLITE_OK ) break;
+    pLook = p;
+
+    if( p2 && p1 && iDiff==0 ){
+",
+    ),
+    (
+        "  aOut = sqlite3_malloc64((i64)n1+n2+FTS3_VARINT_MAX-1+FTS3_BUFFER_PADDING);
+  if( !aOut ) return SQLITE_NOMEM;
+
+  p = aOut;
+",
+        "  aOut = sqlite3_malloc64((i64)n1+n2+FTS3_VARINT_MAX-1+FTS3_BUFFER_PADDING);
+  if( !aOut ) return SQLITE_NOMEM;
+
+  p = pLook = aOut;
+",
+    ),
+    (
+        "  char *p2 = a2;
+  char *p;
+  char *aOut;
+  int bFirstOut = 0;
+",
+        "  char *p2 = a2;
+  char *p;
+  char *pLook;                    /* Where p was at the last look */
+  char *aOut;
+  int bFirstOut = 0;
+",
+    ),
+    (
+        "        int rc = fts3DoclistOrMerge(p->bDescIdx,
+            pTS->aaOutput[i], pTS->anOutput[i], aOut, nOut, &aNew, &nNew
+",
+        "        int rc = fts3DoclistOrMerge(p, p->bDescIdx,
+            pTS->aaOutput[i], pTS->anOutput[i], aOut, nOut, &aNew, &nNew
+",
+    ),
+    (
+        "        int rc = fts3DoclistOrMerge(p->bDescIdx, aMerge, nMerge,
+",
+        "        int rc = fts3DoclistOrMerge(p, p->bDescIdx, aMerge, nMerge,
+",
+    ),
+    (
+        "static int fts3DoclistPhraseMerge(
+  int bDescDoclist,               /* True if arguments are desc */
+",
+        "static int fts3DoclistPhraseMerge(
+  Fts3Table *pTab,
+  int bDescDoclist,               /* True if arguments are desc */
+",
+    ),
+    (
+        "  while( p1 && p2 ){
+    sqlite3_int64 iDiff = DOCID_CMP(i1, i2);
+    if( iDiff==0 ){
+      char *pSave = p;
+",
+        "  while( p1 && p2 ){
+    sqlite3_int64 iDiff = DOCID_CMP(i1, i2);
+    i64 nDone = (p1-aLeft) + (p2-aRight);
+    rc = fts3Look(pTab, 8 + (nDone-nLook));
+    if( rc!=SQLITE_OK ) break;
+    nLook = nDone;
+    if( iDiff==0 ){
+      char *pSave = p;
+",
+    ),
+    (
+        "  char *p;
+  int bFirstOut = 0;
+  char *aOut;
+
+  assert( nDist>0 );
+",
+        "  char *p;
+  int bFirstOut = 0;
+  char *aOut;
+  int rc = SQLITE_OK;
+  i64 nLook = 0;                  /* Bytes read at the last look */
+
+  assert( nDist>0 );
+",
+    ),
+    (
+        "  *pnRight = (int)(p - aOut);
+  if( bDescDoclist ){
+    sqlite3_free(aRight);
+    *paRight = aOut;
+  }
+
+  return SQLITE_OK;
+",
+        "  *pnRight = (int)(p - aOut);
+  if( bDescDoclist ){
+    sqlite3_free(aRight);
+    *paRight = aOut;
+  }
+
+  return rc;
+",
+    ),
+    (
+        "    rc = fts3DoclistPhraseMerge(
+        pTab->bDescIdx, nDiff, pLeft, nLeft, &pRight, &nRight
+",
+        "    rc = fts3DoclistPhraseMerge(
+        pTab, pTab->bDescIdx, nDiff, pLeft, nLeft, &pRight, &nRight
+",
+    ),
+    // Row after row: a phrase, a NEAR, the words read from the row itself. A
+    // stop is not said to be a damaged index.
+    (
+        "          rc = incrPhraseTokenNext(pTab, p, i, &a[i], &bEof);
+          if( DOCID_CMP(a[i].iDocid, iMax)>0 ){
+",
+        "          rc = incrPhraseTokenNext(pTab, p, i, &a[i], &bEof);
+          if( rc==SQLITE_OK ) rc = fts3Look(pTab, 16);
+          if( DOCID_CMP(a[i].iDocid, iMax)>0 ){
+",
+    ),
+    (
+        "        int nList = 0;
+        int nByte = a[p->nToken-1].nList;
+        char *aDoclist = sqlite3_malloc64((i64)nByte+FTS3_BUFFER_PADDING);
+",
+        "        int nList = 0;
+        int nByte = a[p->nToken-1].nList;
+        char *aDoclist;
+        if( rc==SQLITE_OK ) rc = fts3Look(pTab, 64 + 2*(i64)nByte);
+        if( rc!=SQLITE_OK ) return rc;
+        aDoclist = sqlite3_malloc64((i64)nByte+FTS3_BUFFER_PADDING);
+",
+    ),
+    (
+        "        *pRc = fts3EvalPhraseNext(pCsr, pPhrase, &pExpr->bEof);
+        pExpr->iDocid = pPhrase->doclist.iDocid;
+",
+        "        *pRc = fts3EvalPhraseNext(pCsr, pPhrase, &pExpr->bEof);
+        pExpr->iDocid = pPhrase->doclist.iDocid;
+        if( *pRc==SQLITE_OK && pExpr->bEof==0 ){
+          *pRc = fts3Look((Fts3Table*)pCsr->base.pVtab,
+              32 + (i64)pPhrase->doclist.nList);
+        }
+",
+    ),
+    (
+        "        fts3EvalNextRow(pCsr, pRoot, &rc);
+        assert_fts3_nc( pRoot->bEof==0 );
+        if( pRoot->bEof ) rc = FTS_CORRUPT_VTAB;
+",
+        "        fts3EvalNextRow(pCsr, pRoot, &rc);
+        assert_fts3_nc( pRoot->bEof==0 || rc!=SQLITE_OK );
+        if( pRoot->bEof && rc!=SQLITE_INTERRUPT ) rc = FTS_CORRUPT_VTAB;
+",
+    ),
+    (
+        "static int fts3EvalNearTest(Fts3Expr *pExpr, int *pRc){
+  int res = 1;
+",
+        "static int fts3EvalNearTest(Fts3Table *pTab, Fts3Expr *pExpr, int *pRc){
+  int res = 1;
+",
+    ),
+    (
+        "         && fts3EvalNearTest(pExpr, pRc)
+",
+        "         && fts3EvalNearTest((Fts3Table*)pCsr->base.pVtab, pExpr, pRc)
+",
+    ),
+    (
+        "        Fts3Phrase *pPhrase = p->pRight->pPhrase;
+        int nNear = p->nNear;
+        res = fts3EvalNearTrim(nNear, aTmp, &aPoslist, &nToken, pPhrase);
+",
+        "        Fts3Phrase *pPhrase = p->pRight->pPhrase;
+        int nNear = p->nNear;
+        *pRc = fts3Look(pTab, 64 + 4*(i64)pPhrase->doclist.nList);
+        if( *pRc!=SQLITE_OK ){
+          res = 0;
+          break;
+        }
+        res = fts3EvalNearTrim(nNear, aTmp, &aPoslist, &nToken, pPhrase);
+",
+    ),
+    (
+        "        pPhrase = (
+            p->eType==FTSQUERY_NEAR ? p->pRight->pPhrase : p->pPhrase
+        );
+",
+        "        pPhrase = (
+            p->eType==FTSQUERY_NEAR ? p->pRight->pPhrase : p->pPhrase
+        );
+        *pRc = fts3Look(pTab, 64 + 4*(i64)pPhrase->doclist.nList);
+        if( *pRc!=SQLITE_OK ){
+          res = 0;
+          break;
+        }
+",
+    ),
+    (
+        "      int rc = sqlite3Fts3DeferredTokenList(pDeferred, &pList, &nList);
+      if( rc!=SQLITE_OK ) return rc;
+",
+        "      int rc = sqlite3Fts3DeferredTokenList(pDeferred, &pList, &nList);
+      if( rc==SQLITE_OK ){
+        rc = fts3Look((Fts3Table*)pCsr->base.pVtab, 64 + 2*(i64)nList);
+        if( rc!=SQLITE_OK ) sqlite3_free(pList);
+      }
+      if( rc!=SQLITE_OK ){
+        sqlite3_free(aPoslist);
+        return rc;
+      }
+",
+    ),
+    (
+        "          for(pDef=pCsr->pDeferred; pDef && rc==SQLITE_OK; pDef=pDef->pNext){
+            Fts3PhraseToken *pPT = pDef->pToken;
+",
+        "          for(pDef=pCsr->pDeferred; pDef && rc==SQLITE_OK; pDef=pDef->pNext){
+            Fts3PhraseToken *pPT = pDef->pToken;
+            rc = fts3Look(p, 16);
+            if( rc!=SQLITE_OK ) break;
+",
+    ),
+    (
+        "        while( (pIter==0 || DOCID_CMP(iDocid, pCsr->iPrevId)<0 ) && bEof==0 ){
+          sqlite3Fts3DoclistNext(
+              bDescDoclist, pPh->doclist.aAll, pPh->doclist.nAll,
+              &pIter, &iDocid, &bEof
+          );
+",
+        "        while( (pIter==0 || DOCID_CMP(iDocid, pCsr->iPrevId)<0 ) && bEof==0 ){
+          char *pWas = pIter;
+          sqlite3Fts3DoclistNext(
+              bDescDoclist, pPh->doclist.aAll, pPh->doclist.nAll,
+              &pIter, &iDocid, &bEof
+          );
+          rc = fts3Look(pTab, 32 + (pWas && pIter ? pIter-pWas : 0));
+          if( rc!=SQLITE_OK ) return rc;
+",
+    ),
+    (
+        "          int dummy;
+          sqlite3Fts3DoclistPrev(
+              bDescDoclist, pPh->doclist.aAll, pPh->doclist.nAll,
+              &pIter, &iDocid, &dummy, &bEof
+              );
+",
+        "          int dummy;
+          char *pWas = pIter;
+          sqlite3Fts3DoclistPrev(
+              bDescDoclist, pPh->doclist.aAll, pPh->doclist.nAll,
+              &pIter, &iDocid, &dummy, &bEof
+              );
+          rc = fts3Look(pTab, 32 + (pWas && pIter ? pWas-pIter : 0));
+          if( rc!=SQLITE_OK ) return rc;
+",
+    ),
+    // `snippet`: a place where one could begin, and a word of the row.
+    (
+        "    pFragment->iCol = iCol;
+    while( !fts3SnippetNextCandidate(&sIter) ){
+      int iPos;
+      int iScore;
+      u64 mCover;
+      u64 mHighlite;
+",
+        "    pFragment->iCol = iCol;
+    while( !fts3SnippetNextCandidate(&sIter) ){
+      int iPos;
+      int iScore;
+      u64 mCover;
+      u64 mHighlite;
+      rc = fts3Look((Fts3Table*)pCsr->base.pVtab, 256*(i64)nList);
+      if( rc!=SQLITE_OK ) break;
+",
+    ),
+    (
+        "    rc = pMod->xNext(pC, &ZDUMMY, &DUMMY1, &iBegin, &iFin, &iCurrent);
+    if( rc!=SQLITE_OK ){
+      if( rc==SQLITE_DONE ){
+",
+        "    rc = pMod->xNext(pC, &ZDUMMY, &DUMMY1, &iBegin, &iFin, &iCurrent);
+    if( rc==SQLITE_OK ) rc = fts3Look(pTab, 32);
+    if( rc!=SQLITE_OK ){
+      if( rc==SQLITE_DONE ){
+",
+    ),
+    // `offsets`: a match, and a word of the row.
+    (
+        "        if( pT->pList && (pT->iPos-pT->iOff)<iMinPos ){
+          iMinPos = pT->iPos-pT->iOff;
+          pTerm = pT;
+        }
+      }
+",
+        "        if( pT->pList && (pT->iPos-pT->iOff)<iMinPos ){
+          iMinPos = pT->iPos-pT->iOff;
+          pTerm = pT;
+        }
+      }
+      rc = fts3Look(pTab, 128 + 4*(i64)nToken);
+      if( rc!=SQLITE_OK ) break;
+",
+    ),
+    (
+        "        while( rc==SQLITE_OK && iCurrent<iMinPos ){
+          rc = pMod->xNext(pC, &ZDUMMY, &NDUMMY, &iStart, &iEnd, &iCurrent);
+        }
+",
+        "        while( rc==SQLITE_OK && iCurrent<iMinPos ){
+          rc = pMod->xNext(pC, &ZDUMMY, &NDUMMY, &iStart, &iEnd, &iCurrent);
+          if( rc==SQLITE_OK ) rc = fts3Look(pTab, 32);
+        }
+",
+    ),
+    // `matchinfo`: a letter of its format, and the places of each phrase that
+    // each letter goes through.
+    (
+        "    for(i=0; zArg[i]; i++){
+      char *zErr = 0;
+      if( fts3MatchinfoCheck(pTab, zArg[i], &zErr) ){
+",
+        "    for(i=0; zArg[i]; i++){
+      char *zErr = 0;
+      if( fts3Look(pTab, 4)!=SQLITE_OK ){
+        sqlite3_result_error_code(pCtx, SQLITE_INTERRUPT);
+        return;
+      }
+      if( fts3MatchinfoCheck(pTab, zArg[i], &zErr) ){
+",
+    ),
+    (
+        "  for(i=0; rc==SQLITE_OK && zArg[i]; i++){
+    pInfo->flag = zArg[i];
+",
+        "  for(i=0; rc==SQLITE_OK && zArg[i]; i++){
+    rc = fts3Look(pTab, 64);
+    if( rc!=SQLITE_OK ) break;
+    pInfo->flag = zArg[i];
+",
+    ),
+    (
+        "        (void)sqlite3Fts3ExprIterate(pExpr, fts3ExprLocalHitsCb,(void*)pInfo);
+        break;
+",
+        "        if( sqlite3Fts3ExprIterate(pExpr, fts3ExprLocalHitsCb,(void*)pInfo)
+              ==SQLITE_INTERRUPT
+        ){
+          rc = SQLITE_INTERRUPT;
+        }
+        break;
+",
+    ),
+    (
+        "    if( pCsr ){
+      p->aMatchinfo[iStart+i*3] = fts3ColumnlistCount(&pCsr);
+    }else{
+",
+        "    if( pCsr ){
+      char *pWas = pCsr;
+      p->aMatchinfo[iStart+i*3] = fts3ColumnlistCount(&pCsr);
+      rc = fts3Look((Fts3Table*)p->pCursor->base.pVtab, 16 + (pCsr-pWas));
+    }else{
+",
+    ),
+    (
+        "  if( pIter ) while( 1 ){
+    int nHit = fts3ColumnlistCount(&pIter);
+",
+        "  if( pIter ) while( 1 ){
+    char *pWas = pIter;
+    int nHit = fts3ColumnlistCount(&pIter);
+    if( fts3Look(pTab, 16 + (pIter-pWas))!=SQLITE_OK ) return SQLITE_INTERRUPT;
+",
+    ),
+    (
+        "      if( fts3LcsIteratorAdvance(pAdv) ) nLive--;
+",
+        "      if( fts3LcsIteratorAdvance(pAdv) ) nLive--;
+      rc = fts3Look((Fts3Table*)pCsr->base.pVtab, 16 + 4*(i64)pInfo->nPhrase);
+      if( rc!=SQLITE_OK ) goto matchinfo_lcs_out;
+",
     ),
 ];
 

@@ -1003,7 +1003,7 @@ pub fn check_sqlite() -> Result<Sqlite, SqlError> {
 
 /// `MARK` of `vendor/libsqlite3-sys/stops.rs`, in place of a source id's last
 /// digits.
-const SQLITE_MARK: &str = "alt2";
+const SQLITE_MARK: &str = "alt3";
 
 fn expected_sqlite(id: &str, unchanged: bool) -> Result<Sqlite, SqlError> {
     match (id.ends_with(SQLITE_MARK), unchanged) {
@@ -3116,11 +3116,12 @@ mod tests {
         let changes = include_str!("../../../vendor/libsqlite3-sys/stops.rs");
         let mark = format!("const MARK: &str = \"{SQLITE_MARK}\";");
         assert_eq!(changes.matches(&mark).count(), 1);
+        let marked = format!("2026-10-16 14:45:20 555e07ef33f6{SQLITE_MARK}");
         for (id, unchanged, fits) in [
-            ("2026-10-16 14:45:20 555e07ef33f6alt2", false, true),
+            (marked.as_str(), false, true),
             ("2026-10-16 14:45:20 555e07ef33f6ca76", false, false),
             ("2026-10-16 14:45:20 555e07ef33f6ca76", true, true),
-            ("2026-10-16 14:45:20 555e07ef33f6alt2", true, false),
+            (marked.as_str(), true, false),
         ] {
             assert_eq!(expected_sqlite(id, unchanged).is_ok(), fits, "{id}");
         }
@@ -3200,6 +3201,7 @@ mod tests {
             };
             // By itself last: it ends by writing.
             for in_transaction in [true, false] {
+                let mut begun = false;
                 for at in 1.. {
                     if in_transaction {
                         db.exec("BEGIN", &[]).unwrap();
@@ -3211,8 +3213,11 @@ mod tests {
                     let what = format!("{sql}: look {at}, transaction {in_transaction}");
                     if let Err(e) = &ran {
                         assert_eq!(e.kind, crate::SqlErrorKind::QuotaExceeded, "{what}: {e:?}");
-                        let lost = in_transaction && writes;
-                        assert_eq!(db.transaction_aborted, lost, "{what}");
+                        // Stopped as it is prepared, it wrote nothing and the
+                        // transaction goes on. Once it runs, a write ends it.
+                        begun |= db.transaction_aborted;
+                        assert_eq!(db.transaction_aborted, begun, "{what}");
+                        assert_eq!(db.in_transaction(), in_transaction && !begun, "{what}");
                         stops += 1;
                     }
                     if in_transaction && ran.is_ok() {
@@ -3226,6 +3231,7 @@ mod tests {
                     assert_eq!(all(&mut db), before, "{what}");
                     db.end_event().unwrap();
                 }
+                assert_eq!(begun, in_transaction && writes, "{sql}");
                 before = all(&mut db);
                 db.end_event().unwrap();
             }
