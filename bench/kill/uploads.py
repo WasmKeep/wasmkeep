@@ -12,8 +12,13 @@ relay's name. Addresses are path-style.
     POST /hold?how=lost   hold each `PUT .../wal/...`. One whose sender is gone when
                           the relay lets go is dropped: it never reaches the bucket
     POST /hold?how=late   the same, but it is sent all the same: it lands late
+    POST /hold?how=refuse answer each at once with the 503 of a bucket in trouble
     POST /pass            let go
-    GET /                 how it holds, how many now, how many in all, and the bucket answers to held PUTs
+    GET /                 how it holds, how many now, how many in all, how many it refused, and the bucket
+                          answers to held PUTs
+
+`&of=actors` on a hold: every write below `.../actors/`, snapshots too, so that nothing of
+any actor reaches the bucket (trouble.py).
 
 One line in --events for each change and each held request, and what became of it.
 Bodies are read whole before they are sent on. Standard library only.
@@ -37,6 +42,9 @@ import time
 import urllib.parse
 
 SEGMENT = re.compile(r"/actors/.+/wal/[^/]+$")
+# What a hold is about, by its `of`: the methods and the paths.
+OF = {"segments": (("PUT",), SEGMENT), "actors": (("PUT", "POST"), re.compile(r"/actors/."))}
+TROUBLE = b"<Error><Code>ServiceUnavailable</Code><Message>the relay refuses it</Message></Error>"
 # Of a connection or of the signature that is replaced, not of the request.
 NOT_ON = {"connection", "keep-alive", "proxy-connection", "te", "transfer-encoding", "upgrade", "host", "authorization", "x-amz-date",
           "x-amz-security-token", "content-length", "expect"}
@@ -82,6 +90,7 @@ class Uploads:
         self.env, self.events = env, events
         self.there = urllib.parse.urlsplit(env["AWS_ENDPOINT"])
         self.how, self.held, self.total, self.late = "pass", 0, 0, []
+        self.of, self.refused = "segments", 0
         self.answered = []
         self.changed = threading.Condition()
 
@@ -89,11 +98,12 @@ class Uploads:
         with self.changed, open(self.events, "a", encoding="utf-8") as out:
             out.write(json.dumps({"at_ms": time.time_ns() // 1_000_000, **what}) + "\n")
 
-    def rule(self, how):
+    def rule(self, how, of="segments"):
         with self.changed:
-            self.how = how
+            self.how, self.of = how, of
+            refused = self.refused
             self.changed.notify_all()
-        self.event(rule=how)
+        self.event(rule=how, of=of, refused=refused)
 
     def connect(self):
         if self.there.scheme == "https":
@@ -101,14 +111,16 @@ class Uploads:
         return http.client.HTTPConnection(self.there.hostname, self.there.port, timeout=120)
 
     def goes_on(self, method, path, sender):
-        """Holds an upload of a segment, if it holds: whether it is then to be sent, and
+        """Holds an upload, if it holds: whether it is then to be sent (None: refused), and
         whether nobody waits for it any more, and its number if held."""
-        if method != "PUT" or not SEGMENT.search(path):
-            return True, False, None
         with self.changed:
-            if self.how == "pass":
+            methods, paths = OF[self.of]
+            if self.how == "pass" or method not in methods or not paths.search(path):
                 return True, False, None
             how = self.how
+            if how == "refuse":
+                self.refused += 1
+                return None, False, None
             self.held, self.total = self.held + 1, self.total + 1
             number = self.total
         self.event(held=path, id=number)
@@ -167,6 +179,13 @@ class Relay(http.server.BaseHTTPRequestHandler):
         body = self.body()
         path = self.path.partition("?")[0]
         sent, gone, number = self.uploads.goes_on(self.command, path, self.connection)
+        if sent is None:
+            self.send_response_only(503)
+            self.send_header("content-type", "application/xml")
+            self.send_header("content-length", str(len(TROUBLE)))
+            self.end_headers()
+            self.wfile.write(TROUBLE)
+            return
         if not sent:
             self.close_connection = True
             return
@@ -219,18 +238,19 @@ class Control(http.server.BaseHTTPRequestHandler):
         if self.client_address[0] not in self.allowed:
             return self.answer(403, "not from here")
         with self.uploads.changed:
-            seen = {"how": self.uploads.how, "held": self.uploads.held, "total": self.uploads.total,
+            seen = {"how": self.uploads.how, "held": self.uploads.held, "total": self.uploads.total, "refused": self.uploads.refused,
                     "late": list(self.uploads.late), "answered": list(self.uploads.answered)}
         return self.answer(200, json.dumps(seen))
 
     def do_POST(self):
         path, _, query = self.path.partition("?")
-        how = "pass" if path == "/pass" else dict(urllib.parse.parse_qsl(query)).get("how")
+        asked = dict(urllib.parse.parse_qsl(query))
+        how, of = "pass" if path == "/pass" else asked.get("how"), asked.get("of", "segments")
         if self.client_address[0] not in self.allowed:
             return self.answer(403, "not from here")
-        if path not in ("/pass", "/hold") or how not in (("pass",) if path == "/pass" else ("lost", "late")):
-            return self.answer(400, "POST /hold?how=lost, /hold?how=late or /pass")
-        self.uploads.rule(how)
+        if path not in ("/pass", "/hold") or how not in (("pass",) if path == "/pass" else ("lost", "late", "refuse")) or of not in OF:
+            return self.answer(400, "POST /hold?how=lost, late or refuse, with &of=actors or not, or /pass")
+        self.uploads.rule(how, of)
         return self.answer(200, how)
 
     def log_message(self, *_):

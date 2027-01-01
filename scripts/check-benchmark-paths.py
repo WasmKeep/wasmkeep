@@ -125,6 +125,7 @@ REVIEWED_PATHS = {
     "bench/kill/extra.py": {"/actor/class_/{actor}?t={op}", "/actor/room/"},
     # Gated ledger socket and the call that records a numbered receipt.
     "bench/kill/gated.py": {"/actor/ledger/"},
+    "bench/kill/trouble.py": {"/page?after={after}", "/{path}"},
     "bench/ledger/src/lib.rs": {"/op?id={pair}"},
     "bench/kill/relay.py": {"/pass", "/rule", "/rule?from=IP&how=HOW"},
     "bench/kill/getprobe/src/main.rs": {"/wal/"},
@@ -134,12 +135,12 @@ REVIEWED_PATHS = {
     "bench/kill/pairs_check.py": {"/actors/"},
     "bench/test_pairs_check.py": {"/b/x/state/kill/main/actors/a/wal/2-6-6.ltx"},
     # Routes of its control, and parts of S3 requests; the same in its test.
-    "bench/kill/uploads.py": {"/actors/.+/wal/", "/hold", "/hold?how=late", "/hold?how=lost", "/pass", "/s3/aws4_request", "/{scope}"},
+    "bench/kill/uploads.py": {"/actors/.+/wal/", "/hold", "/hold?how=late", "/hold?how=lost", "/hold?how=refuse", "/actors/.", "/pass", "/s3/aws4_request", "/{scope}"},
     "bench/test_uploads.py": {
         "/?lifecycle", "/?max-keys=2&prefix=J", "/b/absent", "/b/after", "/b/pieces", "/b/x", "/b/run/nodes/held-a",
         "/b/run/state/kill/held/owners/ledgerh/r0-0", "/b/run/state/kill/held/actors/ledgerh/r0-0/snapshot/0001-0001.ltx",
         "/b/run/state/kill/held/actors/ledgerh/r0-0/wal/0001-0001-0001.ltx",
-        "/hold", "/hold?how=pass", "/hold?how=x", "/hold?how={how}", "/pass", "/x?how=late",
+        "/hold", "/hold?how=pass", "/hold?how=x", "/hold?how=refuse", "/hold?how=refuse&of=actors", "/hold?how=late&of=x", "/hold?how={how}", "/pass", "/x?how=late",
     },
     "bench/kill/node.py": {"/start", "/kill", "/stop", "/wipe"},
     # Routes of the todo app's front.
