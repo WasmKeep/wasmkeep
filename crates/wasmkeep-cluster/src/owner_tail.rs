@@ -11,6 +11,11 @@
 //! segments in its queue. It keeps them here instead ([`Kept`]), and
 //! [`crate::takeover::resolve`] takes them in that witness's place.
 //!
+//! That can be no segment at all: the last one acknowledged landed while a later
+//! one, not acknowledged, was queued, or after the hold ended. The record names
+//! the witness all the same ([`crate::backlog::Queue::leaves_tail`]), and only
+//! this process knows that the witness has nothing anybody was promised.
+//!
 //! Why that is safe:
 //!
 //! - **Rule 6 comes first.** A later generation in the bucket covers the

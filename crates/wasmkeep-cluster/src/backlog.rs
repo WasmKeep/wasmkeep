@@ -150,6 +150,9 @@ pub struct Queue<T> {
     owed: Option<u64>,
     /// The newest segment of this tenure the bucket is known to hold.
     bucket_head: Option<u64>,
+    /// The hold is not drained since an acknowledgement on the witness, as its
+    /// cell says, and as it stays once the hold ended ([`Self::leaves_tail`]).
+    tail: bool,
     /// Raised each time the level comes back.
     naming: u64,
     #[cfg(madsim)]
@@ -173,6 +176,7 @@ impl<T> Queue<T> {
             refused: std::collections::BTreeSet::new(),
             owed: None,
             bucket_head: None,
+            tail: false,
             naming: 0,
             #[cfg(madsim)]
             fault: Fault::None,
@@ -238,6 +242,21 @@ impl<T> Queue<T> {
             .map(|e| e.payload)
             .collect();
         (self.bucket_head, kept)
+    }
+
+    /// Whether the release of a hold that ends now names its witness as a tail
+    /// (rule 5), and of one that ended, whether it does: an upload that lands
+    /// after that leaves the record as it is.
+    pub fn leaves_tail(&self) -> bool {
+        self.tail
+    }
+
+    /// Marks the hold drained. Not one that ended ([`Late`]): its release has
+    /// what was true then.
+    fn mark_drained(&mut self, cell: &Mutex<Option<Hold>>) {
+        if hold_cell::drained(cell).is_ok() {
+            self.tail = false;
+        }
     }
 
     /// Whether the bucket holds every segment queued.
@@ -523,9 +542,10 @@ impl<T> Queue<T> {
         match hold_cell::acknowledge_on_witness(cell, valid, advance) {
             Ok(()) => {
                 self.entries[i].acknowledged = true;
+                self.tail = true;
                 #[cfg(madsim)]
                 if self.fault == Fault::CompleteWithBacklog {
-                    let _ = hold_cell::drained(cell);
+                    self.mark_drained(cell);
                 }
                 Decision::PeerHeld
             }
@@ -572,8 +592,7 @@ impl<T> Queue<T> {
         }
         let empty = self.entries.is_empty();
         if empty {
-            // Only `Late` once the hold ended: nothing left to mark.
-            let _ = hold_cell::drained(cell);
+            self.mark_drained(cell);
         }
         Some(acknowledged.map(|()| Landed {
             acknowledged: at_landing,
@@ -628,9 +647,9 @@ impl<T> Queue<T> {
     /// Marks the hold drained if the backlog is empty: after a write
     /// acknowledged by the bucket alone (a reset, the first snapshot), or
     /// when the tenure starts with nothing queued.
-    pub fn drained_if_empty(&self, cell: &Mutex<Option<Hold>>) {
+    pub fn drained_if_empty(&mut self, cell: &Mutex<Option<Hold>>) {
         if self.entries.is_empty() {
-            let _ = hold_cell::drained(cell);
+            self.mark_drained(cell);
         }
     }
 }

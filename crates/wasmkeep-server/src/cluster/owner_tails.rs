@@ -1,5 +1,6 @@
 //! What this runtime keeps of the holds it gave up with writes that only
-//! their witness was known to have ([`wasmkeep_cluster::owner_tail`]): if that
+//! their witness was known to have, or with none such and a record that names
+//! that witness all the same ([`wasmkeep_cluster::owner_tail`]): if that
 //! witness is dead when the actor is taken again here, its takeover uploads
 //! these (`replica::takeover`), and `actor::owed` starts that takeover though
 //! nobody calls the actor.
@@ -131,14 +132,18 @@ impl OwnerTails {
     }
 
     /// Says once more that copies are kept here, `when` they stop being of
-    /// use: only this process has them, and it is about to go. How many.
+    /// use: only this process has them, and it is about to go. How many. Not
+    /// of an actor that owes nothing: no write of it goes with this process, though
+    /// it then waits for its witness, or for an operator.
     pub(crate) fn warn_left(&self, app: &str, when: &str) -> usize {
         let map = self.map();
-        let Some(first) = map.values().next() else {
+        let copies = || map.values().filter(|e| !e.kept.is_empty());
+        let Some(first) = copies().next() else {
             return 0;
         };
-        tracing::warn!(app = %crate::logging::named(app), actors = map.len(), first = %crate::logging::actor(&first.address), first_witness = %first.kept.tail().node.as_str(), "{when}, and it keeps acknowledged writes in memory that otherwise only their witness has: they go with this process. If a witness is lost, undrain this node and wait until wasmkeep_owner_tails_bytes is 0 before you stop it; if its data directory is there, start that witness and keep the directory");
-        map.len()
+        let actors = copies().count();
+        tracing::warn!(app = %crate::logging::named(app), actors, first = %crate::logging::actor(&first.address), first_witness = %first.kept.tail().node.as_str(), "{when}, and it keeps acknowledged writes in memory that otherwise only their witness has: they go with this process. If a witness is lost, undrain this node and wait until wasmkeep_owner_tails_bytes is 0 before you stop it; if its data directory is there, start that witness and keep the directory");
+        actors
     }
 
     /// The app is gone.
@@ -227,6 +232,12 @@ mod tests {
         assert_eq!((tails.all().len(), kept_bytes()), (2, 150));
         drop(other);
         assert_eq!(kept_bytes(), 80);
+        assert_eq!(tails.warn_left("t/a", "it stops"), 2);
+        // One that owes nothing is found as the others are, with no copy to lose.
+        let (address, full) = kept("none", 1);
+        let none = || Kept::new(*full.tail(), "r1".into(), Some(1), Vec::new());
+        assert!(tails.keep_within(most, &address, 0, none));
+        assert!(has("none", 1, "r1"));
         assert_eq!(tails.warn_left("t/a", "it stops"), 2);
         tails.clear();
         assert_eq!(tails.warn_left("t/a", "it stops"), 0);

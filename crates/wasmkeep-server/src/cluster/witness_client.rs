@@ -342,10 +342,13 @@ impl crate::replica::WitnessCalls for NodeWitness {
         let address = frozen.address.clone();
         let life = cluster.life().to_owned();
         let bytes = frozen.bytes();
+        let nothing_owed = frozen.is_empty();
         let kept = cluster
             .owner_tails
             .keep(&address, bytes, || frozen.kept(life));
-        if kept {
+        if kept && nothing_owed {
+            tracing::info!(app = %crate::logging::named(cluster.serves()), actor = %crate::logging::actor(&address), "a hold ended with every acknowledged write in the bucket, and its record names its witness all the same: this node remembers that, so its own next takeover does not wait for that witness");
+        } else if kept {
             tracing::info!(app = %crate::logging::named(cluster.serves()), actor = %crate::logging::actor(&address), bytes, "a hold ended with acknowledged writes that only its witness was known to have: this node keeps them too, for its own next takeover");
         } else {
             tracing::warn!(app = %crate::logging::named(cluster.serves()), actor = %crate::logging::actor(&address), "the actor was given up with acknowledged writes on its witness, and this node has no room to keep them too: if that witness is lost, the actor waits for it");

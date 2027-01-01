@@ -109,7 +109,9 @@ impl TailCalls for Calls<'_> {
 
     fn started(&mut self, tail: &Tail, head: wire::Position, entries: usize) {
         crate::metrics::witness_tail_started();
-        if self.kept {
+        if self.kept && entries == 0 {
+            tracing::info!(app = %crate::logging::named(self.cluster.serves()), actor = %crate::logging::actor(self.address), witness = %tail.node.as_str(), store = %store_hex(tail), generation = tail.generation, head_generation = head.generation, head_txid = head.txid, "the actor's witness gives no answer that counts, and this node knows that the bucket has every acknowledged write: restoring without it");
+        } else if self.kept {
             tracing::info!(app = %crate::logging::named(self.cluster.serves()), actor = %crate::logging::actor(self.address), witness = %tail.node.as_str(), store = %store_hex(tail), generation = tail.generation, head_generation = head.generation, head_txid = head.txid, segments = entries, "the actor's witness gives no answer that counts: uploading what this node kept of its tail before the restore");
         } else {
             tracing::info!(app = %crate::logging::named(self.cluster.serves()), actor = %crate::logging::actor(self.address), witness = %tail.node.as_str(), store = %store_hex(tail), generation = tail.generation, head_generation = head.generation, head_txid = head.txid, segments = entries, "sealed the actor's tail on its witness: uploading what it held before the restore");
@@ -176,6 +178,16 @@ impl Replica {
                 crate::metrics::witness_tail("covered", 0);
                 tracing::info!(app = %app, actor = %actor_log, witness = %tail.node.as_str(), store = %store, generation = tail.generation, "the actor's tail is covered by a later generation in the bucket: resolved without its witness");
                 Ok(Some(head))
+            }
+            Ok(Resolved::Uploaded {
+                count: 0,
+                top,
+                kept: true,
+                ..
+            }) => {
+                crate::metrics::witness_tail("kept", 0);
+                tracing::info!(app = %app, actor = %actor_log, witness = %tail.node.as_str(), store = %store, generation = tail.generation, elapsed = ?started.elapsed(), "resolved the actor's tail without its witness, which gives no answer that counts: this node owned the actor then, and the bucket had every acknowledged write");
+                Ok(Some(top))
             }
             Ok(Resolved::Uploaded {
                 count,

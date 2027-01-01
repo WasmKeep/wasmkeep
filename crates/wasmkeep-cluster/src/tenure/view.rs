@@ -164,7 +164,7 @@ impl<C: Clock, T: Timer> LeaseView<C, T> {
     }
 
     /// Marks the hold drained if `backlog` is empty (ADR 0046, rule 5).
-    pub fn drained_if_empty<B>(&self, backlog: &crate::backlog::Queue<B>) {
+    pub fn drained_if_empty<B>(&self, backlog: &mut crate::backlog::Queue<B>) {
         backlog.drained_if_empty(&self.cell);
     }
 
