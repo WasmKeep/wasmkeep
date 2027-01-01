@@ -2116,6 +2116,7 @@ fn restores_of_each_actor_to_each_earlier_step() {
         .filter(|n| *n > 0)
         .map_or(1, |n| n / 60 + 1);
     let mut outcomes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut some = Cases::new();
     // Three kinds of history: a split, a merge, and a split with one
     // reopening (#835).
     for (h, kind) in (0..histories).flat_map(|h| [(h, "split"), (h, "merge"), (h, "reopen")]) {
@@ -2147,7 +2148,7 @@ fn restores_of_each_actor_to_each_earlier_step() {
                 cases.push((end, vec![(shard(0), a), (shard(1), b)]));
             }
         }
-        for (last, case) in cases {
+        for (last, case) in cases.into_iter().filter(|_| some.take()) {
             {
                 let context = format!("seed={seed} {kind} last={last} {case:?}");
                 let back: Vec<(&str, &Frame)> =
@@ -2309,7 +2310,7 @@ fn a_keeper_made_again_under_a_living_map_loses_no_write() {
     let seeds: u64 = std::env::var("WASMKEEP_SHARD_SEEDS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(60);
+        .unwrap_or(sized(60) as u64);
     let (mut without, mut made, mut again) = (0, 0, 0);
     for seed in 0..seeds {
         let mut r = Run::new(20_000 + seed, small());

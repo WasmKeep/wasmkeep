@@ -446,6 +446,10 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
             .entries
             .iter()
             .any(|e| overlaps((e.lo, e.hi), (c.lo, c.hi)) && e.target != me && e.target != c.peer);
+        let to_target = map
+            .entries
+            .iter()
+            .any(|e| overlaps((e.lo, e.hi), (c.lo, c.hi)) && e.target == c.peer);
         let forget = if named_here {
             Adopt::Forget
         } else {
@@ -493,6 +497,14 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
             // rows left go aside. An SDK before 0.19 refuses that, and goes on
             // asking as it always did.
             "cleaning" | "finishing" if v.marks && (ungranted || !named) && !opens => {
+                Some(Adopt::ForgetAside)
+            }
+            // At its commit, with every row still, and the map gives none of the range
+            // to it or to its target, which holds no copy that it could open. Taken on,
+            // it would send the copy again, to a shard that never opens it: rows moved
+            // after the keeper is confirmed, which the list then shows a second time, on
+            // another shard. They go aside here, where the list had them.
+            "committed" if v.marks && !named_here && !to_target && !opens => {
                 Some(Adopt::ForgetAside)
             }
             // Past its commit, but the keeper or the map put back: it ends

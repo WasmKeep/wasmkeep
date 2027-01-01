@@ -294,6 +294,21 @@ thread_local! {
 /// - and what a single walk varies.
 ///
 /// Each prints what it took, so that a failure is run again as it was.
+///
+/// A run with `gated` shards takes a fifth of that: of a walk's part, of the
+/// histories, and of the kills of a sweep. The orders that the gate adds are
+/// counted in the random schedules, which fail without them, and the rest is
+/// the same code over the same histories. `TIMES=5` gives it the size of the
+/// others (`SEEDS`, where a test reads only that), and the nightly takes other
+/// parts.
+const GATED_SHARE: usize = 5;
+fn share() -> usize {
+    if gated::enabled() { GATED_SHARE } else { 1 }
+}
+/// So many histories by default, as this kind of run takes them.
+fn sized(n: usize) -> usize {
+    n.div_ceil(share())
+}
 fn set(name: &str) -> bool {
     std::env::var(format!("WASMKEEP_SHARD_{name}")).is_ok()
 }
@@ -306,6 +321,14 @@ fn num(name: &str, default: usize) -> usize {
 /// `(parts, part)`. A prime number of parts: one that divides a walk's own steps
 /// meets the same kind of case again and again.
 fn part_of(parts: usize) -> (usize, usize) {
+    part_sized(parts * share())
+}
+/// The same with a gate as without: a walk that meets what it is for in no
+/// smaller part.
+fn whole_part_of(parts: usize) -> (usize, usize) {
+    part_sized(parts)
+}
+fn part_sized(parts: usize) -> (usize, usize) {
     let prime = |n: &usize| {
         *n == 1
             || (2..*n)
@@ -317,6 +340,28 @@ fn part_of(parts: usize) -> (usize, usize) {
     let part = num("PART", 0) % parts;
     eprintln!("WASMKEEP_SHARD_PARTS={parts} WASMKEEP_SHARD_PART={part}");
     (parts, part)
+}
+/// The cases of a walk that takes each of them: all, or with a gate the part
+/// of them that a run of its size takes.
+struct Cases {
+    parts: usize,
+    part: usize,
+    met: usize,
+}
+impl Cases {
+    fn new() -> Self {
+        let (parts, part) = part_of(1);
+        Self {
+            parts,
+            part,
+            met: 0,
+        }
+    }
+    /// Whether the next case is one of them.
+    fn take(&mut self) -> bool {
+        self.met += 1;
+        (self.met - 1) % self.parts == self.part
+    }
 }
 pub(super) struct World {
     /// For each key a client deleted, the version of the row it took: what a
@@ -1039,16 +1084,13 @@ impl World {
             // while its keeper does not say whether it does. The host tries
             // a failed alarm again.
             let e = e.to_string();
+            // With a gate, a callee that died says so in the host's words.
+            let unknown = gated::enabled().then_some(gated::UNKNOWN);
             assert!(
-                [
-                    "killed",
-                    "still uploading",
-                    "timed out",
-                    "callee died",
-                    gated::UNKNOWN
-                ]
-                .iter()
-                .any(|w| e.contains(w)),
+                ["killed", "still uploading", "timed out", "callee died"]
+                    .into_iter()
+                    .chain(unknown)
+                    .any(|w| e.contains(w)),
                 "{name}'s alarm failed: {e}"
             );
             let now = self.now.get();
@@ -2543,7 +2585,9 @@ fn a_late_seal_after_a_reopening_moves_nothing() {
 /// unflushed commits lost (`upload` 0) or surviving (`upload` 1).
 fn sweep(kind: &str, who: &str, upload: f64) {
     let mut runs = 0;
-    for k in 1.. {
+    // Every kill, or with a gate the part of them that a run of its size takes.
+    let (parts, part) = part_of(1);
+    for k in (1u64..).filter(|k| *k as usize % parts == part) {
         let mut r = match kind {
             // One seed for every `k`: runs differ only by the kill.
             "split" => Run::new(100, small()),
@@ -2623,7 +2667,7 @@ fn random_schedules() {
     let seeds: u64 = std::env::var("WASMKEEP_SHARD_SEEDS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(200);
+        .unwrap_or(sized(200) as u64);
     let (mut kills, mut outcomes) = (0, BTreeMap::<String, u64>::new());
     let (mut pages, mut drops_more, mut heard) = (0, 0, 0);
     for seed in 0..seeds {

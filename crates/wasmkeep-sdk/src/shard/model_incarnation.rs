@@ -19,7 +19,7 @@ fn later(w: &World) {
     w.now.set(w.now.get() + 100_000);
 }
 fn histories(n: u64) -> u64 {
-    num("SEEDS", n as usize) as u64
+    num("SEEDS", sized(n as usize)) as u64
 }
 /// The seeds of that many histories, from `WASMKEEP_SHARD_FROM` on: a long
 /// run in several processes, or one that no run before it has made.
@@ -56,7 +56,10 @@ const FAILED: [u64; 13] = [
 ];
 /// Those, but in a run that names its own seeds.
 fn failed() -> impl Iterator<Item = u64> {
-    FAILED.into_iter().filter(|_| !set("FROM"))
+    // With a gate a seed makes another history: these name none there.
+    FAILED
+        .into_iter()
+        .filter(|_| !set("FROM") && !gated::enabled())
 }
 /// Names the history when any assertion in it fails: most do not know it.
 struct Seed(u64);
@@ -2417,42 +2420,25 @@ fn a_merge_can_shorten_the_list_accepted_before_confirmation() {
 /// the test of the advice, and several actors under one hold in `several`.
 #[test]
 fn restores_with_no_hold_cost_no_row_and_end() {
-    without_hold(&RESTORES);
-}
-
-const RESTORES: [(u64, u64, u64); 10] = [
-    (0, 0, 0),
-    (1, 0, 0),
-    (3, 0, 0),
-    (0, 3, 0),
-    (1, 1, 0),
-    (2, 1, 0),
-    (2, 2, 0),
-    // The keeper or the map too, which decide who serves.
-    (0, 0, 2),
-    (1, 1, 1),
-    (2, 2, 2),
-];
-
-// Two nextest cases so the gated replay stays below the slow-test
-// threshold even beside the original walk.
-#[test]
-fn gated_restores_with_no_hold_first_half() {
-    gated::run(gated::Mode::Gated, || without_hold(&RESTORES[..5]));
-}
-#[test]
-fn gated_restores_with_no_hold_second_half() {
-    gated::run(gated::Mode::Gated, || without_hold(&RESTORES[5..]));
-}
-
-fn without_hold(cases: &[(u64, u64, u64)]) {
     let n = histories(24);
     let all = seeds(24);
     let stories = stories();
     let mut ends = BTreeMap::<String, u64>::new();
     let mut earlier = 0;
     let (mut wrong, mut unserved) = (0, 0);
-    for &restores in cases {
+    for restores in [
+        (0, 0, 0),
+        (1, 0, 0),
+        (3, 0, 0),
+        (0, 3, 0),
+        (1, 1, 0),
+        (2, 1, 0),
+        (2, 2, 0),
+        // The keeper or the map too, which decide who serves.
+        (0, 0, 2),
+        (1, 1, 1),
+        (2, 2, 2),
+    ] {
         for seed in all.clone().chain(failed()) {
             let _named = Seed(seed);
             let story = &stories[(seed % stories.len() as u64) as usize];
@@ -2510,7 +2496,7 @@ fn without_hold(cases: &[(u64, u64, u64)]) {
         }
     }
     // What the ledger lets go of stays rare, or it would hide a loss.
-    let few = (2 + n * 6 / 50) * cases.len() as u64 / RESTORES.len() as u64;
+    let few = 2 + n * 6 / 50;
     assert!(earlier <= few, "{earlier} histories excused by an old call");
     eprintln!(
         "restores with no hold ({n} of each): {earlier} with rows as a moment \
@@ -2755,7 +2741,7 @@ fn a_repair_between_two_sdk_versions_says_why_it_does_not_end() {
 #[test]
 fn a_repair_over_shards_of_an_older_sdk_ends_as_it_did() {
     let (f, _) = frames_with(61, false, 3);
-    let (parts, part) = part_of(199);
+    let (parts, part) = whole_part_of(199);
     let (mut n, mut told) = (0, 0);
     let mut ends = BTreeMap::<String, u64>::new();
     for a in 0..f.len() {
@@ -3274,6 +3260,7 @@ fn histories_with_any_restores_lose_no_row() {
     let stories = stories();
     let told = WHOLE.with_borrow(Clone::clone);
     let mut bad = BTreeMap::<String, (u64, u64)>::new();
+    let mut some = Cases::new();
     for restores in [
         (0, 0, 0),
         (1, 0, 0),
@@ -3289,7 +3276,10 @@ fn histories_with_any_restores_lose_no_row() {
         (0, 1, 1),
         (1, 1, 1),
         (2, 2, 2),
-    ] {
+    ]
+    .into_iter()
+    .filter(|_| some.take())
+    {
         let (mut n, mut served, mut lost, mut earlier) = (0, 0, 0, 0);
         let mut ends = BTreeMap::<String, u64>::new();
         let mut why = BTreeMap::<String, (u64, u64)>::new();
@@ -3372,6 +3362,7 @@ fn histories_with_any_restores_lose_no_row() {
 }
 
 also_gated!(
+    restores_with_no_hold_cost_no_row_and_end,
     a_page_delayed_across_a_restore_is_not_dropped_by_the_restored_source,
     a_drop_sent_before_a_restore_is_the_drop_that_ran_before_it,
     a_drop_on_its_way_across_a_restore_deletes_nothing_under_the_hold,

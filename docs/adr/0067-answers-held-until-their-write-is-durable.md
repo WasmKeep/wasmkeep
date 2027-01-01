@@ -708,7 +708,12 @@ The run also shows that one order does no harm: a gate that closes only after th
 
 **The sharded map has a model of its own** in the SDK. Its database makes `exec_durable` wait
 for the bucket. It gets a fourth kind, where that call does not and answers are held, and runs
-all its orders with it. The fence without its `flush` must be caught there.
+all its orders with it. An answer told too early and a call without its flush are caught there.
+The fence without its own `flush` is not, and cannot be: the source flushes again before the
+last page leaves (`last`, then `send_delta`), as before every page, and the host flushes in front of
+the call (G6). So the fence is in the bucket before the last page leaves with or without it. The
+model runs the split with that `flush` left out, and again with kills of the source, and every check holds.
+It stays in the code: the step then says by itself what the table above says of it.
 
 Then on the real code: the capture beside a writing connection, with a kill at each point; the
 closed list; a cluster test for each line of the table of ends; the golden trace of a strict

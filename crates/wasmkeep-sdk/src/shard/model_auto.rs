@@ -61,7 +61,7 @@ fn automatic_changes_at_every_step_under_faults() {
     let seeds: u64 = std::env::var("WASMKEEP_SHARD_SEEDS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .map_or(24, |n: u64| n / 5 + 1);
+        .map_or(sized(24) as u64, |n: u64| n / 5 + 1);
     let (mut splits, mut merges) = (0u64, 0u64);
     let mut stops = BTreeMap::<String, u64>::new();
     let mut steps = BTreeSet::<&'static str>::new();
@@ -466,7 +466,7 @@ fn a_policy_on_without_an_alarm_is_woken_by_any_keeper_event() {
 #[test]
 fn restores_of_each_actor_stop_the_policy_or_start_nothing() {
     let mut total: BTreeMap<String, u64> = BTreeMap::new();
-    let mut starts = 0;
+    let (mut starts, mut some) = (0, Cases::new());
     for (name, history) in [
         ("split", auto_frames(34, false)),
         ("split and merge", auto_frames(34, true)),
@@ -481,7 +481,7 @@ fn restores_of_each_actor_stop_the_policy_or_start_nothing() {
                 KEEPER.to_owned(),
                 "directory".to_owned(),
             ] {
-                for t in 0..base {
+                for t in (0..base).filter(|_| some.take()) {
                     let case = format!("{name}, base {base}, {who} put back to frame {t}");
                     let (what, started) = restore_case(&f[base], &c, &who, &f[t], &case);
                     starts += usize::from(started);

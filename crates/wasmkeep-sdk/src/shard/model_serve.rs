@@ -1127,7 +1127,8 @@ fn a_keeper_that_dies_before_its_own_note_finds_it_in_the_map() {
         .collect();
     let now = sealed.last().expect("the merge, sealed");
     let (mut hit, mut ends) = (0, BTreeMap::<String, u64>::new());
-    for n in 1..60 {
+    let mut some = Cases::new();
+    for n in (1..60).filter(|_| some.take()) {
         let crash = || {
             let w = restored_with(small(), 7, now, &[]);
             {
@@ -2953,8 +2954,9 @@ fn committed(open: Fate) -> Vec<Frame> {
 fn a_target_that_only_lacks_rows_gets_them() {
     WHOLE.with_borrow_mut(|w| *w = None);
     let frames = committed_unheard();
-    let (now, mut half) = (frames.last().unwrap(), 0);
-    for (then, keeper) in frames.iter().flat_map(|f| [(f, false), (f, true)]) {
+    let (now, mut half, mut some) = (frames.last().unwrap(), 0, Cases::new());
+    let all = frames.iter().flat_map(|f| [(f, false), (f, true)]);
+    for (then, keeper) in all.filter(|_| some.take()) {
         let mut back = vec![("kv/m.1", then)];
         back.extend(keeper.then_some((KEEPER, &frames[0])));
         let w = restored_with(small(), 7, now, &back);
@@ -3337,7 +3339,7 @@ fn a_source_that_only_lacks_rows_loses_none() {
 fn a_change_waits_for_the_rows_that_its_target_kept() {
     WHOLE.with_borrow_mut(|w| *w = None);
     let mut met = BTreeMap::new();
-    let (parts, part) = part_of(3);
+    let (parts, part) = whole_part_of(3);
     for frames in [film(700, Second::Back).frames, three_entries()] {
         let some = |(at, _): &(usize, &Frame)| *at % parts == part;
         for (at, now) in frames.iter().enumerate().filter(some) {
@@ -4266,7 +4268,7 @@ fn a_commit_that_lands_in_the_middle_of_a_repair_leaves_the_range_served() {
     WHOLE.with_borrow_mut(|w| *w = Some(BTreeMap::new()));
     let film = film(700, Second::None);
     let point = directory::point(&film.keys[0]);
-    let (parts, part) = part_of(400);
+    let (parts, part) = whole_part_of(400);
     let (mut n, mut landed, mut made, mut waited) = (0, 0, 0, 0);
     for (at, f) in film.frames.iter().enumerate() {
         let sealed = live(f)

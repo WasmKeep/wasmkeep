@@ -446,23 +446,43 @@ fn walked(film: &Film, now: usize, w: &World, context: &str) {
 /// keeper, or with the directory put back instead. A repair never fails but
 /// to say that a range is lost, and the advice never says to repair where a
 /// repair does nothing: it ends.
+///
+/// A source whose `open` found no answer ends its event at the commit, and
+/// that is what its bucket has, in any class. The film has no such moment by
+/// itself, but with a gate, where the call is flushed for: it is made here.
 #[test]
 fn a_change_past_its_commit_ends_whatever_is_put_back_beside_it() {
-    past_commit(false);
-}
-
-#[test]
-#[ignore = "seed 900: repair shows newer rows on shard 2 after confirming the keeper"]
-fn gated_committed_source_with_the_directory_put_back() {
-    gated::run(gated::Mode::Gated, || past_commit(true));
-}
-
-fn past_commit(reproduce: bool) {
     let names = Names::new("kv", "m");
     let film = film(900, Second::Third);
     let mut met = BTreeSet::new();
-    for now in 0..film.frames.len() {
+    let unopened = |now: usize| {
         let w = live(&film.frames[now]);
+        let sealed =
+            |c: change::ChangeRow| c.step == Step::Sealed && c.peer.as_deref() == Some("kv/m.2");
+        if !w.change_row("kv/m.1").is_some_and(sealed) {
+            return None;
+        }
+        let lost = |op: &str| {
+            if op == "open" {
+                Fate::LostBefore
+            } else {
+                Fate::Deliver
+            }
+        };
+        faults_off_but(&w, Box::new(move |_, _, op, _| lost(op)));
+        w.fire("kv/m.1");
+        w.faults(false);
+        let committed = |c: change::ChangeRow| c.step == Step::Committed;
+        w.change_row("kv/m.1")
+            .is_some_and(committed)
+            .then(|| now_of(&w))
+    };
+    let moments = (0..film.frames.len()).flat_map(|now| {
+        let both = [Some(film.frames[now].clone()), unopened(now)];
+        both.into_iter().flatten().map(move |f| (now, f))
+    });
+    for (now, frame) in moments {
+        let w = live(&frame);
         let step = w.change_row("kv/m.1").map(|c| c.step);
         let past = [Step::Committed, Step::Cleaning, Step::Finishing];
         let Some(step) = step.filter(|s| past.contains(s)) else {
@@ -480,15 +500,8 @@ fn past_commit(reproduce: bool) {
             vec![("kv/m.2", split), (KEEPER, old)],
             vec![("kv/m.0", old), ("kv/m.2", split)],
         ] {
-            // G6 saves the source's committed row before open. Restoring
-            // the directory to before both splits exposes a repair fault.
-            let case =
-                gated::enabled() && step == Step::Committed && back.contains(&("directory", old));
-            if case != reproduce {
-                continue;
-            }
             let context = format!("live {now} {step:?} {back:?}");
-            let (w, r, lost) = film.repaired(&film.frames[now], &back);
+            let (w, r, lost) = film.repaired(&frame, &back);
             assert!(!lost, "{context}");
             left_to_the_operator(&r);
             let report = w.report(Some(SHARDS - 1));
@@ -516,13 +529,10 @@ fn past_commit(reproduce: bool) {
             walked(&film, now, &w, &context);
         }
     }
-    if reproduce {
-        assert!(met.contains("committed"));
-        return;
-    }
-    // One alarm goes from the commit to the cleaning, most often.
     assert!(
-        met.contains("cleaning") && met.contains("finishing"),
+        ["committed", "cleaning", "finishing"]
+            .iter()
+            .all(|s| met.contains(s)),
         "{met:?}"
     );
 }
@@ -982,21 +992,13 @@ fn several_actors_put_back_under_one_hold_lose_nothing() {
     let more = histories(1).div_ceil(500);
     let first = seeds(1).start;
     let films = films(first..first + more);
-    several(
-        &films,
-        seeds(120).filter(|&seed| !(gated::enabled() && first == 0 && more == 1 && seed == 71)),
-    );
-}
-
-#[test]
-#[ignore = "seed 71: repair shows newer rows on shard 2 after confirming the keeper"]
-fn gated_keeper_directory_and_target_put_back() {
-    gated::run(gated::Mode::Gated, || several(&films(0..1), [71]));
-}
-
-fn several(films: &[Film], seeds: impl IntoIterator<Item = u64>) {
     let mut ends = BTreeMap::<_, u64>::new();
-    for seed in seeds {
+    // With a gate, history 71 is the one that found a copy made for nobody: kept
+    // beside whatever part of them a run of its size takes.
+    let found = gated::enabled()
+        .then_some(71)
+        .filter(|_| first == 0 && more == 1);
+    for seed in seeds(120).chain(found) {
         let _seed = Seed(seed);
         let film = &films[(seed % films.len() as u64) as usize];
         let mut rng = Rng::new(seed ^ 0x7365_7665);

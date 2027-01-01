@@ -369,7 +369,7 @@ fn the_fence_without_its_flush_is_covered_by_later_barriers() {
         r.finish("seed 44");
         assert_eq!(r.w.map().entries.len(), 2);
         ORDERS.with_borrow(|o| assert_eq!(o.skipped_fences, 1));
-        // Also try every source kill point with background uploads off.
+        // And with kills of the source, background uploads off.
         sweep("split", "kv/m.0", 0.0);
     });
 }
