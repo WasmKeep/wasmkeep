@@ -8,6 +8,7 @@ Diagnostics omit matched text. Only Python's standard library is used.
 """
 
 import argparse
+import hashlib
 import ipaddress
 import json
 import lzma
@@ -64,6 +65,15 @@ PATH = re.compile(
     r"|(?<![\w./\\~*])(?P<posix>(?>/+)(?![\s*!])[^\s`\"'<>\[\]()|,:;]+)"
     r"|(?<![\w\\])(?P<unc>\\{2,}[A-Za-z0-9][A-Za-z0-9._-]*\\+[^\\\s`\"'<>\[\]()|,:;]+[^\s`\"'<>\[\]()|,:;]*)"
 )
+
+# Fonts as IBM publishes them: compressed, so their bytes read as text look like
+# paths. Exactly these files, by their SHA-256; any other content is checked.
+REVIEWED_FILES = {
+    "docs/fonts/IBMPlexMono-Medium.woff2": "32eaf4b98b4fb864a47fb3fe6c907ed16531fbb722bdcab57ac919dd9154c589",
+    "docs/fonts/IBMPlexMono-Regular.woff2": "5c306295c29ba36b0b6ab2e16e5663e3b19bea39c6b7cec1cf8de0291a71f867",
+    "docs/fonts/IBMPlexSans-Regular.woff2": "f5f4cc2b23724126ede73f037594667c5cc1267d465ce92c618d4b54c2e94418",
+    "docs/fonts/IBMPlexSans-SemiBold.woff2": "156cee7cc08da382bda184664276eda2de5f645ab1eb825a2e8a6d06a2a4c8a6",
+}
 
 # A checksum in an npm lock file: base64, whose slashes start no path.
 INTEGRITY = re.compile(r'(?<="integrity": ")sha(?:256|384|512)-[A-Za-z0-9+/]+={0,2}(?=")')
@@ -445,6 +455,8 @@ def lines(path, blob):
 
 def problems_in(path, blob, root):
     """Each line of the file with a problem, and which."""
+    if hashlib.sha256(blob).hexdigest() == REVIEWED_FILES.get(path):
+        return
     try:
         read = lines(path, blob)
     except (lzma.LZMAError, EOFError):
