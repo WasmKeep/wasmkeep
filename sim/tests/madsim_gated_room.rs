@@ -775,6 +775,8 @@ async fn carried(w: &W, answer: &Answer) -> Option<()> {
                 conn.taken.set(conn.taken.get() + 1);
                 conn.wants.set(false);
             }
+            // It took something: its time starts again.
+            since = None;
             w.settle(answer);
             w.moved();
             continue;

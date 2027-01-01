@@ -143,13 +143,31 @@ fn a_try_passes_nobody_who_waits() {
     assert!(held.grow(31 * KIB) && room.try_place(&c, KIB).is_some());
     drop(place);
 
-    // One that waits for its own actor's: that actor's tries alone stand.
+    // One that waits for its own actor's: that actor's new places alone
+    // stand.
     held.settle(0);
     assert!(held.grow(64 * KIB - 2 * KIB));
     let mut waits = asks(&room, &a, 4);
     assert!(given(&mut waits).is_none());
     assert!(room.try_place(&a, KIB).is_none(), "passed its own actor's");
     assert!(room.try_place(&b, KIB).is_some(), "another actor's may");
+}
+
+/// But an answer that is there grows past one that waits for its own actor's:
+/// that one may wait for this answer's end.
+#[test]
+fn an_answer_grows_past_its_own_actors_next() {
+    let room = room(64, 64, 1);
+    let a = Arc::default();
+    let mut held = room.try_place(&a, 0).unwrap();
+    let mut next = asks(&room, &a, 4);
+    assert!(given(&mut next).is_none(), "a second answer of one");
+    assert!(held.grow(32 * KIB), "it waits for what waits for it");
+    held.settle(0);
+    assert!(given(&mut next).is_none());
+    drop(held);
+    assert!(given(&mut next).is_some());
+    assert_eq!((room.taken(), room.waiting()), (0, 0));
 }
 
 /// A wait that is dropped leaves the line to those behind it, and gives

@@ -416,6 +416,95 @@ async fn a_body_that_may_go_and_is_not_taken_in_time_breaks_off() {
     .await;
 }
 
+/// Rule 10: nor does a body whose reader takes piece after piece, however far
+/// behind the guest it stays: there is always something that waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reader_that_never_catches_up_but_reads_on_keeps_its_body() {
+    Room::limit_process(GatedRoomLimits {
+        reader: Duration::from_millis(400),
+        ..GatedRoomLimits::default()
+    });
+    let f = fixture().await;
+    on_gated(&f, "behind", move |_, gate| {
+        Box::pin(async move {
+            gate.base_settled();
+            let (to, answer) = oneshot::channel::<Outcome<NoBody>>();
+            let carried = carry(&gate, None, to);
+            let (frames, response) = answer_of_frames();
+            let (event, _ended) = carried.serves(response).await;
+            let Ok(Outcome::Served(response)) = answer.await else {
+                panic!("the head was not sent")
+            };
+            let mut body = response.into_body();
+            let guest =
+                tokio::spawn(async move { while frames.send(frame(FRAME_BYTES)).await.is_ok() {} });
+            for n in 0..30 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let piece = body.frame().await.unwrap();
+                assert!(piece.is_ok(), "cut after {n} pieces, each taken in time");
+            }
+            assert_eq!(cut("reader"), 0);
+            // Once it takes nothing more, its time runs out as anybody's.
+            tokio::time::timeout(Duration::from_secs(5), guest)
+                .await
+                .expect("it is held for as long as the caller stays")
+                .unwrap();
+            assert_eq!(cut("reader"), 1);
+            drop((body, event));
+            nothing_left("the body broke off").await;
+        })
+    })
+    .await;
+}
+
+/// Rule 7: an actor at its number of answers, whose next event waits for one
+/// of them to end, lets them end: a body needs room to be read to its end, and
+/// the event that waits must not keep it from that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answers_end_while_their_actors_next_event_waits_for_one_of_them() {
+    Room::limit_process(GatedRoomLimits {
+        process: 256 * KIB,
+        answers: 2,
+        ..GatedRoomLimits::default()
+    });
+    let f = fixture().await;
+    on_gated(&f, "at-its-number", move |_, gate| {
+        Box::pin(async move {
+            gate.base_settled();
+            let mut answers = Vec::new();
+            for _ in 0..2 {
+                let (to, answer) = oneshot::channel::<Outcome<NoBody>>();
+                let carried = carry(&gate, None, to);
+                let (frames, response) = answer_of_frames();
+                let (event, _ended) = carried.serves(response).await;
+                let Ok(Outcome::Served(response)) = answer.await else {
+                    panic!("the head was not sent")
+                };
+                answers.push((event, frames, response.into_body()));
+            }
+            // Too little for a piece, so no end is read.
+            let full = others(12 * KIB);
+            let mut bodies = Vec::new();
+            for (event, frames, body) in answers {
+                drop((event, frames));
+                bodies.push(body);
+            }
+            let mut next = Box::pin(gate.ask_place(PLACE_BYTES, "start"));
+            assert!(waits(&mut next).await, "a third answer of two");
+            drop(full);
+            let place = tokio::time::timeout(Duration::from_secs(5), next)
+                .await
+                .expect("the event waits for answers that wait for it");
+            for body in &mut bodies {
+                assert!(body.frame().await.is_none(), "the body is whole");
+            }
+            drop((place, bodies));
+            nothing_left("all of it ended").await;
+        })
+    })
+    .await;
+}
+
 /// The guest's response, as it stands in its event's table.
 fn response_of(
     host: &mut ActorHost,

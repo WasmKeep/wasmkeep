@@ -307,8 +307,8 @@ Your code does not need a rebuild, but check these:
 10. **`inspect`, `actor sql`, `actor export`, the change feed and backups** read
     the bucket. They do not show a write that is not uploaded yet.
 
-11. **A caller has 30 seconds to take what is ready.** An answer's body that it
-    does not take in that time breaks off.
+11. **A caller that takes nothing for 30 seconds loses the rest.** An answer's
+    body that is ready breaks off then. One that reads slowly, but reads, does not.
 12. **Keep error texts short.** What an event that failed says is cut after
     3,840 bytes.
 

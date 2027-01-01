@@ -435,7 +435,8 @@ impl Pieces {
     async fn release(mut self, room: &AnswerRoom, left: Option<&Left>, hand: Hand) {
         let gate = room.gate().clone();
         let reader = Room::process().limits().reader;
-        // Since when the caller has something to take (rule 10).
+        // Since when the caller has something to take, and took nothing
+        // (rule 10).
         let mut since: Option<tokio::time::Instant> = None;
         // The gate is open to the front, or will not be.
         let mut opened = None;
@@ -478,7 +479,9 @@ impl Pieces {
             let front = self.front();
             tokio::select! {
                 biased;
-                () = hand.moved() => {}
+                // It took something, so its time starts again, whatever still
+                // waits for it.
+                () = hand.moved() => since = None,
                 now = async {
                     match front {
                         Some(position) => gate.wait(position).await,

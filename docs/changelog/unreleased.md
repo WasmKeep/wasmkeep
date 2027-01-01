@@ -4,9 +4,9 @@
 
 ### Breaking changes
 
-- **In `gated` classes, a caller has 30 seconds to take what is ready of an answer.**
-  After that the body breaks off. Before, a slow caller could keep it for as long as
-  it took a little.
+- **In `gated` classes, a caller that takes nothing of an answer for 30 seconds loses
+  the rest.** The body breaks off. Before, that took one to two minutes. A slow caller
+  that reads on keeps its answer.
 - **In `gated` classes, the text of an error is cut after 3,840 bytes.** That is the
   text of an error that the guest answers, or of an event that failed.
 
@@ -20,7 +20,8 @@
 ### Changed
 
 - **A node never holds more than 64 MiB of `gated` answers,** and for one actor never
-  more than 4 MiB or 1,024 answers. A request now takes its room before it runs, and
+  more than 4 MiB or 1,024 answers. What a connection is already writing to its
+  caller is not in it, as in every class. A request now takes its room before it runs, and
   waits for it when the node is full. Before, these sizes only stopped the next event,
   so many actors with large answers could go far above them. Alarms and socket
   messages no longer wait for that room.

@@ -844,8 +844,8 @@ answers `429` after 1,024 events. The other three differ in what a busy node pay
    answers go (the mark, the capture, the reset) comes before it.
 9. **A body that waits for what only the event's end can bring** (its own delete, as an open transaction today) is
    refused at once when its next frame finds no room or reaches 1 MiB.
-10. **A body that may go has 30 s to be taken.** The time starts when its first waiting frame may go, and starts
-    again when nothing waits. After it the body breaks off. That is an event's time limit: under `strict` the guest
+10. **A caller has 30 s to take the next piece of a body that may go.** The time starts when a waiting frame may go,
+    and starts again with each one that is taken. After it the body breaks off. That is an event's time limit: under `strict` the guest
     waits in its write for the same caller, and is cut then.
 11. **The words of an error** are counted by their length, and cut to what a place has left (3,840 bytes).
 
@@ -862,7 +862,8 @@ the head, frames that wait for the bucket, frames that wait for the caller, the 
 each answer. Places of events that run are inside the 64 MiB: 4 MiB of it for 1,000 events at once.
 
 Not in it, as in every class: the 64 KiB that the runtime keeps between the guest and the host for an open body (two
-pieces of 32 KiB), and what an actor that called has read of an answer (16 MiB for a call).
+pieces of 32 KiB), what an actor that called has read of an answer (16 MiB for a call), and what the HTTP connection
+has taken to write: up to about 0.4 MiB for a caller that reads slowly. Rule 10 does not see those bytes.
 
 ### Why nothing waits for good
 
@@ -871,7 +872,7 @@ Each line waits only for lines above it.
 | | Who | Holds room | Waits for | Ends |
 | --- | --- | --- | --- | --- |
 | 1 | An upload, a reset's record | No | The bucket | Lands or fails within its budget |
-| 2 | A caller that reads | No | Itself | Rule 10: 30 s |
+| 2 | A caller that reads | No | Itself | Rule 10: 30 s for each piece |
 | 3 | A held piece | Yes | 1, then 2 | With them. A failed upload frees all of its hold at once |
 | 4 | An event that runs | Its place, and its pieces | Its guest; 1 for a flush; for a frame, room that is free now | Its time limit. Its pieces leave by 3 whether it gets more room or not |
 | 5 | A wait for room: before an event, for a head, for the host's words | No | 3 and 4 | When they give back |
@@ -946,7 +947,7 @@ asserts that 27 orders occurred, and that the room was full to its last unit.
 | A body that waits for its reader without end | A standstill |
 
 Not in it: a failed upload and a hold that ends (`madsim_gated` has them; they free room at once), transactions, an
-event cut by its time limit, and two chains of calls that cross.
+event cut by its time limit, two chains of calls that cross, and that the end of a body needs room to be read.
 
 ### As built: the room
 
@@ -958,8 +959,12 @@ words above leave open, or say otherwise:
 - **One line, and an actor that is full of its own does not stop the others in it.** Who waits for the room of its own
   actor is passed by other actors, never by its own. Who waits for the process's room stops everybody behind it, and a
   frame, or an answer that grows, finds no room while somebody waits for it.
+- **An answer that is there may pass its own actor's next event.** That event can wait for it to end: at 1,024
+  answers it did, and the answers, which need room to be read to their end, waited behind it for good. Found by the
+  reading of this change. What they can still take is bounded, since their events are over.
 - **The place before an event** costs one lock that is free, one addition and a comparison for each of the three
-  limits. An event of a class that is not gated has no part in it.
+  limits. A small answer takes that lock some ten times until it is gone. An event of a class that is not gated has
+  no part in it.
 - **A frame needs 32 KiB of room before it is read,** since its size is not known before, and the end of a body is read
   in the same way. What it does not use goes back at once. So a small body can stand for a moment on a node that is
   full. A body that waits for its own event's end (rule 9) is the exception: its next piece is looked at without that

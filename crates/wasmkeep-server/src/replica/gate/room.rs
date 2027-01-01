@@ -8,7 +8,10 @@
 //! - **In the order asked** (rule 7): who finds no room waits in one line.
 //!   What waits for the room of its own actor holds up that actor alone,
 //!   and what waits for the process's holds up everybody behind it. A try
-//!   ([`Gate::try_place`], [`Place::grow`]) never passes one who waits.
+//!   ([`Gate::try_place`], [`Place::grow`]) never passes one who waits for
+//!   the process's room, and a new place none of its own actor's either. An
+//!   answer that is there may grow past those: they can wait for it to end,
+//!   and a body needs room to be read to its end.
 //! - **Given back once**: a [`Place`] has what it took, and its drop gives
 //!   back what is left of it, whatever ended its event or its carrier. A
 //!   wait that is dropped leaves the line, or gives back what it was given
@@ -216,11 +219,13 @@ impl Room {
         self.most_taken.fetch_max(books.bytes, Ordering::AcqRel);
     }
 
-    /// Takes room that is free now, if nobody waits for it.
+    /// Takes room that is free now, if nobody waits for it. What an answer
+    /// that is counted takes more of (`answers` is 0) may pass its own
+    /// actor's: one that waits for an answer to end would wait for good.
     fn try_take(&self, own: &Own, bytes: u64, answers: usize) -> bool {
         let mut books = self.books();
         let free = !books.held_up
-            && own.waiting.load(Ordering::Relaxed) == 0
+            && (answers == 0 || own.waiting.load(Ordering::Relaxed) == 0)
             && books.bytes + bytes <= self.limits.process
             && self.own_has(own, bytes, answers);
         if free {
@@ -391,7 +396,7 @@ impl Place {
     }
 
     /// Takes what is missing to `to` bytes, if that is free now and nobody
-    /// waits for room. Nothing changes otherwise.
+    /// waits for the process's room. Nothing changes otherwise.
     pub(crate) fn grow(&mut self, to: u64) -> bool {
         let more = to.saturating_sub(self.bytes);
         if more > 0 {
