@@ -17,7 +17,8 @@ WasmKeep 0.31.0 beside three other ways to run actors on your own servers:
 ## Every write safe in a bucket
 
 Here a write is confirmed only once the bucket has it, so it survives the loss
-of the server. **Bold** is the best of a row.
+of the server. Each product ran as one server; only the last row has three.
+**Bold** is the best of a row.
 
 | | WasmKeep | workerd cluster (experimental) | celld |
 | --- | --- | --- | --- |
@@ -43,7 +44,7 @@ of them have it on disk. It is measured only in the last row, where it took
 84.3 s. We did not look for the cause. celld's default mode, `fleet`, took
 9.8 s too.
 
-## One server, its own disk
+## On its own disk, no bucket
 
 Here a write is confirmed once the server has saved it locally. WasmKeep flushes
 it to the disk first. For all three, writes survived a killed process. We did
@@ -64,7 +65,9 @@ pace.
 
 - **Machine:** AMD Ryzen 9 7950X, 64 GB, Linux, a btrfs disk, nothing else
   running. The bucket was MinIO on the same disk, so it answers much sooner
-  than one in a cloud. The servers of a cluster shared the machine.
+  than one in a cloud.
+- **Servers:** one of each product, and three for the killed server, all on that
+  machine. So this does not show what more servers add.
 - **Load:** eight clients for five seconds, a write at a time each. Rooms had
   100 sockets and 20 messages per second. 300 actors slept and were woken.
 - **Rounds:** five of each, the products in turn. The tables show the median.

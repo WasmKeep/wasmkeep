@@ -8,7 +8,7 @@ import re
 from statistics import median
 
 from measure_load import require
-from measure_nodes import SETTINGS
+from measure_nodes import SETTINGS, WRITES
 
 CASES = {"counter": ["hot", "many"], "room": ["room"], "wake": ["wake"],
          "failover": ["failover"]}
@@ -21,7 +21,8 @@ MACHINES = ("dedicated-disk", "dedicated-tmpfs", "vm-disk", "vm-tmpfs")
 FAILURES = ("failed", "restart failed", "server exited", "server unavailable", "application exited",
             "request failed", "storage unavailable", "applications unavailable", "wrong owner",
             "lost acknowledged write", "actor still warm", "invalid ledger",
-            "missing or duplicate delivery", "takeover timed out", "wrong stored messages")
+            "missing or duplicate delivery", "takeover timed out", "wrong stored messages",
+            "wrong write mode", "cluster not ready")
 UNAVAILABLE = "not measured by us"
 LIMITED = "limited by the client"
 HTTP = ("hot", "many", "wake")
@@ -40,24 +41,36 @@ def enabled(mode):
     return mode not in SETTINGS.get("unmeasured", [])
 
 
-def schedule(workload):
+def systems_for(workload):
+    return SETTINGS["failover" if workload == "failover" else "standard"]
+
+
+def schedule(workload, systems=None):
     rounds = SETTINGS["rounds"]
     require(rounds >= 5, "too few rounds")
-    modes = SETTINGS["cluster" if workload == "failover" else "single"]
+    modes = systems_for(workload)
+    if systems is not None:
+        modes = [m for m in modes if m in systems]
+        require(modes and len(modes) == len(systems), "invalid system selection")
+    live = [m for m in modes if enabled(m)]
+    skipped = [m for m in modes if m not in live]
     for r in range(rounds):
+        offset = r % len(live) if live else 0
+        order = live[offset:] + live[:offset]
         for case in CASES[workload]:
-            live = [m for m in modes if enabled(m)]
-            skipped = [m for m in modes if m not in live]
-            offset = r % len(live)
-            order = live[offset:] + live[:offset]
             for pos, mode in enumerate(order + skipped, 1):
                 yield case, r + 1, pos, mode
 
 
-def record(workload, slot, versions, commit, machine):
+def record(workload, slot, versions, commit, machine, systems=None, *, legacy=False):
     case, repeat, position, mode = slot
     settings = dict(SETTINGS["load"][case], profile=SETTINGS["profiles"][mode],
                     nodes=3 if case == "failover" else 1)
+    if not legacy:
+        # Declare the selection so a truncated suite cannot pass as a smaller run.
+        settings["systems"] = sorted(systems) if systems else "all"
+        if mode in WRITES:
+            settings["writes"] = WRITES[mode]
     if case == "wake":
         settings["idle_options"] = SETTINGS["wake_options"][mode.split("-")[0]]
     return dict(workload=workload, case=case, round=str(repeat), position=str(position),
@@ -77,14 +90,26 @@ def parse(stream):
     workload, commit, machine = first["workload"], first["commit"], first["machine"]
     require(workload in CASES and machine in MACHINES and re.fullmatch("[a-f0-9]{40}", commit),
             "bad run metadata")
+    settings = json.loads(first["settings"])
+    require(isinstance(settings, dict), "bad settings")
+    selection = settings.get("systems")
+    if selection is None:
+        # Before system selection, every run used the full rotation without gated.
+        systems = [m for m in systems_for(workload) if m != "wasmkeep-gated"]
+    elif selection == "all":
+        systems = None
+    else:
+        require(isinstance(selection, list) and all(isinstance(m, str) for m in selection),
+                "bad selection")
+        systems = selection
     versions = {}
-    for row, slot in zip(rows, schedule(workload), strict=True):
+    for row, slot in zip(rows, schedule(workload, systems), strict=True):
         case, _, _, mode = slot
         product = mode.split("-")[0]
         version = row["version"]
         require(re.fullmatch(r"\d+\.\d+\.\d+", version), "bad version")
         versions.setdefault(product, version)
-        expected = record(workload, slot, versions, commit, machine)
+        expected = record(workload, slot, versions, commit, machine, systems, legacy=selection is None)
         status = row["status"]
         measured = status in ("ok", LIMITED)
         keys = set()
@@ -114,7 +139,7 @@ def parse(stream):
             require(len({r["client_rps"] for r in group}) == 1, "mixed calibration")
             expected = LIMITED if limited(group) else "ok"
             require(all(r["status"] == expected for r in group if r["rps"]), "wrong client limit")
-    return rows, (commit, machine, versions)
+    return rows, (commit, machine, versions, selection)
 
 
 def table(streams):
@@ -130,10 +155,12 @@ def table(streams):
         for row in rows:
             groups[row["case"], row["mode"]].append(row)
     require(metadata, "no runs")
-    commit, machine, _ = metadata
+    commit, machine, _, selection = metadata
     lines = [f"Commit `{commit}` on {machine}. Median [min, max] over {SETTINGS['rounds']} runs.", "",
              "| Workload | Mode | Version | What is saved | Requests/s | p50 ms | p99 ms | Time ms | First writes refused | Check |",
              "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    if isinstance(selection, list):
+        lines.insert(1, "Selected systems only.")
     failed = False
     for (case, mode), group in groups.items():
         row = group[0]

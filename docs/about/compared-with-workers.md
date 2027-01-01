@@ -64,7 +64,8 @@ between nodes by default, and moves actors by hand or by load.
 ## The numbers
 
 WasmKeep 0.31.0 against workerd 1.20261227.1 on one machine. Medians of five
-rounds, 2026-12-31 ([all products, and how it was measured](benchmarks.md)).
+rounds, 2026-12-31 ([all products, and how it was measured](benchmarks.md)). Each
+ran as one server; three ran for the row in which one is killed.
 
 | | WasmKeep | workerd |
 | --- | --- | --- |
@@ -73,7 +74,7 @@ rounds, 2026-12-31 ([all products, and how it was measured](benchmarks.md)).
 | Writes per second, one actor | 198 | **835** |
 | First read of an actor that slept, median | 14.3 ms | **1.5 ms** |
 | Server killed, until its last actor takes writes again | **14.6 s** | 22.6 s |
-| **One server, its own disk** | | |
+| **On its own disk, no bucket** | | |
 | Writes per second, 100 actors | **1,122** | 269 |
 | Writes per second, one actor | 250 | **261** |
 | First read of an actor that slept, median | **0.8 ms** | 2.1 ms |

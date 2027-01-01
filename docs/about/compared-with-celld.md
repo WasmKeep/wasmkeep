@@ -33,7 +33,8 @@ This is the biggest difference with several nodes.
 
 WasmKeep 0.31.0 against celld 0.6.3 on one machine, each write confirmed once
 the bucket had it. Medians of five rounds, 2026-12-31
-([all products, and how it was measured](benchmarks.md)).
+([all products, and how it was measured](benchmarks.md)). Each ran as one server;
+three ran for the row in which one is killed.
 
 | | WasmKeep | celld |
 | --- | --- | --- |

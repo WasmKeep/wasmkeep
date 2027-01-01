@@ -161,10 +161,11 @@ async fn trio_configured(withheld: Option<&str>, sweep_age: Option<Duration>) ->
 /// witness's answer, or with a bucket 2 s behind, only the bucket may answer; and
 /// after half a second without a heartbeat (three of 100 ms, and the skew) no node
 /// trusts another's certificate. For every node of a test, one started again too: how
-/// long a heartbeat counts is reckoned by who reads it. Written every 1.5 s, it counts
-/// for 4.6 s, so that a stop of 3 s is too long when the next was just due; and the
-/// lease, renewed with it, holds for 5.8 s: with the usual 3 s a stop of 2 s could end
-/// every hold.
+/// long a heartbeat counts is reckoned by who reads it. Written every 2.5 s, it counts for
+/// 7.6 s; and read every 2.5 s, the one that a peer knows can be 5 s old already, which
+/// leaves 2.6 s for a stop. (With 1.5 s it was 1.6 s, and a stop of 2 s at the wrong moment
+/// ended the trust.) The lease, renewed with it, holds for 7.8 s: with the usual 3 s a stop
+/// of 2 s could end every hold.
 fn patient(config: &mut ActorConfig) {
     let cluster = config.cluster.as_mut().unwrap();
     let wait = Duration::from_secs(20);
@@ -172,8 +173,13 @@ fn patient(config: &mut ActorConfig) {
         answer: wait,
         backlog: wait,
     };
-    cluster.heartbeat = Duration::from_millis(1_500);
-    cluster.lease = LeaseConfig::new(6_000, 200, 200, 100).unwrap();
+    cluster.heartbeat = Duration::from_millis(2_500);
+    cluster.lease = LeaseConfig::new(8_000, 200, 200, 100).unwrap();
+    let counts = wasmkeep_server::heartbeat_horizon_ms(cluster.heartbeat, &cluster.lease);
+    assert!(
+        counts >= 2 * 2_500 + 2_500,
+        "a stop of 2.5 s ends the trust"
+    );
 }
 
 /// [`trio_configured`], `adjust` applied last to each node's configuration.

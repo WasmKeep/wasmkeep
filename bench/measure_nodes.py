@@ -14,13 +14,15 @@ import time
 from urllib.parse import urlsplit
 
 from measure_load import Gateway, get, request, require, write
-from restart import free_port
+from restart import ask, free_port
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 SETTINGS = json.loads((HERE / "measure/settings.json").read_text())
 GUESTS = ROOT / "target/measure-guests/wasm32-wasip2/release"
 NULL = subprocess.DEVNULL
+APP = "measure/main"
+WRITES = {"wasmkeep-bucket": "strict", "wasmkeep-gated": "gated"}
 
 
 def native():
@@ -37,7 +39,7 @@ def celld():
     return ROOT / "target/celld" / ("v" + SETTINGS["celld"]) / "celld"
 
 
-def versions(smoke, product=None):
+def versions(smoke, products):
     binary = ROOT / ("target/debug" if smoke else "target/release")
     wk = subprocess.check_output([binary / "wasmkeep", "--version"], text=True).strip()
     require(re.fullmatch(r"wasmkeep \d+\.\d+\.\d+(?:\+[0-9a-f]{12,})?", wk), "wrong build")
@@ -52,16 +54,16 @@ def versions(smoke, product=None):
                 and re.fullmatch(r"\d+\.\d+\.\d+", pin), "check package pins")
         return pin
 
-    if not smoke or product == "rivet":
+    if "rivet" in products:
         result["rivet"] = installed("rivet", "rivetkit")
         installed("rivet", "ws")
         require(subprocess.check_output([engine(), "--version"], text=True).strip()
                 == "Rivet " + result["rivet"], "wrong engine")
-    if not smoke or product == "workerd":
+    if "workerd" in products:
         result["workerd"] = installed("workerd", "workerd")
         wd = subprocess.check_output([native(), "--version"], text=True)
         require(result["workerd"].split(".")[1] in wd.replace("-", ""), "wrong workerd")
-    if not smoke or product == "celld":
+    if "celld" in products:
         cd = subprocess.check_output([celld(), "--version"], text=True)
         require(SETTINGS["celld"] in cd.split() or "v" + SETTINGS["celld"] in cd.split(),
                 "wrong celld")
@@ -88,6 +90,18 @@ def addr(port):
     return f"127.0.0.1:{port}"
 
 
+def write_counts(port):
+    status, page = ask(port, "GET", "metrics")
+    require(status == 200, "wrong write mode")
+
+    def count(name):
+        values = re.findall(rf"^wasmkeep_{name}_seconds_count ([0-9]+)$", page, re.M)
+        require(len(values) == 1, "wrong write mode")
+        return int(values[0])
+
+    return count("durable_write"), count("gated_answer_wait")
+
+
 def placed(manifest, count):
     partitions = manifest["partitions"]
     if not partitions or manifest["stoppingWorkers"]:
@@ -110,6 +124,8 @@ class Nodes:
         self.bin = ROOT / ("target/debug" if smoke else "target/release")
         self.children = []
         self.apps = []
+        self.metrics = []
+        self.guest = "room" if case == "room" else "ledger"
         self.key = secrets.token_hex(32)
         self.idle = SETTINGS["wake_options"][mode.split("-")[0]]
         if mode.startswith("celld"):
@@ -130,17 +146,19 @@ class Nodes:
         root.mkdir()
         env = self.env.copy()
         if self.mode.startswith("wasmkeep"):
-            guest = "room" if self.case == "room" else "ledger"
             cmd = [self.bin / "wasmkeep", "serve", "--listen", addr(port),
-                   "--actor", f"{guest}={GUESTS}/{guest}.wasm",
                    "--data-dir", "data", "--cache-dir", "cache"]
             if self.case == "wake":
                 cmd += ["--idle-timeout-secs", str(self.idle["--idle-timeout-secs"])]
             if self.bucket:
                 internal = addr(free_port())
-                cmd += ["--bucket", self.bucket, "--node-id", f"n{i}",
+                self.metrics.append(free_port())
+                cmd += ["--app", APP, "--bucket", self.bucket, "--node-id", f"n{i}",
+                        "--metrics-listen", addr(self.metrics[-1]),
                         "--advertise", "http://" + addr(port), "--cluster-listen", internal,
                         "--cluster-advertise", "https://" + internal]
+            else:
+                cmd += ["--actor", f"{self.guest}={GUESTS}/{self.guest}.wasm"]
         elif self.mode.startswith("celld"):
             cmd = [celld(), *self.bucket_args(), "--listen", addr(port)]
             env.update(CELLD_WATCH=str(root / "state"), CELLD_DURABILITY=self.mode.split("-")[1])
@@ -251,9 +269,10 @@ class Nodes:
         self.apps.append(app)
         return port, child
 
-    def ready(self, pair):
+    def ready(self, pair, path=None):
         port, child = pair
-        path = "room/durable-ready" if self.case == "room" else "ledger/ready/export"
+        if path is None:
+            path = "room/durable-ready" if self.case == "room" else "ledger/ready/export"
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             require(child.poll() is None, "server exited")
@@ -266,7 +285,69 @@ class Nodes:
             time.sleep(.1)
         raise ValueError("server unavailable")
 
+    def wasmkeep(self, *args):
+        return subprocess.check_output([self.bin / "wasmkeep", *args, "--bucket", self.bucket],
+                                       cwd=self.root, env=self.env, text=True, stderr=NULL, timeout=60)
+
+    def deploy(self, name, writes):
+        self.wasmkeep("deploy", "--no-project", "--app", APP, "--actor",
+                      f"{name}={GUESTS}/{self.guest}.wasm", "--writes", f"{name}={writes}")
+
+    def check_cluster(self, deployed):
+        status = json.loads(self.wasmkeep("cluster", "status", "--json"))
+        live = [n for n in status["nodes"] if n["live"]]
+        expected = {f"n{i}" for i in range(len(self.children))}
+        require(len(live) == len(expected) and {n["id"] for n in live} == expected
+                and all(n["app"] == APP and n["tls"] for n in live), "cluster not ready")
+        gated = WRITES[self.mode] == "gated"
+        if gated:
+            floor, = [u["floor"] for u in status["upgrade"] if u["app"] == APP]
+            require(re.fullmatch(r"\d+\.\d+", floor or "")
+                    and tuple(map(int, floor.split("."))) >= (0, 31)
+                    and all({"history-by-record", "gated"} <= set(n["words"]) for n in live),
+                    "cluster not ready")
+        if deployed:
+            app, = [a for a in status["apps"] if a["app"] == APP]
+            # Only a plain strict class fits manifest 1. Batched and peer-held need later formats.
+            require(app["manifest_format"] == (12 if gated else 1)
+                    and app.get("gated", []) == ([self.guest] if gated else []), "wrong write mode")
+
+    def check_mode(self, i, pair):
+        # A separate actor per node keeps the probe local and out of the workload.
+        actor = f"{self.guest}/durable-ready-{i}"
+        port, _ = self.ready(pair, f"{actor}/export")
+        room = self.guest == "room"
+        path = f"actor/{actor}" if room else f"actor/{actor}/op?id=proof"
+        writes, gates = write_counts(self.metrics[i])
+        conn = HTTPConnection("127.0.0.1", port, timeout=30)
+        try:
+            conn.request("POST", "/" + path, b"proof" if room else None)
+            response = conn.getresponse()
+            require(response.status == 200 and response.read().strip() == b"1", "request failed")
+        finally:
+            conn.close()
+        # A forwarded write would leave this node's durable count unchanged.
+        expected = gates + 1 if WRITES[self.mode] == "gated" else 0
+        require(write_counts(self.metrics[i]) == (writes + 1, expected), "wrong write mode")
+        require(get(port, f"{actor}/export") == "1 proof", "lost acknowledged write")
+
+    def start_wasmkeep(self):
+        # A first deploy creates the floor and recorded heads. Use a different
+        # class so a node still on that deploy cannot answer the mode probe.
+        self.deploy("bootstrap", "strict")
+        require("recorded-head format is enabled (wasmkeep-owner 2)" in
+                self.wasmkeep("app", "format", "--app", APP), "cluster not ready")
+        pair = self.launch()
+        self.ready(pair, "bootstrap/ready/export")
+        self.check_cluster(deployed=False)
+        self.deploy(self.guest, WRITES[self.mode])
+        self.check_cluster(deployed=True)
+        self.check_mode(0, pair)
+        return pair
+
     def start(self):
+        if self.mode in WRITES:
+            return self.start_wasmkeep()
         pair = self.launch()
         if isinstance(pair[0], Gateway):
             if self.bucket:
@@ -310,6 +391,11 @@ class Nodes:
             self.connected(pair[0][0])
         else:
             pair = [self.launch(), self.launch()]
+        if self.mode in WRITES:
+            for i, node in enumerate(pair, 1):
+                self.check_mode(i, node)
+            self.check_cluster(deployed=True)
+            return [node[0] for node in pair]
         return [self.ready(node)[0] for node in pair]
 
 
