@@ -54,6 +54,13 @@ many run at once, and the wait counts in its 30 s, not in its 2 s of SQL. Short
 events do not wait for these turns, and each app of a node has its own. All of them
 still share the processors.
 
+A statement over its limit is stopped within about 50 ms, also in the middle of a long
+step: a large JSON document, a sort, a table that is cleared or dropped, a full text
+query of many words. What it wrote is undone. Memory that it holds is freed first, which
+can take longer: up to a tenth of a second after a sort of millions of rows, half a
+second after a 16 MiB text with millions of different words for a full text index, and
+about a second after a full text query with millions of words.
+
 SQL also needs a thread of the node. An event known to be long leaves half of its
 app's threads to the others. That is known once it has used 5 ms, or if the actor's
 last event was long: the first heavy query of many actors at once can take all of
