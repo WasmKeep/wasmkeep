@@ -27,6 +27,7 @@ cannot be read is not counted as lost writes.
 | **Moving clock** | what a step or drift changes for owners and alarms | `live.py clock`, one process only, with the driver's clock left alone |
 | **Six nodes** | who takes the actors of one node, and what survives two deaths on one machine | one run of `tenures.sh RUN_DIR six` on the released binary and a real bucket |
 | **Gated answers** | what left an actor before its owner died | `gated.py`, 40 minutes, nine kills |
+| **The bucket stops under gated answers** | how much memory the answers take that wait for the bucket, and whether each ends as it should | `trouble.py`, five troubles of a minute, 15 minutes at most |
 
 **A node and its witness runs alone**, with no other cell on the same servers or bucket. How
 many writes it loses depends on how fast the uploads are, so a run beside another cell cannot be
@@ -96,6 +97,54 @@ Each takes its own way out first, before answering the caller.
 - Report acknowledgements per second for each ledger and answers per
   segment upload across the nodes, counting each process up to its last
   sample. Neither rate decides the verdict.
+
+## The bucket stops under gated answers: the gates
+
+The cell `trouble`, `trouble.py`, judged by `trouble_check.py`. A node holds each answer of a class with
+`writes = "gated"` in memory until the bucket has the write behind it. So when the bucket stops, answers pile up.
+
+**The load.** Three nodes, one app. 210 gated ledgers with four callers each that write again as soon as they
+hear back. 120 gated actors with six callers each, whose answers are 200, 400 and 800 KiB. Each such caller
+asks every 5 s, so that the network carries it. Together they want to hold more than a node's limit. 30 ledgers
+of a strict class beside them, for comparison. A reader on each node reads the end of one ledger after the other.
+
+**A round.** `uploads.py` stands before each node's bucket. For 60 s it stops every write of an actor, segments
+and snapshots, on all three nodes at once. All else goes on, so the nodes keep their leases. Three rounds in
+which these writes **hang**: in two, one that its node no longer waits for is lost, in one it lands late. One in
+which each **fails** at once with a `503`. One in which they hang and node b is **killed** after 30 s; it starts
+again when the bucket does. After each round every actor is waited for, and a new actor is started through each node.
+
+With `--short`, for one machine: one round of each kind, of 28 s. A node gives an upload up after about 21 s.
+
+**Pass:**
+
+1. No acknowledged write is missing, in the bucket when the load ends, through each node, and in the bucket once
+   all have stopped. The large answers are only counted: their number tells no write from another.
+2. No answer before its write. While the relays stop everything, no write sent after they began may be
+   acknowledged, and no reader may be told of it. This needs no kill, and it also judges the strict class.
+   What a reader was told is in every later reading.
+3. Every request ends within 120 s. A connection may break without an answer only on the node that was killed.
+   A gated request that met a trouble ends with its answer, with "unknown", or with a `503` that says it did
+   not run. What such a `503` says is true.
+4. After each round each node acknowledges a gated write sent after it, within **60 s**, and every actor within
+   **120 s**. No node is restarted but the killed one.
+5. The ledgers have no hole, no id twice and no id never sent. Every actor takes one more write through each
+   node. Clean stops and deep verification.
+6. With `--bound BYTES`: no sample of a node shows more bytes held. Without it the most is only reported, since
+   0.32 has no true bound: the events that already run still add their answers.
+
+**Void** unless, in every round and on every node, the relay stopped writes and the node still held 8 MiB
+of answers or more 2 s after that or later (an upload that goes well is over by then), and at least 300 actors were in
+memory, all nodes together, just before every round. Also void if a node gave answers up because its own lease ran out
+in a trouble, if the samples of a node have a gap of 5 s there, or if a round is missing or short.
+
+**Reported** for each round and node: the most bytes and answers held, resident memory, the writes stopped, the
+answers that became "unknown" and why, what became of the requests, and the time to the first answer. For each
+node over the whole run: resident memory before the first round, the most in a sample, and the most that the
+kernel saw. `wasmkeep_gated_room_bytes` too, if the node has it.
+
+The cell does not stop the whole bucket. Then the leases would run out as well, and a node gives its answers up
+with its lease, sooner than after a failed upload.
 
 ## Six nodes: the gates
 
@@ -296,12 +345,13 @@ run the following tests.
 10. A patch release: only the cell whose part it changes.
 11. **Apps that begin with this version: again** if jobs, encryption, files or the limits changed.
     Such an app cannot be in cell 1, whose nodes begin with the version before.
-12. Run tests 2, 3 and 11 in sequence alongside test 1. Run Starts alone.
+12. **The bucket stops under gated answers: again** if gated writes, uploads or what happens after a failed one changed.
+13. Run tests 2, 3 and 11 in sequence alongside test 1. Run Starts alone.
 
 ## Not covered by any of these yet
 
-A network cut between nodes and a bucket that is slow or refuses (`relay.py` is
-there for both), physical power loss, operator commands during faults
+A network cut between nodes and a bucket that is slow, or that refuses more than the
+writes of actors (`relay.py` is there for both), physical power loss, operator commands during faults
 (delete, restore, move) and AWS S3.
 
 A stall of everything before one node's bucket is worth an ending of its own in `pairs.py`: a

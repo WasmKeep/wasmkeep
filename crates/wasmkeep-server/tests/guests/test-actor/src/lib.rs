@@ -57,6 +57,8 @@
 //!   `ok` or `err`
 //! - `POST /durable-commit`: BEGIN, adds 1 to `durable` with `exec`, then
 //!   `exec-durable("COMMIT")`; answers the new value (503 with the error)
+//! - `POST /durable-unanswered`: adds 1 to `durable` with `exec-durable`, then
+//!   returns without an answer
 //! - `GET /cookies`: answers `cookies` with two `Set-Cookie` headers (the
 //!   first with a comma in its `Expires`) and an `x-one: 1`, through
 //!   `http::respond_headers`
@@ -593,6 +595,16 @@ impl http::Guest for TestActor {
                 .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(0)
         };
+        // A durable write, and a return without an answer.
+        if path == "/durable-unanswered" {
+            let _ = storage::exec_durable(
+                "INSERT INTO config (key, value) VALUES ('durable', 1)
+                 ON CONFLICT (key) DO UPDATE SET value = value + 1",
+                &[],
+            );
+            drop(out);
+            return;
+        }
         // A write, then an answer of `kb` KiB in one body (inside an open
         // transaction with `tx`), and what ends the transaction after it.
         if path == "/big-answer" {

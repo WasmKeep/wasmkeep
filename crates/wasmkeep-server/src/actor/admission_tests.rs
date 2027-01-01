@@ -2627,3 +2627,41 @@ async fn without_a_cluster_a_forward_header_cannot_skip_the_request_rate() {
     assert!(!request.headers().contains_key(crate::cluster::FORWARDED));
     assert_eq!(service.prepare_ingress(&mut request).unwrap().status(), 429);
 }
+
+/// A guest that wrote and then returned without an answer may have saved the write, as one
+/// that trapped may: the host's `500` says that the outcome is unknown (ADR 0067, G7).
+#[tokio::test]
+async fn a_request_that_wrote_and_got_no_answer_is_told_unknown() {
+    let data = tempfile::tempdir().unwrap();
+    let service = call_service(data.path(), 16, &[]);
+    let mut told = Vec::new();
+    for path in ["/durable?then=trap", "/durable-unanswered"] {
+        let address = ActorAddress::new("default", "test", "silent").unwrap();
+        let req = hyper::Request::post(path)
+            .header(hyper::header::HOST, "t")
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .unwrap();
+        let Ok(response) = service
+            .dispatch(address, req, Arc::from(Vec::new()), false)
+            .await
+        else {
+            panic!("handed back");
+        };
+        let outcome = response.headers().get(crate::cluster::OUTCOME);
+        told.push((
+            path,
+            response.status().as_u16(),
+            outcome.map(|v| v.to_str().unwrap().to_owned()),
+        ));
+    }
+    let kept = call_path(&service, "default", "silent", "GET", "/durable").await;
+    assert_eq!(kept.unwrap().body, b"2\n", "both writes were kept");
+    let unknown = Some("unknown".to_owned());
+    assert_eq!(
+        told,
+        [
+            ("/durable?then=trap", 500, unknown.clone()),
+            ("/durable-unanswered", 500, unknown),
+        ]
+    );
+}

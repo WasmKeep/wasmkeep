@@ -13,7 +13,8 @@ address of --allow. Before a signal, the child's executable is checked against
 BINARY. --events gets one JSON line per start, signal and exit; an exit nobody
 asked for is `exit-unasked` (expected only for a proven fence in the live-owner
 cells). POST routes pause and resume wait for the state change. GET info
-reports PID, exit and lease diagnostics. --clock LIB enables POST clock/MS
+reports PID, exit and lease diagnostics, GET memory the child's resident bytes now
+(`rss`, `anon` without mapped files) and the most since its start (`peak`). --clock LIB enables POST clock/MS
 for the child only. Standard library only.
 """
 
@@ -109,6 +110,21 @@ class Node:
                          if b"a peer fenced it" in line or b"this node's clock" in line]
             return dict(pid=self.child.pid, exit=self.child.poll(), diagnostics=lines[-20:])
 
+    def memory(self):
+        """Without the lock: a kill under way must not hold a look up."""
+        child = self.child
+        if child is None:
+            return {}
+        try:
+            text = pathlib.Path(f"/proc/{child.pid}/status").read_text()
+        except OSError:
+            return {}
+        # A process that ended has no memory lines.
+        kb = {line.split(":")[0]: line.split()[1] for line in text.splitlines() if line.startswith(("VmRSS", "VmHWM", "RssAnon"))}
+        if len(kb) < 3:
+            return {}
+        return dict(pid=child.pid, rss=int(kb["VmRSS"]) * 1024, anon=int(kb["RssAnon"]) * 1024, peak=int(kb["VmHWM"]) * 1024)
+
     def signal(self, number, name):
         with self.lock:
             if not self.running():
@@ -174,6 +190,8 @@ def main():
                 return
             if self.path.removeprefix("/") == "info":
                 self.answer(200, json.dumps(node.info()))
+            elif self.path.removeprefix("/") == "memory":
+                self.answer(200, json.dumps(node.memory()))
             else:
                 self.answer(200, "running" if node.running() else "down")
 
