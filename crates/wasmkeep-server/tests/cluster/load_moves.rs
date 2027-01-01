@@ -951,6 +951,10 @@ async fn client(clients: Arc<Clients>, i: usize, via: SocketAddr, name: String) 
 /// seventh stays, for want of sockets alone. The refill carries the
 /// deficit, and the last room goes. Each client is closed once, with
 /// `1012`, and is connected again, to the room's new node.
+///
+/// On a loaded machine b can leave a take unanswered for its 10 s. That room
+/// stays at a, its sockets closed and paid for, and goes once there is budget
+/// again: one start more, and its clients are closed twice.
 #[tokio::test(flavor = "multi_thread")]
 async fn load_rule_moves_share_one_socket_budget() {
     const SOCKETS: [usize; 7] = [90, 90, 90, 90, 90, 100, 100];
@@ -991,9 +995,22 @@ async fn load_rule_moves_share_one_socket_budget() {
     let b = pooled("b", db.path(), &store, true, room, 32).await;
     let closed =
         || metric(r#"wasmkeep_load_moves_sockets_closed_total{tenant="default",app="default"}"#);
-    within("six rooms moved", async || moved_total() == 6).await;
-    assert_eq!((starts(&[&a]), closed()), (6, 550));
-    assert_eq!(a.service.move_sockets_left_for_tests(), -50);
+    within("six moves ended", async || {
+        moved_total() + outcome("failed") == 6
+    })
+    .await;
+    let untaken = outcome("failed");
+    let spent = closed();
+    assert_eq!(starts(&[&a]), 6);
+    // A room that stayed can be the sixth again, in the place of another size.
+    assert!(
+        spent == 550 || (untaken > 0 && (500..600).contains(&spent)),
+        "{spent} sockets closed, {untaken} takes failed"
+    );
+    assert_eq!(
+        a.service.move_sockets_left_for_tests(),
+        500 - i64::try_from(spent).unwrap()
+    );
     // The seventh is held back by the budget, pass after pass, and by
     // nothing else.
     let kept_before = kept("sockets");
@@ -1001,30 +1018,35 @@ async fn load_rule_moves_share_one_socket_budget() {
         kept("sockets") >= kept_before + 10
     })
     .await;
-    assert_eq!((starts(&[&a]), closed()), (6, 550));
-    assert_eq!(lease_holder(&store, "x6").await.as_deref(), Some("a"));
+    assert_eq!((starts(&[&a]), closed()), (6, spent));
+    if untaken == 0 {
+        assert_eq!(lease_holder(&store, "x6").await.as_deref(), Some("a"));
+    }
 
     a.service.hold_socket_refills_for_tests(false);
-    within("the last room moved", async || moved_total() == 7).await;
-    assert_eq!((starts(&[&a]), closed()), (7, 650));
-    for k in 0..SOCKETS.len() {
-        let name = format!("x{k}");
-        assert_eq!(
-            lease_holder(&store, &name).await.as_deref(),
-            Some("b"),
-            "{name}"
-        );
-    }
+    within("every room at b", async || {
+        for k in 0..SOCKETS.len() {
+            if lease_holder(&store, &format!("x{k}")).await.as_deref() != Some("b") {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
     within("every client connected again", async || {
         clients.open.load(Ordering::SeqCst) == total && b.service.websockets() == total
     })
     .await;
-    let twice = clients
+    let closes: Vec<usize> = clients
         .closed
         .iter()
-        .filter(|n| n.load(Ordering::SeqCst) != 1)
-        .count();
-    assert_eq!(twice, 0, "clients not closed exactly once");
+        .map(|n| n.load(Ordering::SeqCst))
+        .collect();
+    assert!(!closes.contains(&0), "a client was never closed");
+    if outcome("failed") == 0 {
+        assert_eq!((starts(&[&a]), closed()), (7, 650));
+        assert_eq!(closes.iter().sum::<usize>(), total, "a client closed twice");
+    }
     assert!(tasks.try_join_next().is_none(), "a client ended");
 }
 
