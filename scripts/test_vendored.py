@@ -131,8 +131,8 @@ class Vendored(unittest.TestCase):
         text = (self.crate / 'sqlite3/sqlite3.c').read_text()
         source_id = vendored.re.search(r'#define SQLITE_SOURCE_ID +"([^"]+)"', text)[1]
         file = self.root / 'binary'
-        for end, switched, fits in [('alt1', 0, True), (source_id[-4:], 0, False),
-                                    ('alt1', 1, False), (source_id[-4:], 1, True)]:
+        for end, switched, fits in [('alt2', 0, True), (source_id[-4:], 0, False),
+                                    ('alt2', 1, False), (source_id[-4:], 1, True)]:
             # fts5 has the id as it was, changed or not.
             file.write_bytes(f'\0{source_id[:-4]}{end}\0fts5: {source_id}\0'.encode())
             if switched and not vendored.unchanged(self.root):

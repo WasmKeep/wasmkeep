@@ -1003,7 +1003,7 @@ pub fn check_sqlite() -> Result<Sqlite, SqlError> {
 
 /// `MARK` of `vendor/libsqlite3-sys/stops.rs`, in place of a source id's last
 /// digits.
-const SQLITE_MARK: &str = "alt1";
+const SQLITE_MARK: &str = "alt2";
 
 fn expected_sqlite(id: &str, unchanged: bool) -> Result<Sqlite, SqlError> {
     match (id.ends_with(SQLITE_MARK), unchanged) {
@@ -3117,10 +3117,10 @@ mod tests {
         let mark = format!("const MARK: &str = \"{SQLITE_MARK}\";");
         assert_eq!(changes.matches(&mark).count(), 1);
         for (id, unchanged, fits) in [
-            ("2026-10-16 14:45:20 555e07ef33f6alt1", false, true),
+            ("2026-10-16 14:45:20 555e07ef33f6alt2", false, true),
             ("2026-10-16 14:45:20 555e07ef33f6ca76", false, false),
             ("2026-10-16 14:45:20 555e07ef33f6ca76", true, true),
-            ("2026-10-16 14:45:20 555e07ef33f6alt1", true, false),
+            ("2026-10-16 14:45:20 555e07ef33f6alt2", true, false),
         ] {
             assert_eq!(expected_sqlite(id, unchanged).is_ok(), fits, "{id}");
         }

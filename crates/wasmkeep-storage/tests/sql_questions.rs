@@ -274,7 +274,7 @@ fn rows(dir: &TempDir, max: usize) {
     ] {
         probe(dir, name, site, "245760 x 3 KiB", sql, &[], early);
     }
-    // stops.rs checks every 128 comparisons, regardless of key length.
+    // Each comparison reads 16 MiB, and stops.rs checks before each.
     // Leave room in a record for k, the header and the decimal suffix.
     probe(
         dir,
@@ -329,7 +329,7 @@ fn values(dir: &TempDir, max: usize) {
     ] {
         probe(dir, name, site, "16 MiB", sql, text, early);
     }
-    // Fourteen full comparisons before the check at argument 15.
+    // A full comparison for each argument.
     let args = ["?1"; 15].join(",");
     probe(
         dir,
@@ -452,8 +452,7 @@ fn documents(dir: &TempDir, max: usize) {
     ] {
         probe(dir, name, site, "~16 MiB array", sql, &array, early);
     }
-    // Before the first patched path check, each negative index counts
-    // the array and then traverses it again.
+    // Each negative index counts the array and then traverses it again.
     let paths = ["'$[#-1]'"; 15].join(",");
     probe(
         dir,
@@ -541,6 +540,191 @@ fn documents(dir: &TempDir, max: usize) {
         &[V::Text("a ".repeat(max / 2 - 32))],
         [10, 20, 30, 40, 50],
     );
+}
+
+/// More of what SQLite does in one step: nothing here had been asked about.
+fn others(dir: &TempDir, max: usize) {
+    let early = [5, 20, 40, 60, 90];
+    let late = [150, 300, 500, 700, 900];
+    let all = |what: &str, n: usize| vec![what; n].join(",");
+    let a = [V::Text("a".repeat(max - 64))];
+    let digits = [V::Text("1".repeat(max - 8))];
+    let mut db = setup(dir);
+    db.exec("CREATE TABLE big(v)", &[]).unwrap();
+    db.exec("CREATE TABLE copy(v)", &[]).unwrap();
+    for _ in 0..12 {
+        db.exec("INSERT INTO big VALUES(?1)", &a).unwrap();
+        db.end_event().unwrap();
+    }
+    drop(db);
+    let run = |name: &str, sql: &str, args: &[V], budgets| {
+        probe(dir, name, "", "16 MiB values", sql, args, budgets);
+    };
+    for (name, sql) in [
+        ("GROUP BY giant", "GROUP BY (?1||k) COLLATE NOCASE"),
+        (
+            "ORDER BY in files",
+            "ORDER BY (?1||k) COLLATE NOCASE LIMIT -1 OFFSET 1",
+        ),
+    ] {
+        let sql = format!("SELECT count(*) FROM (SELECT 1 FROM small WHERE rowid<=48 {sql})");
+        run(name, &sql, &a, early);
+        run(name, &sql, &a, late);
+    }
+    let distinct = "SELECT count(DISTINCT (?1||k) COLLATE NOCASE) FROM small WHERE rowid<=48";
+    run("DISTINCT giant", distinct, &a, late);
+    run(
+        "INSERT SELECT",
+        "INSERT INTO copy SELECT v FROM big",
+        &[],
+        early,
+    );
+    run(
+        "UPDATE to short",
+        "UPDATE big SET v='x'",
+        &[],
+        [2, 5, 10, 15, 20],
+    );
+    run(
+        "DELETE one by one",
+        "DELETE FROM big WHERE rowid>0",
+        &[],
+        [2, 5, 10, 15, 20],
+    );
+    for (name, one, between) in [
+        ("arithmetic", "?1", "%"),
+        ("bits", "?1", "|"),
+        ("truth", "?1", " AND "),
+        ("CAST", "CAST(?1 AS REAL)", "+"),
+    ] {
+        let sql = format!("SELECT {}", vec![one; 90].join(between));
+        run(name, &sql, &digits, early);
+    }
+    run(
+        "sum",
+        "SELECT sum(?1) FROM small WHERE rowid<100",
+        &digits,
+        early,
+    );
+    let args = all("?1", 90);
+    let d = "%d".repeat(90);
+    run(
+        "printf numbers",
+        &format!("SELECT printf('{d}',{args})"),
+        &digits,
+        early,
+    );
+    let formats = [V::Text("%d".repeat(max / 2 - 8))];
+    run("printf", "SELECT octet_length(printf(?1))", &formats, early);
+    let controls = [V::Text("\u{1}".repeat(max / 6 - 8))];
+    run(
+        "json_quote",
+        "SELECT octet_length(json_quote(?1))",
+        &controls,
+        [1, 2, 4, 8, 12],
+    );
+    // A lookup for each dot of the root's path, each of which reads the path.
+    let dots = ".".repeat(65536);
+    let root = [
+        V::Text(format!("{{\"{dots}\":{{\"a\":1}}}}")),
+        V::Text(format!("$.\"{dots}\"")),
+    ];
+    let sql = "SELECT octet_length(path) FROM json_tree(?1,?2)";
+    probe(dir, "json_tree path", "", "64 KiB path", sql, &root, early);
+
+    // Words that are all different: millions in a hash table, then sorted.
+    let mut words = String::with_capacity(max);
+    for i in 0_u32.. {
+        let word = format!("{:x} ", i.wrapping_mul(2_654_435_761) >> 4);
+        if words.len() + word.len() > max - 64 {
+            break;
+        }
+        words.push_str(&word);
+    }
+    let words = [V::Text(words)];
+    let mut db = setup(dir);
+    for fts in ["fts5", "fts4"] {
+        db.exec(
+            &format!("CREATE VIRTUAL TABLE {fts}_words USING {fts}(v)"),
+            &[],
+        )
+        .unwrap();
+        db.end_event().unwrap();
+    }
+    drop(db);
+    for fts in ["fts5", "fts4"] {
+        let sql = format!("INSERT INTO {fts}_words VALUES(?1),('a')");
+        run(&format!("{fts} words"), &sql, &words, early);
+        run(
+            &format!("{fts} words"),
+            &sql,
+            &words,
+            [200, 500, 900, 1300, 1900],
+        );
+    }
+}
+
+/// What a guest meets: a long write and a long function of its event end as
+/// any statement over its budget, the rows are all there, and the actor goes on.
+#[test]
+fn one_long_step_ends_with_the_event_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = setup(&dir);
+    db.exec("CREATE TABLE wide(k INTEGER PRIMARY KEY, v TEXT)", &[])
+        .unwrap();
+    let fill = "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<30000)
+                INSERT INTO wide SELECT i, printf('%03072d',i) FROM n";
+    db.exec(fill, &[]).unwrap();
+    db.end_event().unwrap();
+    drop(db);
+    let array = V::Text(format!("[{}0]", "0,".repeat(4 << 20)));
+    let none: &[V] = &[];
+    for (sql, args) in [
+        ("DELETE FROM wide", none),
+        ("DROP TABLE wide", none),
+        ("SELECT json(?1)", std::slice::from_ref(&array)),
+        (
+            "SELECT json_type(?1,'$[#-1]')",
+            std::slice::from_ref(&array),
+        ),
+    ] {
+        let mut db = open(&dir, Duration::from_millis(3), &Arc::default());
+        let err = match sql.starts_with("SELECT") {
+            true => db.query(sql, args).map(drop),
+            false => db.exec(sql, args).map(drop),
+        }
+        .expect_err(sql);
+        assert_eq!(err.kind, SqlErrorKind::QuotaExceeded, "{sql}: {err}");
+        assert!(err.message.contains("CPU"), "{sql}: {err}");
+        db.end_event().unwrap();
+        drop(db);
+        let mut db = setup(&dir);
+        let rows = db
+            .query("SELECT count(*), sum(k), sum(length(v)) FROM wide", &[])
+            .unwrap();
+        let n = 30000;
+        let want = [n, n * (n + 1) / 2, n * 3072].map(V::Integer);
+        assert_eq!(rows.values, [want], "{sql}");
+        let whole = db.query("PRAGMA integrity_check", &[]).unwrap();
+        assert_eq!(whole.values, [[V::Text("ok".into())]], "{sql}");
+    }
+}
+
+#[test]
+#[ignore = "five CPU cuts per case, run alone in release mode"]
+fn sql_questions_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = setup(&dir);
+    db.exec("CREATE TABLE small(k INTEGER)", &[]).unwrap();
+    let fill = "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100)
+                INSERT INTO small SELECT i FROM n";
+    db.exec(fill, &[]).unwrap();
+    db.end_event().unwrap();
+    drop(db);
+    println!(
+        "case               input                 CPU ms  wall ms  cut late  event CPU limits (ms)"
+    );
+    others(&dir, StorageConfig::new(dir.path()).max_value_bytes);
 }
 
 #[test]

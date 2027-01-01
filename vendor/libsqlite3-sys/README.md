@@ -31,13 +31,29 @@ end. The changes add a look:
 - before an opcode, once every so many of them, whichever they are. A step on a
   large value counts for more, by its bytes. This also replaces the look at the
   end of a statement, which could answer "interrupted" for one that had committed;
-- in a sort in memory, and for each page of a `count(*)`;
+- in a sort, in memory or through a file, where a long record counts for more, and
+  for each page of a `count(*)`;
+- every 64 pages that a table gives back as it is cleared or dropped, or a long
+  value as its row is. The transaction is rolled back then, as after an I/O error at
+  that place;
+- in JSON, every 64 KiB that is read, checked, counted, looked through, changed or
+  written. A document below that is never asked about;
+- in full text indexes, as the words of a long text are read, put in a hash table and
+  sorted, and in `printf` and `strftime`, every 1,024 conversions;
 - in the calls whose time grows with the square of their input: `json_patch`,
   fts5's `highlight` and `snippet`;
-- in those that read a large value once for each argument: `max`, `min`,
-  `json_extract`, `json_set` and its like, `json_remove`;
+- in those that read a large value once for each argument: `max`, `min`, `concat`,
+  `printf`, `json_extract`, `json_set` and its like, `json_remove`;
 - while a query is prepared, where views are copied into it. (Where one is folded
   into the query, SQLite asks the host's authorizer, which looks.)
+
+Two calls also refuse early what SQLite would refuse once it had made it, as the
+memory takes long to free: `concat` a result over the limit of a value, and JSON a
+text over eight times that.
+
+Freeing memory has no look: the records of a sort, and the words of a text that a full
+text index has not written yet. It is a tenth or so of the time that filled it, a third
+with fts4.
 
 ## Update SQLite
 
@@ -91,14 +107,15 @@ with no look in it? The release notes name new functions; start there.
 
 | Command | What it shows |
 | --- | --- |
-| `cargo nextest run -p wasmkeep-storage --test sqlite_stops` | each place still looks (`each_place_looks`: one line for each, which fails without its change), and some 40 statements stopped at many looks leave what an interrupt leaves |
+| `cargo nextest run -p wasmkeep-storage --test sqlite_stops` | each place still looks (`each_place_looks`: one line for each, which fails without its change), and some 40 statements stopped at many looks leave what an interrupt leaves. What is not stopped gives what SQLite as published gives (`tests/sqlite_results.txt`) |
 | the same with `WASMKEEP_EVERY_STOP=1` | the same, stopped at every look: about 90,000 stops, two minutes |
-| the same with `WASMKEEP_UPSTREAM_SQLITE=1` | the build without the changes: `each_place_looks` then checks that the looks are not there |
+| the same with `WASMKEEP_UPSTREAM_SQLITE=1` | the build without the changes: `each_place_looks` then checks that the looks are not there, and the results are compared with the same file |
 | `cargo nextest run -p wasmkeep-storage` | the limits hold for the statements that needed the changes |
 | SQLite's own tests, with `SQLITE_DEBUG`, on the changed source | that nothing else changed. They are not in this crate: they need SQLite's source tree, of the same version. `target/*/build/libsqlite3-sys-*/out/sqlite3.c` is the changed source |
 
-A new place needs a line in `each_place_looks`, a statement in `STATEMENTS`, and
-its reason in `stops.rs`. Take the change out once and see its line fail.
+A new place needs a line in `places` (a write, in `LONG_WRITES`), a statement in
+`STATEMENTS` if it is of a new kind, and its reason in `stops.rs`. The results file is
+what the test prints in a build without the changes. Take the change out once and see its line fail.
 
 ### In a hurry
 

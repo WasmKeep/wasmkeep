@@ -370,10 +370,21 @@ fn places_db() -> Connection {
          INSERT INTO f VALUES (replace(printf('%.*c', 1000, '~'), '~', 'a b '));
          CREATE TABLE j (a, b);
          INSERT INTO j VALUES ('{}', '{}');
-         CREATE VIEW v0 AS SELECT a FROM t;",
+         CREATE VIEW v0 AS SELECT a FROM t;
+         CREATE TABLE long (i, v);
+         {} INSERT INTO long SELECT x, printf('%.*c', 100000, 'a') || (x * 7 % 41) FROM c;
+         CREATE TABLE d (a, ab, o, ob, esc, dots, deep);
+         {} INSERT INTO d (a, o) SELECT json_group_array(x), json_group_object('k' || x, x) FROM c;
+         UPDATE d SET ab = jsonb(a), ob = jsonb(o),
+             esc = replace(printf('%.*c', 200000, '~'), '~', char(1)),
+             dots = printf('%.*c', 3000, '.'),
+             deep = printf('%.*c', 500, '[') || '\"' || printf('%.*c', 65000, 'a')
+                 || '\"' || replace(printf('%.*c', 500, ']'), ']', ',1]');",
         numbers(10_000),
         object("k"),
         object("m"),
+        numbers(40),
+        numbers(150_000),
     ))
     .unwrap();
     for i in 1..=9 {
@@ -457,6 +468,206 @@ fn places() -> Vec<(&'static str, i32, String, u64)> {
             "SELECT a FROM v9 LIMIT 1".to_owned(),
             500,
         ),
+        // Documents of 1 to 2 MB, one look in 64 KiB: read, checked, written.
+        (
+            "json: an array read",
+            billion,
+            "SELECT json_valid(a) FROM d".to_owned(),
+            14,
+        ),
+        (
+            "json: an object read",
+            billion,
+            "SELECT json_valid(o) FROM d".to_owned(),
+            25,
+        ),
+        (
+            "json: a JSONB array checked",
+            billion,
+            "SELECT json_valid(ab, 8) FROM d".to_owned(),
+            9,
+        ),
+        (
+            "json: a JSONB object checked",
+            billion,
+            "SELECT json_error_position(ob) FROM d".to_owned(),
+            20,
+        ),
+        (
+            "json: an array written",
+            billion,
+            "SELECT json(ab) FROM d".to_owned(),
+            14,
+        ),
+        (
+            "json: an object written",
+            billion,
+            "SELECT json(ob) FROM d".to_owned(),
+            25,
+        ),
+        (
+            "json: indented",
+            billion,
+            "SELECT json_pretty(ab) FROM d".to_owned(),
+            20,
+        ),
+        (
+            "json: escapes written",
+            billion,
+            "SELECT json_quote(esc) FROM d".to_owned(),
+            17,
+        ),
+        (
+            "json: elements counted",
+            billion,
+            "SELECT json_array_length(ab) FROM d".to_owned(),
+            9,
+        ),
+        (
+            "json: an element looked up",
+            billion,
+            "SELECT json_extract(ab, '$[149999]') FROM d".to_owned(),
+            9,
+        ),
+        (
+            "json: from the end",
+            billion,
+            "SELECT json_type(ab, '$[#-1]') FROM d".to_owned(),
+            18,
+        ),
+        (
+            "json: a label looked up",
+            billion,
+            "SELECT json_extract(ob, '$.none') FROM d".to_owned(),
+            20,
+        ),
+        (
+            "json: each",
+            billion,
+            "SELECT count(*) FROM d, json_each(d.a, '$[149999]')".to_owned(),
+            20,
+        ),
+        (
+            "json: an element set",
+            billion,
+            "SELECT json_set(ab, '$[149999]', 0) FROM d".to_owned(),
+            20,
+        ),
+        (
+            "json: an element removed",
+            billion,
+            "SELECT json_remove(ab, '$[0]') FROM d".to_owned(),
+            14,
+        ),
+        (
+            "json: a large object patched",
+            billion,
+            "SELECT json_patch(ob, '{\"z\":1}') FROM d".to_owned(),
+            45,
+        ),
+        // 500 levels, each of which moves what follows an edit.
+        (
+            "json: a change far down",
+            billion,
+            format!(
+                "SELECT json_set(deep, '${}[1]', 'longer') FROM d",
+                "[0]".repeat(499)
+            ),
+            400,
+        ),
+        // A root whose path has 3,000 dots, a lookup for each.
+        (
+            "json: the path of a root",
+            billion,
+            "SELECT path FROM d, json_tree(json_object(dots, 1), '$.\"' || dots || '\"')"
+                .to_owned(),
+            2900,
+        ),
+        // Twelve arguments, a look for each as they, or the first, are large.
+        (
+            "json_array of large values",
+            billion,
+            format!("SELECT json_array({}) FROM big", many("v", 12)),
+            11,
+        ),
+        (
+            "json_object of large values",
+            billion,
+            format!("SELECT json_object({}) FROM big", many("'k', v", 12)),
+            11,
+        ),
+        (
+            "json_extract of a large document",
+            billion,
+            format!("SELECT json_extract(ab, {}) FROM d", many("'$[0]'", 12)),
+            12,
+        ),
+        (
+            "json_set of a large document",
+            billion,
+            format!("SELECT json_set(ab, {}) FROM d", many("'$[0]', 1", 12)),
+            12,
+        ),
+        (
+            "json_remove of a large document",
+            billion,
+            format!("SELECT json_remove(ab, {}) FROM d", many("'$.z'", 12)),
+            12,
+        ),
+        (
+            "max of large values",
+            billion,
+            format!("SELECT max({}) FROM big", many("v", 12)),
+            11,
+        ),
+        (
+            "concat of large values",
+            billion,
+            format!("SELECT concat({}) FROM big", many("v", 12)),
+            12,
+        ),
+        (
+            "printf of large values",
+            billion,
+            format!(
+                "SELECT printf('{}', {}) FROM big",
+                "%d".repeat(12),
+                many("v", 12)
+            ),
+            12,
+        ),
+        // 50,000 conversions, one look in 1024.
+        (
+            "printf",
+            billion,
+            "SELECT printf(replace(printf('%.*c', 50000, '~'), '~', '%d'))".to_owned(),
+            45,
+        ),
+        (
+            "strftime",
+            billion,
+            "SELECT strftime(replace(printf('%.*c', 50000, '~'), '~', '%j'), 0)".to_owned(),
+            45,
+        ),
+        // 40 records of 100 kB: some 150 comparisons, a look for each.
+        (
+            "a sort of long records",
+            billion,
+            "SELECT i FROM long ORDER BY v".to_owned(),
+            80,
+        ),
+        (
+            "a sort of long records, in a file",
+            billion,
+            "SELECT i FROM long ORDER BY v".to_owned(),
+            55,
+        ),
+        (
+            "large values: keys searched",
+            billion,
+            "SELECT count(DISTINCT v) FROM long".to_owned(),
+            50,
+        ),
         // Few opcodes, each on 1 MB: counted by bytes, a look each 65 MB.
         (
             "large values: functions",
@@ -485,6 +696,60 @@ fn places() -> Vec<(&'static str, i32, String, u64)> {
             format!("SELECT {} FROM big", many("v = v || ''", 300)),
             9,
         ),
+        (
+            "large values: a cast",
+            1000,
+            format!("SELECT {} FROM big", many("CAST(v AS REAL)", 300)),
+            4,
+        ),
+        (
+            "large values: arithmetic",
+            1000,
+            format!("SELECT {} FROM big", many("v % 2", 300)),
+            4,
+        ),
+        (
+            "large values: bits",
+            1000,
+            format!("SELECT {} FROM big", many("~v", 300)),
+            4,
+        ),
+        (
+            "large values: two and two bits",
+            1000,
+            format!("SELECT {} FROM big", many("v | 2", 300)),
+            4,
+        ),
+        (
+            "large values: a truth",
+            1000,
+            format!("SELECT {} FROM big", many("NOT v", 300)),
+            4,
+        ),
+        (
+            "large values: another",
+            1000,
+            format!("SELECT {} FROM big", many("v IS TRUE", 300)),
+            4,
+        ),
+        (
+            "large values: two truths",
+            1000,
+            format!("SELECT {} FROM big", many("(v AND v)", 300)),
+            8,
+        ),
+        (
+            "large values: a step of an aggregate",
+            1000,
+            "SELECT sum(printf('%.*c', 1000000, 'a')) FROM (SELECT 1 FROM t LIMIT 1000)".to_owned(),
+            14,
+        ),
+        (
+            "large values: a column",
+            1000,
+            "SELECT v FROM (SELECT 1 FROM t LIMIT 1000) CROSS JOIN big".to_owned(),
+            14,
+        ),
     ]
 }
 
@@ -496,8 +761,8 @@ fn places() -> Vec<(&'static str, i32, String, u64)> {
 fn each_place_looks() {
     let unchanged = option_env!("WASMKEEP_UPSTREAM_SQLITE") == Some("1");
     let mut c = places_db();
-    c.execute_batch("PRAGMA temp_store = memory").unwrap();
     let looks = Arc::new(AtomicU64::new(0));
+    let mut wrong = Vec::new();
     let watch = |c: &mut Connection, period: i32| {
         let l = Arc::clone(&looks);
         c.progress_handler(
@@ -510,6 +775,13 @@ fn each_place_looks() {
         .unwrap();
     };
     for (place, period, sql, at_least) in places() {
+        // In a file, a run of a sort for each record of 100 kB or so.
+        let (store, pages) = match place.ends_with("in a file") {
+            true => ("file", 10),
+            false => ("memory", -2000),
+        };
+        c.pragma_update(None, "temp_store", store).unwrap();
+        c.pragma_update(None, "cache_size", pages).unwrap();
         watch(&mut c, period);
         looks.store(0, Ordering::Relaxed);
         let ran = c.prepare(&sql).and_then(|mut s| {
@@ -523,12 +795,15 @@ fn each_place_looks() {
             assert!(e.to_string().contains("too many FROM"), "{place}: {e}");
         }
         println!("{place}: {n} looks, at least {at_least} asked");
-        assert_eq!(
-            n >= at_least,
-            !unchanged,
-            "{place}: {n} looks, {at_least} asked, built unchanged: {unchanged}"
-        );
+        if (n >= at_least) == unchanged {
+            wrong.push(format!("{place}: {n} looks, {at_least} asked"));
+        }
     }
+    assert!(
+        wrong.is_empty(),
+        "built unchanged: {unchanged}\n{}",
+        wrong.join("\n")
+    );
 }
 
 fn memory_used() -> i64 {
@@ -545,12 +820,6 @@ fn a_stop_in_each_place_is_answered_and_frees_all() {
     if as_published() {
         return;
     }
-    let run = |c: &Connection, sql: &str| -> rusqlite::Result<()> {
-        let mut statement = c.prepare(sql)?;
-        let mut rows = statement.query([])?;
-        while rows.next()?.is_some() {}
-        Ok(())
-    };
     // What SQLite keeps for the process is there from here on.
     drop(places_db());
     let before = memory_used();
@@ -565,21 +834,33 @@ fn a_stop_in_each_place_is_answered_and_frees_all() {
             // The deepest views are more tables than a join may have.
             let sql = &sql.replace("FROM v9", "FROM v5");
             let looks = Arc::new(AtomicU64::new(0));
-            let mut stop_at = |at: u64| {
+            let mut stop_at = |at: u64, once: bool| {
                 let n = Arc::clone(&looks);
                 n.store(0, Ordering::Relaxed);
-                let look = move || n.fetch_add(1, Ordering::Relaxed) >= at;
+                let look = move || match n.fetch_add(1, Ordering::Relaxed) {
+                    n if once => n == at,
+                    n => n >= at,
+                };
                 c.progress_handler(*period, Some(look)).unwrap();
-                run(&c, sql)
+                rows_of(&c, sql).map_err(|(_, e)| e)
             };
             // Twice: the first finds out the columns of the views.
-            stop_at(u64::MAX).unwrap();
-            let whole = stop_at(u64::MAX);
+            stop_at(u64::MAX, false).unwrap();
+            let whole = stop_at(u64::MAX, false);
             let n = looks.load(Ordering::Relaxed);
-            whole.unwrap();
+            let whole = whole.unwrap();
             assert!(n > 0, "{place}");
-            for at in (0..n).step_by(usize::try_from(n / 20).unwrap().max(1)) {
-                let ran = stop_at(at);
+            for at in (0..n).step_by(usize::try_from(n / 10).unwrap().max(1)) {
+                // Said once: the answer is that it was stopped, or all of it.
+                match stop_at(at, true) {
+                    Ok(all) => assert!(all == whole, "{place}, {temp_store}: once at {at}"),
+                    Err(e) => assert_eq!(
+                        e.sqlite_error_code(),
+                        Some(ErrorCode::OperationInterrupted),
+                        "{place}, {temp_store}: once at {at} of {n}: {e}"
+                    ),
+                }
+                let ran = stop_at(at, false);
                 let hit = looks.load(Ordering::Relaxed);
                 let Err(err) = ran else {
                     panic!("{place}, {temp_store}: look {at} of {n} not answered ({hit})");
@@ -599,6 +880,240 @@ fn a_stop_in_each_place_is_answered_and_frees_all() {
         c.close().unwrap();
         assert_eq!(memory_used(), before, "{temp_store}: after the close");
     }
+}
+
+/// What is written here takes long in one opcode: pages given back, in a table
+/// of many, of an index and of long values, and the words of a long text.
+fn cleared_db() -> Db {
+    let db = open_with("memory");
+    db.c.execute_batch(
+        "CREATE TABLE wide (id INTEGER PRIMARY KEY, v, x);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1500)
+             INSERT INTO wide SELECT i, printf('%.*c', 2000, 'a') || i, i % 7 FROM n;
+         INSERT INTO wide (v) VALUES (printf('%.*c', 1000000, 'b')), (printf('%.*c', 1000000, 'c'));
+         CREATE INDEX wv ON wide (v);
+         CREATE TABLE text (words);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 30000)
+             INSERT INTO text SELECT group_concat('w' || (i * 7919 % 100003), ' ') FROM n;",
+    )
+    .unwrap();
+    db
+}
+
+/// A statement, and the looks it takes at least between its opcodes.
+const LONG_WRITES: &[(&str, u64)] = &[
+    ("DELETE FROM wide", 20),
+    ("DROP TABLE wide", 20),
+    ("DROP INDEX wv", 10),
+    ("DELETE FROM wide WHERE id > 1400", 4),
+    ("UPDATE wide SET v = 'short' WHERE id > 1400", 4),
+    ("REPLACE INTO wide (id, v) VALUES (1501, 'short')", 2),
+    ("UPDATE wide SET x = 9 WHERE id = 1501", 1),
+    ("INSERT INTO f SELECT words FROM text", 50),
+    (
+        "INSERT INTO f VALUES ('last'), ((SELECT words FROM text)), ('first')",
+        50,
+    ),
+    ("INSERT INTO g SELECT words FROM text", 20),
+    // A table made for the statement is cleared for each row of `p`.
+    (
+        "INSERT INTO log SELECT (SELECT count(*) FROM (SELECT DISTINCT v, p.id FROM wide)), 1
+         FROM p WHERE id < 4",
+        10,
+    ),
+];
+
+/// Of `dump`, which these tables make long, its length and a sum.
+fn digest(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// What a query answers, its error if it has one, as one number.
+fn hash(c: &Connection, sql: &str) -> u64 {
+    match rows_of(c, sql) {
+        Ok(all) => digest(&all),
+        Err((mut all, e)) => {
+            all.extend_from_slice(e.to_string().as_bytes());
+            digest(&all)
+        }
+    }
+}
+
+/// Every value of the rows of a query, or those before its error.
+fn rows_of(c: &Connection, sql: &str) -> Result<Vec<u8>, (Vec<u8>, rusqlite::Error)> {
+    use rusqlite::types::ValueRef as R;
+    let mut all = Vec::new();
+    let mut read = || -> rusqlite::Result<()> {
+        let mut statement = c.prepare(sql)?;
+        let width = statement.column_count();
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            for i in 0..width {
+                match row.get_ref(i)? {
+                    R::Text(t) => all.extend_from_slice(t),
+                    R::Blob(b) => all.extend_from_slice(b),
+                    other => all.extend_from_slice(format!("{other:?}").as_bytes()),
+                }
+                all.push(0);
+            }
+        }
+        Ok(())
+    };
+    match read() {
+        Ok(()) => Ok(all),
+        Err(e) => Err((all, e)),
+    }
+}
+
+#[test]
+fn a_long_write_that_is_stopped_changes_nothing() {
+    if as_published() {
+        return;
+    }
+    let mut wrong = Vec::new();
+    for &(sql, at_least) in LONG_WRITES {
+        let mut db = cleared_db();
+        let before = digest(dump(&db.c).as_bytes());
+        // Only the looks of the places themselves: no period ends.
+        let period = 1_000_000_000;
+        let n = Arc::new(AtomicU64::new(0));
+        let stop_at = |db: &mut Db, at: u64, once: bool| {
+            n.store(0, Ordering::Relaxed);
+            let n = Arc::clone(&n);
+            let look = move || match n.fetch_add(1, Ordering::Relaxed) {
+                n if once => n == at,
+                n => n >= at,
+            };
+            db.c.progress_handler(period, Some(look)).unwrap();
+        };
+        stop_at(&mut db, u64::MAX, false);
+        db.c.execute_batch("BEGIN").unwrap();
+        db.c.execute_batch(sql).unwrap();
+        // fts writes the words of the last row at the commit or a savepoint.
+        db.c.execute_batch("SAVEPOINT s").unwrap();
+        let looks = n.load(Ordering::Relaxed);
+        db.c.execute_batch("ROLLBACK").unwrap();
+        println!("{sql}: {looks} looks, at least {at_least} asked");
+        if looks < at_least {
+            wrong.push(format!("{sql}: {looks} looks, {at_least} asked"));
+            continue;
+        }
+        for (in_transaction, once) in [(false, false), (true, false), (true, true)] {
+            for at in (0..looks).step_by(usize::try_from(looks / 5).unwrap().max(1)) {
+                let what = format!(
+                    "{sql}: look {at} of {looks}, transaction {in_transaction}, once {once}"
+                );
+                if in_transaction {
+                    db.c.execute_batch("BEGIN; INSERT INTO log (x) VALUES ('mine'); SAVEPOINT s")
+                        .unwrap();
+                }
+                stop_at(&mut db, at, once);
+                let mut ran = db.c.execute_batch(sql);
+                if in_transaction && ran.is_ok() {
+                    ran = db.c.execute_batch("COMMIT");
+                }
+                let asked = n.load(Ordering::Relaxed);
+                stop_at(&mut db, u64::MAX, false);
+                let Err(err) = ran else {
+                    // A page kept from the time before saves a look or so.
+                    assert!(asked <= at && at + 12 >= looks, "{what}: {asked}");
+                    db = cleared_db();
+                    continue;
+                };
+                assert_eq!(
+                    err.sqlite_error_code(),
+                    Some(ErrorCode::OperationInterrupted),
+                    "{what}: {err}"
+                );
+                assert!(once || asked <= at + 4, "{what}: looked {asked} times");
+                if !db.c.is_autocommit() {
+                    db.c.execute_batch("ROLLBACK").unwrap();
+                }
+                assert_eq!(digest(dump(&db.c).as_bytes()), before, "{what}");
+                let whole = "PRAGMA integrity_check";
+                let whole: String = db.c.query_row(whole, [], |r| r.get(0)).unwrap();
+                assert_eq!(whole, "ok", "{what}");
+            }
+        }
+        // What was stopped can be done after it.
+        db.c.execute_batch(sql).unwrap();
+        db.c.execute_batch(
+            "INSERT INTO f(f) VALUES ('integrity-check');
+             INSERT INTO g(g) VALUES ('integrity-check');",
+        )
+        .unwrap();
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What a query or a write gives, as one number. The numbers are those of
+/// SQLite as published (`WASMKEEP_UPSTREAM_SQLITE=1` runs the same test).
+#[test]
+fn what_is_not_stopped_gives_what_sqlite_gives() {
+    let c = places_db();
+    let mut got = Vec::new();
+    for (place, _, sql, _) in places() {
+        // No query of the views gives an answer.
+        if place != "expanding views" {
+            got.push((place.to_owned(), hash(&c, &sql)));
+        }
+    }
+    for sql in [
+        "SELECT json_valid(a || ']') || json_error_position(a || ']') FROM d",
+        "SELECT json(a || ']') FROM d",
+        "SELECT json_error_position(substr(o, 1, 1200000)) FROM d",
+        "SELECT json_valid(substr(ab, 1, 500000), 8) FROM d",
+        "SELECT json_set(o, '$.k149999', 1, '$.new', json('[1]')) FROM d",
+        "SELECT json_insert(a, '$[#]', jsonb(o)) FROM d",
+        "SELECT json_object('a', jsonb(a), 'b', json(o)) FROM d",
+        "SELECT json_object('a', v, x'00', v) FROM big",
+        "SELECT json_group_array(json(v)) FROM (SELECT a v FROM d UNION ALL SELECT o FROM d)",
+        "SELECT json_extract(a, '$[1]', '$[149999]', 'wrong') FROM d",
+        "SELECT count(*), sum(octet_length(fullkey)) FROM d, json_tree(d.o)",
+        "SELECT v || i FROM long ORDER BY v COLLATE NOCASE DESC, i",
+        "SELECT group_concat(i) FROM (SELECT i FROM long GROUP BY v)",
+        "SELECT concat_ws('-', a, NULL, o, '') FROM d",
+    ] {
+        got.push((sql.to_owned(), hash(&c, sql)));
+    }
+    // Too large, by more or less than the eight times of which no more is made.
+    c.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 1_500_000)
+        .unwrap();
+    for n in [2, 20] {
+        let many = vec!["v"; n].join(", ");
+        for f in ["json_array", "jsonb_array", "concat"] {
+            let sql = format!("SELECT {f}({many}) FROM big");
+            got.push((format!("{f} of {n}"), hash(&c, &sql)));
+        }
+    }
+    let db = cleared_db();
+    for &(sql, _) in LONG_WRITES {
+        db.c.execute_batch("BEGIN").unwrap();
+        db.c.execute_batch(sql).unwrap();
+        let all = dump(&db.c);
+        let found = hash(
+            &db.c,
+            "SELECT rowid FROM f('w79* OR first') UNION ALL
+            SELECT rowid FROM g WHERE g MATCH 'w79* OR w1'",
+        );
+        db.c.execute_batch("ROLLBACK").unwrap();
+        got.push((sql.to_owned(), digest(all.as_bytes()) ^ found));
+    }
+    let got: Vec<String> = got
+        .iter()
+        .map(|(what, n)| {
+            let words: Vec<&str> = what.split_whitespace().collect();
+            format!("{n:016x} {}", words.join(" "))
+        })
+        .collect();
+    let want = include_str!("sqlite_results.txt");
+    assert!(
+        got.iter().map(String::as_str).eq(want.lines()),
+        "{}",
+        got.join("\n")
+    );
 }
 
 /// A `COMMIT` that is stopped, with what fts4 and fts5 write only then and a
