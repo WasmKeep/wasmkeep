@@ -1135,7 +1135,7 @@ is not built. Never on a pull request.
 
 The second half of the proof is a three-node cluster on a real bucket:
 `0.8.1` to `0.9.0` one node at a time under a held room load (the load
-of [the 0.8.0 measurement](../about/benchmarks.md#a-big-room-on-three-nodes-080),
+of [the 0.8.0 measurement](../about/measurements.md#a-big-room-on-three-nodes-080),
 with default placement), with no gap and no repeat for any client and
 each node serving within 60 s of its stop; the window after the last
 node within the same limits as before the first (the window the `0.8.1`

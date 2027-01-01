@@ -300,8 +300,9 @@ back what the witness holds.
 ### What peer-held writes can lose
 
 - **Both nodes lost together.** If their disks are gone too, you lose the writes
-  that are not uploaded yet: at most 4 MiB and 2 seconds for each actor. The
-  actor answers `503` until the witness comes back with its data directory, or
+  that are not uploaded yet: for each actor at most 4 MiB, and at most what it
+  wrote within 2 seconds. They can be some seconds older than that if an upload
+  was stuck. The actor answers `503` until the witness comes back with its data directory, or
   until an operator [gives those writes
   up](../operate/cluster-operations.md#an-actor-that-waits-for-its-witness).
 - **Two nodes on one machine count as one.** WasmKeep does not know that they

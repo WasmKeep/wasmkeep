@@ -1,7 +1,7 @@
 # Why a restore's read gets slower: the plan
 
 Written before any run. In the
-[two hours on 0.18.2](../../../docs/about/benchmarks.md#two-hours-on-0182-killing-a-node-every-three-minutes)
+[two hours on 0.18.2](../../../docs/about/benchmarks.md#when-a-server-dies)
 one read of a restore took 34 ms at the first kill and about 90 ms after an
 hour, and failovers went from 16 to 22 s. This is a measurement, not a pass or
 fail test. It ends in one sentence that names the cause: the bucket, the link,

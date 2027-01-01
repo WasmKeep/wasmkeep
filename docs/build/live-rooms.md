@@ -260,5 +260,5 @@ longer has messages that you showed: remove them from the page. `openRoom` and
 
 The largest test had 6,000 clients, 10 messages a second and three nodes. The
 p99 was under one second, with no message missed or repeated, in one run on
-[0.10.0](../about/benchmarks.md#a-big-room-on-three-nodes-0100). A node that dies
+[0.10.0](../about/measurements.md#a-big-room-on-three-nodes-0100). A node that dies
 and 10,000 clients were not tested.

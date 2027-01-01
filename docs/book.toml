@@ -23,5 +23,5 @@ level = 0
 "adr" = { enable = false }
 "protocols" = { enable = false }
 "about/releasing.md" = { enable = false }
-"about/benchmarks.md" = { enable = false }
+"about/measurements.md" = { enable = false }
 "changelog" = { enable = false }

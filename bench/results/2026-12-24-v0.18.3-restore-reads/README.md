@@ -81,7 +81,7 @@ explained.
 
 - A failover under this load costs 15 s until the dead node is given up, then the
   stall, then the reads. The stall is the part that grew from 16 to 22 s in the
-  [run on 0.18.2](../../../docs/about/benchmarks.md#two-hours-on-0182-killing-a-node-every-three-minutes).
+  [run on 0.18.2](../../../docs/about/benchmarks.md#when-a-server-dies).
 - A shorter `--history-retention-secs` shortens it, at the price of a shorter way
   back. **Not on 0.18.4 with a `peer-held` class:** see below.
 - Listing only from the newest snapshot on, or reading while the listing goes on,

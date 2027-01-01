@@ -1113,7 +1113,7 @@ An archive has another layout. Never start a node on it.
 `./scripts/check.sh --s3` runs `scripts/drills/backup-restore.sh`: it backs up a
 small cluster under writes, restores it elsewhere, and checks that every durable
 write confirmed before the backup is there. [Its
-times](../about/benchmarks.md#a-restore-drill-against-a-real-bucket) on a real
+times](../about/measurements.md#a-restore-drill-against-a-real-bucket) on a real
 bucket are in the benchmarks. It tests its own small app, not yours, and no
 secrets.
 

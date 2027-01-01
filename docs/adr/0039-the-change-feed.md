@@ -7,7 +7,7 @@
   `--every` is not built, and a PostgreSQL target was added. Slice F6, the listing measured
   at 100,000 actors, ran on 2026-11-18: 51.4 s a poll at rest with 2
   history objects per actor
-  ([benchmarks](../about/benchmarks.md#the-change-feed-at-100000-actors)); a
+  ([benchmarks](../about/measurements.md#the-change-feed-at-100000-actors)); a
   large history lists for minutes, and parallel listing is the follow-up.
 - Date: 2026-11-17
 - Milestone: [Next](../../ROADMAP.md#next), `0.6.0`, fourth item

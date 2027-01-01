@@ -76,7 +76,7 @@ answers its caller before the upload, but the actor itself waits, so:
 - **A busy actor makes about 17 writing events a second against a real
   bucket** (derived: one event per round trip; the durable write's
   measured p50 next to the bucket is 47 to 62 ms in the
-  [soaks](../about/benchmarks.md#three-nodes-against-a-real-bucket), 57 ms in
+  [soaks](../about/benchmarks.md#when-a-server-dies), 57 ms in
   the 12-hour node-lease run, which gives about 17). Its
   plain writes go no faster than its durable ones.
 - **One PUT per writing event** (measured: 1.03 PUTs per durable write

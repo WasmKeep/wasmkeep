@@ -15,7 +15,7 @@ quickly, and nobody is told "saved" too early
 
 | Step | Good for | What it takes |
 | --- | --- | --- |
-| **Alpha** (now) | Side projects, internal tools, staging | Done: published [kill tests](docs/about/benchmarks.md#three-nodes-against-a-real-bucket), where servers die under load and no confirmed durable write is lost |
+| **Alpha** (now) | Side projects, internal tools, staging | Done: published [kill tests](docs/about/benchmarks.md#when-a-server-dies), where servers die under load and no confirmed durable write is lost |
 | **Beta** (next) | Real applications, with backups | Safe partial restores of sharded maps. SQL limits inside a row and a sort. A kill test for each minor release that changes how data is saved, copied or moved, and one on AWS S3. Weeks of use by applications |
 | **1.0** | Production | Compatible from release to release. Upgrades one node at a time within 1.x. Months of real use. A security review by someone outside the project. A promise on how long a version gets fixes |
 

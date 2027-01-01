@@ -35,7 +35,7 @@ In a cluster, also:
   ([load balancer and firewall](front-door.md)).
 - **The same region as the bucket.** Each durable write waits for the bucket: 54
   ms from next to it, 587 ms from a distant desktop, in
-  [our tests](../about/benchmarks.md#three-nodes-against-a-real-bucket).
+  [our tests](../about/benchmarks.md#when-a-server-dies).
 
 You do not need to change the system's setting for transparent huge pages.
 WasmKeep turns them off for itself.

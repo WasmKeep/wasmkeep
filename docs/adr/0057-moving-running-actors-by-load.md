@@ -324,7 +324,7 @@ without an operator.
   acquisition and the restore: a flush, a release, an acquisition and
   the restore's reads, so about four to six waits on the bucket, 0.3 to
   0.5 s when each is at its p50 *(derived from the durable-write figures
-  of [benchmarks](../about/benchmarks.md#three-nodes-against-a-real-bucket),
+  of [benchmarks](../about/benchmarks.md#when-a-server-dies),
   not measured)*. That is for a small database: the restore reads the
   actor's snapshot and its segments, so the wait grows with its size,
   and cell L1 measures it. It can be answered `503` with `Retry-After`, as during

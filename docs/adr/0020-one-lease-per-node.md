@@ -26,7 +26,7 @@ Before this record, every actor in memory held a lease of its own and renewed it
 every 3.3 s with a conditional PUT.
 
 In the 30-minute soak against R2
-([benchmarks](../about/benchmarks.md#three-nodes-against-a-real-bucket)), Cloudflare
+([benchmarks](../about/benchmarks.md#when-a-server-dies)), Cloudflare
 counted 47,083 PUTs
 ([requests](../../bench/results/2026-11-07-0f2986f-soak-r2-requests.csv)). About
 23,000 of them were renewals of 60 busy actors: more than the 21,260 writes that
@@ -146,16 +146,16 @@ Rejected later:
 | Failover, actor writable again | median 18.2 s, before 17.0 s; p99 24.4 s; worst 89.6 s, most of it one slow restore |
 | Alternating blocks of 30 minutes, same night | Node leases made 27 % fewer writes than per-actor leases, and durable writes had a p99 about 1.7 times as high: a cost of that build, not of the bucket. Where it lies was left open. |
 
-All are in [benchmarks](../about/benchmarks.md#three-nodes-against-a-real-bucket).
+All are in [benchmarks](../about/benchmarks.md#when-a-server-dies).
 
 Later changes, each on its own:
 
 | Change | Result |
 | --- | --- |
 | Fewer listings, three nodes | 0.033 LIST/s per node, before 0.33; GETs unchanged at 1.0 |
-| One read per process, two apps on three processes | 2.0 GET/s, before 4.0 (by the model of [the requests at rest](../about/benchmarks.md#bucket-requests-at-rest)) |
+| One read per process, two apps on three processes | 2.0 GET/s, before 4.0 (by the model of [the requests at rest](../about/measurements.md#bucket-requests-at-rest)) |
 | Restart after a complete stop, one app, bucket 30 ms away | 2.1 s, before 19.6 s ([file](../../bench/results/2026-12-24-17d2f893-restart-one-node.csv)) |
-| The same in a cluster of three, bucket 90 ms away | 4.1 s, before 19.7 s ([benchmarks](../about/benchmarks.md#restarting-a-node-of-three)) |
+| The same in a cluster of three, bucket 90 ms away | 4.1 s, before 19.7 s ([benchmarks](../about/measurements.md#restarting-a-node-of-three)) |
 
 ## Consequences
 

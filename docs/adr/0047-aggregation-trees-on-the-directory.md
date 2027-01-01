@@ -56,7 +56,7 @@ platform gives, and what this record must work within:
 - A front has no memory between requests, so it cannot keep a lookup
   (ADR 0040, open question 5).
 - A durable write on three VPS (one node per OVH VPS-2, 4 vCPU, 8 GB) takes 54 to 79 ms at p50 and
-  0.4 to 1 s at p99 ([benchmarks](../about/benchmarks.md#three-nodes-against-a-real-bucket)).
+  0.4 to 1 s at p99 ([benchmarks](../about/benchmarks.md#when-a-server-dies)).
 
 ## Decision
 

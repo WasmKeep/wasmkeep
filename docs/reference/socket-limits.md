@@ -131,4 +131,4 @@ it goes idle.
 
 The last two work only on Linux with glibc. Their effect was measured on a
 workstation, not yet on servers: see the
-[benchmark](../about/benchmarks.md#local-room-memory-recovery).
+[benchmark](../about/measurements.md#local-room-memory-recovery).

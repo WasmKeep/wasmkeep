@@ -7,6 +7,11 @@ the command line.
 
 ## Unreleased
 
+- **Backup and restore are safer.** A second restore no longer undoes the first in silence, a restore into another place no longer replaces code and secrets that are there, and `backup prune` always keeps the newest backups that can be restored.
+- **Before you upgrade, look at your scripts:** `actor accept-loss` without a terminal needs `--yes`, and a restore without `--run` refuses an undo run.
+- **Files that a node creates in its data directory are private to its user,** whatever the umask. SQL that a component runs while it starts can no longer spill over into the first event.
+- **New docs and README:** a quickstart of five minutes, code first, and four more example apps in TypeScript.
+
 [Full notes](docs/changelog/unreleased.md)
 
 ## 0.31

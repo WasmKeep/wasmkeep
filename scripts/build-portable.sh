@@ -8,7 +8,7 @@
 #                                        Debian 10, Ubuntu 20.04 and later)
 #   scripts/build-portable.sh musl       static musl (Alpine): runs anywhere,
 #                                        but measured 2.3x the CPU per request
-#                                        (docs/about/benchmarks.md#portable-builds)
+#                                        (docs/about/measurements.md#portable-builds)
 #
 # The binary is for the build machine's architecture (x86_64 or aarch64):
 # the release workflow runs it once on each.
