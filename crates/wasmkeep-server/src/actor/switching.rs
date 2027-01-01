@@ -37,6 +37,9 @@ const NAMED_AFTER: Duration = Duration::from_secs(10);
 /// How long the events of an actor that left its mode wait for the bucket to hold its writes,
 /// before its sockets are closed.
 const FIRST_FLUSH: Duration = Duration::from_secs(5);
+/// How long a job waits for a place in the actor's queue. It is the next to get one, so a
+/// queue that is never empty lets it in once an event ends, however busy the actor is.
+const QUEUE_PLACE: Duration = Duration::from_secs(60);
 /// Between an attempt to leave a mode that ended without the release, and the next.
 const PAUSE: Duration = Duration::from_secs(20);
 
@@ -212,20 +215,33 @@ fn is_of_another_mode(inner: &ServiceInner, address: &ActorAddress) -> bool {
         .is_some_and(|c| c.writes != crate::apps::Writes::PeerHeld)
 }
 
-/// Whether the bucket holds what the actor has written, within [`FIRST_FLUSH`]. Looked at in
-/// the actor's queue, with its sockets open. A failed upload counts as done: the hold is given
-/// up by what comes next.
-async fn is_in_the_bucket(inner: &Arc<ServiceInner>, address: &ActorAddress) -> bool {
-    let mailboxes = &inner.mailboxes;
-    let looked = mailboxes.submit_if_resident(address, |state: &mut ActorState| {
-        Box::pin(state.backlog_is_in_the_bucket())
-    });
+/// Whether the actor can be let go now, looked at in its queue with its sockets open: it is
+/// held, and the bucket has what it wrote, within [`FIRST_FLUSH`]. A failed upload counts as
+/// done: the hold is given up by what comes next.
+async fn is_ready(inner: &Arc<ServiceInner>, address: &ActorAddress) -> bool {
+    let looked = inner.mailboxes.submit_if_resident_within(
+        address,
+        QUEUE_PLACE,
+        |state: &mut ActorState| {
+            Box::pin(async move {
+                if !state.backlog_is_in_the_bucket().await {
+                    return false;
+                }
+                let held = state.held.as_ref().is_some_and(Held::is_valid);
+                if !held && state.held.is_some() {
+                    let reason = state.invalid_hold_reason();
+                    state.drop_hold(reason);
+                }
+                held
+            })
+        },
+    );
     looked.await.unwrap_or(false)
 }
 
 /// One attempt: the actor's sockets first, if it has any, then the job in its queue. It ends
-/// without the release, and says `false`, if a socket opened meanwhile, if the queue is full,
-/// or if a flush took too long.
+/// without the release, and says `false`, if a socket opened meanwhile, if its queue had no
+/// place for so long, or if a flush took too long.
 async fn let_go(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
@@ -240,47 +256,36 @@ async fn let_go(
         };
         still && !inner.mailboxes.is_closed()
     };
-    if why == Why::OldMode && !is_in_the_bucket(inner, address).await {
+    let Some(pin) = inner.mailboxes.pin(address) else {
+        return false;
+    };
+    let keep: Keep = Arc::new(pin);
+    let has_sockets = || inner.sockets.reserved_by(address) > 0;
+    if (why == Why::OldMode || has_sockets()) && !is_ready(inner, address).await {
         return !goes_on();
+    }
+    // It may have changed back during that wait.
+    if !goes_on() {
+        return true;
     }
     // As before a move: until the job has run, a client that connects again at once gets `503`
     // with a wait.
     let mut _closing = None;
-    let keep: Keep = if inner.sockets.reserved_by(address) > 0 {
-        let Some((pin, look)) = moving::look_held(inner, address) else {
-            return false;
-        };
-        let moving::Pinned::Held(pin) = moving::Pinned::of(pin, look.await) else {
-            return false;
-        };
+    if has_sockets() {
         _closing = Some(inner.rebalance.mark_closing(address));
-        let keep: Keep = pin;
         let closed = moving::close_sockets_and_wait(inner, address, &keep, CLOSES, goes_on).await;
         if closed.1 == moving::Closes::CalledOff {
             return true;
         }
-        keep
-    } else {
-        let Some(pin) = inner.mailboxes.pin(address) else {
-            return false;
-        };
-        Arc::new(pin)
-    };
+    }
     if !goes_on() {
         return true;
     }
-    // Never given up: a job that runs late finds what there is to do.
-    let claim = Arc::new(moving::Claim::default());
-    let (job_keep, job_claim) = (Arc::clone(&keep), Arc::clone(&claim));
-    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (job_done, job_inner) = (Arc::clone(&done), Arc::downgrade(inner));
-    moving::submit_claimed(
-        &inner.mailboxes,
-        &inner.sockets,
+    // Never given up once it is queued: a job that runs late finds what there is to do.
+    let (job_keep, job_inner) = (Arc::clone(&keep), Arc::downgrade(inner));
+    let job = inner.mailboxes.submit_if_resident_within(
         address,
-        keep,
-        Duration::MAX,
-        &claim,
+        QUEUE_PLACE,
         move |state: &mut ActorState| {
             Box::pin(async move {
                 // The class as it is now: no event may have run since it changed back.
@@ -288,20 +293,21 @@ async fn let_go(
                     && job_inner
                         .upgrade()
                         .is_none_or(|inner| !is_of_another_mode(&inner, &state.address));
-                if job_claim.claim() {
-                    let let_go = called_off || state.let_go(why).await;
-                    job_done.store(let_go, std::sync::atomic::Ordering::Release);
-                }
+                let done = called_off || state.let_go(why).await;
                 state.sockets.keep_closing(&state.address, &job_keep);
+                done
             })
         },
-    )
-    .await;
-    done.load(std::sync::atomic::Ordering::Acquire)
+    );
+    job.await.unwrap_or_else(|_| {
+        // The slots that are still closing keep the actor.
+        inner.sockets.keep_closing(address, &keep);
+        false
+    })
 }
 
 impl ActorState {
-    /// See [`is_in_the_bucket`].
+    /// See [`is_ready`].
     async fn backlog_is_in_the_bucket(&mut self) -> bool {
         if !self.in_a_mode_it_left() {
             return true;

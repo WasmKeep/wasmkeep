@@ -342,6 +342,62 @@ async fn no_event_runs_without_a_gate_once_its_class_is_gated() {
     .await;
 }
 
+/// The same under a hold from before the app went by its ownership records, which cannot
+/// gate and is to run strict meanwhile: batched, it would promise less than either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_event_of_a_gated_class_runs_batched_under_a_hold_that_cannot_gate() {
+    let f = fixture().await;
+    let gated = Arc::clone(&f.gated);
+    let address = ActorAddress::new("t", "c", "cannot").unwrap();
+    f.mailboxes
+        .submit(&address, move |s: &mut ActorState| {
+            Box::pin(async move {
+                restored_as(s, Writes::Batched).await;
+                s.held.as_mut().unwrap().cannot_gate();
+                let mut class = (*s.class).clone();
+                class.writes = Writes::Gated;
+                s.class = Arc::new(class);
+                gated.open.send_replace(false);
+                write(s).await;
+                capture(s).await;
+                let soon = tokio::time::Instant::now() + Duration::from_millis(200);
+                let refused = s.switch_writes_by(Some(soon)).await;
+                assert!(refused.is_err(), "the event runs batched");
+                assert!(s.activation_interrupted, "told to come back");
+                gated.open.send_replace(true);
+                s.switch_writes().await.unwrap();
+                assert_eq!(s.held.as_ref().unwrap().writes(), Writes::Strict);
+            })
+        })
+        .await
+        .unwrap();
+    f.mailboxes.hibernate(&address);
+}
+
+/// A delete that fails before its reset is written: what waits for the reset would wait for
+/// as long as the hold lives, so the actor is given up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_that_cannot_begin_leaves_nobody_waiting_for_its_reset() {
+    let f = fixture().await;
+    on_gated(&f, "undeleted", move |s, gate| {
+        Box::pin(async move {
+            let db = s.db.as_mut().unwrap();
+            db.set_meta(super::BLOB_INCARNATION_KEY, "no id of ours")
+                .unwrap();
+            gate.deleting();
+            let mut told = Box::pin(gate.wait(gate.position()));
+            assert!(s.delete_recorded(None, None, false).await.is_err());
+            let told = tokio::time::timeout(Duration::from_secs(5), &mut told).await;
+            assert!(
+                told.expect("it waits for a reset that never comes")
+                    .is_err()
+            );
+            assert!(s.held.is_none() && s.db.is_none());
+        })
+    })
+    .await;
+}
+
 /// The other way the hold keeps its gate for that event, which promises more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_event_keeps_its_gate_when_the_flush_before_another_mode_is_slow() {

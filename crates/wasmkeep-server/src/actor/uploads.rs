@@ -1497,7 +1497,8 @@ impl ActorState {
                 self.abandon("replication stopped before switching to strict writes");
                 Err(format!("{REPLICATION_STOPPED} before switching modes"))
             }
-            None if want == crate::apps::Writes::Gated => {
+            // Also where the hold can only run strict for it ([`Held::mode_for`]).
+            None if self.class.writes == crate::apps::Writes::Gated => {
                 self.activation_interrupted = true;
                 Err("the class holds back what its writes are behind (writes = \"gated\") from this deploy on, and the actor's earlier writes are not in the bucket yet: not run, try again".into())
             }

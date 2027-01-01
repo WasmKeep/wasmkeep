@@ -470,6 +470,61 @@ impl<S: Send + 'static> Mailboxes<S> {
         }
     }
 
+    /// [`Self::submit_if_resident`], which waits at most `limit` for a place if the queue is
+    /// full: first come, first served among those who wait, and before any job that comes
+    /// while they do. For work that has to get through to an actor whose queue never empties.
+    pub fn submit_if_resident_within<T, F>(
+        &self,
+        address: &ActorAddress,
+        limit: Duration,
+        job: F,
+    ) -> impl Future<Output = Result<T, MailboxError>> + Send + 'static
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut S) -> BoxFuture<'a, T> + Send + 'static,
+    {
+        let (reply, answer) = oneshot::channel::<Result<T, MailboxError>>();
+        let job: Job<S> = Box::new(move |state| {
+            Box::pin(async move {
+                let result = match state {
+                    Ok(state) => Ok(job(state).await),
+                    Err(e) => Err(e),
+                };
+                let _ = reply.send(result);
+            })
+        });
+        let queue = {
+            let actors = lock(&self.inner);
+            if *self.inner.closed.borrow() {
+                Err(MailboxError::Closed(address.clone()))
+            } else {
+                match actors.get(address) {
+                    Some(entry) => match entry.tx.try_send(job) {
+                        Ok(()) => Ok(None),
+                        Err(mpsc::error::TrySendError::Full(job)) => {
+                            Ok(Some((entry.tx.clone(), job)))
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            Err(MailboxError::Gone(address.clone()))
+                        }
+                    },
+                    None => Err(MailboxError::Gone(address.clone())),
+                }
+            }
+        };
+        let address = address.clone();
+        async move {
+            if let Some((queue, job)) = queue? {
+                match tokio::time::timeout(limit, queue.send(job)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => return Err(MailboxError::Gone(address)),
+                    Err(_) => return Err(MailboxError::Full(address)),
+                }
+            }
+            answer.await.map_err(|_| MailboxError::Gone(address))?
+        }
+    }
+
     /// The figures its resident room is computed from (ADR 0041, section
     /// 2), read now: numbers only.
     pub fn resident_share(&self) -> ResidentShare {
