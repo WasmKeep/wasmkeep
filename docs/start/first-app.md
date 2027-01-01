@@ -21,7 +21,7 @@ You need [`wasmkeep`](install.md),
 <!-- test: clone -->
 ```bash
 wasmkeep --version
-git clone --depth 1 --branch v0.31.1 https://github.com/wasmkeep/wasmkeep && cd wasmkeep
+git clone --depth 1 --branch v0.32.0 https://github.com/wasmkeep/wasmkeep && cd wasmkeep
 ```
 
 The tag must be the version that `wasmkeep` prints.

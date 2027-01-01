@@ -7,14 +7,20 @@ the command line.
 
 ## Unreleased
 
+[Full notes](docs/changelog/unreleased.md)
+
+## 0.32
+
 Busy apps leave room for the others on their server, and a class can change how it writes while its actors are busy.
+
+[Full notes](docs/changelog/0.32.md)
+
+### 0.32.0 (2027-01-01)
 
 - **Long SQL of one app slows the other apps of its node less.** Long queries of an app take turns, and no app takes all the threads for SQL.
 - **A new `writes` mode reaches busy actors too.** An actor changes between two events, however busy it is. Before, one that left `peer-held` could go on in the old mode for days.
 - **Repaired in `gated` classes:** many deletes at once, or one that failed early, could make actors wait for each other. And code of an older deploy no longer starts on data that a newer one has used.
 - **Before you upgrade, look at your error handling:** the database client now says `Call` (the outcome is unknown) where it said `Refused` for an answer that it could not read. `map repair` and `backup verify` no longer take a hold or a backup that is not theirs.
-
-[Full notes](docs/changelog/unreleased.md)
 
 ## 0.31
 
@@ -49,23 +55,11 @@ Nodes get and renew their own HTTPS certificates, so you need no proxy. You can 
 - **Try a change on a copy** of an app that reaches nobody, and ask **whether a person's data is gone** everywhere it could be.
 - **Repaired:** a write that failed on a full disk could be backed up in place of the next good one. And a slow disk for the log no longer stops a node.
 
-## 0.29
-
-Stability and speed: harder tests, shorter waits, and an upgrade in one step from 0.19 or later when every node is stopped.
-
-[Full notes](docs/changelog/0.29.md)
-
-### 0.29.0 (2026-12-30)
-
-- **Stability and speed, no new features.** The simulation now runs the server's own code for who owns an actor and for its uploads. The test that kills nodes also pauses one, moves its clock, and kills both nodes of a machine at once.
-- **Upgrade in one step from 0.19 or later,** with every node stopped. A rolling upgrade still goes one minor version at a time.
-- **Shorter waits:** the first call to an actor after a quiet time needs up to three fewer requests to the bucket, and after a node dies some requests are answered up to 3 seconds sooner.
-- **Commands that say what is so:** a new app with `writes = "peer-held"` deploys at once, `cluster upgrade status` no longer leaves out an app that it cannot read, and `app format --enable` says which nodes it waits for.
-
 ## Older versions
 
 | Version | Released | What it brought |
 | --- | --- | --- |
+| [0.29](docs/changelog/0.29.md) | 2026-12-30 | Stability and speed: harder tests, shorter waits, and an upgrade in one step from 0.19 or later when every node is stopped. |
 | [0.28](docs/changelog/0.28.md) | 2026-12-30 | What a read answered stays true after a crash, because each actor's record now says which history is its own. You can deploy from GitHub Actions. |
 | [0.27](docs/changelog/0.27.md) | 2026-12-29 | Files of an app that is already running can be encrypted, and dead letters of a queue can be read and deleted page by page. |
 | [0.26](docs/changelog/0.26.md) | 2026-12-29 | Scheduled jobs, limits for each app, `wasmkeep logs`, and encrypted files for an app that starts encrypted. |
