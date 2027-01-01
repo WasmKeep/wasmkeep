@@ -273,9 +273,9 @@ measures times. It never runs in CI.
 
 ```bash
 # Before the version bump
-MIXED_VERSION_NEW_VERSION=0.32.0 ./scripts/mixed-version.sh v0.31.0
+MIXED_VERSION_NEW_VERSION=0.32.0 ./scripts/mixed-version.sh v0.31.1
 # Once the checkout reports 0.32.0
-./scripts/mixed-version.sh v0.31.0
+./scripts/mixed-version.sh v0.31.1
 ```
 
 It exits 1 if any check failed, and writes `target/mixed-version/report.txt`,
@@ -324,10 +324,10 @@ minor release.** The first, 0.31 to 0.32, starts with a gated class and runs
 0.31 again before finalizing.
 
 ```bash
-MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.32.0 ./scripts/mixed-version.sh v0.31.0
+MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.32.0 ./scripts/mixed-version.sh v0.31.1
 MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.32.0 ./scripts/mixed-version.sh v0.30.0
 MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.32.0 ./scripts/mixed-version.sh v0.19.1
-MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.32.0 MIXED_VERSION_THROUGH=v0.31.0 \
+MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.32.0 MIXED_VERSION_THROUGH=v0.31.1 \
   ./scripts/mixed-version.sh v0.30.0
 ```
 
