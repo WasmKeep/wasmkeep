@@ -372,6 +372,20 @@ class PublicationPaths(unittest.TestCase):
                 self.assertIn(name + ":1:", result.stderr)
                 self.stage(name, "[scratch]/data\n")
 
+    def test_a_reviewed_font_is_exactly_that_file(self):
+        name = "docs/fonts/IBMPlexSans-SemiBold.woff2"
+        font = (CHECKER.parent.parent / name).read_bytes()
+        path = self.stage(name, "")
+        for blob, code in ((font, 0), (font + b"\n/mnt/private/data\n", 1), (b"/mnt/private/data\n", 1)):
+            path.write_bytes(blob)
+            self.git("add", "--", name)
+            self.assertEqual(self.check().returncode, code)
+        self.git("rm", "--quiet", "--cached", "--", name)
+        path.write_bytes(font)
+        path.rename(self.root / "docs/other.woff2")
+        self.git("add", "--", "docs/other.woff2")
+        self.assertEqual(self.check().returncode, 1)
+
     def test_test_directories_are_not_exempt_from_privacy_checks(self):
         self.stage("bench/compare/tests/preflight.rs", 'let fixture = "/tmp/private";\n')
         self.assertEqual(self.check().returncode, 1)

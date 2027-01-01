@@ -1,8 +1,14 @@
-/* The look of the docs site, over mdBook's own. */
-:root { --brand: #5b3fd1; --content-max-width: 820px; }
-.light, html:not(.js) { --links: #5b3fd1; --sidebar-active: #5b3fd1; --sidebar-bg: #faf9ff; --sidebar-fg: #2b2640;
-  --table-header-bg: #efecfb; }
-.navy, .coal, .ayu { --brand: #a694ff; --links: #a694ff; --sidebar-active: #a694ff; }
+/* The look of the docs site, over mdBook's own. The fonts: docs/fonts/OFL.txt. */
+@font-face { font-family: "IBM Plex Sans"; font-weight: 400; font-display: swap; src: url("../fonts/IBMPlexSans-Regular.woff2") format("woff2"); }
+@font-face { font-family: "IBM Plex Sans"; font-weight: 600 700; font-display: swap; src: url("../fonts/IBMPlexSans-SemiBold.woff2") format("woff2"); }
+@font-face { font-family: "IBM Plex Mono"; font-weight: 400; font-display: swap; src: url("../fonts/IBMPlexMono-Regular.woff2") format("woff2"); }
+@font-face { font-family: "IBM Plex Mono"; font-weight: 500 700; font-display: swap; src: url("../fonts/IBMPlexMono-Medium.woff2") format("woff2"); }
+:root { --brand: #1162ff; --content-max-width: 820px;
+  --mono-font: "IBM Plex Mono", ui-monospace, Menlo, Consolas, monospace; }
+html { font-family: "IBM Plex Sans", system-ui, sans-serif; }
+.light, html:not(.js) { --links: #1162ff; --sidebar-active: #1162ff; --sidebar-bg: #f3f6fb; --sidebar-fg: #0d1b33;
+  --table-header-bg: #e3edff; }
+.navy, .coal, .ayu { --brand: #4da3ff; --links: #4da3ff; --sidebar-active: #4da3ff; }
 
 /* A group in the table of contents that has no page of its own is not disabled. */
 #mdbook-sidebar .chapter li .chapter-link-wrapper > span,
@@ -18,6 +24,11 @@
 .content main summary { cursor: pointer; font-weight: 600; }
 .content main details { margin-block: 1em; }
 .content main img { height: auto; }
+.content main img.moving { display: block; margin-block: 1.4em 0.7em; }
+.content main .motion { margin-block: 0 1.2em; padding: 5px 14px; font: inherit; font-size: 0.85em; color: inherit; cursor: pointer;
+  background: none; border: 1px solid color-mix(in srgb, var(--fg) 35%, transparent); border-radius: 99px; }
+.content main .motion:hover { border-color: var(--brand); }
+@media print { .content main .motion { display: none; } }
 
 /* The front page's ways in. */
 .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; margin-block: 1.4em; }
@@ -29,5 +40,5 @@
 .content main .cards a { text-decoration: none; }
 .content main .cards a::after { content: ""; position: absolute; inset: 0; border-radius: 8px; }
 .content main .cards li:hover, .content main .cards li:focus-within { border-color: var(--brand); }
-.content main .cards li:first-child { background: #5b3fd1; border-color: #5b3fd1; color: #fff; }
+.content main .cards li:first-child { background: #1162ff; border-color: #1162ff; color: #fff; }
 .content main .cards li:first-child a { color: #fff; }

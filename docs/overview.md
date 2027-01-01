@@ -81,7 +81,7 @@ one actor does not get faster.
 
 One server needs nothing else. Several share one S3-compatible bucket, which
 holds the data and says which node runs each actor. If a node dies, its actors
-start on another one about 15 seconds later. [Kill a node
+start on another one about 16 seconds later. [Kill a node
 yourself](start/kill-a-node.md), or read [what your callers
 see](operate/failover-and-scaling.md).
 
