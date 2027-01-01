@@ -23,6 +23,7 @@
   "modes": {
     "wasmkeep-local": "Local SQLite flushed to disk before reply",
     "wasmkeep-bucket": "Bucket holds the write before reply",
+    "wasmkeep-gated": "Bucket holds the write before reply (gated preview)",
     "workerd-local": "Local SQLite commit on one node only",
     "workerd-bucket": "Experimental cluster. Bucket upload before reply",
     "celld-bucket": "Bucket holds the write before reply",
@@ -33,6 +34,7 @@
   "profiles": {
     "wasmkeep-local": "exec-durable, standalone",
     "wasmkeep-bucket": "exec-durable, mutual TLS, default lease",
+    "wasmkeep-gated": "exec-durable, gated, mutual TLS, default lease",
     "workerd-local": "SQLite Durable Objects, localDisk, storage.sync",
     "workerd-bucket": "Experimental cluster, SQLite Durable Objects, storage.sync, default lease",
     "celld-bucket": "SQLite Durable Objects, CELLD_DURABILITY=bucket",
@@ -40,7 +42,7 @@
     "rivet-local": "One engine, auto_provision_partitions=1, SQLite, HTTP actions, room bridge",
     "rivet-bucket": "Three engines, shared S3 prefix, one application per engine"
   },
-  "single": ["wasmkeep-local", "workerd-local", "celld-bucket", "rivet-local", "wasmkeep-bucket", "workerd-bucket"],
-  "cluster": ["wasmkeep-bucket", "workerd-bucket", "celld-fleet", "rivet-bucket", "celld-bucket"],
+  "standard": ["wasmkeep-local", "workerd-local", "wasmkeep-gated", "celld-bucket", "rivet-local", "wasmkeep-bucket", "workerd-bucket"],
+  "failover": ["wasmkeep-bucket", "workerd-bucket", "celld-fleet", "wasmkeep-gated", "rivet-bucket", "celld-bucket"],
   "celld": "0.6.3"
 }

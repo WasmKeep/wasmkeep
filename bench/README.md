@@ -39,6 +39,10 @@ Run from the repository root on a quiet Linux x86-64 machine. Use Python
 Keep the same disk, CPU allowance and loopback bucket for every product.
 The [settings](measure/settings.json) give the load, order and write policy.
 
+WasmKeep, workerd, celld and Rivet each run **one server** for `hot`,
+`many`, `room` and `wake`, including modes that use a bucket. Only
+`failover` uses **three servers** per product.
+
 Fetch these dependencies before going offline. Keep the npm lock files.
 The celld fetch needs a signed-in GitHub CLI. It verifies the release attestation.
 
@@ -65,6 +69,20 @@ for product in wasmkeep workerd celld rivet; do
 done
 ```
 
+For one smoke round of the gated hot counter alone, with Moto and the
+build dependencies cached, run
+
+```bash
+CARGO_NET_OFFLINE=true UV_OFFLINE=1 python3 -I bench/measure.py smoke --system wasmkeep-gated --case hot
+```
+
+Allow roughly 20–30 seconds after the build. The single server waits
+about 15 seconds on its first start. The two clients write to
+one actor for half a second. The rest includes calibration, two deploys and
+checks. Repeat `--system` or `--case` to select more. The smoke cases are
+`hot`, `many`, `room`, `wake` and `failover`. Use `--product wasmkeep` for
+all three WasmKeep modes. A local-only selection starts no bucket.
+
 ### Record on the release commit
 
 Use a clean checkout. HEAD must carry the tag `v` followed by the version
@@ -88,12 +106,16 @@ python3 -I bench/measure.py failover --machine dedicated-disk
 python3 -I bench/measure.py table bench/results/*-"$(git rev-parse --short=12 HEAD)"-measure-*.csv
 ```
 
-Pass only one CSV per workload to the table command. It prints Markdown.
+To record a subset, add one `--system` per mode to a workload command, for
+example `--system wasmkeep-bucket --system wasmkeep-gated`. The same release
+checks and five rounds apply. Give the table command one CSV per workload,
+all recorded with the same selection. It prints Markdown.
 Each raw row records a run, including failures. The table checks all five
 rounds and their order. It rejects mixed inputs and repeated suites.
-The six single-node modes rotate one place each round. Over five rounds
-each mode occupies five different positions and misses one. An effect
-of running first or last can therefore affect the comparison.
+The seven modes for counters, room and wake rotate one place each round,
+as do the six for failover. Each occupies five different positions in a
+full run. Running first or last can still affect the comparison.
+The table checks older CSVs against the original rotation without `wasmkeep-gated`.
 One failed run replaces that row's median and range with a failure.
 An interrupted run leaves a partial file. Never use it as evidence.
 
@@ -135,10 +157,21 @@ for a row with a failed or limited round.
 ### Storage and deployment
 
 Each local mode must keep an acknowledged write across a kill and restart.
-Run that check once before each single-node suite, in separate storage.
+Run that check once before each suite that includes it, in separate storage.
 
 - WasmKeep uses the [ledger](ledger/src/lib.rs) and [room](room/src/lib.rs).
-  It waits for a local flush or the bucket. The cluster uses mutual TLS.
+  The local mode waits for a disk flush. Both bucket modes use mutual TLS.
+  `wasmkeep-bucket` runs `strict`. The 0.31 preview
+  `wasmkeep-gated` lets events share an upload while replies wait for the
+  bucket. Both run the same guest and the same audits.
+  A first deploy under a temporary class name creates the app. Before the
+  gated deploy the driver checks recorded heads, an upgrade floor of at
+  least 0.31 and every live node's `gated` and `history-by-record` words.
+  It checks the deployed manifest and sends a separate durable write to
+  each node. The node must count the write, count a gated reply only in
+  gated mode and return the stored row. In failover the victim starts
+  alone. The two peers join after seeding and pass the same checks before
+  the kill.
 - [workerd](measure/worker.capnp) and [celld](measure/wrangler.jsonc) run
   the same [SQLite Durable Objects](measure/objects.mjs). Both wait for
   storage before sending. workerd runs on local disk and in its experimental

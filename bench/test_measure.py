@@ -1,19 +1,20 @@
 """Synthetic runs only. Keep every CSV in memory."""
-from contextlib import redirect_stderr
+from contextlib import asynccontextmanager, closing, redirect_stderr, redirect_stdout
 import csv
 import io
+import json
 import re
 import sqlite3
 from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import measure_load
-from measure import collect, release
-from measure_nodes import placed
+from measure import collect, main, release, smoke_plan
+from measure_nodes import APP, GUESTS, Nodes, placed
 from measure_load import audit, cold, deliveries, drive, first_write
 from measure_table import FIELDS, SETTINGS, parse, schedule, table
 
@@ -51,6 +52,105 @@ def encode(rows):
 
 
 class Evidence(unittest.TestCase):
+    def test_both_bucket_modes_rotate_for_every_case(self):
+        for workload in ("counter", "room", "wake", "failover"):
+            rows, _ = parse(fake(workload))
+            for row in rows:
+                self.assertEqual(json.loads(row["settings"])["nodes"], 3 if workload == "failover" else 1,
+                                 (row["case"], row["mode"]))
+            for case in {r["case"] for r in rows}:
+                for mode, writes in (("wasmkeep-bucket", "strict"), ("wasmkeep-gated", "gated")):
+                    runs = [r for r in rows if r["case"] == case and r["mode"] == mode]
+                    self.assertEqual([int(r["round"]) for r in runs], list(range(1, 6)))
+                    self.assertEqual(len({r["position"] for r in runs}), 5)
+                    for row in runs:
+                        settings = json.loads(row["settings"])
+                        self.assertEqual(settings["writes"], writes)
+                        self.assertEqual({k: settings[k] for k in SETTINGS["load"][case]},
+                                         SETTINGS["load"][case])
+            text, failed = table([encode(rows)])
+            self.assertFalse(failed)
+            self.assertIn("| wasmkeep-gated |", text)
+            with self.assertRaises(ValueError):
+                parse(encode([r for r in rows if r["mode"] != "wasmkeep-gated"]))
+
+    def test_wrong_node_count_or_write_mode_invalidates_the_suite(self):
+        for workload in ("room", "failover"):
+            rows, _ = parse(fake(workload))
+            for mode in ("wasmkeep-bucket", "wasmkeep-gated"):
+                row = next(r for r in rows if r["mode"] == mode)
+                original = row["settings"]
+                for field, value in (("nodes", 1 if workload == "failover" else 3),
+                                     ("writes", "gated" if mode == "wasmkeep-bucket" else "strict")):
+                    settings = json.loads(original)
+                    settings[field] = value
+                    row["settings"] = json.dumps(settings, sort_keys=True, separators=(",", ":"))
+                    with self.subTest(workload=workload, mode=mode, field=field), self.assertRaises(ValueError):
+                        parse(encode(rows))
+                row["settings"] = original
+
+    def test_published_comparison_keeps_the_old_rotation(self):
+        paths = sorted((Path(__file__).parent / "results").glob("*-72c36dac070b-measure-*.csv"))
+        self.assertEqual(len(paths), 4)
+        streams = [io.StringIO(path.read_text()) for path in paths]
+        text, failed = table(streams)
+        self.assertFalse(failed)
+        self.assertIn("wasmkeep-bucket", text)
+        self.assertNotIn("wasmkeep-gated", text)
+        self.assertNotIn("Selected systems only", text)
+        room = next(path for path in paths if path.name.endswith("-room.csv"))
+        rows = list(csv.DictReader(io.StringIO(room.read_text())))
+        for bad in (rows[:-1], [rows[1], rows[0], *rows[2:]]):
+            with self.assertRaises(ValueError):
+                parse(encode(bad))
+        bucket = next(r for r in rows if r["mode"] == "wasmkeep-bucket")
+        bucket["settings"] = bucket["settings"].replace('"nodes":1', '"nodes":3')
+        with self.assertRaises(ValueError):
+            parse(encode(rows))
+
+    def test_selection_keeps_all_rounds_and_a_loss_still_fails(self):
+        systems = ["wasmkeep-gated", "wasmkeep-bucket"]
+
+        def run(mode, case, refused):
+            if mode == "wasmkeep-gated":
+                raise ValueError("lost acknowledged write")
+            return dict(ns=100)
+        stream = io.StringIO()
+        with redirect_stderr(io.StringIO()):
+            self.assertTrue(collect(stream, "failover", PINS, "a" * 40, "vm-disk", run, systems))
+        stream.seek(0)
+        rows, _ = parse(stream)
+        self.assertEqual(len(rows), 10)
+        self.assertEqual([r["position"] for r in rows if r["mode"] == "wasmkeep-gated"],
+                         ["2", "1", "2", "1", "2"])
+        text, failed = table([encode(rows)])
+        self.assertTrue(failed)
+        line = next(l for l in text.splitlines() if "| wasmkeep-gated |" in l)
+        self.assertIn("lost acknowledged write", line)
+        self.assertNotIn("[", line)
+        with self.assertRaises(ValueError):
+            parse(encode(rows[:-1]))
+
+    def test_gated_only_still_requires_three_times_the_audited_rate(self):
+        for speed in (299, 300):
+            stream = io.StringIO()
+            run = Mock(return_value=dict(rps=100, p50_ns=1, p99_ns=2))
+            with patch("measure_load.capacity", return_value=speed) as calibration:
+                failed = collect(stream, "counter", PINS, "a" * 40, "dedicated-disk", run,
+                                 ["wasmkeep-gated"])
+            self.assertEqual(failed, speed < 300)
+            self.assertEqual(calibration.call_count, 10)
+            stream.seek(0)
+            rows, _ = parse(stream)
+            self.assertEqual([r["case"] for r in rows], ["hot", "many"] * 5)
+            self.assertEqual({r["mode"] for r in rows}, {"wasmkeep-gated"})
+            self.assertEqual({r["status"] for r in rows}, {"limited by the client" if failed else "ok"})
+            text, rejected = table([encode(rows)])
+            self.assertEqual(rejected, failed)
+            self.assertIn("Selected systems only", text)
+            with self.assertRaises(ValueError):
+                table([encode(rows), fake("room")])
+
     def test_no_evidence_from_an_untagged_or_dirty_build(self):
         for tags, status in (("", ""), ("v1.2.3", "changed")):
             with patch("measure.workspace_version", return_value="1.2.3"), patch(
@@ -161,6 +261,172 @@ class Evidence(unittest.TestCase):
             list(schedule("wake"))
 
 
+class Selection(unittest.TestCase):
+    def test_gated_smoke_only_runs_the_requested_case(self):
+        @asynccontextmanager
+        async def bucket():
+            yield {}, None, 1234
+
+        argv = ["measure.py", "smoke", "--system", "wasmkeep-gated", "--case", "hot"]
+        with (patch.object(sys, "argv", argv), patch("measure.os.chdir"), patch("measure.build"),
+              patch("measure.versions") as versions, patch("measure.check_disk") as disk,
+              patch("measure.execute") as run, patch("measure.measure_load.capacity") as capacity,
+              patch("hot.local_bucket", bucket), patch("measure.urllib.request.urlopen"),
+              redirect_stdout(io.StringIO())):
+            self.assertFalse(main())
+        versions.assert_called_once_with(True, {"wasmkeep"})
+        disk.assert_not_called()
+        capacity.assert_called_once()
+        run.assert_called_once_with("wasmkeep-gated", "hot", [], True,
+                                    {"AWS_ENDPOINT": "http://127.0.0.1:1234"})
+
+    def test_product_smoke_and_local_selection(self):
+        plan = smoke_plan("wasmkeep", None, None)
+        for mode in ("wasmkeep-bucket", "wasmkeep-gated"):
+            self.assertEqual([c for m, c in plan if m == mode], list(SETTINGS["smoke"]))
+        self.assertNotIn(("wasmkeep-local", "failover"), plan)
+        local = ["wasmkeep-local", "workerd-local"]
+        self.assertEqual(smoke_plan(None, local, ["room"]), [(m, "room") for m in local])
+        self.assertEqual({m for _, _, _, m in schedule("wake", local)}, set(local))
+
+    def test_invalid_selection_stops_before_build(self):
+        for args in (["failover", "--machine", "vm-disk", "--system", "wasmkeep-local"],
+                     ["smoke", "--case", "room", "--system", "rivet-bucket"],
+                     ["smoke", "--system", "wasmkeep-gated", "--system", "wasmkeep-gated"]):
+            with (patch.object(sys, "argv", ["measure.py", *args]), patch("measure.os.chdir"),
+                  patch("measure.build") as build, redirect_stderr(io.StringIO()),
+                  self.assertRaises(SystemExit) as stopped):
+                main()
+            self.assertEqual(stopped.exception.code, 2)
+            build.assert_not_called()
+
+
+class Bucket(unittest.TestCase):
+    def nodes(self, mode="wasmkeep-gated", case="hot"):
+        return Nodes(Path("."), mode, case, True, {}, "s3://measure/trial")
+
+    def status(self, count=1):
+        return dict(nodes=[dict(id=f"n{i}", app=APP, live=True, tls=True,
+                                words=["history-by-record", "gated"]) for i in range(count)],
+                    upgrade=[dict(app=APP, floor="0.31")],
+                    apps=[dict(app=APP, manifest_format=12, gated=["ledger"])])
+
+    def test_deploy_checks_every_live_node_first(self):
+        for problem in ("format", "floor", "missing", "gated", "history-by-record"):
+            nodes = self.nodes()
+            status = self.status()
+            if problem == "floor":
+                status["upgrade"][0]["floor"] = "0.30"
+            elif problem == "missing":
+                status["nodes"][0]["live"] = False
+            elif problem != "format":
+                status["nodes"][0]["words"].remove(problem)
+            heads = "version 1" if problem == "format" else "recorded-head format is enabled (wasmkeep-owner 2)"
+            nodes.wasmkeep = Mock(side_effect=["", heads, json.dumps(status)])
+            nodes.children = [Mock()]
+            nodes.launch = Mock()
+            nodes.ready = Mock()
+            with self.subTest(problem=problem), self.assertRaisesRegex(ValueError, "cluster not ready"):
+                nodes.start()
+            self.assertEqual([c.args[0] for c in nodes.wasmkeep.call_args_list].count("deploy"), 1)
+
+    def test_wrong_manifest_fails_even_on_capable_nodes(self):
+        for mode, fmt, classes in (("wasmkeep-gated", 1, []), ("wasmkeep-gated", 12, ["room"]),
+                                   ("wasmkeep-bucket", 12, ["ledger"]), ("wasmkeep-bucket", 5, []),
+                                   ("wasmkeep-bucket", 9, [])):
+            nodes = self.nodes(mode)
+            status = self.status()
+            status["apps"][0].update(manifest_format=fmt, gated=classes)
+            nodes.children = [Mock()]
+            nodes.wasmkeep = Mock(return_value=json.dumps(status))
+            with self.subTest(mode=mode, fmt=fmt), self.assertRaisesRegex(ValueError, "wrong write mode"):
+                nodes.check_cluster(deployed=True)
+
+    def test_same_guest_and_one_server_until_failover_peers_join(self):
+        for mode, writes in (("wasmkeep-bucket", "strict"), ("wasmkeep-gated", "gated")):
+            for case in ("hot", "many", "room", "wake", "failover"):
+                nodes = self.nodes(mode, case)
+                guest = "room" if case == "room" else "ledger"
+                def command(*args):
+                    if args[0] == "app":
+                        return "recorded-head format is enabled (wasmkeep-owner 2)"
+                    if args[0] == "cluster":
+                        status = self.status(len(nodes.children))
+                        app = status["apps"][0]
+                        if writes == "strict":
+                            del app["gated"]
+                            app["manifest_format"] = 1
+                        else:
+                            app["gated"] = [guest]
+                        return json.dumps(status)
+
+                nodes.wasmkeep = Mock(side_effect=command)
+                nodes.ready = Mock()
+                nodes.check_mode = Mock()
+                with (patch("measure_nodes.free_port", side_effect=range(100, 109)),
+                      patch("measure_nodes.subprocess.Popen") as launch, patch.object(Path, "mkdir")):
+                    self.assertEqual(nodes.start()[0], 100)
+                    self.assertEqual(launch.call_count, 1)
+                    nodes.check_mode.assert_called_once_with(0, (100, launch.return_value))
+                    if case == "failover":
+                        self.assertEqual(nodes.join_pair(), [103, 106])
+                        self.assertEqual(launch.call_count, 3)
+                        self.assertEqual([c.args[0] for c in nodes.check_mode.call_args_list], [0, 1, 2])
+                for cmd in launch.call_args_list:
+                    args = cmd.args[0]
+                    self.assertEqual(args[args.index("--app") + 1], APP)
+                    self.assertNotIn("--actor", args)
+                    self.assertIn("--metrics-listen", args)
+                nodes.wasmkeep.assert_has_calls([
+                    call("app", "format", "--app", APP), call("cluster", "status", "--json"),
+                    call("deploy", "--no-project", "--app", APP, "--actor",
+                         f"{guest}={GUESTS}/{guest}.wasm", "--writes", f"{guest}={writes}"),
+                    call("cluster", "status", "--json")])
+
+    def test_gated_peer_must_meet_the_same_prerequisites(self):
+        for problem in ("missing", "gated", "history-by-record"):
+            nodes = self.nodes(case="failover")
+            status = self.status(3)
+            if problem == "missing":
+                status["nodes"][2]["live"] = False
+            else:
+                status["nodes"][2]["words"].remove(problem)
+            nodes.children = [Mock() for _ in range(3)]
+            nodes.wasmkeep = Mock(return_value=json.dumps(status))
+            nodes.launch = Mock(return_value=(123, None))
+            nodes.check_mode = Mock()
+            with self.subTest(problem=problem), self.assertRaisesRegex(ValueError, "cluster not ready"):
+                nodes.join_pair()
+
+    def test_a_probe_must_write_here_and_answer_in_the_right_mode(self):
+        def page(writes, gates):
+            return 200, (f"wasmkeep_durable_write_seconds_count {writes}\n"
+                         f"wasmkeep_gated_answer_wait_seconds_count {gates}\n")
+
+        for mode, case, gates in (("wasmkeep-gated", "hot", 1), ("wasmkeep-bucket", "room", 0)):
+            nodes = self.nodes(mode, case)
+            nodes.metrics = [123]
+            pair = (456, None)
+            nodes.ready = Mock(return_value=pair)
+            with (patch("measure_nodes.ask") as ask, patch("measure_nodes.HTTPConnection") as conn,
+                  patch("measure_nodes.get", return_value="1 proof") as export):
+                response = conn.return_value.getresponse.return_value
+                response.status = 200
+                response.read.return_value = b"1\n"
+                ask.side_effect = [page(0, gates), page(1, 2 * gates)]
+                nodes.check_mode(0, pair)
+                self.assertEqual(conn.return_value.request.call_args.args[2],
+                                 b"proof" if case == "room" else None)
+                for bad in (page(1, 1), page(0, 2 * gates), (200, ""), (503, "")):
+                    ask.side_effect = [page(0, gates), bad]
+                    with self.subTest(mode=mode, bad=bad), self.assertRaises(ValueError):
+                        nodes.check_mode(0, pair)
+                ask.side_effect = [page(0, gates), page(1, 2 * gates)]
+                export.return_value = ""
+                with self.assertRaisesRegex(ValueError, "lost acknowledged write"):
+                    nodes.check_mode(0, pair)
+
+
 class Answers(unittest.TestCase):
     def test_placement_requires_three_distinct_disks_and_a_grant(self):
         replicas = dict(disks=[dict(worker_id=[i]) for i in range(3)], members=[1, 2, 3], phase="Stable")
@@ -182,7 +448,7 @@ class Answers(unittest.TestCase):
                 r'["`](CREATE TABLE IF NOT EXISTS ops .*?|INSERT INTO ops .*?|SELECT seq FROM ops .*?)["`]', text, re.S)]
         sql = statements("rivet/server.mjs")
         self.assertEqual(sql, statements("measure/objects.mjs"))
-        with sqlite3.connect(":memory:") as db:
+        with closing(sqlite3.connect(":memory:")) as db:
             db.execute(sql[0])
             for token, n in (("a", 1), ("a", 1), ("b", 2)):
                 db.execute(sql[1], (token,))
