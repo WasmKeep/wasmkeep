@@ -10,12 +10,12 @@ When a server dies, another one goes on with the data.
 
 <p>
   <a href="https://github.com/WasmKeep/wasmkeep/actions/workflows/ci.yml?query=branch%3Amain"><img alt="CI on main" src="https://img.shields.io/github/actions/workflow/status/WasmKeep/wasmkeep/ci.yml?branch=main&amp;label=CI"></a>
-  <a href="https://github.com/WasmKeep/wasmkeep/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/WasmKeep/wasmkeep?include_prereleases&amp;label=release&amp;color=5b3fd1"></a>
-  <a href="https://crates.io/crates/wasmkeep-sdk"><img alt="crates.io" src="https://img.shields.io/crates/v/wasmkeep-sdk?label=crates.io&amp;color=5b3fd1"></a>
-  <a href="https://www.npmjs.com/package/@wasmkeep/sdk"><img alt="npm" src="https://img.shields.io/npm/v/@wasmkeep/sdk?label=npm&amp;color=5b3fd1"></a>
-  <a href="https://pypi.org/project/wasmkeep/"><img alt="PyPI" src="https://img.shields.io/pypi/v/wasmkeep?label=PyPI&amp;color=5b3fd1"></a>
-  <a href="https://docs.wasmkeep.dev"><img alt="Documentation" src="https://img.shields.io/badge/docs-docs.wasmkeep.dev-5b3fd1"></a>
-  <a href="LICENSE"><img alt="Apache License 2.0" src="https://img.shields.io/github/license/WasmKeep/wasmkeep?label=license&amp;color=5b3fd1"></a>
+  <a href="https://github.com/WasmKeep/wasmkeep/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/WasmKeep/wasmkeep?include_prereleases&amp;label=release&amp;color=1162ff"></a>
+  <a href="https://crates.io/crates/wasmkeep-sdk"><img alt="crates.io" src="https://img.shields.io/crates/v/wasmkeep-sdk?label=crates.io&amp;color=1162ff"></a>
+  <a href="https://www.npmjs.com/package/@wasmkeep/sdk"><img alt="npm" src="https://img.shields.io/npm/v/@wasmkeep/sdk?label=npm&amp;color=1162ff"></a>
+  <a href="https://pypi.org/project/wasmkeep/"><img alt="PyPI" src="https://img.shields.io/pypi/v/wasmkeep?label=PyPI&amp;color=1162ff"></a>
+  <a href="https://docs.wasmkeep.dev"><img alt="Documentation" src="https://img.shields.io/badge/docs-docs.wasmkeep.dev-1162ff"></a>
+  <a href="LICENSE"><img alt="Apache License 2.0" src="https://img.shields.io/github/license/WasmKeep/wasmkeep?label=license&amp;color=1162ff"></a>
 </p>
 
 [Quickstart](docs/start/quickstart.md) &nbsp;|&nbsp;
@@ -23,6 +23,8 @@ When a server dies, another one goes on with the data.
 [Examples](examples/README.md) &nbsp;|&nbsp;
 [Roadmap](ROADMAP.md) &nbsp;|&nbsp;
 [Changelog](CHANGELOG.md)
+
+<a href="https://docs.wasmkeep.dev/start/kill-a-node.html"><img src="docs/images/kill-a-node.svg" alt="Three nodes run actors, each with its own database, and each write goes to the shared bucket before its user gets an answer. Node a is killed. The others wait until it is certain to have stopped. Then its actors, alice and bob, start again on nodes b and c with every saved write, about 16 seconds after the kill." width="880"></a>
 
 </div>
 
@@ -144,7 +146,7 @@ examples](examples/README.md).
 
 One server needs nothing else. Several servers share one S3-compatible bucket:
 it holds the data, and says which node runs each actor. If a node dies, its
-actors start on another one about 15 seconds later. Until then, a request waits
+actors start on another one about 16 seconds later. Until then, a request waits
 or gets a `503`.
 
 **You choose what a successful write means.** A plain write is fast, and can be

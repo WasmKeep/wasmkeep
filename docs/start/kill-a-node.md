@@ -4,6 +4,8 @@ Run your app on three nodes, kill the one that holds your data, and see the data
 come back on another one. Then back it up and restore it somewhere else. All of
 it runs on your machine, in about ten minutes.
 
+<img class="moving" src="../images/kill-a-node.svg" alt="Three nodes run actors, each with its own database, and each write goes to the shared bucket before its user gets an answer. Node a is killed. The others wait until it is certain to have stopped. Then its actors, alice and bob, start again on nodes b and c with every saved write, about 16 seconds after the kill." width="960">
+
 Do the [Quickstart](quickstart.md) first and stop `wasmkeep dev`. Stay in the
 directory `hits`. You also need [uv](https://docs.astral.sh/uv/) or `pip`.
 

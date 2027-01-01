@@ -10,6 +10,7 @@ src = "docs"
 git-repository-url = "https://github.com/wasmkeep/wasmkeep"
 no-section-label = true
 additional-css = ["docs/site.css"]
+additional-js = ["docs/site.js"]
 edit-url-template = "https://github.com/wasmkeep/wasmkeep/edit/main/{path}"
 
 # Sections with pages below them start closed.

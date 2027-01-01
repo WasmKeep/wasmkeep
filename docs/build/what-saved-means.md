@@ -15,6 +15,8 @@ and leave the class in its default mode, `strict`.
 | Save several changes together | `exec("BEGIN")`, your statements, `exec-durable("COMMIT")` | All of them are safe, or none happened |
 | Make earlier plain writes safe | `flush` | Every write before the call is safe |
 
+<img class="moving" src="../images/what-saved-means.svg" alt="The same write, made in two ways, and the server dies during the upload. With exec, the caller is told “saved” at once, and the write is gone. With exec-durable, the caller gets no answer, tries again, and is told “saved” once the bucket has the write." width="960">
+
 **Safe** means:
 
 - **on one server without a cluster:** on disk (after an fsync). If you lose the
@@ -235,6 +237,8 @@ node then holds back everything that leaves the actor until the bucket has the
 writes behind it: answers, calls, outbound requests, socket messages, files and
 connector calls. So nobody hears of a write that can still be lost. The actor
 runs other events meanwhile, and they share uploads.
+
+<img class="moving" src="../images/gated-writes.svg" alt="Four callers write to one actor at the same time. With strict, each write waits for the upload before it: four uploads. With gated, the four writes share one upload, and the callers get their answers together. In both, no answer leaves before the bucket has the write." width="960">
 
 In one local test, eight callers waited on one actor with uploads of 100 ms.
 `strict` did 11 durable writes a second, and `gated` 40. A single caller gains

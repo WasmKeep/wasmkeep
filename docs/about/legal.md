@@ -14,8 +14,10 @@ inherit when you give an actor to somebody else.
 
 - **Licence:** Apache-2.0 for all code written for this repository, with an
   explicit patent grant from every contributor.
-- **Name:** the WasmKeep name, and any logo once there is one, is reserved
+- **Name:** the WasmKeep name and logo are reserved
   ([TRADEMARK.md](../../TRADEMARK.md)).
+- **Fonts:** the docs site uses IBM Plex, under the SIL Open Font License
+  ([text](../fonts/OFL.txt)).
 - **Contributions:** under the Contributor License Agreement
   ([CLA.md](../../CLA.md)). It also lets the maintainer offer commercial licences
   ([ADR 0004](../adr/0004-cla-for-dual-licensing.md)). Contributions stay
