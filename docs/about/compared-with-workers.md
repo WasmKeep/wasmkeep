@@ -44,10 +44,13 @@ between nodes by default, and moves actors by hand or by load.
 
 ## Where Workers is the better choice
 
-- **JavaScript-heavy code.** V8 compiles JavaScript. WasmKeep's TypeScript runs
-  on QuickJS, an interpreter, and used about 1.9 times workerd's CPU per
-  request ([2026-11-10](../../bench/results/2026-11-10-e3856a5.csv)). Rust used
-  less than workerd in the same test.
+- **JavaScript-heavy code.** V8 compiles JavaScript. WasmKeep runs
+  TypeScript on QuickJS, an interpreter, by default. In the [counter test](../../bench/results/2027-01-01-c683dd6d0.csv)
+  (WasmKeep 0.32.0 (`c683dd6d0`), 2027-01-01), eight clients wrote to
+  1,000 actors. workerd 1.20261227.1 used 84.66 µs of server CPU per
+  write. WasmKeep used 315.93 µs with TypeScript (3.73 times as much)
+  and 137.49 µs with Rust (1.62 times as much). With Rust it still answered
+  sooner: a write took 85 µs in the median, and 124 µs on workerd.
 - **Maturity.** Years in production, a hardened sandbox, web-standard APIs, npm
   and good tools.
 - **Several things at once in one request.** A WasmKeep handler waits for each

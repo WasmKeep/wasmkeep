@@ -7,37 +7,33 @@ release is. For that, see [Benchmarks](benchmarks.md).
 
 ## The same counter in every language
 
-**WasmKeep 0.2.0 code (`e3856a5`), 2026-11-10.** The [workstation run](../../bench/results/2026-11-10-e3856a5.csv)
-used the same client as the workerd comparison. Each server ran on its own.
-The Go column uses direct host calls without the SDK wrapper. The C build
-used the WASI 0.1 adapter. See [Languages](../build/languages.md) for current build
-paths, sizes and supported features.
+**WasmKeep 0.32.0 (`c683dd6d0`), 2027-01-01.** The [workstation run](../../bench/results/2027-01-01-c683dd6d0.csv)
+used one client program for all servers. Each server ran separately.
+Eight clients wrote to 1,000 actors for the CPU and throughput measurements.
+TinyGo could not build the example because `runtime.Pinner` was missing.
+See [Languages](../build/languages.md) for build paths and supported features.
 
-| Counter | Rust | Zig | C | Go (TinyGo) | TypeScript | TS on StarlingMonkey | Python |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Component | 81 KB | 30 KB | 170 KB | 151 KB | 1.7 MB | 13.4 MB | 18.6 MB |
-| **Server CPU per request** (8 clients) | 109 µs | 119 µs | 114 µs | 278 µs | 249 µs | 394 µs | 283 µs |
-| Throughput, 8 clients, 1,000 actors | 66,335 req/s | 51,961 req/s | 60,877 req/s | 26,528 req/s | 28,221 req/s | 19,139 req/s | 26,142 req/s |
-| Read, resident actor (p50 / p99) | 70 / 103 µs | 86 / 540 µs | 74 / 155 µs | 72 / 753 µs | 144 / 272 µs | 239 / 485 µs | 148 / 212 µs |
-| Write, resident actor (p50 / p99) | 81 / 108 µs | 89 / 201 µs | 90 / 166 µs | 85 / 3388 µs | 154 / 273 µs | 250 / 334 µs | 159 / 208 µs |
-| Memory per resident actor | 250 KB | 241 KB | 244 KB | 388 KB | 742 KB | 3.46 MB | 8.0 MB |
-| First request to a new actor (p50) | 0.51 ms | 0.58 ms | 0.61 ms | 0.72 ms | 0.78 ms | 1.24 ms | 1.83 ms |
-| Process start to first response | 51 ms | 52 ms | 51 ms | 51 ms | 153 ms | 705 ms | 705 ms |
-
-On the [shared 4-vCPU VM](../../bench/results/2026-11-05-ae5416c.csv)
-(pre-release build `ae5416c`, 2026-11-05), CPU per request was 215 µs
-for Rust, 214 for Zig, 222 for C, 364 for Go, 855 for StarlingMonkey and
-859 for Python. QuickJS was not measured on the VM.
+| Counter | Rust | Zig | C | Standard Go | C# | TypeScript, QuickJS | TypeScript, StarlingMonkey | Python |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Component | 99 KB | 157 KB | 69 KB | 2.79 MB | 929 KB | 2.10 MB | 13.73 MB | 18.72 MB |
+| **Server CPU per write** (8 clients) | 137.5 µs | 140.2 µs | 140.0 µs | 215.2 µs | 146.5 µs | 315.9 µs | 506.0 µs | 335.1 µs |
+| Writes/s, 8 clients, 1,000 actors | 54,831 | 53,977 | 54,088 | 36,006 | 51,697 | 24,803 | 15,718 | 23,456 |
+| Read, resident actor (p50 / p99) | 77.2 / 104.0 µs | 78.8 / 104.6 µs | 88.5 / 114.0 µs | 144.4 / 201.5 µs | 83.2 / 112.4 µs | 190.0 / 308.2 µs | 305.1 / 417.8 µs | 190.0 / 237.8 µs |
+| Write, resident actor (p50 / p99) | 85.3 / 115.7 µs | 90.1 / 126.1 µs | 90.5 / 122.5 µs | 156.8 / 271.4 µs | 96.1 / 129.5 µs | 191.4 / 260.4 µs | 314.7 / 398.0 µs | 202.3 / 243.8 µs |
+| Memory per resident actor | 261 KB | 316 KB | 251 KB | 1.90 MB | 13.18 MB | 1.20 MB | 3.69 MB | 8.97 MB |
+| Server memory, 1,000 resident actors | 328.80 MB | 386.65 MB | 317.41 MB | 2.02 GB | 13.30 GB | 1.32 GB | 3.98 GB | 9.17 GB |
+| First request to a new actor (p50) | 0.598 ms | 0.665 ms | 0.609 ms | 0.980 ms | 3.538 ms | 0.950 ms | 1.459 ms | 2.718 ms |
+| Process start to first response | 28.2 ms | 43.7 ms | 32.5 ms | 184.8 ms | 109.8 ms | 168.3 ms | 1,048.9 ms | 810.2 ms |
 
 ### How to read it
 
-- Rust, Zig and C were within 10% of each other on the workstation.
+- Rust, C and Zig were within 2% of each other on server CPU per write.
   Keep [Zig's stack setting](../../sdks/zig/README.md) at `--stack 1048576`.
   Its 16 MiB default reserves memory in every actor.
-- TinyGo's p99 latency was about 10 times its median for reads and
-  40 times for writes. Its garbage collector runs inside the request.
-- Each embedded runtime adds an engine or interpreter to every actor.
-  The 1,000 resident Python actors took 8.64 GB including the server.
+- Standard Go reads took 1.39 times as long at p99 as at the median.
+  Writes took 1.73 times as long.
+- C# used the most memory per resident actor. With 1,000 resident actors,
+  the server used 13.30 GB for C# and 9.17 GB for Python.
 
 ## Standard Go against TinyGo and Rust
 
@@ -97,114 +93,98 @@ benchmark, the comparison is the same:
 
 ## TypeScript on QuickJS against StarlingMonkey
 
-**WasmKeep 0.2.0 code (`e3856a5`), 2026-11-10.**
+**WasmKeep 0.32.0 (`c683dd6d0`), 2027-01-01.**
 
-We built the [TypeScript counter](../../examples/ts-counter) with QuickJS
-(`npm run build`) and StarlingMonkey (`npm run build:starlingmonkey`),
-alongside Rust in the [workstation run](../../bench/results/2026-11-10-e3856a5.csv).
-The `js_work` rows time the counter's `/work` path
-([`work.ts`](../../examples/ts-counter/src/work.ts)): plain JavaScript
-(building 200 records, a JSON round trip, filtering, sorting, string
-formatting, a regex, a hash; four rounds), one request at a time, so its
-latency is the engine's time.
+The [workstation run](../../bench/results/2027-01-01-c683dd6d0.csv)
+compared the [TypeScript counter](../../examples/ts-counter) on QuickJS
+and StarlingMonkey with the Rust counter. The `js_work` rows time one
+[`/work` request](../../examples/ts-counter/src/work.ts) at a time. Each
+request runs four rounds of building 200 records, converting them to JSON
+and back, filtering, sorting, formatting, matching a regex and hashing.
 
 | Counter | Rust | TypeScript, QuickJS | TypeScript, StarlingMonkey |
 | --- | --- | --- | --- |
-| Component | 81 KB | 1.7 MB | 13.4 MB |
-| Memory per resident actor | 250 KB | 742 KB | 3.46 MB |
-| Server memory, 1,000 resident actors | 301 MB | 927 MB | 4.25 GB |
-| **Server CPU per request** (8 clients) | 109 µs | 249 µs | 394 µs |
-| Throughput, 8 clients, 1,000 actors | 66,335 req/s | 28,221 req/s | 19,139 req/s |
-| Plain JavaScript work, `js_work` (p50 / p99) |  | 5.77 / 7.18 ms | 3.76 / 5.04 ms |
-| First request to a new actor (p50) | 0.51 ms | 0.78 ms | 1.24 ms |
-| Process start to first response | 51 ms | 153 ms | 705 ms |
+| Component | 99 KB | 2.10 MB | 13.73 MB |
+| **Server CPU per write** (8 clients) | 137.5 µs | 315.9 µs | 506.0 µs |
+| Writes/s, 8 clients, 1,000 actors | 54,831 | 24,803 | 15,718 |
+| JavaScript work (p50 / p99) |  | 6.86 / 7.96 ms | 4.30 / 4.71 ms |
+| Memory per resident actor | 261 KB | 1.20 MB | 3.69 MB |
+| Server memory, 1,000 resident actors | 328.80 MB | 1.32 GB | 3.98 GB |
+| First request to a new actor (p50) | 0.598 ms | 0.950 ms | 1.459 ms |
+| Process start to first response | 28.2 ms | 168.3 ms | 1,048.9 ms |
 
 ### How to read it
 
-QuickJS used 37% less CPU per counter request. StarlingMonkey used
-about 4.7 times the memory per resident actor but ran the JavaScript
-workload about 1.5 times as fast. See [Languages](../build/languages.md#quickjs-or-starlingmonkey)
+QuickJS used 37.6% less server CPU per counter write than StarlingMonkey.
+StarlingMonkey used 3.08 times as much memory per resident actor.
+For `/work`, the median request took 1.60 times as long on QuickJS.
+See [Languages](../build/languages.md#quickjs-or-starlingmonkey)
 for the Web APIs available on each engine.
 
 ## Between nodes: plain HTTP against mutual TLS
 
-**WasmKeep 0.2.0 code (`e3856a5`), 2026-11-10.** The `cluster/*` rows in the
-[workstation run](../../bench/results/2026-11-10-e3856a5.csv) compare
+**WasmKeep 0.32.0 (`c683dd6d0`), 2027-01-01.** The `cluster/*` rows in the
+[workstation run](../../bench/results/2027-01-01-c683dd6d0.csv) compare
 [mutual TLS](../adr/0011-node-to-node-mtls.md) with plain HTTP.
 
-The suite ([`benches/cluster.rs`](../../crates/wasmkeep-server/benches/cluster.rs))
-runs two pairs of nodes in one process over loopback, each pair sharing an
-in-memory bucket: one pair plain, one with cluster listeners. In the TLS
-pair every node publishes a plain address nobody listens on, so a hop in
-plaintext fails the run instead of being measured. One client, one
-request at a time, kept alive; nodes pool their connections to each other.
+The [test](../../crates/wasmkeep-server/benches/cluster.rs) runs two
+pairs of nodes over loopback. Each pair shares an in-memory bucket.
+One pair uses plain HTTP. The other accepts only TLS between nodes.
+One client sends one request at a time. The nodes reuse connections,
+so the times exclude the TLS handshake.
 
 | One request, median | Plain | Mutual TLS | TLS adds |
 | --- | --- | --- | --- |
-| Counter GET sent to the owner (no hop) | 64.8 µs | | |
-| Forwarded GET | 104.1 µs | 116.8 µs | 12.7 µs |
-| `actors.call` from one node to the other | 137.2 µs | 153.8 µs | 16.6 µs |
+| Counter GET sent to the owner (no hop) | 81.878 µs | | |
+| Forwarded GET | 140.180 µs | 154.790 µs | 14.610 µs |
+| `actors.call` from one node to the other | 185.189 µs | 200.438 µs | 15.249 µs |
 
-A hop added about 39 µs in plain HTTP and 52 µs over TLS. A real network
-adds its round trip. TLS includes encryption both ways, a check of the
-peer's pin on each request and a check of the reply. The call includes
-the signature and body hash with either transport.
-
-- **Not measured: a new connection.** Each row reuses a pooled connection,
-  so a full TLS 1.3 handshake (with a client certificate, and no session
-  resumption by design) is not in these numbers. Connections are pooled
-  and kept alive, also for clients that send `Connection: close`
-  (forwarding drops hop-by-hop headers); they are rebuilt when a peer's
-  pin changes or its heartbeat lapses.
-- Only one request at a time: throughput and CPU per request between
-  nodes, and many clients at once, are not measured yet.
+Forwarding a GET added 58.302 µs over plain HTTP and 72.912 µs over TLS
+compared with a direct GET. A real network adds its round trip.
 
 ## Restore against history length
 
-**WasmKeep 0.2.0 code (`e3856a5`), 2026-11-10.** The `restore/*` and `list/*`
-rows in the [workstation run](../../bench/results/2026-11-10-e3856a5.csv)
+**WasmKeep 0.32.0 (`c683dd6d0`), 2027-01-01.** The `restore/*` and `list/*`
+rows in the [workstation run](../../bench/results/2027-01-01-c683dd6d0.csv)
 measure the time to restore an actor on a node that has never run it.
 The bucket is in memory.
 
 The suite ([`benches/restore.rs`](../../crates/wasmkeep-server/benches/restore.rs))
 runs two nodes sharing the bucket over loopback. A writer gives one
-counter N replicated writes (one segment each, plus one for `on-init`); a
-restorer is then asked for fresh actors whose prefix holds a copy of that
-history. Each timed request takes the lease, lists the prefix, plans,
-downloads and applies the chain, and answers a counter GET. Three shapes
-of the same history:
+counter N replicated writes. Each write adds one segment, and `on-init`
+adds one. The listing tests use the writer's history. For each restore,
+the test copies that history and adds one segment for the new actor's
+address. The timed request takes the lease, lists the prefix, plans the
+restore, downloads and applies the chain, and answers a counter GET.
 
-- **As written**: the owner uploads a snapshot every 64 segments, so a
-  restore replays fewer than 64 segments, but nothing is ever deleted, so
-  the prefix keeps every segment and snapshot.
-- **Without periodic snapshots** (removed from the copy, the first kept):
-  every segment is replayed. This is what an actor whose periodic
-  snapshots kept failing would leave (a failed one is counted and tried
-  again one segment and 30 s later, then less and less often, down to
-  once every 64 segments).
-- **After garbage collection** ([ADR 0012](../adr/0012-bucket-garbage-collection.md)):
-  what the server's rule (`collectable`) leaves after the last periodic
-  snapshot once the retention window has passed: that snapshot, the
-  segment at its position and the segments after it.
+- **As written.** The writer takes a snapshot every 64 segments and keeps
+  every segment and snapshot.
+- **Without periodic snapshots.** The test keeps only the initial snapshot
+  and replays every segment.
+- **After [garbage collection](../adr/0012-bucket-garbage-collection.md).**
+  The test keeps the latest snapshot, the segment at its position and
+  all later segments.
 
-| Writes (N) | Objects, as written | Replayed | Restore, as written | Restore, no periodic snapshots (replays N+1) | Listing, as written | Objects, collected | Restore, collected | Listing, collected |
+| Writes (N) | Objects, as written | Segments replayed on restore | Restore, as written | Restore, no periodic snapshots (replays N+2) | Listing, as written | Objects, collected | Restore, collected | Listing, collected |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| none | 0 | 0 | 0.79 ms | | | | | |
-| 10 | 12 | 11 | 1.16 ms | 1.15 ms | 1.0 µs | 12 | 1.32 ms | 1.0 µs |
-| 100 | 103 | 37 | 2.16 ms | 4.64 ms | 8.9 µs | 39 | 1.96 ms | 3.4 µs |
-| 1,000 | 1,017 | 41 | 2.78 ms | 34.9 ms | 88.8 µs | 43 | 2.11 ms | 3.6 µs |
-| 10,000 | 10,158 | 17 | 7.58 ms | 365 ms | 1.73 ms | 19 | 1.30 ms | 1.6 µs |
+| none | 0 | 0 | 1.135 ms | | | | | |
+| 10 | 12 | 12 | 1.286 ms | 1.289 ms | 1.027 µs | 12 | 1.288 ms | 1.055 µs |
+| 100 | 103 | 38 | 2.213 ms | 4.548 ms | 9.244 µs | 39 | 2.163 ms | 3.423 µs |
+| 1,000 | 1,017 | 42 | 3.172 ms | 35.806 ms | 90.048 µs | 43 | 2.325 ms | 3.744 µs |
+| 10,000 | 10,158 | 18 | 9.323 ms | 347.773 ms | 926.083 µs | 19 | 1.460 ms | 1.682 µs |
 
-Medians. The empty-history baseline measured 0.79 ms both before and
-after the other rows. At 10 writes there is no periodic snapshot yet.
+Medians. With no history to copy, the first request took 1.135 ms before
+the other tests and 1.136 ms after them. At 10 writes the writer had
+taken only the initial snapshot.
 
 ### How to read it
 
-- Periodic snapshots limit replay to at most 63 segments in this workload.
-  Without collection the listing still grows with each write. At 10,000
-  writes, collection reduced the listing from 10,158 objects to 19.
-- Without periodic snapshots the actor replayed all 10,001 segments in
-  the largest case. Each write changed one page. Larger changes cost more.
+- The writer leaves at most 63 segments after its last snapshot. The
+  restore also replays the address change. At 10,000 writes it replayed
+  18 segments both before and after collection. Collection cut the
+  writer's listing from 10,158 objects to 19.
+- Without periodic snapshots the largest restore replayed all 10,002
+  segments. Each counter write changed one page.
 - A real bucket can require many round trips. At 1,000 keys per page,
   10,158 objects take 11 requests to list. This test did not measure
   remote request counts, peak RSS, larger databases or simultaneous
@@ -214,24 +194,22 @@ after the other rows. At 10 writes there is no periodic snapshot yet.
 
 ## Restart and alarm recovery against actor count
 
-**WasmKeep 0.2.0 code (`e3856a5`), 2026-11-10.** The `restart/*` and
-`alarm_recovery/*` rows in the [workstation run](../../bench/results/2026-11-10-e3856a5.csv)
+**WasmKeep 0.32.0 (`c683dd6d0`), 2027-01-01.** The `restart/*` and
+`alarm_recovery/*` rows in the [workstation run](../../bench/results/2027-01-01-c683dd6d0.csv)
 use local storage and an in-memory bucket. The three-node restart
 test below uses a separate setup.
 
 ### Restarting a node
 
-[`benches/restart.rs`](../../crates/wasmkeep-server/benches/restart.rs): one
-standalone node holds N test actors, each created by a request that set
-an alarm an hour out, so each database is as an actor leaves it (36 KB
-on disk per actor with its WAL files: 3.7 GB at 100,000). The node is
-stopped as a crash stops it and started again on the same directory.
+The [restart test](../../crates/wasmkeep-server/benches/restart.rs)
+sets an alarm an hour ahead for each actor on one standalone node.
+It stops the node abruptly and restarts it on the same directory.
 
 | Actors on disk | Start-up alarm scan | Start to first answer from an actor | Start until every overdue alarm ran |
 | --- | --- | --- | --- |
-| 1,000 | 104 ms | 3.7 ms | 252 ms |
-| 10,000 | 1.07 s | 3.9 ms | 3.73 s |
-| 100,000 | 10.7 s | 3.9 ms | not measured |
+| 1,000 | 123.67 ms | 5.31 ms | 285.52 ms |
+| 10,000 | 1.231 s | 5.60 ms | 3.207 s |
+| 100,000 | 12.359 s | 5.69 ms | not measured |
 
 Medians. The scan column is `Storage::pending_alarms` alone (the node
 runs it at start-up on a blocking thread, then arms what it found). The
@@ -239,9 +217,9 @@ last column makes every actor's alarm overdue while the node is down, and
 counts until each has run `on-alarm` once (it includes the scan).
 
 The listener does not wait for the scan. At 100,000 actors the first
-answer took about 4 ms, but an alarm due during the scan could be about
-11 seconds late. A slower disk adds time per database. A million actors
-would take about two minutes to scan at this rate, an extrapolation.
+answer took 5.69 ms. An alarm due at startup could wait about 12.4 s
+for the scan. At the same rate a million actors would take about
+124 s to scan. That is an extrapolation.
 
 ### Restarting a node of three
 
@@ -261,27 +239,27 @@ still add a 4.5 s wait for the new certificate ([ADR 0011](../adr/0011-node-to-n
 
 ### Alarm recovery after a node dies
 
-[`benches/alarm_recovery.rs`](../../crates/wasmkeep-server/benches/alarm_recovery.rs):
-three nodes share the bucket. Node `a` creates N test actors, each with
-an alarm at the same instant `T`, and is killed once the bucket holds
-them and their alarm index entries (no lease released). Nodes `b` and `c`
-never ran those actors: their sweeps find the alarms in the bucket's
-index, and each delivery takes the actor over, restores it and runs
-`on-alarm`. The time is from `T` until every alarm has run and the index
-is empty. The test used a 1 s lease, 0.5 s grace, a 0.3 s heartbeat
-and a sweep every second. An alarm can be
-delivered by another node once it is overdue by a lease period plus
-grace (1.5 s here, 15 s by default).
+The [test](../../crates/wasmkeep-server/benches/alarm_recovery.rs)
+sends all requests to set alarms to one of three nodes. All alarms are
+due at the same time. Once the bucket holds the alarm index entries and
+uploads have settled, the test kills that node without releasing its
+leases. It times recovery from the due time until the number of successful
+alarm runs reaches the number set and the index is empty.
 
-| Alarms left behind | Until all ran | Estimate at default timings (×10) |
+The lease lasts 1 s, grace lasts 0.5 s, heartbeats run every 0.3 s and
+the sweep interval is 1 s while there is a backlog. An alarm is eligible
+for takeover after the lease period plus grace (1.5 s here, 15 s by default).
+
+| Alarms set | Recovery, median | Median × 10 |
 | --- | --- | --- |
-| 100 | 2.37 s | about 24 s |
-| 1,000 | 3.54 s | about 35 s |
-| 10,000 | 23.64 s | about 3.9 min |
+| 100 | 1.523 s | 15.23 s |
+| 1,000 | 1.598 s | 15.98 s |
+| 10,000 | 19.648 s | 196.48 s |
 
-These are medians. Multiplying by ten approximates the effect of the lease
-and sweep periods. It also scales the work of each delivery, which takes
-a few milliseconds and does not depend on those periods.
+The default lease, grace, heartbeat and sweep intervals are ten times
+as long. The last column scales the whole time, including delivery work
+that does not scale with those intervals. Recovery at the defaults was
+not measured.
 
 Each survivor delivers at most 256 alarms per sweep
 ([`SWEEP_DELIVER`](../../crates/wasmkeep-server/src/actor/alarm_delivery.rs)).
@@ -300,39 +278,35 @@ alarms, recovery at default timings, or failing or self-rearming handlers.
 
 ## Workflow replay against recorded steps
 
-**WasmKeep 0.2.0 code (`e3856a5`), 2026-11-10.**
+**WasmKeep 0.32.0 (`c683dd6d0`), 2027-01-01.**
 
-Every event that moves a workflow forward replays its recorded steps from
-the top ([ADR 0019](../adr/0019-workflows-as-an-sdk-pattern.md)), so its cost
-grows with them, against the event's 50 ms CPU budget.
-`crates/wasmkeep-server/benches/workflow.rs` times one run of an instance
-with `n` recorded steps (each returning an integer), parked on a sleep:
-the runner loads the steps, replays them, finds the park and sets the
-alarm. It is reached through an `actors.call` from a driver actor, so
-`n = 0` is the floor (HTTP, the call, the runner's own reads). From
-the [workstation run](../../bench/results/2026-11-10-e3856a5.csv), one Rust
-guest on one node, with unpaged history.
+Each event that advances a workflow replays the recorded steps from
+the start ([ADR 0019](../adr/0019-workflows-as-an-sdk-pattern.md)).
+The [workstation run](../../bench/results/2027-01-01-c683dd6d0.csv)
+used one Rust guest on one node. A driver calls the workflow through
+`actors.call`. The runner loads the steps, replays their integer results,
+reaches the sleep and sets the alarm. The zero-step run includes HTTP,
+the call and the runner's own reads.
 
-| Recorded steps | One run (median) | Over the floor |
-| --- | --- | --- |
-| 0 | 0.22 ms | |
-| 10 | 0.23 ms | 0.02 ms |
-| 100 | 0.37 ms | 0.16 ms |
-| 1,000 | 1.69 ms | 1.47 ms |
-| 5,000 | 7.53 ms | 7.32 ms |
+| Recorded steps | One run (median) | Above zero-step median | Average per step above baseline |
+| --- | --- | --- | --- |
+| 0 | 0.303 ms | | |
+| 10 | 0.332 ms | 0.029 ms | 2.89 µs |
+| 100 | 0.544 ms | 0.241 ms | 2.41 µs |
+| 1,000 | 3.159 ms | 2.856 ms | 2.86 µs |
+| 5,000 | 24.749 ms | 24.446 ms | 4.89 µs |
 
 ### How to read it
 
-- **About 1.5 µs a recorded step**, steady from 100 to 5,000 steps.
-  A workflow with thousands of steps replays in a few milliseconds of
-  wall clock, well inside the 50 ms CPU budget (which counts the guest's
-  share of that time only).
-- **Recording is not measured here**: the first run of each size recorded
-  all its steps in one event, a durable write each.
-- **A Rust guest.** TypeScript replays through JSON and an interpreter
-  (QuickJS or StarlingMonkey). This test did not measure TypeScript replay.
-- Over a workflow's life replay is O(n²): 5,000 steps that each wake the
-  workflow once replay about 12.5 million positions in all.
+- The average per step varies. It was lowest at 100 steps and highest
+  at 5,000. Each average subtracts the zero-step median before dividing
+  by the number of steps.
+- The [test](../../crates/wasmkeep-server/benches/workflow.rs) measures
+  elapsed time for a successful replay. It does not measure guest CPU
+  against the 50 ms budget. It records the steps before timing starts,
+  over as many events as needed. It does not test TypeScript.
+- If each step wakes the workflow once, 5,000 steps replay about
+  12.5 million step positions in total.
 
 ## A cluster against a real bucket
 
@@ -642,24 +616,24 @@ Native is `cargo build --release` on the workstation (it needs glibc
 
 ## WasmKeep on its own
 
-**WasmKeep 0.2.0 code (`e3856a5`), 2026-11-10**, on the
-[workstation](../../bench/results/2026-11-10-e3856a5.csv). The shared
-[4-vCPU VM](../../bench/results/2026-12-18-3f8f7b56.csv) measured store and
-instance creation at 3.89 µs on 2026-12-18 (build `3f8f7b56`).
+**WasmKeep 0.32.0 (`c683dd6d0`), 2027-01-01**, on the
+[workstation](../../bench/results/2027-01-01-c683dd6d0.csv).
 
 | Workstation | Median |
 | --- | --- |
-| Instantiate a component (store + instance) | 1.65 µs |
-| Instantiate the hello component without calling its handler | 8.12 µs |
-| HTTP overhead over raw hyper (stateless hello) | 31.2 µs |
-| Request to a resident actor (counter GET) | 59.3 µs |
-| Wake a hibernated actor | 256 µs |
-| First request to a new actor | 442 µs |
-| Write, single node | 68 µs |
-| Write, replicated (in-memory bucket) | 164 µs |
-| Durable write, `exec-durable` (in-memory bucket) | 225 µs |
+| Instantiate a component (store + instance) | 1.606 µs |
+| Instantiate the hello component without calling its handler | 8.779 µs |
+| Stateless hello, raw hyper | 8.492 µs |
+| Stateless hello, WasmKeep | 48.810 µs |
+| HTTP overhead over raw hyper (difference of medians) | 40.318 µs |
+| Request to a resident actor (counter GET) | 70.121 µs |
+| Wake a hibernated actor | 313.940 µs |
+| First request to a new actor | 515.794 µs |
+| Write, single node | 84.169 µs |
+| Write, replicated (in-memory bucket) | 209.566 µs |
+| Durable write, `exec-durable` (in-memory bucket) | 264.330 µs |
 
-A real bucket adds the PUT round trip. See [durable writes and wakes](#durable-counter-writes-and-wake-from-idle)
+A real bucket adds a PUT round trip to the durable write. See [durable writes and wakes](#durable-counter-writes-and-wake-from-idle)
 and [failover on three servers](benchmarks.md#when-a-server-dies).
 
 ## One big room
