@@ -352,11 +352,11 @@ impl Completion {
     }
 }
 
-/// The capture for an answer whose body has filled its room at the gate
-/// (ADR 0067, section 2): the guest waits in its write, so the event does
-/// not end, and the mailbox captures nothing. The task that carries the
-/// answer asks here instead, while the body stands. Holds no state of the
-/// actor.
+/// The capture for an answer whose body has no room at the gate (ADR 0067,
+/// section 2): the guest waits in its write, so the event does not end, and
+/// the mailbox captures nothing. The task that carries the answer asks here
+/// instead, while the body stands, and so does an event that waits for room
+/// where it sets its answer. Holds no state of the actor.
 #[derive(Clone)]
 pub(super) struct Left {
     completion: Completion,
@@ -366,6 +366,14 @@ pub(super) struct Left {
 }
 
 impl Left {
+    pub(super) fn new(completion: Completion, slot: &SharedReplica) -> Self {
+        Self {
+            completion,
+            slot: Arc::downgrade(slot),
+            busy: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     /// The actor whose answer it is, for a log.
     pub(super) fn address(&self) -> &ActorAddress {
         &self.completion.address
@@ -758,34 +766,15 @@ async fn upload_moved(slot: &SharedReplica) {
     }
 }
 
-/// The wait at the end of a gated hold's event while its gate is full (ADR
-/// 0067, section 5): 1,024 answers or 4 MiB of one actor, 64 MiB of the
-/// process. So a slow bucket ends in the actor's queue, not in memory.
-/// What the upload task leaves to the mailbox is captured here meanwhile,
-/// or nothing would free the room. Ends when nothing more opens (the step
-/// after gives the actor up), and never begins for an event that deletes
-/// its actor: what that holds leaves only with the step after, so enough of
-/// them at once would wait for each other. The caller ends it at a clean stop's
-/// deadline; `stop`, if one began, bounds the captures.
-pub(super) async fn hold_for_gate_room(
-    slot: &SharedReplica,
-    db: &mut DbAt<'_>,
-    completion: &Completion,
-    gate: &crate::replica::Gate,
-    stop: Option<tokio::time::Instant>,
-) -> Result<(), String> {
-    loop {
-        // Before the look: nothing freed in between is missed.
-        let freed = gate.freed();
-        if gate.has_room() || gate.is_stopped() || gate.is_deleting() {
-            return Ok(());
-        }
-        pump(slot, db, Some(completion), stop).await?;
-        tokio::select! {
-            () = freed => {}
-            () = upload_moved(slot) => {}
-        }
-    }
+/// Why an event got no place in the gates, and does not start.
+#[derive(Debug)]
+pub(super) enum NoPlace {
+    /// Its caller left while it waited.
+    CallerLeft,
+    /// Nothing more opens in the actor's gate.
+    Shut(crate::replica::Shut),
+    /// Its clean stop's deadline passed, or the hold's replication stopped.
+    Stopped(String),
 }
 
 /// A boundary where the database stands, in the middle of an event of a
@@ -1006,11 +995,7 @@ impl ActorState {
     /// What the task that carries an answer of this hold asks for a
     /// capture with, while a body stands full at the gate.
     pub(super) fn left(&self) -> Option<Left> {
-        Some(Left {
-            completion: self.completion(),
-            slot: Arc::downgrade(&self.batched_replica()?),
-            busy: Arc::new(AtomicBool::new(false)),
-        })
+        Some(Left::new(self.completion(), &self.batched_replica()?))
     }
 
     pub(super) fn completion(&self) -> Completion {
@@ -1123,17 +1108,12 @@ impl ActorState {
             .event_start_rule_wait_seconds
             .get_in(&self.app_labels, &[("class", self.address.class())]);
         let started = std::time::Instant::now();
-        let gate = self.held.as_ref().and_then(Held::gate);
         let mut db = self.db_at();
         let done = async {
             mark(&slot, &mut db).await?;
             let waits = async {
                 pump(&slot, &mut db, Some(&completion), stop).await?;
-                hold_at_event_end(&slot, &mut db, &completion, max_unsent, stop).await?;
-                match &gate {
-                    Some(gate) => hold_for_gate_room(&slot, &mut db, &completion, gate, stop).await,
-                    None => Ok(()),
-                }
+                hold_at_event_end(&slot, &mut db, &completion, max_unsent, stop).await
             };
             tokio::select! {
                 biased;
@@ -1145,6 +1125,72 @@ impl ActorState {
         timing.observe(started.elapsed());
         if let Err(e) = done {
             self.abandon(&e);
+        }
+    }
+
+    /// The place of an event that can answer, before it starts, or for the
+    /// words of one that failed as it started (ADR 0067, amendment of
+    /// 2027-01-01, rule 2): room for a small answer in `gate`, and nothing
+    /// more to do while some is free. Otherwise the event waits here, in
+    /// its actor's queue, in the order asked. What the upload task leaves to
+    /// the mailbox is captured here meanwhile, or nothing would free the
+    /// room. Every step that lets held answers go came before, a delete's
+    /// reset too (rule 8). Ends when the caller leaves, when nothing more
+    /// opens in the gate, and at a clean stop's deadline. `at`: one of
+    /// [`crate::metrics::GATED_ROOM_WAITS_AT`].
+    pub(super) async fn place_at_gate<T>(
+        &mut self,
+        gate: &crate::replica::Gate,
+        at: &'static str,
+        to: &mut tokio::sync::oneshot::Sender<T>,
+    ) -> Result<crate::replica::Place, NoPlace> {
+        match gate.try_place(crate::replica::PLACE_BYTES) {
+            Some(place) => Ok(place),
+            // Boxed: rarely taken.
+            None => Box::pin(self.wait_for_place(gate, at, to)).await,
+        }
+    }
+
+    async fn wait_for_place<T>(
+        &mut self,
+        gate: &crate::replica::Gate,
+        at: &'static str,
+        to: &mut tokio::sync::oneshot::Sender<T>,
+    ) -> Result<crate::replica::Place, NoPlace> {
+        let mut asked = std::pin::pin!(gate.ask_place(crate::replica::PLACE_BYTES, at));
+        let mut shut = std::pin::pin!(gate.stops());
+        let stop = self.stop_deadline();
+        let stopped = self.stop_reached();
+        let waits = async {
+            loop {
+                // None once the hold is gone: then the gate is shut too.
+                let slot = self.batched_replica();
+                if let Some(slot) = &slot {
+                    let completion = self.completion();
+                    let pumped = pump(slot, &mut self.db_at(), Some(&completion), stop).await;
+                    if let Err(e) = pumped {
+                        self.abandon(&e);
+                        return Err(NoPlace::Stopped(e));
+                    }
+                }
+                tokio::select! {
+                    biased;
+                    () = to.closed() => return Err(NoPlace::CallerLeft),
+                    why = &mut shut => return Err(NoPlace::Shut(why)),
+                    place = &mut asked => return Ok(place),
+                    () = async {
+                        match &slot {
+                            Some(slot) => upload_moved(slot).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {}
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            waited = waits => waited,
+            () = stopped => Err(NoPlace::Stopped("the node stops".into())),
         }
     }
 

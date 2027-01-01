@@ -810,10 +810,21 @@ fn the_gated_series_are_on_the_page() {
     m.gated_answer_wait_seconds
         .observe(Duration::from_millis(30));
     crate::metrics::inc(&m.gated_answers_unknown.get(&[("reason", "upload_failed")]));
+    crate::metrics::inc(&m.gated_room_waits.get(&[("at", "head")]));
+    m.gated_room_wait_seconds.observe(Duration::from_millis(30));
+    crate::metrics::inc(&m.gated_bodies_cut.get(&[("reason", "reader")]));
     let page = render_with(&m, Gauges::default(), &[Identity::default()]);
     for want in [
         "# TYPE wasmkeep_gated_answers gauge",
         "# TYPE wasmkeep_gated_answer_bytes gauge",
+        "# TYPE wasmkeep_gated_room_bytes gauge",
+        "wasmkeep_gated_room_waits_total{at=\"start\"} 0",
+        "wasmkeep_gated_room_waits_total{at=\"head\"} 1",
+        "wasmkeep_gated_room_waits_total{at=\"words\"} 0",
+        "wasmkeep_gated_room_wait_seconds_count 1",
+        "wasmkeep_gated_bodies_cut_total{reason=\"reader\"} 1",
+        "wasmkeep_gated_bodies_cut_total{reason=\"delete\"} 0",
+        "wasmkeep_gated_bodies_cut_total{reason=\"transaction\"} 0",
         "wasmkeep_gated_answer_wait_seconds_count 1",
         "wasmkeep_gated_answers_unknown_total{reason=\"hold_ended\"} 0",
         "wasmkeep_gated_answers_unknown_total{reason=\"upload_failed\"} 1",

@@ -296,19 +296,26 @@ Your code does not need a rebuild, but check these:
    delete is saved. So can an answer that you set before it.
 7. **Commit before you answer.** An answer that you set inside a transaction
    still leaves if the transaction is rolled back later, as in every mode.
-8. **Commit before you stream a large answer.** An answer has 1 MiB of room
-   while it waits. Past that, your write waits, and your event's time limit
-   runs. If a transaction is still open, your write fails and the caller gets
-   `500` or a broken body.
+8. **Commit before you stream a large answer.** An answer's body has 1 MiB of
+   room while it waits, less while the node is full. Past that, your write
+   waits, and your event's time limit runs. If a transaction is still open, or
+   you called `delete-self` before, your write fails and the caller gets `500`
+   or a broken body.
 9. **Reads wait too.** A read that follows a write is answered after that write
    is in the bucket. Two answers can leave in another order than their events
    ended.
 10. **`inspect`, `actor sql`, `actor export`, the change feed and backups** read
     the bucket. They do not show a write that is not uploaded yet.
 
-Behind a slow bucket, answers queue. When 1,024 answers or 4 MiB are held for an
-actor, or 64 MiB for the node, the actor's next event waits. Events that already
-run still add their answers, so leave some memory above these sizes.
+11. **A caller that takes nothing for 30 seconds loses the rest.** An answer's
+    body that is ready breaks off then. One that reads slowly, but reads, does not.
+12. **Keep error texts short.** What an event that failed says is cut after
+    3,840 bytes.
+
+Behind a slow bucket, answers queue. A node holds at most 64 MiB of them, and for
+one actor at most 4 MiB and 1,024 answers. When that is full, the next request
+waits before it runs, and large headers wait where you set the answer. Alarms and
+socket messages do not wait for this room.
 [Metrics](../reference/metrics.md#gated-writes) show the queue.
 
 ## Peer-held writes

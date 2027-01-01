@@ -78,6 +78,32 @@ pub use actor::{hold_node_snapshot_copies, hold_node_upload_budget};
 pub fn bucket_family_for_tests(key: &str) -> &'static str {
     counted_store::key_family(key)
 }
+/// The room for the answers of gated actors (ADR 0067), for tests that fill
+/// it: small limits for this process, set before anything was gated, and what
+/// was taken of it.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod gated_room {
+    pub use crate::replica::GatedRoomLimits as Limits;
+    use crate::replica::Room;
+
+    /// Gives this process `limits`. Panics once it has its room.
+    pub fn limit_for_tests(limits: Limits) {
+        Room::limit_process(limits);
+    }
+
+    /// The most that was ever held, and the most that was ever taken.
+    pub fn most_for_tests() -> (u64, u64) {
+        Room::process().most()
+    }
+
+    /// Answers and bytes held now, the room taken, and how many wait for some.
+    pub fn now_for_tests() -> (usize, u64, u64, usize) {
+        let room = Room::process();
+        let (answers, held) = room.held();
+        (answers, held, room.taken(), room.waiting())
+    }
+}
 pub use actor::{ActorConfig, ActorService, Starting};
 pub use cluster::identity::{FirstRead, first_lease_read};
 #[cfg(feature = "test-hooks")]

@@ -246,7 +246,8 @@ pub(super) fn actor_linker(runtime: &Runtime) -> Result<Linker<ActorHost>, Error
 /// - Where the guest sets its answer (section 1): under a gated hold a
 ///   boundary is marked there, so the answer waits for the commits before
 ///   it and for no later one. Without it a gated answer would still be
-///   held, until the next boundary.
+///   held, until the next boundary. And the event waits there for the room
+///   of its answer, if it has too little.
 /// - Where the guest sends a request of its own (section 2): the actor's
 ///   commits are in the bucket first.
 /// - Where it takes that request's body, and where a body ends: while a
@@ -283,8 +284,10 @@ fn own_http(linker: &mut Linker<ActorHost>) -> wasmtime::Result<()> {
         ANSWER_SET,
         |mut store: StoreContextMut<'_, ActorHost>, (out, response): Set| {
             Box::new(async move {
-                store.data_mut().answer_set().await;
-                store.data_mut().http().set(out, response)
+                let host = store.data_mut();
+                host.answer_set().await;
+                let response = host.room_to_answer(response).await;
+                host.http().set(out, response)
             })
         },
     )?;

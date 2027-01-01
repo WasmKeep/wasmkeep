@@ -20,7 +20,7 @@ use super::*;
 use crate::replica::Gate;
 
 /// A host of `s`'s database under its hold, as an event has it.
-fn host_of(s: &mut ActorState, gate: Option<Gate>) -> ActorHost {
+pub(super) fn host_of(s: &mut ActorState, gate: Option<Gate>) -> ActorHost {
     let mut host = ActorHost::new(
         s.db.take().unwrap(),
         Arc::clone(&s.sockets),
@@ -32,11 +32,12 @@ fn host_of(s: &mut ActorState, gate: Option<Gate>) -> ActorHost {
         completion: s.completion(),
         gate,
         answer_set: false,
+        room: None,
     });
     host
 }
 
-async fn sql(host: &mut ActorHost, sql: &str) {
+pub(super) async fn sql(host: &mut ActorHost, sql: &str) {
     storage::Host::exec(host, sql.into(), vec![])
         .await
         .unwrap()
@@ -683,7 +684,7 @@ async fn what_a_trap_in_a_start_function_says_waits_for_what_it_read() {
                 }
                 let (to, mut answer) = tokio::sync::oneshot::channel::<Outcome<NoBody>>();
                 let request = hyper::Request::new(NoBody::new());
-                let ended = s.request(request, to, Arc::from(Vec::new())).await;
+                let ended = Box::pin(s.request(request, to, Arc::from(Vec::new()))).await;
                 assert!(ended.is_none(), "{name}");
                 assert!(
                     waits(&mut answer).await,
@@ -743,7 +744,7 @@ async fn a_start_function_cut_short_is_not_told_as_not_run() {
             s.limits.wall = Duration::from_millis(300);
             let (to, answer) = tokio::sync::oneshot::channel::<Outcome<NoBody>>();
             let request = hyper::Request::new(NoBody::new());
-            s.request(request, to, Arc::from(Vec::new())).await;
+            Box::pin(s.request(request, to, Arc::from(Vec::new()))).await;
             let told = tokio::time::timeout(Duration::from_secs(10), answer)
                 .await
                 .expect("never told")
@@ -849,7 +850,7 @@ async fn an_answer_set_inside_an_open_transaction_waits_for_its_commit() {
 /// why and what to do, once the event's writes are in the bucket.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_body_that_fills_its_room_inside_a_transaction_is_refused() {
-    use super::gate_tests::answer_of_frames;
+    use super::gate_tests::{answer_of_frames, carry};
     use super::state::Outcome;
     use bytes::Bytes;
     type NoBody = http_body_util::Empty<Bytes>;
@@ -863,14 +864,13 @@ async fn a_body_that_fills_its_room_inside_a_transaction_is_refused() {
             sql(&mut host, "INSERT INTO t VALUES (1)").await;
             host.answer_set().await;
             let (to, mut answer) = tokio::sync::oneshot::channel::<Outcome<NoBody>>();
-            let carried = super::gated::carry(gate.clone(), left, to);
+            let carried = carry(&gate, left, to);
             let (frames, response) = answer_of_frames();
-            assert!(carried.answer.send(Outcome::Served(response)).is_ok());
-            let piece = || Ok(http_body::Frame::data(Bytes::from(vec![b'a'; 600 << 10])));
-            frames.send(piece()).await.unwrap();
-            frames.send(piece()).await.unwrap();
-            // The guest's write fails: the body is gone.
-            tokio::time::timeout(Duration::from_secs(5), frames.closed())
+            let carried = carried.serves(response).await;
+            let piece = || Ok(http_body::Frame::data(Bytes::from(vec![b'a'; 32 << 10])));
+            // The guest writes on until its write fails: the body is gone.
+            let writes = async { while frames.send(piece()).await.is_ok() {} };
+            tokio::time::timeout(Duration::from_secs(5), writes)
                 .await
                 .expect("the body stood full behind the open transaction");
             assert!(
@@ -889,6 +889,7 @@ async fn a_body_that_fills_its_room_inside_a_transaction_is_refused() {
                     && said.contains("Commit before you stream."),
                 "{said}"
             );
+            drop(carried);
             s.db = host.db.take();
         })
     })
