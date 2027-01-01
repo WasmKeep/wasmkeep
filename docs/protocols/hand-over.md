@@ -210,7 +210,9 @@ names this end. Nothing is written then.
 **The anchor.** If the end is not settled, the node writes the record once more before any code of the actor runs: this head,
 with its own generation as `set-at`. What an earlier hold sent and lands later is then left out, by everybody. If this write
 fails, the event is not run (`503`), and the actor is given up. An actor that was put to sleep cleanly needs no anchor. The usual
-case is the first wake after a crash.
+case is the first wake after a crash. A `peer-held` class has one more, in every app: a node that takes its own actor again
+[without its witness](witnesses.md#when-the-owner-lives-and-the-witness-does-not), which may hold a write that was never
+acknowledged.
 
 **The tools ask the same.** Backup, restore, export, the change feed and `actor history` read the record before and after the listing,
 leave the same objects out, and say whether an end is [certified or provisional](../operate/backup-and-restore.md#provisional-actors).

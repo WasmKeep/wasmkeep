@@ -252,7 +252,8 @@ fn a_resolution_seals_uploads_in_order_tells_and_marks_last() {
             count: 2,
             top: p(4, 2),
             landed: true,
-            kept: false
+            kept: false,
+            more: false
         })
     );
     assert!(marked);
@@ -383,7 +384,8 @@ fn a_tail_on_a_base_below_a_late_segment_of_an_earlier_generation() {
             count: 2,
             top: p(2, 10),
             landed: true,
-            kept: false
+            kept: false,
+            more: false
         })
     );
     assert_eq!(
@@ -661,9 +663,10 @@ impl TailCalls for Owner {
     async fn landed(&mut self, tail: &Tail, at: Position) -> Result<(), Silence> {
         self.script.landed(tail, at).await
     }
-    fn kept(&mut self, _: &Tail, head: Position) -> Option<Sealed> {
+    fn kept(&mut self, _: &Tail, head: Position) -> Option<(Sealed, bool)> {
         self.script.log.push(format!("kept {}", head.txid));
-        (!self.kept.is_empty()).then(|| self.kept.remove(0))
+        // The witness was asked for more than was kept.
+        (!self.kept.is_empty()).then(|| (self.kept.remove(0), true))
     }
     async fn carried(&mut self, _: &Tail) -> Result<bool, String> {
         self.script.log.push("record".into());
@@ -702,7 +705,8 @@ fn what_the_owner_kept_stands_in_for_a_silent_witness_only() {
             count: 2,
             top: p(4, 2),
             landed: false,
-            kept: true
+            kept: true,
+            more: true
         })
     );
     assert_eq!(

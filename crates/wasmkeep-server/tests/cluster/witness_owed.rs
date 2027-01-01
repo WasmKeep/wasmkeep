@@ -459,24 +459,14 @@ async fn an_owner_that_lives_needs_no_witness_for_its_own_writes() {
 /// The uploads fall behind, so a write that the witness holds waits for the bucket
 /// all the same. Every write before it lands, then the bucket hangs and the witness
 /// dies: what is left when the owner gives the actor up is that one, answered with
-/// an error. The witness has nothing that anybody was promised, so the actor does
-/// not wait for it. (The kill test of 0.32.0, `hung`, one actor of its round 0.)
-#[tokio::test(flavor = "multi_thread")]
-async fn an_owner_with_nothing_owed_needs_no_witness_either() {
-    if !over_tls() {
-        return;
-    }
+/// an error. The nodes, the witness and the third one.
+async fn one_refused_write_left_on_the_witness(
+    adjust: fn(&mut ActorConfig),
+) -> (Trio, &'static str, &'static str) {
     // A write waits once uploads are 1 s behind (2 s on a node): two such waits must
     // end before the upload under way is sent again, after 6 s.
     const BACKLOG: Duration = Duration::from_secs(1);
-    let mut t = trio_adjusted(None, None, |config| {
-        soon(config);
-        config.cluster.as_mut().unwrap().witness_patience = wasmkeep_cluster::witness::Patience {
-            backlog: BACKLOG,
-            ..Default::default()
-        };
-    })
-    .await;
+    let mut t = trio_adjusted(None, None, adjust).await;
     let (witness, other) = owned_by_a(&t).await;
     // One more upload is answered, once it is let go; the next ones never are.
     t.flaky[0].strand_wal_after.store(1, Ordering::SeqCst);
@@ -508,9 +498,87 @@ async fn an_owner_with_nothing_owed_needs_no_witness_either() {
     assert_eq!(value(&page, "wasmkeep_owner_tails_bytes"), 0, "{page}");
     assert_eq!(owner_tails(&page, "kept"), 1, "{page}");
     t.flaky[0].strand_wal_puts.store(0, Ordering::SeqCst);
+    (t, witness, other)
+}
+
+/// Writes wait for the bucket once it is a second behind.
+fn behind_after_a_second(config: &mut ActorConfig) {
+    config.cluster.as_mut().unwrap().witness_patience = wasmkeep_cluster::witness::Patience {
+        backlog: Duration::from_secs(1),
+        ..Default::default()
+    };
+}
+
+/// The witness has nothing that anybody was promised, so the actor does not wait
+/// for it. (The kill test of 0.32.0, `hung`, one actor of its round 0.)
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_with_nothing_owed_needs_no_witness_either() {
+    if !over_tls() {
+        return;
+    }
+    let (t, _, other) = one_refused_write_left_on_the_witness(|config| {
+        soon(config);
+        behind_after_a_second(config);
+    })
+    .await;
     home(&t).await;
     let r = served(&t, other).await;
     assert_eq!(r.body.trim(), "2", "what was acknowledged, and no more");
+}
+
+/// The same, and the owner is called at once: it takes its actor again without the
+/// witness and answers a read, which does not have the write that was answered with
+/// an error. Then the owner dies before a write of its own is in the bucket, and the
+/// witness comes back with that write. It stays out: the owner's record let go of
+/// the witness before its actor ran, so the next node does not ask for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_write_on_the_witness_stays_out_once_the_owner_ran_without_it() {
+    if !over_tls() {
+        return;
+    }
+    // Nobody takes the actor unasked in the time of this test.
+    let (mut t, witness, other) =
+        one_refused_write_left_on_the_witness(behind_after_a_second).await;
+    let given_up = record(&t.shared).await.unwrap();
+    assert!(
+        given_up.holder.is_none() && given_up.carries(),
+        "{given_up:?}"
+    );
+    let r = served_by(&t, "a", HOME).await;
+    assert_eq!(r.body.trim(), "2", "what was acknowledged, and no more");
+    // The hold that answered is the one that took the owner's copy for the witness.
+    let rec = record(&t.shared).await.unwrap();
+    assert_eq!(rec.holder.as_ref().map(|(n, _)| n.as_str()), Some("a"));
+    assert_eq!(rec.generation, given_up.generation + 1, "{rec:?}");
+    let page = metrics_page().await;
+    assert_eq!(
+        value(&page, "wasmkeep_witness_tails_total{outcome=\"kept\"}"),
+        1
+    );
+    let pointed = rec.carries();
+    // Within the ten seconds after which a tenure used to write its record anew.
+    t.kill("a");
+    t.start_anew(witness).await;
+    // Whoever has the actor next, the third node or the witness: not the owner,
+    // which still answers for as long as its lease lasts.
+    let started = std::time::Instant::now();
+    let r = loop {
+        let r = poll_get(t.at(other).addr, PATH).await;
+        if r.status == 200 && r.node.as_deref() != Some("a") {
+            break r;
+        }
+        assert!(started.elapsed() < HOME, "never served: {}", r.body);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(
+        r.body.trim(),
+        "2",
+        "a read said 2, and the write that was answered with an error came back later"
+    );
+    assert!(
+        !pointed,
+        "the actor ran while its record pointed at the witness: {rec:?}"
+    );
 }
 
 /// The operator accepts the loss while the owner still has the writes: they are

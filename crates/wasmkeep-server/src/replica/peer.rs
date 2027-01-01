@@ -321,6 +321,9 @@ pub(crate) struct Frozen {
     /// The last segment of the tenure that the bucket is known to hold.
     landed: Option<u64>,
     segments: Vec<(Segment, HistoryObject)>,
+    /// The witness was asked to hold a later segment, which was not
+    /// acknowledged: it may hold it.
+    more: bool,
 }
 
 impl Frozen {
@@ -346,6 +349,7 @@ impl Frozen {
         });
         let entries = entries.collect();
         wasmkeep_cluster::owner_tail::Kept::new(tail, life, self.landed, entries)
+            .with_more(self.more)
     }
 }
 
@@ -907,9 +911,11 @@ impl Peer {
     /// that is nothing: then only this says that the bucket has every write that
     /// was acknowledged.
     fn freeze(&self) {
-        let (leaves_tail, (landed, queued)) = {
+        let (leaves_tail, (landed, queued), more) = {
             let mut queue = self.shared.queue();
-            (queue.leaves_tail(), queue.freeze("the hold ended"))
+            let tail = queue.leaves_tail();
+            let frozen = queue.freeze("the hold ended");
+            (tail, frozen, queue.leaves_more())
         };
         self.shared.bump();
         let Some(witness) = self.shared.witness().filter(|_| leaves_tail) else {
@@ -922,6 +928,7 @@ impl Peer {
             generation: self.generation,
             landed,
             segments: queued.into_iter().map(|q| (q.segment, q.object)).collect(),
+            more,
         });
     }
 
@@ -986,6 +993,11 @@ impl Peer {
             } else {
                 queue.take_owed()
             };
+            // Said with the segment queued: a hold that ends from here on
+            // knows that its witness may hold it.
+            if !ended && fits {
+                queue.asking(txid);
+            }
             (
                 ended,
                 owed,

@@ -105,7 +105,7 @@ impl tenure::Activating for Starting<'_> {
         crate::metrics::anchored(&actor.app_labels, outcome);
         match &anchored {
             Ok(()) => {
-                tracing::info!(app = %crate::logging::named(&actor.app_name), actor = %crate::logging::actor(&actor.address), "wrote the actor's ownership record again before it runs: a hold before this one was lost, and an upload of it may still land");
+                tracing::info!(app = %crate::logging::named(&actor.app_name), actor = %crate::logging::actor(&actor.address), "wrote the actor's ownership record again before it runs: a hold before this one was lost, and an upload of it may still land, or its witness may hold a write that was never acknowledged");
             }
             Err(why) => {
                 crate::traces::warn!(app = %crate::logging::named(&actor.app_name), actor = %crate::logging::actor(&actor.address), error = %why, "the actor's ownership record could not be written before it runs: the event is not run, and the actor is given up");

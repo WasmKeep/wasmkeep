@@ -387,9 +387,16 @@ the same keys, the same restore.
   on a listing that shows them.
 - **Only what was acknowledged.** The queue is cut after the last write that was
   acknowledged on the witness. A write that was answered with an error does not come back
-  from it. It can from the witness: the record points there until the owner has written it
-  anew, about 10 s later. If the owner dies before that, and before a write of its own is in
-  the bucket, the next takeover asks the witness, if it is back.
+  from it.
+- **Nor from the witness, once the actor ran without it.** The witness may hold such a
+  write: the owner asked it to, and the answer came too late, was lost, or found the backlog
+  full. The owner knows whether it asked. If it did, it writes its record anew, without the
+  tail, before any code of the actor runs: one conditional write, the
+  [anchor](hand-over.md#which-history-is-the-actors). No takeover asks that witness from
+  then on, and its store lets the bytes go [by the record](#when-a-store-forgets). So what
+  the actor's reads show is what every later owner finds. If the write fails, the event is
+  not run (`503`) and the actor is given up, as after any anchor that fails. An owner that
+  did not ask writes nothing more: its witness holds nothing that was not taken up.
 - **Nothing may be left, and that is kept too.** The last acknowledged write can land while
   a later one, not acknowledged, is still queued, or just after the hold ended. The tail
   names the witness all the same. The copy is then empty, and says so: one is kept exactly
@@ -585,6 +592,7 @@ one at a time, and must then lose a write or find an actor that nobody can serve
 | The old owner uploads late | The same segment; no harm | `an_owners_late_upload_beside_the_tails_is_the_same_segment` |
 | The witness is dead, and the owner gave the actor up | The owner brings its writes into the bucket and serves | `an_owner_that_lives_needs_no_witness_for_its_own_writes`, sim `an_owner_that_lives_serves_without_its_witness_and_nothing_given_up` |
 | The same, and every acknowledged write had landed: one that was not acknowledged was left | The owner serves; its record named the witness all the same | `an_owner_with_nothing_owed_needs_no_witness_either`, sim `a_hold_that_owes_nothing_and_does_not_say_so_is_caught` |
+| The same; the owner runs the actor and dies before a write of its own; the witness is back with the write that was not acknowledged | That write stays out: the owner's record let go of the witness before the actor ran | `a_refused_write_on_the_witness_stays_out_once_the_owner_ran_without_it`, sim `an_actor_run_before_its_record_let_go_of_the_tail_is_caught` |
 | The same, and the loss was accepted meanwhile | Nothing comes back | `an_owner_brings_nothing_back_whose_loss_was_accepted`, sim `a_queue_used_after_the_loss_was_accepted_is_caught` |
 | The same, and another node served the actor since | A later generation covers the tail; the copy is not looked at | `what_the_owner_kept_stands_in_for_a_silent_witness_only`, sim `a_queue_looked_at_before_rule_6_is_caught` |
 | Owner and witness are both dead | The actor waits until the loss is accepted | `both_killed_the_actor_waits_until_the_loss_is_accepted` |
