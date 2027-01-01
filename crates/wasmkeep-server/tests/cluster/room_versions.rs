@@ -40,6 +40,7 @@ fn takes(node: &Node, room: &[u8], front: &[u8]) {
             &Default::default(),
             &Default::default(),
             &Default::default(),
+            &Default::default(),
             Some(&front),
             &Default::default(),
         )

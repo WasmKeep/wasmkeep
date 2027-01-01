@@ -681,6 +681,7 @@ impl ActorService {
                 secrets_blocked,
                 moves,
                 rebalance: Default::default(),
+                switching: Default::default(),
                 shutting_down: std::sync::atomic::AtomicBool::new(false),
                 disk_low: std::sync::atomic::AtomicBool::new(false),
                 disk_short: std::sync::atomic::AtomicBool::new(false),

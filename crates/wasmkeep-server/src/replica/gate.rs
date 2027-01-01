@@ -278,6 +278,11 @@ impl Gate {
         });
     }
 
+    /// Whether what is taken now waits for a reset ([`Self::deleting`]).
+    pub(crate) fn is_deleting(&self) -> bool {
+        self.cell().marks.borrow().deleting
+    }
+
     /// The delete that [`Self::deleting`] waits for does not come: the start
     /// function that asked for it failed, and its instance is gone. The next
     /// boundary covers what is taken again.

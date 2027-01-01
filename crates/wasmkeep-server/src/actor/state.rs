@@ -228,7 +228,8 @@ pub(super) struct ActorState {
     /// The last `ensure_ready` failed because the actor already ran a newer
     /// deploy than this node has: a temporary refusal (503), not an error.
     pub(super) behind_deploy: bool,
-    /// Instantiation was interrupted; callers may retry in a fresh mailbox.
+    /// Instantiation was interrupted, or the hold could not take the mode of
+    /// its class in time; callers may retry in a fresh mailbox.
     pub(super) activation_interrupted: bool,
     /// The last `ensure_ready` failed because the actor was restored and
     /// must still wait this long before it runs (`restore_wait.rs`).

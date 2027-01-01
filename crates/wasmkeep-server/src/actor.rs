@@ -610,6 +610,9 @@ struct ServiceInner {
     moves: drain::Moves,
     /// Spread actors returning home (ADR 0040, section 14).
     rebalance: rebalancing::State,
+    /// Actors let go because their hold is of before a change (ADR 0068,
+    /// section 7; a class that left `peer-held`).
+    switching: switching::Switching,
     /// Whether the data directory's disk was nearly full at the last
     /// sample, and when that was (ms; 0: not sampled yet). Sampled off the
     /// request path by `sample_disk`.

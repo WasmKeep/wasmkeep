@@ -253,6 +253,16 @@ The deploy is refused, and says what to do, until:
 Just after you enable recorded heads, an actor can still run as `strict` until
 it moves or sleeps. The node's log says so.
 
+**When you change the mode of a class that runs,** each actor changes between two
+events:
+
+- From `strict`: with its next event.
+- From `batched`: once its earlier writes are in the bucket. If that takes longer
+  than one upload may, the event gets `503` with `Retry-After` and did not run.
+- From `peer-held`, to any mode: its sockets close, its writes go to the bucket,
+  and the node takes the actor again. Events that already wait run first, in the
+  old mode.
+
 ### Rules for gated classes
 
 Your code does not need a rebuild, but check these:
@@ -274,15 +284,17 @@ Your code does not need a rebuild, but check these:
 6. **Use `delete-self-durable` before you tell anyone "deleted".** With
    `delete-self`, calls and messages of the same event can leave before the
    delete is saved. So can an answer that you set before it.
-7. **Commit before you stream a large answer.** An answer has 1 MiB of room
+7. **Commit before you answer.** An answer that you set inside a transaction
+   still leaves if the transaction is rolled back later, as in every mode.
+8. **Commit before you stream a large answer.** An answer has 1 MiB of room
    while it waits. Past that, your write waits, and your event's time limit
    runs. If a transaction is still open, your write fails and the caller gets
    `500` or a broken body.
-8. **Reads wait too.** A read that follows a write is answered after that write
+9. **Reads wait too.** A read that follows a write is answered after that write
    is in the bucket. Two answers can leave in another order than their events
    ended.
-9. **`inspect`, `actor sql`, `actor export`, the change feed and backups** read
-   the bucket. They do not show a write that is not uploaded yet.
+10. **`inspect`, `actor sql`, `actor export`, the change feed and backups** read
+    the bucket. They do not show a write that is not uploaded yet.
 
 Behind a slow bucket, answers queue. When 1,024 answers or 4 MiB are held for an
 actor, or 64 MiB for the node, the actor's next event waits.

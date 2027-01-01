@@ -554,6 +554,7 @@ async fn watch(
             &requires,
             &batched(&project),
             &peer_held(&project),
+            &gated(&project),
             loaded.front.as_ref(),
             &project.limits,
         ) {

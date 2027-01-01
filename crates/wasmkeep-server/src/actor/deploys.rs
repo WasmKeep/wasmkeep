@@ -127,14 +127,16 @@ impl ActorService {
             requires,
             &std::collections::BTreeSet::new(),
             &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
             None,
             &std::collections::BTreeMap::new(),
         )
     }
 
     /// [`Self::apply_version_with`] with the classes whose writes are
-    /// batched (ADR 0034, section 1) or acknowledged on a witness
-    /// (`peer_held`, ADR 0046; every other class is strict) and the
+    /// batched (ADR 0034, section 1), acknowledged on a witness
+    /// (`peer_held`, ADR 0046) or `gated` (ADR 0067; every other class is
+    /// strict) and the
     /// version's front (ADR 0023), swapped in with its classes under the
     /// same lock; `None` removes the node's front (requests outside
     /// `/actor/` answer 404). A front that does not link is refused like a
@@ -155,6 +157,7 @@ impl ActorService {
         requires: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
         batched: &std::collections::BTreeSet<String>,
         peer_held: &std::collections::BTreeSet<String>,
+        gated: &std::collections::BTreeSet<String>,
         front: Option<&crate::front::DeployedFront>,
         limits: &crate::apps::limits::Policies,
     ) -> Result<(), (String, Error)> {
@@ -167,7 +170,7 @@ impl ActorService {
             requires,
             batched,
             peer_held,
-            &std::collections::BTreeSet::new(),
+            gated,
             &wasmkeep_cluster::placement::Asked::default(),
             front,
             limits,

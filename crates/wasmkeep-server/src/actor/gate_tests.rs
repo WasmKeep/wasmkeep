@@ -310,6 +310,82 @@ async fn a_change_of_mode_lets_what_is_held_go_before_the_hold_runs_strict() {
     .await;
 }
 
+/// A class deployed as `gated` while its hold is batched, and the flush before the
+/// change does not end in one upload's time: the event is not run. In the old mode its
+/// answer would tell of a plain write that the bucket may never have, and the class
+/// says that none does. The next event tries again, and runs gated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_event_runs_without_a_gate_once_its_class_is_gated() {
+    let f = fixture().await;
+    let gated = Arc::clone(&f.gated);
+    on_gated(&f, "into", move |s, _| {
+        Box::pin(async move {
+            let hold = s.held.as_mut().unwrap();
+            assert!(hold.switch_writes(Writes::Batched, Barrier::Flushed));
+            assert!(hold.gate().is_none());
+            let mut class = (*s.class).clone();
+            class.writes = Writes::Gated;
+            s.class = Arc::new(class);
+            gated.open.send_replace(false);
+            write(s).await;
+            capture(s).await;
+            let soon = tokio::time::Instant::now() + Duration::from_millis(200);
+            let refused = s.switch_writes_by(Some(soon)).await;
+            assert!(refused.is_err(), "the event runs, with no gate");
+            assert!(s.activation_interrupted, "told to come back");
+            assert_eq!(s.held.as_ref().unwrap().writes(), Writes::Batched);
+            gated.open.send_replace(true);
+            s.switch_writes().await.unwrap();
+            assert!(s.held.as_ref().unwrap().gate().is_some());
+        })
+    })
+    .await;
+}
+
+/// The other way the hold keeps its gate for that event, which promises more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_keeps_its_gate_when_the_flush_before_another_mode_is_slow() {
+    let f = fixture().await;
+    let gated = Arc::clone(&f.gated);
+    on_gated(&f, "out-of", move |s, _| {
+        Box::pin(async move {
+            let mut class = (*s.class).clone();
+            class.writes = Writes::Batched;
+            s.class = Arc::new(class);
+            gated.open.send_replace(false);
+            write(s).await;
+            capture(s).await;
+            let soon = tokio::time::Instant::now() + Duration::from_millis(200);
+            s.switch_writes_by(Some(soon)).await.unwrap();
+            assert!(s.held.as_ref().unwrap().gate().is_some());
+            gated.open.send_replace(true);
+            s.switch_writes().await.unwrap();
+            assert_eq!(s.held.as_ref().unwrap().writes(), Writes::Batched);
+        })
+    })
+    .await;
+}
+
+/// An event that deletes its actor does not wait for room: what it answered leaves only
+/// once the reset is recorded, which is the step after. Enough of them at once would
+/// fill the node's room and wait for each other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_does_not_wait_for_the_room_that_its_own_answer_takes() {
+    let f = fixture().await;
+    on_gated(&f, "deletes", move |s, gate| {
+        Box::pin(async move {
+            gate.deleting();
+            let full = gate.hold(crate::replica::ACTOR_BYTES);
+            tokio::time::timeout(Duration::from_secs(5), s.replicate())
+                .await
+                .expect("it waits for its own answer");
+            assert!(s.held.is_some());
+            drop(full);
+        })
+    })
+    .await;
+}
+
 /// Section 5: the gate has room for 1,024 answers and 4 MiB of one actor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_gate_counts_what_it_holds() {

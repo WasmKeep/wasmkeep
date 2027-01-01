@@ -348,6 +348,63 @@ async fn write_on_a(t: &Trio, expected: u32) {
     );
 }
 
+/// The class is deployed as `gated` while an actor of it acknowledges on its witness, and
+/// somebody always writes to it: it never sleeps. The actor is let go between two events
+/// and taken again with a gate, and no count is lost or told twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_peer_held_actor_runs_gated_soon_after_its_class_does() {
+    if !over_tls() {
+        return;
+    }
+    let t = trio().await;
+    owned_by_a(&t).await;
+    assert_eq!(tenures(&metrics_page().await), (1, 0));
+    let none = std::collections::BTreeSet::new();
+    for node in &t.nodes {
+        let component = node.service.runtime().compile(test_actor_wasm()).unwrap();
+        node.service
+            .apply_deployed(
+                2,
+                &[("t".into(), component, test_actor_wasm().to_vec())],
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &none,
+                &none,
+                &["t".to_owned()].into(),
+                None,
+                &Default::default(),
+            )
+            .unwrap();
+    }
+    let started = std::time::Instant::now();
+    let mut count = 1;
+    while tenures(&metrics_page().await) != (0, 0) {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "after {count} writes the actor still runs in its old mode"
+        );
+        count += 1;
+        write_on_a(&t, count).await;
+    }
+    // A plain write is told only once the bucket has it: the gate.
+    write_on_a(&t, count + 1).await;
+    t.flaky[0].hold_wal_puts.send_replace(true);
+    let addr = t.node("a").addr;
+    let held = tokio::spawn(async move { send(addr, "POST", "/actor/t/x/plain", "").await });
+    eventually("its upload is at the bucket", async || {
+        t.flaky[0].held_wal_puts.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!held.is_finished(), "told before the bucket had it");
+    t.flaky[0].hold_wal_puts.send_replace(false);
+    let r = held.await.unwrap();
+    // The first of its own count.
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    write_on_a(&t, count + 2).await;
+}
+
 /// Writes on `a` while its uploads are held: acknowledged on the witness, since the
 /// bucket answers none.
 async fn backlog_on_a(t: &Trio, to: u32) {

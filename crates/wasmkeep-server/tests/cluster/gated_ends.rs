@@ -639,6 +639,7 @@ async fn a_deploy_that_changes_the_mode_tells_nothing_early() {
             &Default::default(),
             &Default::default(),
             &Default::default(),
+            &Default::default(),
             None,
             &Default::default(),
         )
