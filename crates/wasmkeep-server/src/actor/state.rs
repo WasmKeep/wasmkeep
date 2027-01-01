@@ -228,8 +228,9 @@ pub(super) struct ActorState {
     /// The last `ensure_ready` failed because the actor already ran a newer
     /// deploy than this node has: a temporary refusal (503), not an error.
     pub(super) behind_deploy: bool,
-    /// Instantiation was interrupted, or the hold could not take the mode of
-    /// its class in time; callers may retry in a fresh mailbox.
+    /// Instantiation was interrupted, the first snapshot did not reach the
+    /// bucket, or the hold could not take the mode of its class in time;
+    /// callers may retry in a fresh mailbox.
     pub(super) activation_interrupted: bool,
     /// The last `ensure_ready` failed because the actor was restored and
     /// must still wait this long before it runs (`restore_wait.rs`).
@@ -1515,14 +1516,17 @@ impl ActorState {
             let (out_tx, out_rx) = oneshot::channel();
             let out = live.store.data_mut().response_outparam(out_tx)?;
             let forward = async move {
+                // `false`: nothing to hand over. The sender goes, and the caller
+                // is told how the event ended: it may have written.
                 let result = match out_rx.await {
                     #[cfg(feature = "test-hooks")]
                     Ok(Ok(_)) if panic_after_guest => request_panic_for_tests(),
                     Ok(Ok(response)) => Outcome::Served(response),
                     Ok(Err(code)) => Outcome::Failed(format!("guest error code: {code:?}")),
-                    Err(_) => Outcome::Failed("guest did not set a response".to_owned()),
+                    Err(_) => return false,
                 };
                 let _ = response_tx.send(result);
+                true
             };
             let handle = proxy
                 .wasi_http_incoming_handler()
@@ -1532,8 +1536,8 @@ impl ActorState {
             tokio::select! {
                 // Response set: hand it over, then let the guest finish
                 // (it may still be streaming the body).
-                () = &mut forward => {
-                    answered = true;
+                handed = &mut forward => {
+                    answered = handed;
                     handle.await
                 }
                 // The guest returned or trapped first. A response it set is
@@ -1541,7 +1545,7 @@ impl ActorState {
                 // none, the outparam lives in the store and would never
                 // resolve, so stop waiting (the caller gets a 500 now).
                 handled = &mut handle => {
-                    answered = tokio::time::timeout(Duration::ZERO, forward).await.is_ok();
+                    answered = tokio::time::timeout(Duration::ZERO, forward).await.unwrap_or(false);
                     handled
                 }
             }
@@ -1720,6 +1724,7 @@ impl ActorState {
                 Ok(db) => db,
                 Err(e) => {
                     self.abandon(&format!("before the first snapshot: {e}"));
+                    self.activation_interrupted = true;
                     return Err(format!("replication: {e}"));
                 }
             }
@@ -1768,6 +1773,7 @@ impl ActorState {
                 .await;
             if let Err(e) = shipped {
                 self.abandon(&format!("first snapshot: {e}"));
+                self.activation_interrupted = true;
                 return Err(format!("replication: {e}"));
             }
         }

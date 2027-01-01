@@ -10,6 +10,11 @@
 
 ### Fixed
 
+- **Two requests got a plain `500` that said nothing of what had happened.** One whose actor
+  wrote and returned without an answer now says `x-wasmkeep-outcome: unknown`: the write may
+  be saved. One whose new actor could not send its first snapshot to the bucket now gets
+  `503` with `Retry-After`: nothing ran, and the client can send it again.
+
 - **An actor could stay down though its own node lived,** in `peer-held` classes. If
   the bucket stopped answering and the actor's second node died in the same moment,
   the actor answered `503` until that node was back, although the bucket had every
