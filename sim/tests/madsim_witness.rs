@@ -1840,6 +1840,9 @@ enum Mutant {
     OverByGeneration,
     /// What the owner kept lacks its last acknowledged segment.
     KeptShort,
+    /// Nothing is kept of a hold that owes nothing, though its record names
+    /// the witness.
+    NothingSaid,
     /// What the owner kept has its unacknowledged writes too.
     KeptWhole,
     /// What the owner kept in an earlier life of the app is taken.
@@ -5355,6 +5358,7 @@ struct TailOutcome {
     waits: usize,
     cut: usize,
     nothing_kept: usize,
+    nothing_owed: usize,
     late_landed: usize,
     moved: usize,
 }
@@ -5428,33 +5432,52 @@ fn tail_simulate(seed: u64, mutant: Mutant) -> TailOutcome {
         }
         // The bucket takes some, the owner told of all but, on some seeds,
         // the last; then it answers no more.
-        let landed = rng.below(count + 1);
+        // A last write that nobody acknowledged: not asked for, asked with no
+        // answer, or held by the witness and its answer lost. Sent before the
+        // bucket took those, or after.
+        let last = rng.chance(70);
+        let sent_first = rng.chance(50);
+        let in_store = rng.chance(50);
+        let send_last = |queue: &mut Queue<cw::Append>, segs: &mut BTreeMap<u64, _>| {
+            let n = count + 1;
+            let s = seg(1, n, position(n - 1), 8);
+            segs.insert(n, s.clone());
+            queue.push(n, known(n), 8, now_ms(), to_cw(&s));
+            if in_store {
+                let _ = state.lock().unwrap().store.append(ID, s);
+            }
+            let reply = cw::WitnessReply::Pending;
+            queue.answered(&cell, || true, n, reply, Duration::from_secs(1), now_ms());
+        };
+        if last && sent_first {
+            send_last(&mut queue, &mut segs);
+        }
+        let landed = if rng.chance(30) {
+            count
+        } else {
+            rng.below(count + 1)
+        };
+        let mut told_late = false;
         for n in 1..=landed {
             state.lock().unwrap().upload(&segs[&n]);
-            if n < landed || rng.chance(50) {
+            if n == landed && rng.chance(50) {
+                // Told once the hold ended, or never.
+                told_late = rng.chance(50);
+            } else {
                 assert!(queue.landed(&cell, || true, n).unwrap().is_ok());
                 let mut s = state.lock().unwrap();
                 s.store.landed(ID, ACTOR, 1, position(n)).unwrap();
             }
         }
-        // A last write that nobody acknowledged: not asked for, asked with no
-        // answer, or held by the witness and its answer lost.
-        let mut unacknowledged = None;
-        if rng.chance(70) {
-            let n = count + 1;
-            let s = seg(1, n, position(n - 1), 8);
-            segs.insert(n, s.clone());
-            queue.push(n, known(n), 8, now_ms(), to_cw(&s));
-            if rng.chance(50) {
-                let _ = state.lock().unwrap().store.append(ID, s);
-            }
-            let reply = cw::WitnessReply::Pending;
-            queue.answered(&cell, || true, n, reply, Duration::from_secs(1), now_ms());
-            unacknowledged = Some(n);
+        if last && !sent_first {
+            send_last(&mut queue, &mut segs);
         }
+        let unacknowledged = last.then_some(count + 1);
         // Given up: the hold ends, then its queue is taken, then its release.
-
         let ended = hold_cell::end(&cell).unwrap();
+        if told_late {
+            let _ = queue.landed(&cell, || true, landed).unwrap();
+        }
         let (told, mut entries) = queue.freeze("given up");
         let nothing = entries.is_empty() || mutant == Mutant::KeptWhole;
         out.cut += usize::from(unacknowledged.is_some());
@@ -5463,12 +5486,16 @@ fn tail_simulate(seed: u64, mutant: Mutant) -> TailOutcome {
         }
         assert_eq!(fresh(&a).release(&ended).await, Released::Released);
         x.check_record();
-        let Some(tail) = mem.record().unwrap().tail().copied() else {
+        let tail = mem.record().unwrap().tail().copied();
+        assert_eq!(queue.leaves_tail(), tail.is_some(), "what the release says");
+        let Some(tail) = tail else {
             assert!(nothing, "acknowledged writes kept, and no tail");
             out.nothing_kept += 1;
             return out;
         };
         let kept = Kept::new(tail, "first".into(), told, entries);
+        out.nothing_owed += usize::from(kept.is_empty());
+        let kept = (mutant != Mutant::NothingSaid || !kept.is_empty()).then_some(kept);
         // The upload under way when it was given up, landing later or never.
         let front = told.unwrap_or(0) + 1;
         let late = (rng.chance(40) && front <= count).then(|| {
@@ -5560,7 +5587,7 @@ fn tail_simulate(seed: u64, mutant: Mutant) -> TailOutcome {
                         s.upload(&other);
                     }
                     s.store_up = false;
-                    s.kept = Some(kept);
+                    s.kept = kept;
                 }
                 let t = taker("a", "i1");
                 let cell = Mutex::new(Some(take(&t).await));
@@ -5588,7 +5615,7 @@ fn tail_simulate(seed: u64, mutant: Mutant) -> TailOutcome {
         // The owner takes its actor again, as often as it needs.
         {
             let mut s = state.lock().unwrap();
-            s.kept = Some(kept);
+            s.kept = kept;
             s.accept_at_listing = case == TailCase::LossAcceptedMeanwhile;
         }
         let uploaded = x.out.lock().unwrap().uploaded;
@@ -5669,6 +5696,7 @@ fn an_owner_that_lives_serves_without_its_witness_and_nothing_given_up() {
         total.waits += out.waits;
         total.cut += out.cut;
         total.nothing_kept += out.nothing_kept;
+        total.nothing_owed += out.nothing_owed;
         total.late_landed += out.late_landed;
         total.moved += out.moved;
     }
@@ -5678,6 +5706,7 @@ fn an_owner_that_lives_serves_without_its_witness_and_nothing_given_up() {
             && total.waits > 0
             && total.cut > 0
             && total.nothing_kept > 0
+            && total.nothing_owed > 0
             && total.late_landed > 0
             && total.moved > 0,
         "{total:?}"
@@ -5702,6 +5731,12 @@ fn tail_caught(mutant: Mutant, expected: &'static str) {
 #[test]
 fn a_queue_that_is_not_whole_is_caught() {
     tail_caught(Mutant::KeptShort, SERVED_SHORT);
+}
+
+/// Not kept since it is empty, the actor waits for a witness that owes nothing.
+#[test]
+fn a_hold_that_owes_nothing_and_does_not_say_so_is_caught() {
+    tail_caught(Mutant::NothingSaid, DOWN);
 }
 
 /// Kept with what was not acknowledged, a write answered with an error comes

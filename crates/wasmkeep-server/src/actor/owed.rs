@@ -367,6 +367,9 @@ fn own_found(
     let actor = crate::logging::actor(&entry.address);
     let generation = tenure.generation;
     match found {
+        Found::Home if entry.kept.is_empty() => {
+            tracing::info!(%app, %actor, generation, "an actor that this node had given up with nothing owed was taken again without its witness");
+        }
         Found::Home => {
             tracing::info!(%app, %actor, generation, "an actor that this node had given up with writes its witness alone was known to have was taken again: they are in the bucket");
         }

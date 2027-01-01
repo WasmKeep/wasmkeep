@@ -38,9 +38,10 @@
 //! - A failed upload stops the uploads for good: replication has failed,
 //!   the actor is given up, and the backlog stays on the witness for the
 //!   takeover to carry to the bucket.
-//! - A hold that ends with acknowledged writes in its backlog leaves them to
-//!   the node ([`WitnessCalls::keep`]): its own takeover uploads them if the
-//!   witness is dead by then (`cluster::owner_tails`).
+//! - A hold whose release names its witness as a tail leaves the acknowledged
+//!   writes of its backlog, or that there are none, to the node
+//!   ([`WitnessCalls::keep`]): its own takeover uploads them if the witness is
+//!   dead by then (`cluster::owner_tails`).
 //! - `storage.flush`, a reset, the snapshot after it, an idle one and
 //!   `delete-self-durable` wait for an empty backlog first
 //!   ([`Replica::drain_backlog`]): their meaning does not change. A periodic
@@ -323,6 +324,11 @@ pub(crate) struct Frozen {
 }
 
 impl Frozen {
+    /// Whether nothing acknowledged was missing from the bucket.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.segments.is_empty()
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         self.segments.iter().map(|(_, object)| object.len()).sum()
     }
@@ -896,10 +902,17 @@ impl Peer {
     /// The hold ended (its lease goes first): what it acknowledged on its
     /// witness and the bucket was not known to have is kept, and the rest of
     /// the backlog goes, with its share of the upload budget.
+    ///
+    /// Kept whenever the release names the witness as a tail (rule 5), so too if
+    /// that is nothing: then only this says that the bucket has every write that
+    /// was acknowledged.
     fn freeze(&self) {
-        let (landed, queued) = self.shared.queue().freeze("the hold ended");
+        let (leaves_tail, (landed, queued)) = {
+            let mut queue = self.shared.queue();
+            (queue.leaves_tail(), queue.freeze("the hold ended"))
+        };
         self.shared.bump();
-        let Some(witness) = self.shared.witness().filter(|_| !queued.is_empty()) else {
+        let Some(witness) = self.shared.witness().filter(|_| leaves_tail) else {
             return;
         };
         self.calls.keep(Frozen {
@@ -923,7 +936,7 @@ impl Peer {
 
     /// Marks the hold drained if nothing is queued.
     pub(super) fn drained_if_empty(&self, lease: &LeaseView) {
-        lease.drained_if_empty(&self.shared.queue());
+        lease.drained_if_empty(&mut self.shared.queue());
     }
 
     /// Queues `segment`, asks the witness to hold it, and waits for its

@@ -387,7 +387,13 @@ the same keys, the same restore.
   on a listing that shows them.
 - **Only what was acknowledged.** The queue is cut after the last write that was
   acknowledged on the witness. A write that was answered with an error does not come back
-  from it.
+  from it. It can from the witness: the record points there until the owner has written it
+  anew, about 10 s later. If the owner dies before that, and before a write of its own is in
+  the bucket, the next takeover asks the witness, if it is back.
+- **Nothing may be left, and that is kept too.** The last acknowledged write can land while
+  a later one, not acknowledged, is still queued, or just after the hold ended. The tail
+  names the witness all the same. The copy is then empty, and says so: one is kept exactly
+  when the release names a tail.
 - **The record is read once more** before the first upload. If it no longer carries this
   tail, the loss was accepted, and nothing is sent.
 - **"Behind" is an answer,** and every refusal by the named store reads as that. Then the witness is asked again, and the copy is not used.
@@ -578,6 +584,7 @@ one at a time, and must then lose a write or find an actor that nobody can serve
 | A new actor on a bucket that takes nothing | No write is acknowledged yet, and none is on the witness | `no_write_is_on_a_witness_before_the_bucket_has_the_actor` |
 | The old owner uploads late | The same segment; no harm | `an_owners_late_upload_beside_the_tails_is_the_same_segment` |
 | The witness is dead, and the owner gave the actor up | The owner brings its writes into the bucket and serves | `an_owner_that_lives_needs_no_witness_for_its_own_writes`, sim `an_owner_that_lives_serves_without_its_witness_and_nothing_given_up` |
+| The same, and every acknowledged write had landed: one that was not acknowledged was left | The owner serves; its record named the witness all the same | `an_owner_with_nothing_owed_needs_no_witness_either`, sim `a_hold_that_owes_nothing_and_does_not_say_so_is_caught` |
 | The same, and the loss was accepted meanwhile | Nothing comes back | `an_owner_brings_nothing_back_whose_loss_was_accepted`, sim `a_queue_used_after_the_loss_was_accepted_is_caught` |
 | The same, and another node served the actor since | A later generation covers the tail; the copy is not looked at | `what_the_owner_kept_stands_in_for_a_silent_witness_only`, sim `a_queue_looked_at_before_rule_6_is_caught` |
 | Owner and witness are both dead | The actor waits until the loss is accepted | `both_killed_the_actor_waits_until_the_loss_is_accepted` |

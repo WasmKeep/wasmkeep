@@ -343,3 +343,50 @@ fn a_frozen_queue_has_the_acknowledged_writes_only() {
         assert!(q.landed(&c, || true, 2).is_none());
     }
 }
+
+/// What is kept goes by what the release says: it names the witness from an
+/// acknowledgement there until the queue is empty in a hold that lasts. A landing
+/// after the end changes nothing, nor does a segment that only waits.
+#[test]
+fn a_tail_is_left_exactly_when_the_release_names_one() {
+    let ms = Duration::from_millis(5);
+    let named = |c: &Mutex<Option<Hold>>| {
+        let hold = hold_cell::end(c).unwrap();
+        !hold.head.peers.drained
+    };
+    // Never acknowledged on the witness.
+    let c = cell();
+    let mut q = Queue::new();
+    q.drained_if_empty(&c);
+    q.push(1, at(1), 10, 0, ());
+    let waits = q.answered(&c, || true, 1, WitnessReply::NoRoom, ms, 5);
+    assert_eq!(waits, Decision::Wait);
+    assert!(!q.leaves_tail());
+    assert!(!named(&c));
+    // The acknowledged one lands, in the hold or after it, with or without one
+    // behind it that waits.
+    for (ended_first, one_waits) in [(false, false), (false, true), (true, false), (true, true)] {
+        let c = cell();
+        let mut q = Queue::new();
+        q.drained_if_empty(&c);
+        q.push(1, at(1), 10, 0, ());
+        let held = q.answered(&c, || true, 1, WitnessReply::Held, ms, 5);
+        assert_eq!(held, Decision::PeerHeld);
+        assert!(q.leaves_tail());
+        if one_waits {
+            q.push(2, at(2), 10, 5, ());
+        }
+        let names = if ended_first {
+            let names = named(&c);
+            let _ = q.landed(&c, || true, 1).unwrap();
+            names
+        } else {
+            let _ = q.landed(&c, || true, 1).unwrap();
+            named(&c)
+        };
+        assert_eq!(names, ended_first || one_waits);
+        assert_eq!(q.leaves_tail(), names, "{ended_first} {one_waits}");
+        assert_eq!(q.freeze("given up"), (Some(1), Vec::new()));
+        assert_eq!(q.leaves_tail(), names);
+    }
+}

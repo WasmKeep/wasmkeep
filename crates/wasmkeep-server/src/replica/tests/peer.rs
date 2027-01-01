@@ -676,6 +676,46 @@ fn kept_actor(kept: &wasmkeep_cluster::owner_tail::Kept) -> String {
     }
 }
 
+/// A hold that ends with one write that nobody acknowledged, the acknowledged ones
+/// before it in the bucket: its release names the witness all the same, so its node
+/// keeps that nothing is owed. Without that, the next takeover waits for a witness
+/// that has nothing anybody was promised.
+#[tokio::test]
+async fn a_hold_that_ends_with_nothing_acknowledged_left_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, store, w) = peer_held(dir.path(), LeaseView::always_valid(1)).await;
+    store.hold_segments(2);
+    r.ship(&step(0, 1)).await.unwrap();
+    // Held by the witness, its answer lost: it waits for the bucket.
+    w.set(Mode::HeldUnanswered);
+    let second = step(1, 1);
+    let shipped = tokio::time::timeout(Duration::from_millis(1_500), r.ship(&second)).await;
+    assert!(shipped.is_err(), "acknowledged by nobody: {shipped:?}");
+    // The first lands; the bucket does not answer for the second.
+    store.open_gate();
+    let at = wasmkeep_cluster::replication::SegmentId {
+        generation: 1,
+        txid: 1,
+    };
+    let first = r.lands(at).expect("a backlog");
+    assert!(tokio::time::timeout(PATIENCE, first).await.unwrap());
+    let peers = r.lease.peers().unwrap();
+    let tail = peers.released_tail(1).unwrap().unwrap();
+    drop(r);
+    let mut left = w.kept.lock().unwrap();
+    assert_eq!(left.len(), 1, "nothing says that the witness has nothing");
+    let kept = left.remove(0).kept("r1".into());
+    assert!(kept.is_of(&tail, "r1") && kept.is_empty());
+    // The bucket has all that was acknowledged; a listing that lacks it is behind.
+    let first = wire::Position {
+        generation: 1,
+        txid: 1,
+    };
+    use wasmkeep_cluster::takeover::Sealed;
+    assert_eq!(kept.above(first), Sealed::Tail(Vec::new()));
+    assert_eq!(kept.above(wire::Position::default()), Sealed::Behind);
+}
+
 /// A hold that ends with everything in the bucket leaves nothing to keep.
 #[tokio::test]
 async fn a_drained_hold_leaves_nothing_to_keep() {
