@@ -3992,6 +3992,15 @@ async fn a_verify_that_names_no_run_passes_over_an_undo_run() {
         undo = now;
         assert_eq!(run_to_verify(&f.dest, "").await.unwrap(), last);
     }
+    // Stopped before the restore named it: the run says itself what it is.
+    for path in list_bounded(&f.dest, "before-restore/")
+        .await
+        .unwrap()
+        .into_values()
+    {
+        f.dest.delete(&path.location).await.unwrap();
+    }
+    assert_eq!(run_to_verify(&f.dest, "").await.unwrap(), last);
     // Without a backup, no undo run is taken for one.
     for path in list_bounded(&f.dest, "runs/").await.unwrap().into_values() {
         let of = |id: &String| path.location.as_ref().contains(id.as_str());

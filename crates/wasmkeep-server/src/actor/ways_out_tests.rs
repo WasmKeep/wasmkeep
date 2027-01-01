@@ -981,3 +981,55 @@ async fn a_start_function_of_a_batched_hold_writes_durably_as_an_event_does() {
         .unwrap();
     f.mailboxes.hibernate(&address);
 }
+
+/// An actor that a newer deploy ran on already: no code of an older one runs on its
+/// database, its start functions neither. They could write with an old schema.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_start_function_of_an_older_deploy_runs_on_newer_data() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let f = fixture().await;
+    on_gated(&f, "older", |s, _| {
+        Box::pin(async move {
+            let ran = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&ran);
+            starts_with(s, move |_| {
+                seen.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            });
+            let mut class = (*s.class).clone();
+            class.seq = 3;
+            s.class = Arc::new(class);
+            let db = s.db.as_mut().unwrap();
+            db.set_meta(super::DEPLOY_SEQ_KEY, "5").unwrap();
+            let refused = s.ensure_ready().await.unwrap_err();
+            assert!(!ran.load(Ordering::SeqCst), "the older code ran: {refused}");
+            assert!(refused.contains("already ran deploy 5"), "{refused}");
+            assert!(s.behind_deploy && s.db.is_some());
+        })
+    })
+    .await;
+}
+
+/// A start function that deleted its actor durably, and then trapped: the bucket has the
+/// empty database, so the next event must not find the old one that is still open here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trap_after_a_durable_delete_in_a_start_function_leaves_no_old_database() {
+    let f = fixture().await;
+    on_gated(&f, "start-deletes", |s, _| {
+        Box::pin(async move {
+            starts_with(s, |host| {
+                Box::pin(async move {
+                    // As `delete-self-durable` leaves it once the bucket has the reset.
+                    let empty = host.with_db(|db| db.snapshot()).await??;
+                    host.deleted = Some(Some(empty));
+                    Err(wasmtime::format_err!("after the delete"))
+                })
+            });
+            let failed = s.ensure_ready().await.unwrap_err();
+            assert!(failed.contains("after the delete"), "{failed}");
+            assert!(s.db.is_none(), "the next event opens what was deleted");
+            assert!(s.held.is_none());
+        })
+    })
+    .await;
+}

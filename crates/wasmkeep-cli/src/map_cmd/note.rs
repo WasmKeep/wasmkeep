@@ -37,13 +37,14 @@ struct Said {
 }
 impl Said {
     fn encode(&self) -> Vec<u8> {
-        let maps: Vec<_> = self.maps.keys().collect();
         let set_by: BTreeMap<_, _> = self
             .maps
             .iter()
             .map(|(map, by)| (map, json!({ "version": by.version, "seq": by.seq })))
             .collect();
-        json!({ "run": self.run, "by": self.by, "maps": maps, "set_by": set_by })
+        // `maps` is what an older `wasmkeep` reads, and would lift without a look at who set
+        // the hold since: for it there is none.
+        json!({ "run": self.run, "by": self.by, "maps": [], "set_by": set_by })
             .to_string()
             .into_bytes()
     }
@@ -58,18 +59,17 @@ impl Said {
                 run => Some(text(run)?),
             },
             by: text(&v["by"])?,
-            maps: v["maps"]
-                .as_array()?
-                .iter()
-                .map(text)
-                .collect::<Option<Vec<_>>>()?
-                .into_iter()
-                .filter_map(|map| {
-                    let by = v["set_by"].get(&map)?;
-                    let (version, seq) = (text(&by["version"])?, by["seq"].as_u64()?);
-                    Some((map, SetBy { version, seq }))
-                })
-                .collect(),
+            maps: match &v["set_by"] {
+                Value::Null => Held::new(),
+                set_by => set_by
+                    .as_object()?
+                    .iter()
+                    .map(|(map, by)| {
+                        let (version, seq) = (text(&by["version"])?, by["seq"].as_u64()?);
+                        Some((map.clone(), SetBy { version, seq }))
+                    })
+                    .collect::<Option<_>>()?,
+            },
         })
     }
 }
@@ -217,9 +217,10 @@ mod tests {
             ..Said::default()
         };
         let mut body: Value = serde_json::from_slice(&said.encode()).unwrap();
-        assert_eq!(body["maps"], json!(["kv/users"]), "what an older one reads");
+        assert_eq!(body["maps"], json!([]), "an older one would lift these");
         assert_eq!(Said::decode(body.to_string().as_bytes()), Some(said));
         body.as_object_mut().unwrap().remove("set_by");
+        body["maps"] = json!(["kv/users"]);
         let older = Said::decode(body.to_string().as_bytes());
         assert_eq!(older, Some(Said::default()));
     }

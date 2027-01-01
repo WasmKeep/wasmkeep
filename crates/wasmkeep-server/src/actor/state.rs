@@ -2206,14 +2206,25 @@ impl ActorState {
             .unwrap_or_default();
         // The incarnation this delete ends, and the next one (ADR 0030,
         // section 2): never defaulted from a value that cannot be read.
-        let old_incarnation = match self.restore_meta(BLOB_INCARNATION_KEY).await {
-            Ok(v) => wasmkeep_cluster::blob_sweep::incarnation_of(v.as_deref())?,
-            Err(e) => return Err(format!("reading the blob incarnation: {e}")),
-        };
-        let new_incarnation = if same_files {
-            old_incarnation.clone()
-        } else {
-            crate::blobs::random_id().map_err(|e| format!("{e:?}"))?
+        let read = self.restore_meta(BLOB_INCARNATION_KEY).await;
+        let incarnations = read
+            .map_err(|e| format!("reading the blob incarnation: {e}"))
+            .and_then(|v| wasmkeep_cluster::blob_sweep::incarnation_of(v.as_deref()))
+            .and_then(|old| {
+                let new = if same_files {
+                    old.clone()
+                } else {
+                    crate::blobs::random_id().map_err(|e| format!("{e:?}"))?
+                };
+                Ok((old, new))
+            });
+        let (old_incarnation, new_incarnation) = match incarnations {
+            Ok(both) => both,
+            // As wherever else it fails: what waits for the reset ends with the hold.
+            Err(e) => {
+                self.abandon(&format!("before recording the delete: {e}"));
+                return Err(e);
+            }
         };
         self.end_incarnation();
         if let Some(mut live) = self.live.take() {
@@ -2458,7 +2469,7 @@ impl ActorState {
     async fn start_ended(&mut self, store: &mut wasmtime::Store<ActorHost>) -> Result<(), String> {
         let host = store.data_mut();
         let failed = match host.drain_db().await {
-            Ok(()) => match host.db.as_mut().map(|db| db.end_event()) {
+            Ok(()) => match host.db.as_mut().map(|db| db.end_start()) {
                 None | Some(Ok(_)) => return Ok(()),
                 Some(Err(e)) => format!("ending the SQL of a start: {e}"),
             },
@@ -2485,8 +2496,19 @@ impl ActorState {
     /// end of an event, since what is told of it waits for that (ADR 0067):
     /// what is open is rolled back, a new alarm gets its entry in the index,
     /// and what was committed is marked.
+    ///
+    /// Not after a durable delete: the database that is open here is the deleted one.
     async fn start_failed(&mut self, store: wasmtime::Store<ActorHost>) {
+        let deleted = store.data().deleted.is_some();
         self.keep_store_db(store).await;
+        if deleted {
+            self.db = None;
+            if let Err(e) = self.remove_files().await {
+                crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "deleting the actor database failed after a durable delete in a start that failed");
+            }
+            self.abandon("its start failed after it deleted the actor durably");
+            return;
+        }
         let gate = self.held.as_ref().and_then(Held::gate);
         if let (Some(gate), Some(slot), Some(db)) = (gate, self.batched_replica(), self.db.as_mut())
         {
@@ -2510,13 +2532,27 @@ impl ActorState {
         self.guest_ran = gate.map(|gate| GuestRan { gate, ended: None });
     }
 
+    /// The refusal of an actor that deploy `recorded` ran on, newer than its class here.
+    fn behind(&mut self, recorded: u64) -> String {
+        if let Some(inner) = self.service.get().and_then(std::sync::Weak::upgrade) {
+            inner.deploy_wakeup.notify_one();
+        }
+        self.behind_deploy = true;
+        let node = self.class.seq;
+        if self.address.class() == wasmkeep_sdk::jobs::SCHEDULER_CLASS {
+            let why = format!("The actor already ran deploy {recorded}. This node runs {node}");
+            return wasmkeep_sdk::jobs::recovery(self.address.name(), &why);
+        }
+        format!("the actor already ran deploy {recorded}; this node runs {node} and is updating")
+    }
+
     /// No old code on newer data (ADR 0008): an actor whose database a newer
     /// deploy already ran on is refused here until this node catches up;
     /// otherwise the actor records the deploy it now runs.
     pub(super) async fn check_deploy_seq(&mut self) -> Result<(), String> {
-        let Some(inner) = self.service.get().and_then(std::sync::Weak::upgrade) else {
+        if self.service.get().is_none_or(|s| s.strong_count() == 0) {
             return Ok(());
-        };
+        }
         // The sequence the code was deployed under, not the node's: the two
         // may differ for an event that took its class just before a deploy
         // landed, and recording the node's would mark old code as new.
@@ -2535,16 +2571,8 @@ impl ActorState {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(0);
         if recorded > node {
-            inner.deploy_wakeup.notify_one();
-            self.behind_deploy = true;
             self.drop_instance().await;
-            if self.address.class() == wasmkeep_sdk::jobs::SCHEDULER_CLASS {
-                let why = format!("The actor already ran deploy {recorded}. This node runs {node}");
-                return Err(wasmkeep_sdk::jobs::recovery(self.address.name(), &why));
-            }
-            return Err(format!(
-                "the actor already ran deploy {recorded}; this node runs {node} and is updating"
-            ));
+            return Err(self.behind(recorded));
         }
         if recorded < node {
             let value = node.to_string();
@@ -2698,7 +2726,7 @@ impl ActorState {
             // function sends waits for the bucket (ADR 0067), with what an
             // earlier event committed and what it wrote itself.
             let shared = self.batched_replica().is_some();
-            let db = if shared {
+            let mut db = if shared {
                 self.db = Some(db);
                 if let Err(e) = self.ensure_batched_capture().await {
                     self.abandon(&e);
@@ -2708,6 +2736,21 @@ impl ActorState {
             } else {
                 db
             };
+            // Before its start functions, which can write too; what runs is recorded once
+            // they have ended ([`Self::check_deploy_seq`]).
+            if self.class.seq != 0 {
+                let recorded = db.meta(DEPLOY_SEQ_KEY).map_err(|e| e.to_string());
+                let recorded = recorded.map(|v| v.and_then(|v| v.parse::<u64>().ok()));
+                let refused = match recorded {
+                    Ok(Some(recorded)) if recorded > self.class.seq => Some(self.behind(recorded)),
+                    Ok(_) => None,
+                    Err(e) => Some(e),
+                };
+                if let Some(refused) = refused {
+                    self.db = Some(db);
+                    return Err(refused);
+                }
+            }
             let mut host = ActorHost::new(
                 db,
                 Arc::clone(&self.sockets),

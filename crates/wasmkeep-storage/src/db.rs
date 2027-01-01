@@ -2403,6 +2403,15 @@ impl ActorDb {
         self.roll_back_open()
     }
 
+    /// Ends what an instance's start functions ran, as [`Self::end_event`] does. They say
+    /// nothing of the events of their actor: whether the last of these was long stays known.
+    pub fn end_start(&mut self) -> Result<bool, SqlError> {
+        let was_long = self.was_long;
+        let ended = self.end_event();
+        self.was_long |= was_long;
+        ended
+    }
+
     /// Rolls back a transaction the guest left open, for host statements
     /// that are to run after its last one and before [`Self::end_event`],
     /// which ends the event, once. Returns whether there was one.
@@ -3614,6 +3623,9 @@ mod tests {
         db.set_meta("k", "v").unwrap();
         db.end_event().unwrap();
         assert!(db.likely_long(), "the next event");
+        // A new instance before it, whose start functions ran no SQL to speak of.
+        db.end_start().unwrap();
+        assert!(db.likely_long(), "the next event of a new instance");
         db.query("SELECT 1", &[]).unwrap();
         assert!(db.likely_long(), "still");
         db.end_event().unwrap();

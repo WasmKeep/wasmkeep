@@ -3782,11 +3782,12 @@ async fn create_run(
     if format == RUN_FORMAT_BY_RECORD {
         complete[standing::COUNT] = json!(provisional.len());
         complete[standing::BEHIND] = json!(behind.len());
-        // Made behind the fence of a restore, with no node live: what is provisional in it is
-        // as the app had it, and it may be put back as it is.
-        if undo_fence.is_some() {
-            complete[standing::UNDO] = json!(true);
-        }
+    }
+    // Made behind the fence of a restore, with no node live: what is provisional in it is
+    // as the app had it, and it may be put back as it is. In every format: a restore that is
+    // stopped here has not named it yet, and it is no backup that `verify` is to take.
+    if undo_fence.is_some() {
+        complete[standing::UNDO] = json!(true);
     }
     charge(
         &mut run_index_bytes,

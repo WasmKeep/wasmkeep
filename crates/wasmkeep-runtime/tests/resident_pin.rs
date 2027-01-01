@@ -465,3 +465,61 @@ async fn a_hibernation_asked_of_a_state_a_panic_dropped_does_not_drop_its_replac
         "dropped by the old state's hibernation"
     );
 }
+
+/// A job that adds `name` to `order`.
+fn says(
+    order: &Names,
+    name: &'static str,
+) -> impl for<'a> FnOnce(
+    &'a mut (),
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>
++ use<> {
+    let order = Arc::clone(order);
+    move |_| {
+        Box::pin(async move {
+            order.lock().unwrap().push(name.to_owned());
+        })
+    }
+}
+
+/// An actor whose queue is full each time somebody looks: a job that may wait for a place
+/// gets the next one, before those that come later and would take it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_that_waits_for_a_place_is_next_in_a_queue_that_never_empties() {
+    let order: Names = Arc::default();
+    let m = Mailboxes::new(
+        MailboxConfig {
+            queue_capacity: 1,
+            ..MailboxConfig::default()
+        },
+        |_: ActorAddress| async { Ok::<_, BoxError>(()) },
+    );
+    let a = addr("a");
+    let (said, runs) = tokio::sync::oneshot::channel();
+    let (release, held) = tokio::sync::oneshot::channel::<()>();
+    let first = m.submit(&a, move |_: &mut ()| {
+        Box::pin(async move {
+            let _ = said.send(());
+            let _ = held.await;
+        })
+    });
+    runs.await.unwrap();
+    let job = |name| says(&order, name);
+    let queued = m.submit(&a, job("queued"));
+    assert!(m.submit_if_resident(&a, job("refused")).await.is_err());
+    let soon = Duration::from_millis(50);
+    let late = m.submit_if_resident_within(&a, soon, job("too late")).await;
+    assert!(late.is_err(), "no place in time");
+    let mut waiting =
+        Box::pin(m.submit_if_resident_within(&a, Duration::from_secs(10), job("waited")));
+    let yet = tokio::time::timeout(Duration::from_millis(50), &mut waiting).await;
+    assert!(yet.is_err(), "the queue was full");
+    release.send(()).unwrap();
+    first.await.unwrap();
+    queued.await.unwrap();
+    // The place that came free is not another's.
+    let later = m.submit_if_resident(&a, job("later")).await;
+    waiting.await.unwrap();
+    let order = order.lock().unwrap().clone();
+    assert_eq!(order[..2], ["queued", "waited"], "{order:?}, {later:?}");
+}

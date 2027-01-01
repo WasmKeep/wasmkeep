@@ -128,6 +128,12 @@ impl Held {
         }
     }
 
+    /// As a hold taken before its app went by the ownership records.
+    #[cfg(test)]
+    pub(super) fn cannot_gate(&mut self) {
+        self.can_gate = false;
+    }
+
     /// The mode this hold runs a class of `writes` with: `gated` only if
     /// it may ([`Self::can_gate`]), strict otherwise. Strict promises less
     /// (the answer to a plain write does not wait for its upload), so a

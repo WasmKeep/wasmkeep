@@ -29,7 +29,7 @@ use super::{Run, WRITTEN_BY, archived_floor, number, same, text};
 /// records: `true`, or absent.
 pub(super) const BY_RECORD: &str = "history_by_record";
 /// The field of a run's `complete` that says that it is the undo of a restore: `true`, or
-/// absent. Only in a run of format 4.
+/// absent. Before 0.32, only in a run of format 4.
 pub(super) const UNDO: &str = "undo";
 /// The field of a run's `complete` that says how many of its actors are provisional.
 pub(super) const COUNT: &str = "provisional";

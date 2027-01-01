@@ -21,15 +21,22 @@
 
 - **An actor could go on in its old mode of writes after a deploy changed it.** A
   busy actor of a class that was `peer-held` did so for as long as it was busy,
-  and nothing said so. It now changes between two events, and its sockets close
-  once. A class that goes from `batched` to `gated` runs no event without the new
-  guarantee: while the earlier writes take too long to upload, callers get `503`
-  with `Retry-After` ([when it
+  and nothing said so. It now changes between two events, and its sockets close,
+  as for a move. A class that goes from `batched` to `gated` runs no event without
+  the new guarantee: while the earlier writes take too long to upload, callers get
+  `503` with `Retry-After` ([when it
   changes](../build/what-saved-means.md#before-you-deploy-a-gated-class)).
 - **Many deletes at once could wait for each other** in `gated` classes, when
   their answers filled the node's 64 MiB. Other `gated` actors of the node waited
   with them until callers gave up. An event that deletes its actor no longer waits
   for room.
+- **A `gated` actor could wait for good after a delete that failed** before it
+  reached the bucket. The node now gives it up, and its next event starts it again.
+- **Start functions of an older deploy could run on newer data.** A node that had
+  not read a deploy yet refused the event, but only after the old component's
+  start functions, which can write. It now refuses before them.
+- An actor that deleted itself with `delete-self-durable` in a start function that
+  then trapped could show its old data to the next event.
 - `wasmkeep dev` ran a `gated` class as `strict` after the first reload.
 - **`map repair` could lift a hold that you had set.** That happened when an
   earlier run was cut off, its hold was lifted, and you held the same map again.
