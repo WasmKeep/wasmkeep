@@ -259,9 +259,10 @@ events:
 - From `strict`: with its next event.
 - From `batched`: once its earlier writes are in the bucket. If that takes longer
   than one upload may, the event gets `503` with `Retry-After` and did not run.
-- From `peer-held`, to any mode: its sockets close, its writes go to the bucket,
-  and the node takes the actor again. Events that already wait run first, in the
-  old mode.
+- From `peer-held`, to any mode: its writes go to the bucket, its sockets close
+  once, and the node takes the actor again. Events run in the old mode until
+  then. Behind a slow bucket that can take longer: the node tries again every
+  20 seconds or so, and closes no socket before the writes are in the bucket.
 
 ### Rules for gated classes
 
