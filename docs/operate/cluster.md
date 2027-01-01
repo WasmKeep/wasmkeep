@@ -378,7 +378,7 @@ second:
 
 A [script](../../bench/idle-requests.py) checks this model against every request
 on the wire
-([latest run](../../bench/results/2026-12-29-7213284c-dirty-idle-requests/README.md)).
+([latest run](../../bench/results/2027-01-01-c3aacae7-idle-bucket-requests-loopback-3nodes-2min.csv)).
 See your own numbers in `wasmkeep_bucket_requests_total`.
 
 ## Upgrading WasmKeep
