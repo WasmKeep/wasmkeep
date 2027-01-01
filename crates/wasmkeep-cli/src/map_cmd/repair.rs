@@ -15,11 +15,11 @@ use serde_json::{Value, json};
 use wasmkeep_cluster::app_format::floor::Minor;
 use wasmkeep_cluster::control;
 use wasmkeep_server::apps::hold::{self, HOLD};
-use wasmkeep_server::apps::{Changes, DeployError};
+use wasmkeep_server::apps::{AppRef, Changes, DeployError};
 use wasmkeep_server::env::Vars;
 
 use super::nodes::{self, Asked, Node, Said};
-use super::note::Note;
+use super::note::{Held, Note, SetBy};
 use super::{App, Map, operator_there, wire};
 
 /// What a component has in it whose shards know that they were put back (the SDK of 0.19
@@ -171,8 +171,8 @@ pub(super) async fn run(args: &RepairArgs) -> anyhow::Result<bool> {
         if let Some(before) = &note.before {
             asked.forget_run(before).await;
         }
-        // One that was opened since is nobody's hold now.
-        let still = Holds::still_held(&app, note.maps()).await?;
+        // One that was opened since is nobody's hold now, or somebody else's.
+        let still = Holds::still_ours(&app.app_ref, note.maps()).await?;
         note.set(still).await?;
         let switching = Arc::new(AtomicBool::new(false));
         let mut run = Run {
@@ -334,17 +334,39 @@ impl Holds {
         }
         Ok(Self { config })
     }
-    /// Those of `maps`, of whichever class, that are held.
-    async fn still_held(app: &App, maps: &BTreeSet<String>) -> anyhow::Result<BTreeSet<String>> {
-        let mut held = BTreeSet::new();
-        for map in maps {
-            let (class, name) = map.split_once('/').unwrap_or_default();
-            let vars = app.app_ref.deployed_config(class).await?;
-            if vars.is_some_and(|vars| hold::held(&vars).contains(name)) {
-                held.insert(map.clone());
+    /// Those of `noted`, of whichever class, whose hold is the one that the command set: every
+    /// version has held the map, from that deploy to the current one. Where one did not, or
+    /// where the versions between cannot all be read, a hold is somebody else's.
+    async fn still_ours(app: &AppRef, noted: &Held) -> anyhow::Result<Held> {
+        let (mut left, mut ours) = (noted.clone(), Held::new());
+        let current = app.current().await?;
+        let mut at = current.map(|current| (current.version, current.seq));
+        while let Some((version, seq)) = at.take() {
+            // One that was set after this version, and not by any that was met.
+            left.retain(|_, by| by.seq <= seq);
+            if left.is_empty() {
+                break;
             }
+            let (config, previous) = match app.configured(&version).await {
+                Ok(configured) => configured,
+                // Tidied away since, or of a later `wasmkeep`.
+                Err(DeployError::Corrupt(_)) => break,
+                Err(e) => return Err(e.into()),
+            };
+            left.retain(|map, by| {
+                let (class, name) = map.split_once('/').unwrap_or_default();
+                let vars = config.get(class);
+                let held = vars.is_some_and(|vars| hold::held(vars).contains(name));
+                if held && by.seq == seq && by.version == version {
+                    ours.insert(map.clone(), by.clone());
+                }
+                held && by.seq < seq
+            });
+            // Each deploy has the next number. A rollback leaves versions out, and so does not
+            // come to the one that is noted under its number.
+            at = previous.zip(seq.checked_sub(1));
         }
-        Ok(held)
+        Ok(ours)
     }
     fn has(&self, map: &str) -> bool {
         let (class, name) = map.split_once('/').unwrap_or_default();
@@ -443,7 +465,7 @@ impl Run<'_> {
             let ours: Vec<Map> = maps
                 .iter()
                 .filter(clean)
-                .filter(|m| self.note.maps().contains(&m.keeper()))
+                .filter(|m| self.note.maps().contains_key(&m.keeper()))
                 .cloned()
                 .collect();
             // Each was seen clean while others were still repaired: once more, just before
@@ -505,8 +527,9 @@ impl Run<'_> {
             self.switching.store(true, Ordering::SeqCst);
             let held = self.deploy(holds.with(&open, true), BTreeSet::new()).await;
             let noted = match held {
-                Ok(()) => {
-                    let noted = self.note.maps().union(&open).cloned().collect();
+                Ok(by) => {
+                    let mut noted = self.note.maps().clone();
+                    noted.extend(open.into_iter().map(|map| (map, by.clone())));
                     self.note.set(noted).await
                 }
                 Err(e) => Err(e),
@@ -524,15 +547,17 @@ impl Run<'_> {
         println!("Lifting the hold of {}", list(&names));
         let before = self.note.maps().clone();
         self.switching.store(true, Ordering::SeqCst);
-        let left = before.difference(&names).cloned().collect();
+        let mut left = before.clone();
+        left.retain(|map, _| !names.contains(map));
         let lifted = async {
             self.note.set(left).await?;
-            self.deploy(holds.with(&names, false), names).await
+            let lifted = self.deploy(holds.with(&names, false), names).await;
+            lifted.map(drop)
         }
         .await;
         if lifted.is_err() {
             // Held still, by this command.
-            let held = Holds::still_held(self.app, &before).await;
+            let held = Holds::still_ours(&self.app.app_ref, &before).await;
             let _ = self.note.set(held.unwrap_or_default()).await;
         }
         self.switching.store(false, Ordering::SeqCst);
@@ -544,7 +569,7 @@ impl Run<'_> {
         &mut self,
         config: Vec<(String, Option<Vars>)>,
         lift_hold: BTreeSet<String>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<SetBy> {
         self.note.still_mine().await?;
         let changes = Changes {
             config,
@@ -564,7 +589,10 @@ impl Run<'_> {
         }
         println!("  deploy {}", deployed.current.seq);
         self.deploy = deployed.current.seq;
-        Ok(())
+        Ok(SetBy {
+            version: deployed.current.version,
+            seq: deployed.current.seq,
+        })
     }
 
     /// Stops if the current deploy is not the one of this run.
@@ -576,7 +604,7 @@ impl Run<'_> {
         self.another_deploy().await
     }
 
-    async fn another_deploy(&self) -> anyhow::Result<()> {
+    async fn another_deploy<T>(&self) -> anyhow::Result<T> {
         let app_ref = &self.app.app_ref;
         let Some(current) = app_ref.current().await? else {
             bail!("the app has no current version any more: this run stops");
@@ -850,7 +878,7 @@ impl Run<'_> {
         let again = "To go on, and open it once it is clean: run this again";
         for map in maps {
             let keeper = map.keeper();
-            let ours = self.note.maps().contains(&keeper);
+            let ours = self.note.maps().contains_key(&keeper);
             let (held, next) = match &holds {
                 Ok(holds) if !holds.has(&keeper) => ("open", String::new()),
                 Ok(_) if ours => ("HELD by this command", format!(". {again}")),
@@ -883,15 +911,19 @@ impl Run<'_> {
         }
         // Held by a run before this one, which was about others.
         let named: BTreeSet<String> = maps.iter().map(Map::keeper).collect();
-        let rest = self.note.maps().difference(&named).cloned().collect();
-        match Holds::still_held(self.app, &rest).await {
-            Ok(rest) => rest.iter().for_each(|map| {
+        let mut rest = self.note.maps().clone();
+        rest.retain(|map, _| !named.contains(map));
+        match Holds::still_ours(&self.app.app_ref, &rest).await {
+            Ok(rest) => rest.keys().for_each(|map| {
                 println!(
                     "{map}: not of this run, HELD by this command since another one. To go on: \
                      run this again with --map {map}"
                 );
             }),
-            Err(e) => println!("{}: held by a run before; now: {e}", list(&rest)),
+            Err(e) => {
+                let rest = rest.into_keys().collect();
+                println!("{}: held by a run before; now: {e}", list(&rest));
+            }
         }
         self.note.end().await
     }
@@ -905,4 +937,62 @@ fn told(answer: &wire::Answer) -> Vec<String> {
 
 fn list(maps: &BTreeSet<String>) -> String {
     maps.iter().cloned().collect::<Vec<_>>().join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::{ObjectStore, ObjectStoreExt as _, memory::InMemory};
+    use sha2::{Digest as _, Sha256};
+
+    /// Whether the command's hold of `kv/users`, set by version `v2` at sequence 2, is still
+    /// its own when these versions came one after the other: each with the one before it and
+    /// what it holds, the last of them current at `seq`.
+    async fn ours(versions: &[(&str, Option<&str>, &str)], seq: u64) -> bool {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let put = async |name: String, text: String| {
+            let at = format!("wk/apps/acme/shop/{name}");
+            store.put(&at.as_str().into(), text.into()).await.unwrap();
+        };
+        for (id, previous, held) in versions {
+            let config = format!("{HOLD}={held}\n");
+            let digest = Sha256::digest(config.as_bytes());
+            let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            let previous = previous.map(|p| format!("previous {p}\n"));
+            let previous = previous.unwrap_or_default();
+            let manifest =
+                format!("wasmkeep-manifest 2\n{previous}class kv {digest}\nconfig kv {digest}\n");
+            put(format!("{id}/manifest"), manifest).await;
+            put(format!("{id}/kv.config"), config).await;
+            put("current".into(), format!("{id} {seq} 3\n")).await;
+        }
+        let set_by = SetBy {
+            version: "v2".into(),
+            seq: 2,
+        };
+        let noted = Held::from([("kv/users".to_owned(), set_by)]);
+        let app = AppRef::new(Arc::clone(&store), "wk", "acme", "shop");
+        let ours = Holds::still_ours(&app, &noted).await.unwrap();
+        assert!(ours.is_empty() || ours == noted);
+        !ours.is_empty()
+    }
+
+    /// A hold is the command's for as long as every version since has it.
+    #[tokio::test]
+    async fn a_hold_is_the_commands_only_while_it_was_never_lifted() {
+        let v2 = ("v2", Some("v1"), "users");
+        let v3 = ("v3", Some("v2"), "orders,users");
+        assert!(ours(&[v2], 2).await, "as it was set");
+        assert!(ours(&[v2, v3, ("v4", Some("v3"), "users")], 4).await);
+        let lifted = ("v3", Some("v2"), "orders");
+        assert!(!ours(&[v2, lifted], 3).await, "open now");
+        assert!(!ours(&[v2, lifted, ("v4", Some("v3"), "users")], 4).await);
+        // To a version from before, which somebody had held the map in.
+        assert!(!ours(&[v2, ("v1", None, "users")], 3).await);
+        // Back to its own, over one that may have opened the map.
+        assert!(!ours(&[("v1", None, "users"), v2], 4).await);
+        // One between is gone, or the numbers do not fit: nobody can tell.
+        assert!(!ours(&[v2, ("v4", Some("v3"), "users")], 4).await);
+        assert!(!ours(&[v2, v3], 5).await);
+    }
 }

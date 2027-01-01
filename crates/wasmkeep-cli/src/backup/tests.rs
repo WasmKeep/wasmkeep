@@ -3817,6 +3817,61 @@ async fn a_deploy_without_actors_is_replaced_in_place_and_can_be_undone() {
     assert_eq!(current().await, b"v9 9 3\n");
 }
 
+/// No backup is made of an app without a deploy, so no undo run either. That was found once the
+/// restore held the app, which then stayed held until `--abort`.
+#[tokio::test]
+async fn a_restore_in_place_refuses_an_app_without_a_deploy_before_it_holds_it() {
+    let zero = std::time::Duration::ZERO;
+    for (left, advice) in [
+        ("nothing", "Leave out --in-place"),
+        ("apps/acme/shop/secrets/", "Deploy the app there first"),
+        ("state/", "Deploy the app there first"),
+    ] {
+        let f = Fixture::new().await;
+        let pointer = b"0000000000000001\n".to_vec();
+        put(&f.source, "apps/acme/shop/secrets/current", pointer, false)
+            .await
+            .unwrap();
+        put(
+            &f.source,
+            "apps/acme/shop/secrets/0000000000000001",
+            b"sealed".to_vec(),
+            false,
+        )
+        .await
+        .unwrap();
+        let archived = Fixture::new().await;
+        let id = archived.create().await;
+        for (path, meta) in list_bounded(&f.source, "").await.unwrap() {
+            let of_the_app = path.starts_with("apps/acme/shop/") || path.starts_with("state/");
+            if of_the_app && !path.starts_with(left) {
+                f.source.delete(&meta.location).await.unwrap();
+            }
+        }
+        let before = list_bounded(&f.source, "").await.unwrap();
+        let mut args = restore_args(&id, true);
+        args.deploy = Some(DeployChoice::Backup);
+        let refused = restore::execute(&args, &archived.dest, "", &f.source, "", zero).await;
+        let refused = format!("{:#}", refused.unwrap_err());
+        assert!(
+            refused.contains(advice) && refused.contains("Nothing was changed"),
+            "{left}: {refused}"
+        );
+        assert_eq!(before, list_bounded(&f.source, "").await.unwrap(), "{left}");
+        // Begun by a version that did not look: how to get out of it.
+        let binding = json!({"run":id,"from":args.from,"bucket":args.bucket,"app":"acme/shop",
+            "in_place":true,"deploy":"Backup","root":digest(
+                &read(&archived.dest, &format!("runs/{id}/root"), META_MAX).await.unwrap())});
+        let begun = json!({"phase":"prepare","nonce":"n","run":id,"binding":binding});
+        json_put(&f.source, "apps/acme/shop/restoring", &begun, false)
+            .await
+            .unwrap();
+        let refused = restore::execute(&args, &archived.dest, "", &f.source, "", zero).await;
+        let refused = format!("{:#}", refused.unwrap_err());
+        assert!(refused.contains("end it with --abort"), "{left}: {refused}");
+    }
+}
+
 /// Secrets alone, set before the first deploy: the refusal says to deploy first, and then the
 /// restore in place takes them into the undo run.
 #[tokio::test]
@@ -3911,6 +3966,41 @@ async fn a_partial_undo_run_is_restored_with_force_after_its_restore() {
     let refused = restore::execute(&args, &f.dest, "", &f.source, "", zero).await;
     let refused = refused.unwrap_err().to_string();
     assert!(refused.contains("partial run"), "{refused}");
+}
+
+/// A restore in place leaves its undo run as the latest of the archive. `backup verify` that
+/// names no run is about the backups: it takes the last one of these.
+#[tokio::test]
+async fn a_verify_that_names_no_run_passes_over_an_undo_run() {
+    let mut f = Fixture::new().await;
+    let first = f.create().await;
+    f.increment().await;
+    // An id has the second in which its run began.
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    let last = f.create().await;
+    assert_eq!(run_to_verify(&f.dest, "").await.unwrap(), last);
+    // And so after an undo, whose own undo run is the latest then.
+    let mut undo = last.clone();
+    for _ in 0..2 {
+        let args = restore_args(&undo, true);
+        let zero = std::time::Duration::ZERO;
+        restore::execute(&args, &f.dest, "", &f.source, "", zero)
+            .await
+            .unwrap();
+        let now = latest(&f.dest, "").await.unwrap().unwrap();
+        assert_ne!(now, undo);
+        undo = now;
+        assert_eq!(run_to_verify(&f.dest, "").await.unwrap(), last);
+    }
+    // Without a backup, no undo run is taken for one.
+    for path in list_bounded(&f.dest, "runs/").await.unwrap().into_values() {
+        let of = |id: &String| path.location.as_ref().contains(id.as_str());
+        if of(&first) || of(&last) {
+            f.dest.delete(&path.location).await.unwrap();
+        }
+    }
+    let none = run_to_verify(&f.dest, "").await.unwrap_err().to_string();
+    assert!(none.contains(&undo) && none.contains("--run"), "{none}");
 }
 
 /// Secrets that come with a backup open only with the key they were sealed under.

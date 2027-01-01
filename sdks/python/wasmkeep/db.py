@@ -97,10 +97,10 @@ class DbError(Exception):
     - "not-allowed": statement `statement` controls the transaction (`BEGIN`,
       `COMMIT`, ...), refused before anything ran;
     - "too-large": the request or its answer is over a limit;
-    - "call": the call failed, or the commit was kept locally but could not be
-      made durable. A write may then have been committed;
-    - "refused": any other answer (`status`: 403 for a refused caller, 200 for
-      a malformed answer).
+    - "call": the call failed, the commit was kept locally but could not be
+      made durable, or the database answered 200 with something that cannot be
+      read. A write may then have been committed;
+    - "refused": any other answer (`status`: 403 for a refused caller).
     """
 
     def __init__(
@@ -132,7 +132,9 @@ class DbError(Exception):
 
 
 def _bad_reply() -> DbError:
-    return DbError("refused", "malformed reply from database", status=200)
+    """A 200 that cannot be read: it says that the statements ran, so it is no
+    refusal."""
+    return DbError("call", "database answered 200: malformed reply from database")
 
 
 class Client:
@@ -434,4 +436,4 @@ def decode_migrated(status: int, body: bytes) -> int:
         _count(j.get("count"))
         return _count(j.get("applied"))
     except _Malformed:
-        raise _bad_reply() from None
+        raise _migrate_failed(str(_bad_reply())) from None

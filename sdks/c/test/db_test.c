@@ -357,7 +357,7 @@ static void test_no_room_for_an_answer(void) {
   }
   CHECK(refused_at == 5);
   fail_at = 0;
-  CHECK(!wk_db_decode_reply(200, wk_str(body), s, 2, out, &err) && err.kind == WK_DB_REFUSED);
+  CHECK(!wk_db_decode_reply(200, wk_str(body), s, 2, out, &err) && err.kind == WK_DB_CALL && strstr(err.message, "malformed"));
 }
 
 /* Refused as the host would refuse it, before it is encoded. */
@@ -412,7 +412,7 @@ static void test_client(void) {
   wk_db_outcomes_free(out, 2);
 
   fake.answer = "{\"results\":[{\"changes\":2}]}";
-  CHECK(!wk_db_query(&db, &rows, &err, "SELECT 1") && !rows.raw_ && err.kind == WK_DB_REFUSED && err.status == 200);
+  CHECK(!wk_db_query(&db, &rows, &err, "SELECT 1") && !rows.raw_ && err.kind == WK_DB_CALL && err.status == 0);
   fake.answer = NULL;
   CHECK(!wk_db_query(&db, &rows, NULL, "SELECT 1") && !rows.raw_);
   CHECK(!wk_db_exec(&db, &changed, &err, "x") && err.kind == WK_DB_CALL && err.statement == -1 && !*err.sql_kind);

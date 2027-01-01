@@ -15,8 +15,9 @@
 //! | 10. Tidy | nothing: it deletes |
 //!
 //! **One node at a time.** The claim is a conditional write, and may be taken after
-//! [`TAKEN_AFTER`]. Its holder gives itself [`Limits::all`], less than that, from before it
-//! read the clock for the claim. A machine that stood still does not notice, so nothing rests
+//! [`TAKEN_AFTER`]; by the node that made it, started anew, once and after a minute. Its
+//! holder gives itself [`Limits::all`], less than the first, from before it read the clock
+//! for the claim. A machine that stood still does not notice, so nothing rests
 //! on that alone: each write to `order` and `current` is on the version that the holder saw
 //! last, and is refused once another has the claim. It stops there, and writes nothing more.
 //! What it may still send to the authority in between does no harm twice, which is said
@@ -529,8 +530,20 @@ impl Orders {
         }
     }
 
+    /// Whether the order is claimed, and may not be taken over yet.
+    ///
+    /// A claim of this node's own is of an attempt that was cut off, or of a process that is
+    /// about to end, whose writes are refused from then on. It goes on a minute after that
+    /// began, as after a first failure. Only once for each attempt: the claim that it makes has
+    /// not the attempt's id, so a process that dies each time then waits as another node does.
     fn waits_for_another(&self, order: &Order, now: u64) -> Option<Look> {
-        let ends = taken_at(order.claim.as_ref()?);
+        let claim = order.claim.as_ref()?;
+        let first = order.attempt.as_ref().is_some_and(|a| a.id == claim.id);
+        let ends = if first && claim.node == self.node {
+            claim.at_ms.saturating_add(AFTER_FAILURES[0])
+        } else {
+            taken_at(claim)
+        };
         (now < ends).then(|| Look::new(Outcome::Held, ends - now))
     }
 

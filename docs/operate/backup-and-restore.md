@@ -169,7 +169,7 @@ archive, and every file read. It downloads the whole backup.
 
 | Option | What it does |
 | --- | --- |
-| `--run RUN_ID` | Checks an older backup. The default is the latest |
+| `--run RUN_ID` | Checks another run. The default is the latest backup, never an undo run |
 | `--sample N` | Checks only N actors, and N objects of the files. Not a full check |
 | `--skip-file-bodies` | Checks that each file is there with its size, but does not read it |
 | `--deep` | Also opens [encrypted files](#an-encrypted-app) |
@@ -381,7 +381,7 @@ wasmkeep backup restore --from s3://archive/shop --from-env archive.env \
 **The undo run is now the latest run of the archive,** until the next backup is
 made. A restore takes it only by its ID: `backup restore` and
 `actor restore --from` without `--run` refuse, and name it. `backup verify`
-without `--run` checks it.
+without `--run` checks the last backup before it, and says so.
 
 `--force` lets a restore go on when some actors could not be copied into the
 undo run. **It names them: you cannot get those back.** To restore such an undo
@@ -441,6 +441,7 @@ one after the restore works.
 | A node of the app still runs, or is not surely stopped | Stop it. If it is gone, `wasmkeep cluster fence NODE`. For a node without a lease, `wasmkeep cluster forget NODE` |
 | The app has state there | Add `--in-place` to replace it, or choose another prefix |
 | The app has a deploy or secrets there | `--deploy keep` to keep them, `--in-place --deploy backup` to replace them, or another prefix |
+| The app has no deploy there | Leave out `--in-place` if nothing of the app is there. Else deploy the app there first |
 | The latest run is an undo run | Give `--run RUN_ID` |
 | Actors are provisional | [Provisional actors](#provisional-actors) |
 | The run is partial or damaged | Choose another run |
@@ -724,8 +725,10 @@ wasmkeep map repair acme/shop --bucket s3://live/prod --yes
   on. After a run that was killed, add `--take-over`, once it no longer runs.
 - It waits for a node that is silent and not known to have stopped. If that node
   is gone, run the `wasmkeep cluster fence NODE` that it prints.
-- It does not lift a hold that you set yourself, except on a map that it held
-  itself in a run that did not finish.
+- It does not lift a hold that you set yourself. But it does open a map that an
+  earlier run of it held, if that map has been held ever since. If it cannot
+  tell, for example after a rollback, the map stays held: lift that with
+  `wasmkeep deploy --lift-hold CLASS/MAP`.
 
 **It can stop with a list of rows** that the map would leave behind: newer ones,
 or keys that a client has deleted since. It has done nothing to them, and wrote

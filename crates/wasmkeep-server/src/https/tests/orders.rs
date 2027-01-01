@@ -491,15 +491,68 @@ async fn whoever_goes_on_after_a_crash_gets_the_same_certificate() {
     assert!(cuts > 60, "{cuts}");
 }
 
-/// The node is held at each request while another takes its claim and ends the order; then
-/// it wakes. It notices by its own time that it is late; or, if it stood still as a whole,
-/// it does not, and what it then sends and writes does no harm.
+/// The same node started anew does not wait for the claim of its own process that died: it
+/// goes on a minute after that, wherever it was cut off.
+#[tokio::test(start_paused = true)]
+async fn a_node_goes_on_soon_after_it_was_restarted() {
+    for at in 0.. {
+        let what = format!("cut at {at}");
+        let world = World::new();
+        let gate = Gate::stop(at);
+        let first = world.gated("a", &gate);
+        tokio::select! {
+            _ = first.look() => break,
+            () = gate.reached.notified() => {}
+        }
+        let begun = tokio::time::Instant::now();
+        looks_until_served(&world, &world.node("a"), &what).await;
+        let took = begun.elapsed();
+        assert!(took < Duration::from_secs(3 * 60), "{what}: {took:?}");
+        world.is_well(&what).await;
+    }
+}
+
+/// A process that dies at each attempt, and is started again after 10 seconds, goes on early
+/// once. Then it waits as any other node does.
+#[tokio::test(start_paused = true)]
+async fn a_node_that_dies_again_and_again_does_not_hammer_the_authority() {
+    let world = World::new();
+    // At the authority, with the order under way: each attempt sends the same again.
+    world.at.behave(|b| b.processing = 1_000);
+    let begun = tokio::time::Instant::now();
+    let mut claims = Vec::new();
+    while begun.elapsed() < Duration::from_secs(2 * 3_600) {
+        let node = world.node("a");
+        // It dies 20 s after its start.
+        let _ = tokio::time::timeout(Duration::from_secs(20), node.look()).await;
+        let claim = world.order().await.claim.unwrap();
+        if claims.last() != Some(&claim.at_ms) {
+            claims.push(claim.at_ms);
+        }
+        seconds(10).await;
+    }
+    let gaps: Vec<_> = claims.windows(2).map(|w| (w[1] - w[0]) / 1_000).collect();
+    assert!((60..120).contains(&gaps[0]), "{gaps:?}");
+    let quarter = 15 * 60;
+    assert!(
+        gaps[1..]
+            .iter()
+            .all(|gap| (quarter..quarter + 60).contains(gap)),
+        "{gaps:?}"
+    );
+    assert_eq!((world.at.orders(), world.at.accounts()), (1, 1));
+    assert!(gaps.len() > 5, "{gaps:?}");
+}
+
+/// The node is held at each request while another takes its claim and ends the order, or the
+/// same one started anew; then it wakes. It notices by its own time that it is late; or, if it
+/// stood still as a whole, it does not, and what it then sends and writes does no harm.
 #[tokio::test(start_paused = true)]
 async fn a_node_that_wakes_up_late_does_no_harm() {
-    for still in [false, true] {
+    for (still, by) in [(false, "b"), (true, "b"), (false, "a"), (true, "a")] {
         let mut wakes = 0;
         for at in 0.. {
-            let what = format!("held at {at}, still: {still}");
+            let what = format!("held at {at}, still: {still}, taken by {by}");
             let world = World::new();
             let gate = Gate::stop(at);
             let mut a = world.gated("a", &gate);
@@ -515,7 +568,7 @@ async fn a_node_that_wakes_up_late_does_no_harm() {
                 break;
             }
             wakes += 1;
-            looks_until_served(&world, &world.node("b"), &what).await;
+            looks_until_served(&world, &world.node(by), &what).await;
             world.is_well(&what).await;
             let (served, _) = world.served().await.unwrap();
             gate.go.notify_one();

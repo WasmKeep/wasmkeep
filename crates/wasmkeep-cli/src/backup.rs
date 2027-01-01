@@ -215,7 +215,8 @@ pub struct Verify {
     /// The archive that `backup create` wrote, s3://BUCKET[/PREFIX].
     #[arg(long)]
     from: String,
-    /// The run to check, by its id from `backup list`. Default: the latest.
+    /// The run to check, by its id from `backup list`. Default: the latest that is not the
+    /// undo run of a restore.
     #[arg(long)]
     run: Option<String>,
     /// Verify only N actors, and the content of N objects of each app's files, at random. Files of the same content share one object.
@@ -974,7 +975,7 @@ pub fn run(command: &Command) -> anyhow::Result<()> {
                 let (store, prefix) = open_observed(&args.from, &settle)?;
                 let id = match &args.run {
                     Some(id) => id.clone(),
-                    None => latest(&store, &prefix).await?.context("no latest run")?,
+                    None => run_to_verify(&store, &prefix).await?,
                 };
                 let secrets = args.secrets.load()?;
                 let keys = reading::Keys {
@@ -1029,6 +1030,30 @@ async fn latest_to_restore(store: &Store, prefix: &str) -> anyhow::Result<Option
         );
     }
     Ok(id)
+}
+/// The run that a `backup verify` checks which names none: the last backup. An undo run is none,
+/// and says nothing of the backups, so the newest complete run before it is taken, by its id as
+/// `backup prune` has it.
+async fn run_to_verify(store: &Store, prefix: &str) -> anyhow::Result<String> {
+    let last = latest(store, prefix).await?.context("no latest run")?;
+    if !prune::is_undo(store, prefix, &last).await? {
+        return Ok(last);
+    }
+    let listed = list_bounded(store, &format!("{}/", key(prefix, "runs"))).await?;
+    for id in listed
+        .keys()
+        .rev()
+        .filter_map(|k| k.strip_suffix("/complete"))
+    {
+        if !prune::is_undo(store, prefix, id).await? {
+            println!("The latest run, {last}, is the undo run of a restore. Checked instead: {id}");
+            return Ok(id.to_owned());
+        }
+    }
+    bail!(
+        "the archive has no complete backup, only the undo run of a restore, {last}. To check \
+         that one, give --run {last}"
+    )
 }
 async fn latest(store: &Store, prefix: &str) -> anyhow::Result<Option<String>> {
     let Some(bytes) = optional(store, &key(prefix, "latest")).await? else {

@@ -31,3 +31,19 @@
   with them until callers gave up. An event that deletes its actor no longer waits
   for room.
 - `wasmkeep dev` ran a `gated` class as `strict` after the first reload.
+- **`map repair` could lift a hold that you had set.** That happened when an
+  earlier run was cut off, its hold was lifted, and you held the same map again.
+  It now lifts only the hold that it set itself
+  ([repair the map](../operate/backup-and-restore.md#repair-the-map)).
+- **The database client said `refused` for an answer `200` that it could not
+  read.** The statement may have run, so the error is now the one that says that
+  the outcome is unknown: `Call`, in every SDK. A migration says that it is safe
+  to send again ([errors](../connect/database.md#what-an-error-means)).
+- `backup verify` without `--run` checked the undo run of a restore if that was
+  the latest run. It now checks the latest backup, and names both.
+- **A node that restarted while it ordered a certificate waited up to 15
+  minutes.** It now goes on about a minute after the order began. If it restarts
+  again and again, it waits 15 minutes as before.
+- `backup restore --in-place --deploy backup` stopped half-way if the app had no
+  deploy in the bucket, and the app stayed held until `--abort`. It now refuses
+  before it changes anything, and says what to do.

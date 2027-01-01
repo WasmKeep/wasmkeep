@@ -31,10 +31,11 @@ const wk = @import("wasmkeep.zig");
 /// - `NotAllowed`: a statement controls the transaction (`BEGIN`, `COMMIT`,
 ///   ...), refused before anything ran;
 /// - `TooLarge`: the request or its answer is over a limit of the database;
-/// - `Call`: the call failed, or the commit was kept locally but could not be
-///   made durable. A write may then have been committed;
-/// - `Refused`: any other answer (403 for a refused caller, 200 for a
-///   malformed answer, 400 for text that is not UTF-8).
+/// - `Call`: the call failed, the commit was kept locally but could not be made
+///   durable, or the database answered 200 with something that cannot be read.
+///   A write may then have been committed;
+/// - `Refused`: any other answer (403 for a refused caller, 400 for text that
+///   is not UTF-8).
 pub const Error = error{ Sql, NotAllowed, TooLarge, Call, Refused };
 
 var last: c.wk_db_error = .{};

@@ -5,6 +5,7 @@
 import { callKnown } from "./call";
 import { rowObject } from "./sql-value";
 import {
+  badReply,
   DbError,
   type Outcome,
   type Param,
@@ -65,14 +66,14 @@ export class Client {
    * it runs in a transaction that is rolled back. */
   query(sql: string, params: Param[] = []): Rows {
     const [r] = this.read([{ sql, params, rows: true }]);
-    if (!("columns" in r)) throw new DbError("refused", "malformed reply from database", { status: 200 });
+    if (!("columns" in r)) throw badReply();
     return r;
   }
 
   /** Runs one write, durably; returns the number of rows it changed. */
   exec(sql: string, params: Param[] = []): number {
     const [r] = this.batch([{ sql, params }]);
-    if (!("changes" in r)) throw new DbError("refused", "malformed reply from database", { status: 200 });
+    if (!("changes" in r)) throw badReply();
     return r.changes;
   }
 

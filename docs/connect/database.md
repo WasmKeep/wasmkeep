@@ -230,8 +230,8 @@ and `wk_db_error` in C. Its kind says what happened:
 | `Sql` | SQLite refused a statement or the commit. It says which one, and why: `constraint`, `syntax` and others | Nothing |
 | `NotAllowed` | A statement controls the transaction | Nothing |
 | `TooLarge` | The request is over a limit | Nothing |
-| `Refused` | `403`: this caller may not use the database. Or the answer made no sense | |
-| `Call` | The call failed, or the write could not be confirmed as saved | **Unknown.** Read again before you repeat a write |
+| `Refused` | `403`: this caller may not use the database | Nothing |
+| `Call` | The call failed, the write could not be confirmed as saved, or the answer could not be read | **Unknown.** Read again before you repeat a write |
 
 ## Consistency and failure
 

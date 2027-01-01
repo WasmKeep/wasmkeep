@@ -5,13 +5,26 @@
 //! ```text
 //! control/map-repair/<tenant>/<app>
 //! ```
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use anyhow::Context as _;
 use serde_json::{Value, json};
 use wasmkeep_cluster::lease::{Bucket as _, BucketError, Version};
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
 use wasmkeep_cluster::state_root::StateRoot;
+
+/// The deploy by which the command held a map. With it, a hold that somebody set later on the
+/// same map is another one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SetBy {
+    /// The version's id.
+    pub(super) version: String,
+    /// Its sequence.
+    pub(super) seq: u64,
+}
+
+/// The maps that the command holds, `CLASS/MAP`.
+pub(super) type Held = BTreeMap<String, SetBy>;
 
 /// What it says.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -20,15 +33,22 @@ struct Said {
     run: Option<String>,
     /// Who started it, on which machine, and when.
     by: String,
-    /// The maps that the command holds, `CLASS/MAP`.
-    maps: BTreeSet<String>,
+    maps: Held,
 }
 impl Said {
     fn encode(&self) -> Vec<u8> {
-        json!({ "run": self.run, "by": self.by, "maps": self.maps })
+        let maps: Vec<_> = self.maps.keys().collect();
+        let set_by: BTreeMap<_, _> = self
+            .maps
+            .iter()
+            .map(|(map, by)| (map, json!({ "version": by.version, "seq": by.seq })))
+            .collect();
+        json!({ "run": self.run, "by": self.by, "maps": maps, "set_by": set_by })
             .to_string()
             .into_bytes()
     }
+    /// A map without its deploy is of an older `wasmkeep`, which did not note it.
+    /// Nothing tells whose hold that is now, so it is nobody's.
     fn decode(body: &[u8]) -> Option<Self> {
         let v: Value = serde_json::from_slice(body).ok()?;
         let text = |v: &Value| v.as_str().map(str::to_owned);
@@ -42,7 +62,14 @@ impl Said {
                 .as_array()?
                 .iter()
                 .map(text)
-                .collect::<Option<_>>()?,
+                .collect::<Option<Vec<_>>>()?
+                .into_iter()
+                .filter_map(|map| {
+                    let by = v["set_by"].get(&map)?;
+                    let (version, seq) = (text(&by["version"])?, by["seq"].as_u64()?);
+                    Some((map, SetBy { version, seq }))
+                })
+                .collect(),
         })
     }
 }
@@ -113,14 +140,14 @@ impl<'a> Note<'a> {
     }
 
     /// The maps that the command holds, by this run or by one before.
-    pub(super) fn maps(&self) -> &BTreeSet<String> {
+    pub(super) fn maps(&self) -> &Held {
         &self.said.maps
     }
 
     /// Notes other maps: once they are held, and before they are lifted. So a run that is
     /// killed in between leaves a hold that nobody claims, and the next one does not lift
     /// it: never one that somebody else set.
-    pub(super) async fn set(&mut self, maps: BTreeSet<String>) -> anyhow::Result<()> {
+    pub(super) async fn set(&mut self, maps: Held) -> anyhow::Result<()> {
         self.said.maps = maps;
         self.write().await
     }
@@ -174,14 +201,36 @@ mod tests {
     use std::sync::Arc;
     use wasmkeep_cluster::control::Keys as _;
 
+    fn users() -> Held {
+        let by = SetBy {
+            version: "v2".into(),
+            seq: 2,
+        };
+        BTreeMap::from([("kv/users".to_owned(), by)])
+    }
+
+    /// Of an older `wasmkeep`, which wrote no deploy: a hold on its maps may be anybody's.
+    #[test]
+    fn a_map_without_its_deploy_is_not_the_commands() {
+        let said = Said {
+            maps: users(),
+            ..Said::default()
+        };
+        let mut body: Value = serde_json::from_slice(&said.encode()).unwrap();
+        assert_eq!(body["maps"], json!(["kv/users"]), "what an older one reads");
+        assert_eq!(Said::decode(body.to_string().as_bytes()), Some(said));
+        body.as_object_mut().unwrap().remove("set_by");
+        let older = Said::decode(body.to_string().as_bytes());
+        assert_eq!(older, Some(Said::default()));
+    }
+
     /// Ctrl-C in the middle of a write: it landed, and the run never saw the answer. The
     /// run still ends itself, so that the next one starts without `--take-over`.
     #[tokio::test]
     async fn a_write_that_was_cut_off_does_not_keep_the_run_open() {
         let keys = ObjectStoreBucket::new(Arc::new(InMemory::new()), "p/");
         let root = StateRoot::new("p", "t", "a");
-        let users = BTreeSet::from(["kv/users".to_owned()]);
-        for held in [users, BTreeSet::new()] {
+        for held in [users(), Held::new()] {
             let mut one = Note::begin(&keys, &root, "1", "me".into(), false)
                 .await
                 .unwrap();
@@ -193,7 +242,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(two.maps(), &held);
-            two.set(BTreeSet::new()).await.unwrap();
+            two.set(Held::new()).await.unwrap();
             two.end().await.unwrap();
         }
     }
@@ -222,7 +271,7 @@ mod tests {
         let mut ending = std::pin::pin!(first.end());
         let released = futures_util::poll!(&mut ending);
         let mut second = begin("2").await;
-        let held = BTreeSet::from(["kv/users".to_owned()]);
+        let held = users();
         second.set(held.clone()).await.unwrap();
         match released {
             std::task::Poll::Ready(result) => result.unwrap(),
@@ -240,7 +289,7 @@ mod tests {
         let begin = async |run: &str, take_over: bool| {
             Note::begin(&keys, &root, run, format!("by {run}"), take_over).await
         };
-        let users = BTreeSet::from(["kv/users".to_owned()]);
+        let users = users();
         let mut one = begin("1", false).await.unwrap();
         assert!(one.maps().is_empty());
         one.set(users.clone()).await.unwrap();
@@ -260,7 +309,7 @@ mod tests {
         two.end().await.unwrap();
         let mut three = begin("3", false).await.unwrap();
         assert_eq!(three.maps(), &users);
-        three.set(BTreeSet::new()).await.unwrap();
+        three.set(Held::new()).await.unwrap();
         three.end().await.unwrap();
         let key = "control/map-repair/t/a";
         let keys_left = keys.list_keys("control/").await.unwrap();

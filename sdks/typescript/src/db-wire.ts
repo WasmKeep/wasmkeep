@@ -64,10 +64,10 @@ const KINDS: readonly string[] = [
  * - `not-allowed`: statement `statement` controls the transaction
  *   (`BEGIN`, `COMMIT`, ...), refused before anything ran;
  * - `too-large`: the request or its answer is over a limit;
- * - `call`: the call failed, or the commit was kept locally but could not
- *   be made durable. A write may then have been committed;
- * - `refused`: any other answer (`status`: 403 for a refused caller, 200
- *   for a malformed answer). */
+ * - `call`: the call failed, the commit was kept locally but could not be
+ *   made durable, or the database answered 200 with something that cannot be
+ *   read. A write may then have been committed;
+ * - `refused`: any other answer (`status`: 403 for a refused caller). */
 export class DbError extends Error {
   readonly kind: "sql" | "not-allowed" | "too-large" | "call" | "refused";
   readonly sqlKind?: SqlErrorKind;
@@ -315,8 +315,9 @@ function decodeError(status: number, j: unknown): DbError | undefined {
   }
 }
 
-function badReply(): DbError {
-  return new DbError("refused", "malformed reply from database", { status: 200 });
+/** A 200 that cannot be read. It says that the statements ran, so it is no refusal. */
+export function badReply(): DbError {
+  return new DbError("call", "database answered 200: malformed reply from database");
 }
 
 /** Reads a database's answer to `statements`; throws `DbError`. */
@@ -385,7 +386,7 @@ export function decodeMigrated(status: number, body: Uint8Array): number {
     if (status !== 200) decodeReply(status, body, []);
     const j = parsed(body);
     const count = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
-    if (!only(j, ["applied", "count"]) || !count(j.count) || !count(j.applied)) throw badReply();
+    if (!only(j, ["applied", "count"]) || !count(j.count) || !count(j.applied)) throw migrateCallFailed(badReply().message);
     return j.applied;
   });
 }

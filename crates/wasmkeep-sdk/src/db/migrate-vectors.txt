@@ -26,12 +26,12 @@ list|435245415445205441424c4520746f646f732028696420494e5445474552205052494d41525
 list|53454c45435420276122625c270a,c3a9|{"migrations":["SELECT 'a\"b\\'\n","é"]}
 migrated|200|{"applied":1,"count":3}|applied 1
 migrated|200|{"applied":0,"count":3}|applied 0
-migrated|200|{"applied":1}|error database answered 200: malformed reply from database
-migrated|200|{"count":1}|error database answered 200: malformed reply from database
-migrated|200|{"applied":-1,"count":1}|error database answered 200: malformed reply from database
-migrated|200|{"applied":1,"count":1,"more":1}|error database answered 200: malformed reply from database
-migrated|200|{"results":[]}|error database answered 200: malformed reply from database
-migrated|200|not JSON|error database answered 200: malformed reply from database
+migrated|200|{"applied":1}|error migrations: database answered 200: malformed reply from database. Nothing else of this request ran, and each migration is applied once: it is safe to send again
+migrated|200|{"count":1}|error migrations: database answered 200: malformed reply from database. Nothing else of this request ran, and each migration is applied once: it is safe to send again
+migrated|200|{"applied":-1,"count":1}|error migrations: database answered 200: malformed reply from database. Nothing else of this request ran, and each migration is applied once: it is safe to send again
+migrated|200|{"applied":1,"count":1,"more":1}|error migrations: database answered 200: malformed reply from database. Nothing else of this request ran, and each migration is applied once: it is safe to send again
+migrated|200|{"results":[]}|error migrations: database answered 200: malformed reply from database. Nothing else of this request ran, and each migration is applied once: it is safe to send again
+migrated|200|not JSON|error migrations: database answered 200: malformed reply from database. Nothing else of this request ran, and each migration is applied once: it is safe to send again
 migrated|409|{"error":"migration-failed","statement":1,"message":"migration 1 (from 0) failed: syntax error: near \"CREAT\": syntax error"}|error database answered 409: migration 1 (from 0) failed: syntax error: near "CREAT": syntax error
 migrated|409|{"error":"migrations-differ","statement":0,"message":"migration 0 (from 0) is another one here"}|error database answered 409: migration 0 (from 0) is another one here
 # A migration whose commit was made, and is not known to be durable: not one that failed, and

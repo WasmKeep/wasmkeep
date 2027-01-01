@@ -75,7 +75,7 @@ test("answers are read as the Rust SDK does", () => {
   const malformed = (body: string, statements: Statement[] = STATEMENTS) => {
     assert.throws(
       () => decodeReply(200, enc.encode(body), statements),
-      (e: unknown) => e instanceof DbError && e.kind === "refused" && e.status === 200,
+      (e: unknown) => e instanceof DbError && e.kind === "call" && e.status === undefined,
       body,
     );
   };
