@@ -13,7 +13,17 @@ pub(super) async fn gated_pair(wall: Duration, adjust: impl FnOnce(&mut ActorCon
         .with_env_filter("wasmkeep_server=info")
         .with_test_writer()
         .try_init();
-    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let p = start_pair(Arc::new(InMemory::new()), wall, adjust).await;
+    settle().await;
+    p
+}
+
+/// The same nodes on a bucket of the test's own, before they see each other.
+pub(super) async fn start_pair(
+    shared: Arc<dyn ObjectStore>,
+    wall: Duration,
+    adjust: impl FnOnce(&mut ActorConfig),
+) -> Pair {
     let flaky = Arc::new(Flaky::new(
         Arc::clone(&shared),
         Arc::new(AtomicBool::new(false)),
@@ -46,7 +56,6 @@ pub(super) async fn gated_pair(wall: Duration, adjust: impl FnOnce(&mut ActorCon
         wall,
     )
     .await;
-    settle().await;
     Pair {
         a,
         b,
