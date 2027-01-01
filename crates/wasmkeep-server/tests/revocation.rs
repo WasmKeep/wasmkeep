@@ -1394,7 +1394,11 @@ async fn a_call_refused_at_the_handshake_is_sent_again_once_the_caller_is_live()
                     _ if lease_out => Hop::NotRun,
                     _ => Hop::Other,
                 };
-                let over = r.body.starts_with("failed:") || lease_out;
+                // a let the call in, and b's pin lapsed while the answer's body was on its
+                // way: a cuts it, as it withholds one that has not begun. The call may have
+                // run ([`Hop::Other`]), and the next one is refused.
+                let cut = r.body.starts_with("failed:reading the response body: ");
+                let over = (r.body.starts_with("failed:") && !cut) || lease_out;
                 (hop, r.body.clone(), over.then_some(r.body))
             },
         )
