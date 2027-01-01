@@ -13,6 +13,10 @@
 //! the app goes by the records alone. Only for that is it waited: a node that had not read the
 //! setting would refuse, once, an actor whose record has a head.
 //!
+//! An actor whose class left `peer-held` goes the same way ([`Switching::left_its_mode`]): its
+//! hold acknowledges on a witness for as long as it lives (ADR 0046), and that of a busy actor
+//! may live for days. Its next hold runs the mode that was deployed.
+//!
 //! [ADR 0068]: ../../../../docs/adr/0068-which-history-is-an-actors.md
 
 use super::*;
@@ -30,6 +34,15 @@ const NAMED_AFTER: Duration = Duration::from_secs(10);
 
 #[cfg(test)]
 mod tests;
+
+/// Why an actor is let go.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Why {
+    /// It was taken before the app's records carried a head.
+    NoHead,
+    /// Its hold acknowledges on a witness, and its class is not `peer-held` any more.
+    OldMode,
+}
 
 /// The actors that are being let go, each in a task of its own.
 #[derive(Clone)]
@@ -69,7 +82,7 @@ pub(super) fn pass(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, switching:
     switching.release_parked(cluster);
     let held = inner.mailboxes.addresses().into_iter();
     let held = held.filter(|address| cluster.holds_live_without_head(address));
-    let started = held.filter(|address| switching.start(inner, cluster, address));
+    let started = held.filter(|address| switching.start(inner, cluster, address, Why::NoHead));
     let actors = started.count();
     if actors > 0 {
         tracing::info!(app = %crate::logging::named(cluster.serves()), actors, "the app's ownership records carry a head from now on: letting go of the actors that this node took before");
@@ -102,12 +115,27 @@ impl Switching {
         self.actors.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Asked by an event of `address` that found its class deployed with another mode than
+    /// `peer-held`, under a hold that keeps that one until it ends. Events go on meanwhile, in
+    /// the old mode; each asks again, so an attempt that ends without the release is repeated.
+    pub(super) fn left_its_mode(
+        &self,
+        inner: &Arc<ServiceInner>,
+        cluster: &Arc<Cluster>,
+        address: &ActorAddress,
+    ) {
+        if self.start(inner, cluster, address, Why::OldMode) {
+            tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), "the actor's class is not peer-held any more: letting go of the actor, so that it runs the new mode of writes");
+        }
+    }
+
     /// Lets go of `address` in a task of its own, unless one is under way.
     fn start(
         &self,
         inner: &Arc<ServiceInner>,
         cluster: &Arc<Cluster>,
         address: &ActorAddress,
+        why: Why,
     ) -> bool {
         if !self.actors().insert(address.clone()) {
             return false;
@@ -122,7 +150,7 @@ impl Switching {
         tokio::spawn(async move {
             let _ended = ended;
             let place = places.acquire_owned().await;
-            let going = let_go(&inner, &cluster, &address);
+            let going = let_go(&inner, &cluster, &address, why);
             tokio::pin!(going);
             if tokio::time::timeout(PLACE, &mut going).await.is_ok() {
                 return;
@@ -137,7 +165,11 @@ impl Switching {
                 actor = %crate::logging::actor(&address),
                 events_waiting = inner.mailboxes.waiting(&address),
                 sockets = inner.sockets.of(&address, None).len(),
-                "this actor holds up the switch to ownership records with a head: it is let go once the event that runs now, and those that came before the switch, have ended and its sockets are closed"
+                "{}: it is let go once the event that runs now, and those that came before, have ended and its sockets are closed",
+                match why {
+                    Why::NoHead => "this actor holds up the switch to ownership records with a head",
+                    Why::OldMode => "this actor still runs the mode of writes that its class had before",
+                }
             );
             going.await;
         });
@@ -148,8 +180,22 @@ impl Switching {
 /// One attempt: the actor's sockets first, if it has any, then the job in its queue. An
 /// attempt ends without the release if a socket opened meanwhile, if the queue is full, or if
 /// a flush took too long.
-async fn let_go(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, address: &ActorAddress) {
-    let goes_on = || cluster.is_without_head(address) && !inner.mailboxes.is_closed();
+async fn let_go(
+    inner: &Arc<ServiceInner>,
+    cluster: &Arc<Cluster>,
+    address: &ActorAddress,
+    why: Why,
+) {
+    let goes_on = || {
+        let still = match why {
+            Why::NoHead => cluster.is_without_head(address),
+            // Not once it is deployed as `peer-held` again.
+            Why::OldMode => read(&inner.classes)
+                .get(address.class())
+                .is_some_and(|c| c.writes != crate::apps::Writes::PeerHeld),
+        };
+        still && !inner.mailboxes.is_closed()
+    };
     // As before a move: until the job has run, a client that connects again at once gets `503`
     // with a wait.
     let mut _closing = None;
@@ -189,7 +235,7 @@ async fn let_go(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, address: &Act
         move |state: &mut ActorState| {
             Box::pin(async move {
                 if job_claim.claim() {
-                    state.let_go().await;
+                    state.let_go(why).await;
                 }
                 state.sockets.keep_closing(&state.address, &job_keep);
             })
@@ -199,15 +245,24 @@ async fn let_go(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, address: &Act
 }
 
 impl ActorState {
-    /// Runs in the actor's queue, after every event before it: releases the actor if its
-    /// record carries no head, as a move does. The events after it take it again.
-    async fn let_go(&mut self) {
+    /// Whether the hold acknowledges on a witness though the class is not `peer-held` any more.
+    pub(super) fn in_a_mode_it_left(&self) -> bool {
+        self.peer_held() && self.class.writes != crate::apps::Writes::PeerHeld
+    }
+
+    /// Runs in the actor's queue, after every event before it: releases the actor if the
+    /// reason for it still holds, as a move does. The events after it take it again.
+    async fn let_go(&mut self, why: Why) {
         let Some(cluster) = self.cluster.clone() else {
             return;
         };
         // Looked at when the job runs, not when it was queued. The close event of a socket
         // has to run here, with the hold.
-        if !cluster.is_without_head(&self.address) || self.sockets.reserved_by(&self.address) > 0 {
+        let still = match why {
+            Why::NoHead => cluster.is_without_head(&self.address),
+            Why::OldMode => self.in_a_mode_it_left(),
+        };
+        if !still || self.sockets.reserved_by(&self.address) > 0 {
             return;
         }
         if !self.held.as_ref().is_some_and(Held::is_valid) {

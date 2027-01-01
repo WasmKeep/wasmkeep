@@ -455,11 +455,16 @@ once the gate is open to its position, in order (G9). The caller's sender is use
   the frames that went.
 - The bounds of section 5 count an answer from the moment when the host takes it until its body has ended, with its header
   bytes and 256 bytes more, and the frames that wait. While they are reached the event waits at its end, and captures what
-  the upload task left to the mailbox.
+  the upload task left to the mailbox. An event that deletes its actor does not wait for room (2027-01-01): its own answer
+leaves only after the reset, which is the step after that wait.
 
 **`exec-durable`** commits, marks a boundary and starts its upload. `flush` is not changed. **A change of mode** between
 `batched` and `gated` waits for a flushed barrier, as one to `strict` does. A flush that does not end within one upload's
-time leaves the old mode for that event, and the next event tries again.
+time leaves the old mode for that event, and the next event tries again. *Amended 2027-01-01:* into `gated` that event is
+not run (`503`, to be sent again): the old mode would tell of a plain write that this one holds back. And a hold that
+acknowledges on a witness ([ADR 0046](0046-a-write-acknowledged-once-another-node-holds-it.md)) is let go between two events once its class is of another
+mode, as section 7 of [ADR 0068](0068-which-history-is-an-actors.md) lets go of a hold without a head. Before, it kept its
+mode until it ended, which for a busy actor may be never.
 
 **Measured,** on two nodes in one process with 100 ms added to each upload, eight writers (`exec-durable`) and four
 readers of one actor, each sending its next request when it has its answer, for four seconds

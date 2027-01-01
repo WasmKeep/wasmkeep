@@ -116,12 +116,13 @@ impl ActorState {
                 // gated: what the event says is told behind it.
                 let gate = self.held.as_ref().and_then(Held::gate);
                 let live = self.live.as_mut().ok_or("actor not ready")?;
-                live.start_event("websocket");
+                live.start_event("websocket", self.limits.wall);
                 // During its own open event the guest may send to the new socket
                 // and sees it in `connections`; no other event does until accepted.
                 live.store.data_mut().opening = Some(conn);
                 let run = limit(
-                    self.limits.wall,
+                    live.ends,
+                    live.waits(),
                     self.held.as_ref(),
                     live.core
                         .call_on_websocket_open(&mut live.store, conn, &path),
@@ -218,7 +219,8 @@ impl ActorState {
                     return;
                 };
                 let run = limit(
-                    self.limits.wall,
+                    live.ends,
+                    live.waits(),
                     self.held.as_ref(),
                     live.core
                         .call_on_websocket_message(&mut live.store, conn, &msg),
@@ -267,7 +269,8 @@ impl ActorState {
                     return;
                 };
                 let run = limit(
-                    self.limits.wall,
+                    live.ends,
+                    live.waits(),
                     self.held.as_ref(),
                     live.core
                         .call_on_websocket_close(&mut live.store, conn, code, &reason),
@@ -380,7 +383,7 @@ impl ActorState {
         self.install_call_context().await;
         match self.live.as_mut() {
             Some(live) => {
-                live.start_event("websocket");
+                live.start_event("websocket", self.limits.wall);
                 true
             }
             None => false,

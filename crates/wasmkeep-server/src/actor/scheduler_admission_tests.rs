@@ -117,7 +117,8 @@ async fn a_job_rechecks_its_version_after_the_limiters_replica_lock() {
                 let replica = Arc::clone(held.replica().unwrap());
                 let locked = replica.lock().await;
                 let mut limited = Box::pin(super::super::host::limit(
-                    Duration::from_secs(8),
+                    super::super::host::Ends::after(Duration::from_secs(8)),
+                    super::super::host::Waits::nothing(),
                     Some(held),
                     async { admission.refusal() },
                 ));

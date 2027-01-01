@@ -763,7 +763,9 @@ async fn upload_moved(slot: &SharedReplica) {
 /// process. So a slow bucket ends in the actor's queue, not in memory.
 /// What the upload task leaves to the mailbox is captured here meanwhile,
 /// or nothing would free the room. Ends when nothing more opens (the step
-/// after gives the actor up). The caller ends it at a clean stop's
+/// after gives the actor up), and never begins for an event that deletes
+/// its actor: what that holds leaves only with the step after, so enough of
+/// them at once would wait for each other. The caller ends it at a clean stop's
 /// deadline; `stop`, if one began, bounds the captures.
 pub(super) async fn hold_for_gate_room(
     slot: &SharedReplica,
@@ -775,7 +777,7 @@ pub(super) async fn hold_for_gate_room(
     loop {
         // Before the look: nothing freed in between is missed.
         let freed = gate.freed();
-        if gate.has_room() || gate.is_stopped() {
+        if gate.has_room() || gate.is_stopped() || gate.is_deleting() {
             return Ok(());
         }
         pump(slot, db, Some(completion), stop).await?;
@@ -1430,20 +1432,43 @@ impl ActorState {
 
     /// A deploy changed the class's mode of writes: the hold switches at a
     /// `Flushed` barrier (ADR 0034, section 1). Strict to batched needs no
-    /// flush, nor does strict to `peer-held` or back (ADR 0046): the hold
-    /// keeps the level it acquired with, so the new mode's level starts at
-    /// the next hold. Batched to strict or `peer-held` flushes with one
-    /// upload budget as its deadline; past it the hold stays batched and
-    /// tries again at the next event; on a failure it is given up.
+    /// flush, nor does strict to `peer-held` (ADR 0046): the new mode's
+    /// level starts at the next hold. A hold at that level keeps it until
+    /// it ends, so once its class is of another mode it is let go between
+    /// two events ([`super::switching`]). Batched or gated to another mode
+    /// flushes with one upload budget as its deadline; past it the hold
+    /// keeps its mode and tries again at the next event, and on a failure
+    /// it is given up. Past it into `gated` the event is not run: the old
+    /// mode would tell what this one says it holds back (ADR 0067).
     pub(super) async fn switch_writes(&mut self) -> Result<(), String> {
+        self.switch_writes_by(None).await
+    }
+
+    /// [`Self::switch_writes`], its flush ended by `deadline`, or by one upload's
+    /// budget from now.
+    pub(super) async fn switch_writes_by(
+        &mut self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(), String> {
         let want = self.class.writes;
         let Some(held) = self.held.as_mut() else {
             return Ok(());
         };
-        // A tenure with a witness keeps its mode and its level until it
-        // ends (ADR 0046): a batched class does not use the level.
         let want = held.mode_for(want);
-        if held.writes() == want || held.peer_held() {
+        // A tenure with a witness keeps its mode and its level until it
+        // ends (ADR 0046).
+        if held.peer_held() {
+            if self.in_a_mode_it_left()
+                && let Some(cluster) = &self.cluster
+                && let Some(inner) = self.service.get().and_then(std::sync::Weak::upgrade)
+            {
+                inner
+                    .switching
+                    .left_its_mode(&inner, cluster, &self.address);
+            }
+            return Ok(());
+        }
+        if held.writes() == want {
             return Ok(());
         }
         // Out of a mode that shares uploads, and between two of them
@@ -1454,7 +1479,10 @@ impl ActorState {
             tracing::info!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), writes = want.as_str(), "the hold now runs the class's new mode of writes");
             return Ok(());
         }
-        let deadline = self.upload_deadline().await;
+        let deadline = match deadline {
+            Some(at) => at,
+            None => self.upload_deadline().await,
+        };
         match self.flush_to_barrier(Some(deadline)).await {
             Some(Barrier::Flushed) => {
                 self.end_capture_at_barrier().await;
@@ -1468,6 +1496,10 @@ impl ActorState {
             Some(Barrier::GaveUp(_)) => {
                 self.abandon("replication stopped before switching to strict writes");
                 Err(format!("{REPLICATION_STOPPED} before switching modes"))
+            }
+            None if want == crate::apps::Writes::Gated => {
+                self.activation_interrupted = true;
+                Err("the class holds back what its writes are behind (writes = \"gated\") from this deploy on, and the actor's earlier writes are not in the bucket yet: not run, try again".into())
             }
             None => Ok(()),
         }

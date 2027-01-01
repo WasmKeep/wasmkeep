@@ -228,13 +228,16 @@ pub(super) struct ActorState {
     /// The last `ensure_ready` failed because the actor already ran a newer
     /// deploy than this node has: a temporary refusal (503), not an error.
     pub(super) behind_deploy: bool,
-    /// Instantiation was interrupted; callers may retry in a fresh mailbox.
+    /// Instantiation was interrupted, or the hold could not take the mode of
+    /// its class in time; callers may retry in a fresh mailbox.
     pub(super) activation_interrupted: bool,
     /// The last `ensure_ready` failed because the actor was restored and
     /// must still wait this long before it runs (`restore_wait.rs`).
     pub(super) waiting: Option<Duration>,
     /// What the actor's outbound HTTP may reach.
     pub(super) egress: Arc<crate::egress::EgressPolicy>,
+    /// The app's share of the threads that SQL may hold.
+    pub(super) sql_threads: crate::sql_threads::SqlThreads,
     /// Where the instance's stdout and stderr go.
     pub(super) guest_log: crate::guest_log::GuestLog,
     /// Shared with open databases and blocking work until their files close.
@@ -275,15 +278,25 @@ pub(super) struct Live {
     pub(super) proxy: super::wasi3::Handler,
     /// The running event: when it started and its kind, for metrics.
     pub(super) event: Option<(std::time::Instant, &'static str)>,
+    /// When it is to end, or the last one was.
+    pub(super) ends: super::host::Ends,
 }
 
 impl Live {
     /// A new event: the full CPU budget, and its clock started. An event
     /// still open (one that ended without being recorded) is dropped, never
-    /// recorded later with a stale start.
-    pub(super) fn start_event(&mut self, kind: &'static str) {
+    /// recorded later with a stale start. It may take `wall`: what runs it is
+    /// given [`Self::ends`].
+    pub(super) fn start_event(&mut self, kind: &'static str, wall: Duration) {
         self.meter.reset_event(&mut self.store);
         self.event = Some((std::time::Instant::now(), kind));
+        self.ends = super::host::Ends::after(wall);
+        self.store.data_mut().begins(self.ends);
+    }
+
+    /// For who runs the event ([`super::host::limit`]).
+    pub(super) fn waits(&self) -> super::host::Waits {
+        super::host::Waits::new(&self.meter, self.store.data())
     }
 
     /// Records the running event once: its outcome (`failed` for a trap, a
@@ -1461,7 +1474,9 @@ impl ActorState {
             let _ = response_tx.send(Outcome::Failed("actor not ready".into()));
             return None;
         };
-        live.start_event("request");
+        live.start_event("request", self.limits.wall);
+        let ends = live.ends;
+        let waits = live.waits();
         let proxy = match &live.proxy {
             super::wasi3::Handler::P2(proxy) => proxy,
             super::wasi3::Handler::P3(_) => {
@@ -1531,7 +1546,7 @@ impl ActorState {
                 }
             }
         };
-        let limited = limit(self.limits.wall, self.held.as_ref(), outcome).await;
+        let limited = limit(ends, waits, self.held.as_ref(), outcome).await;
         let (result, ended) = match limited {
             Ok(Ok(())) => (Ok(()), (!answered).then_some(Ended::NoResponse)),
             Ok(Err(e)) => {
@@ -2436,10 +2451,10 @@ impl ActorState {
 
     /// What the start functions of `store` ran of SQL ends here, whether they
     /// succeeded or not, as an event's does: a transaction they left open is
-    /// rolled back, and what follows has a budget of its own. Before the host
-    /// records anything: it would do so inside their transaction. A database
-    /// worker that failed, or a database that cannot roll back, gives the hold
-    /// up; `store` must then go too.
+    /// rolled back, their turn goes to another, and what follows has a budget
+    /// of its own. Before the host records anything: it would do so inside
+    /// their transaction. A database worker that failed, or a database that
+    /// cannot roll back, gives the hold up; `store` must then go too.
     async fn start_ended(&mut self, store: &mut wasmtime::Store<ActorHost>) -> Result<(), String> {
         let host = store.data_mut();
         let failed = match host.drain_db().await {
@@ -2700,6 +2715,7 @@ impl ActorState {
             );
             host.sql_queue = self.sql_queue.clone();
             host.replica = self.replica().cloned();
+            host.sql_threads = self.sql_threads.clone();
             host.deleter = Some((self.storage.clone(), self.address.clone()));
             host.wasi = self.guest_log.wasi(
                 crate::logging::named(&self.app_name).to_string(),
@@ -2734,11 +2750,15 @@ impl ActorState {
             );
             let started = std::time::Instant::now();
             self.guest_runs();
+            let ends = super::host::Ends::after(self.limits.wall);
+            store.data_mut().begins(ends);
+            let waits = super::host::Waits::new(&meter, store.data());
             // Instantiation executes guest start functions, which can wait on
             // host I/O just like an event. Keep both the wall and ownership
             // guard active until all those functions return.
             let instance = match limit(
-                self.limits.wall,
+                ends,
+                waits,
                 self.held.as_ref(),
                 self.class.pre.instantiate_async(&mut store),
             )
@@ -2799,6 +2819,7 @@ impl ActorState {
             };
             self.start_ended(&mut store).await?;
             self.live = Some(Live {
+                ends,
                 timing: Arc::clone(&self.timing),
                 store,
                 meter,
@@ -2840,11 +2861,12 @@ impl ActorState {
             return Ok(Ok(()));
         }
 
-        live.start_event("init");
+        live.start_event("init", self.limits.wall);
         self.guest_runs();
         let live = self.live.as_mut().ok_or("actor not ready")?;
         let init = limit(
-            self.limits.wall,
+            live.ends,
+            live.waits(),
             self.held.as_ref(),
             live.core.call_on_init(&mut live.store),
         )

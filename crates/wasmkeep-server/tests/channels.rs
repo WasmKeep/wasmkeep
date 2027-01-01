@@ -1352,6 +1352,7 @@ async fn a_deploy_landing_while_the_front_accepts_tells_the_socket_going() {
             &std::collections::BTreeMap::new(),
             &std::collections::BTreeSet::new(),
             &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
             Some(&front_version(&runtime, "2")),
             &wasmkeep_server::apps::limits::Policies::default(),
         )

@@ -208,6 +208,15 @@ impl CpuMeter {
         store.get_fuel().ok().map(|remaining| u64::MAX - remaining)
     }
 
+    /// Whether the guest gave way at an epoch check and has not run since: a
+    /// future that is pending then waits for nothing, but to go on computing.
+    pub fn gave_way(&self) -> bool {
+        self.meter
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .precise_next
+    }
+
     /// Guest time charged since the last reset, including conservative wall
     /// charges for short segments. Call while the guest is stopped or from
     /// the thread running it.
@@ -332,6 +341,24 @@ mod tests {
         assert_eq!(m.total(t0 + ms(9_000), no_cpu), ms(30));
         m.reset();
         assert_eq!(total.load(Ordering::Relaxed), 30_000_000);
+    }
+
+    #[test]
+    fn a_guest_gave_way_until_it_runs_again() {
+        let handle = CpuMeter {
+            meter: Arc::new(Mutex::new(Meter::new(Duration::from_millis(1)))),
+            fuel_enabled: false,
+        };
+        let now = Instant::now();
+        assert!(!handle.gave_way());
+        handle.meter.lock().unwrap().checked();
+        assert!(handle.gave_way());
+        let zero = || Duration::ZERO;
+        handle.meter.lock().unwrap().enter_guest(now, zero);
+        assert!(!handle.gave_way());
+        // Out of it for a host call.
+        handle.meter.lock().unwrap().leave_guest(now, zero);
+        assert!(!handle.gave_way());
     }
 
     #[test]

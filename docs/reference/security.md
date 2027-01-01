@@ -244,9 +244,11 @@ same: its actors are then free after about 55 s.
 
 ## Several apps in one process
 
-Apps in one [node file](node-file.md) share the process: a crash, the engine and
-the memory. Limits for each app help against a noisy neighbour, **not against a
-hostile one**. Put apps that do not trust each other in different processes.
+Apps in one [node file](node-file.md) share the process: a crash, the engine, the
+memory and the processors. Limits for each app, and the turns that
+[long SQL](limitations.md#long-sql) takes, help against a noisy neighbour, **not
+against a hostile one**. Put apps that do not trust each other in different
+processes.
 
 Such a process chooses the app by hostname only. It removes all `x-wasmkeep-*`
 headers on its public port, asks a proof for each call between nodes, and refuses

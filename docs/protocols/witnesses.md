@@ -52,7 +52,9 @@ live, no tenure of the app names a new witness. That node also does not open its
 store. A takeover that needs it waits. So before you use it: deploy the class back to
 strict, let its actors be released, and drain the node.
 
-A deploy that changes a class's mode counts from the actor's next tenure.
+A deploy that changes a class's mode to `peer-held` counts from the actor's next
+tenure. One that changes it to another mode ends the tenure: the actor is let go
+between two events, its sockets closed and its writes uploaded first.
 
 ## The bytes
 

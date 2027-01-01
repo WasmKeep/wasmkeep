@@ -287,11 +287,11 @@ impl Bucket<'_> {
 fn finds(db: &mut ActorDb) -> anyhow::Result<Option<Finds>> {
     let mut has = |table: &str| -> anyhow::Result<bool> {
         let named = "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1";
-        let there = db.query(named, &[SqlValue::Text(table.into())])?;
+        let there = db.host_query(named, &[SqlValue::Text(table.into())])?;
         if there.values.is_empty() {
             return Ok(false);
         }
-        let row = db.query(&format!("SELECT 1 FROM {table} LIMIT 1"), &[])?;
+        let row = db.host_query(&format!("SELECT 1 FROM {table} LIMIT 1"), &[])?;
         Ok(!row.values.is_empty())
     };
     if has("wasmkeep_shard_keeper")? {
@@ -300,7 +300,7 @@ fn finds(db: &mut ActorDb) -> anyhow::Result<Option<Finds>> {
     if !has("wasmkeep_directory_map")? || !has("wasmkeep_directory_entries")? {
         return Ok(None);
     }
-    let rows = db.query("SELECT target FROM wasmkeep_directory_entries", &[])?;
+    let rows = db.host_query("SELECT target FROM wasmkeep_directory_entries", &[])?;
     let named = rows.values.into_iter().flatten();
     let named = named.filter_map(|value| match value {
         SqlValue::Text(target) => Some(target),

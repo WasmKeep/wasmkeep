@@ -201,7 +201,7 @@ async fn the_release_waits_for_a_socket_and_for_what_was_written() {
     let let_go = || {
         f.mailboxes.submit(&f.address, |state: &mut ActorState| {
             Box::pin(async move {
-                state.let_go().await;
+                state.let_go(Why::NoHead).await;
                 state.held.is_some()
             })
         })
