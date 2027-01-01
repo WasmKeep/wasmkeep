@@ -508,6 +508,10 @@ async fn trial_restores_real_work_without_sending_it() {
                 .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
                 .await
                 .unwrap();
+            // Closed with something unread, the connection is reset, and the
+            // answer can be lost with it.
+            let _ = stream.shutdown().await;
+            let _ = stream.read_to_end(&mut Vec::new()).await;
         }
     });
     let source: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
