@@ -176,7 +176,10 @@ fn patient(config: &mut ActorConfig) {
     cluster.heartbeat = Duration::from_millis(2_500);
     cluster.lease = LeaseConfig::new(8_000, 200, 200, 100).unwrap();
     let counts = wasmkeep_server::heartbeat_horizon_ms(cluster.heartbeat, &cluster.lease);
-    assert!(counts >= 2 * 2_500 + 2_500, "a stop of 2.5 s ends the trust");
+    assert!(
+        counts >= 2 * 2_500 + 2_500,
+        "a stop of 2.5 s ends the trust"
+    );
 }
 
 /// [`trio_configured`], `adjust` applied last to each node's configuration.
