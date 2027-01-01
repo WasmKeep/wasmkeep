@@ -1392,6 +1392,16 @@ impl AppRef {
         Ok(config.remove(class))
     }
 
+    /// The deployed configuration of each class of `version`, and the version before it.
+    pub async fn configured(
+        &self,
+        version: &str,
+    ) -> Result<(BTreeMap<String, Vars>, Option<String>), DeployError> {
+        let manifest = self.manifest(version).await?;
+        let (_, config) = self.settings(version, &manifest).await?;
+        Ok((config, manifest.previous))
+    }
+
     /// How the deployed version has `class` write. `None` if the app has no
     /// deployed version, or this one no such class.
     pub async fn deployed_writes(&self, class: &str) -> Result<Option<Writes>, DeployError> {

@@ -87,8 +87,9 @@ wasmkeep cluster status --bucket s3://my-bucket/prod
 
 The first certificate takes some seconds, and up to a minute more to reach every
 node. Until then, port 80 answers 503 and port 443 refuses the name. The log
-says `certificate shop.example.com: new`. Do not restart the node before that:
-the order can then wait 15 minutes.
+says `certificate shop.example.com: new`. If the node restarts before that, it
+goes on with the order about a minute later. If it restarts again and again, the
+order can wait 15 minutes.
 
 In a cluster, turn this on only when every node runs the same version of
 WasmKeep.

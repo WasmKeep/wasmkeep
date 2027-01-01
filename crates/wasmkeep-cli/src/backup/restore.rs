@@ -1128,6 +1128,41 @@ async fn check_no_deploy(
     Ok(())
 }
 
+/// A restore in place begins with a backup of what it replaces, and none is made of an app
+/// without a deploy. Asked before the app is held: it would stay so until `--abort`.
+async fn check_undo_can_be_made(
+    args: &Restore,
+    target: &Store,
+    base: &str,
+    state: &str,
+    begun: bool,
+) -> anyhow::Result<()> {
+    if optional(target, &key(base, "current")).await?.is_some() {
+        return Ok(());
+    }
+    let bare = optional(target, &key(base, "secrets/current"))
+        .await?
+        .is_none()
+        && list_bounded(target, state).await?.is_empty();
+    let first = if bare {
+        "Leave out --in-place: nothing of the app is there to replace"
+    } else {
+        "Deploy the app there first"
+    };
+    let now = if begun {
+        "This restore has begun and replaced nothing: end it with --abort before that"
+    } else {
+        "Nothing was changed"
+    };
+    bail!(
+        "{}/{} has no deploy in {}, so the backup of what this restore would replace cannot be \
+         made. {first}. {now}",
+        args.app.0,
+        args.app.1,
+        args.bucket
+    );
+}
+
 /// What a restore says of the secrets that came with the run's app, if none of the keys `given`
 /// is the one that they are sealed under: whether the nodes hold that one is not known here.
 pub(super) async fn secrets_note(
@@ -1910,6 +1945,9 @@ async fn execute_in(
         check_root(args, target, &base, &state).await?;
         check_no_deploy(args, choice, target, &base).await?;
     }
+    if undo_to_come {
+        check_undo_can_be_made(args, target, &base, &state, existing.is_some()).await?;
+    }
     // In place, the files too, while nothing has been removed and, unless a
     // restore was begun, nothing written: what a stop here leaves is what was
     // there. After the clear they are checked only as they are copied.
@@ -1947,6 +1985,9 @@ async fn execute_in(
         if existing.is_none() {
             check_root(args, target, &base, &state).await?;
             check_no_deploy(args, choice, target, &base).await?;
+            if args.in_place {
+                check_undo_can_be_made(args, target, &base, &state, false).await?;
+            }
         }
         if undoing {
             ensure!(journal["phase"] == "clear" || journal["phase"] == "copy", "use --abort to cancel prepare");

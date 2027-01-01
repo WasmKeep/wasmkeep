@@ -85,6 +85,10 @@ test "errors have their kind, their text and what they are about" {
     answers(500, "{\"error\":\"unknown-outcome\",\"message\":\"m\"}");
     try std.testing.expectError(error.Call, main.exec("x", .{}));
     try equalText("", db.lastSqlKind());
+    // It says that the statement ran, and not what came of it.
+    answers(200, "no");
+    try std.testing.expectError(error.Call, main.exec("x", .{}));
+    try equalText("database answered 200: malformed reply from database", db.lastError());
     answers(403, "no");
     try std.testing.expectError(error.Refused, main.query("x", .{}));
     try equal(@as(u16, 403), db.lastStatus());

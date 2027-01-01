@@ -87,4 +87,4 @@ db|400 {"error":"sql","kind":"syntax","statement":0,"message":"near \"SELEC\""}|
 db|call:timeout|call|call to db/main timed out
 db|call:too-large|call|call to db/main: body too large
 db|call:failed:callee overloaded|call|call to db/main failed: callee overloaded
-db|200 x|refused|database answered 200: malformed reply from database
+db|200 x|call|database answered 200: malformed reply from database

@@ -561,6 +561,12 @@ static void refused(wk_db_error *err, uint16_t status, wk_bytes message) {
   set(err, WK_DB_REFUSED, status, before, message);
 }
 
+/* A 200 that cannot be read. It says that the statements ran, so it is no
+ * refusal. */
+static void bad_reply(wk_db_error *err) {
+  set(err, WK_DB_CALL, 0, "", wk_str("database answered 200: malformed reply from database"));
+}
+
 /* An error of the protocol; false if the answer is not one. */
 static bool error_of(const tree *t, uint16_t status, wk_db_error *err) {
   static const char *const keys[] = {"error", "kind", "statement", "message"};
@@ -630,7 +636,7 @@ bool wk_db_decode_reply(uint16_t status, wk_bytes body, const wk_db_statement *s
     if (!ok) {
       wk_db_outcomes_free(out, count);
       if (t.no_room) set(err, WK_DB_CALL, 0, "", wk_str(NO_ROOM));
-      else refused(err, 200, wk_str("malformed reply from database"));
+      else bad_reply(err);
     }
   }
   free(t.at);
@@ -773,7 +779,8 @@ static bool decode_migrated(uint16_t status, wk_bytes body, uint64_t *applied, w
     set(err, WK_DB_CALL, 0, "", wk_str("no memory left for the database's answer"));
     migrate_failed(err);
   } else if (!ok) {
-    refused(err, 200, wk_str("malformed reply from database"));
+    bad_reply(err);
+    migrate_failed(err);
   }
   free(t.at);
   free(text);

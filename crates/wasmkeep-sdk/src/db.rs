@@ -139,12 +139,13 @@ pub enum Error {
     },
     /// The request or its answer is over a [`Limits`] value.
     TooLarge(String),
-    /// The call to the database failed, or its commit was kept locally but
-    /// could not be made durable: the outcome of a write is then not known
-    /// (it may have been committed).
+    /// The call to the database failed, its commit was kept locally but
+    /// could not be made durable, or it answered `200` with something that
+    /// cannot be read: the outcome of a write is then not known (it may have
+    /// been committed).
     Call(String),
-    /// The database answered something else: another status (`403` for a
-    /// refused caller), or a malformed answer (status `200`).
+    /// The database answered with another status (`403` for a refused
+    /// caller).
     Refused(u16, String),
 }
 
@@ -314,8 +315,9 @@ impl Client {
     }
 }
 
+/// A `200` says that the statements ran, so one that cannot be read is no refusal.
 fn bad_reply() -> Error {
-    Error::Refused(200, "malformed reply from database".into())
+    Error::Call("database answered 200: malformed reply from database".into())
 }
 
 /// Reads a database's answer to `statements`.

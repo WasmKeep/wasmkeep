@@ -45,11 +45,11 @@ typedef enum wk_db_error_kind {
   /* The request or its answer is over a limit of the database. */
   WK_DB_TOO_LARGE,
   /* The call failed, the commit was kept locally but could not be made durable,
-   * or this actor has no memory left for the answer. A write may then have been
-   * committed. */
+   * the database answered 200 with something that cannot be read, or this actor
+   * has no memory left for the answer. A write may then have been committed. */
   WK_DB_CALL,
-  /* Any other answer (`status`: 403 for a refused caller, 200 for a malformed
-   * answer, 400 for text that is not UTF-8). */
+  /* Any other answer (`status`: 403 for a refused caller, 400 for text that is
+   * not UTF-8). */
   WK_DB_REFUSED,
 } wk_db_error_kind;
 

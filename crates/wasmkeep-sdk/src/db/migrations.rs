@@ -96,7 +96,7 @@ pub(super) fn decode_migrated(status: u16, body: &[u8]) -> Result<usize, Error> 
             j.get("count")?.as_count()?;
             usize::try_from(j.get("applied")?.as_count()?).ok()
         })
-        .ok_or_else(super::bad_reply)
+        .ok_or_else(|| call_failed(&super::bad_reply().to_string()))
 }
 
 pub(super) fn call_failed(e: &str) -> Error {

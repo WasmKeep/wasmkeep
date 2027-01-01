@@ -47,11 +47,11 @@ const (
 	NotAllowed Kind = "not-allowed"
 	// TooLarge: the request or its answer is over a limit of the database.
 	TooLarge Kind = "too-large"
-	// Call: the call failed, or the commit was kept locally but could not be
-	// made durable. A write may then have been committed.
+	// Call: the call failed, the commit was kept locally but could not be made
+	// durable, or the database answered 200 with something that cannot be read.
+	// A write may then have been committed.
 	Call Kind = "call"
-	// Refused: any other answer ([Error.Status]: 403 for a refused caller, 200
-	// for a malformed answer).
+	// Refused: any other answer ([Error.Status]: 403 for a refused caller).
 	Refused Kind = "refused"
 )
 
@@ -106,8 +106,10 @@ func (e *Error) Is(target error) bool {
 	return ok && t.Kind == e.Kind
 }
 
+// badReply is a 200 that cannot be read. It says that the statements ran, so it
+// is no refusal.
 func badReply() *Error {
-	return &Error{Kind: Refused, Detail: "malformed reply from database", Statement: -1, Status: 200}
+	return &Error{Kind: Call, Detail: "database answered 200: malformed reply from database", Statement: -1}
 }
 
 // Rows is a query's result, as an actor's own database gives it

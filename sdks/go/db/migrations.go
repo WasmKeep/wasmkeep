@@ -78,7 +78,7 @@ func decodeMigrated(status uint16, body []byte) (int, error) {
 	applied, whole := count(o["applied"])
 	_, counted := count(o["count"])
 	if !valid || !ok || !whole || !counted {
-		return 0, badReply()
+		return 0, migrateFailed(badReply().Error())
 	}
 	return int(applied), nil
 }

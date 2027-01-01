@@ -471,7 +471,7 @@ async fn a_repair_holds_the_maps_and_opens_those_that_are_clean() {
         .unwrap();
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-        serde_json::json!({"run": null, "by": "", "maps": []})
+        serde_json::json!({"run": null, "by": "", "maps": [], "set_by": {}})
     );
     // Each version that opened a map says which.
     let lifted = left.iter().filter(|k| k.ends_with("/lifted-holds"));
@@ -549,6 +549,42 @@ async fn a_repair_waits_for_nodes_and_stops_at_another_deploy() {
     assert!(out.contains("\nkv/users: clean, open\n"), "{out}");
     let by_hand = "\nkv/orders: clean, HELD by the deployed configuration, not by this command";
     assert!(out.contains(by_hand), "{out}");
+}
+
+/// A repair was cut off with the map held. Somebody lifted that hold, and set one of their own:
+/// the next repair does not take it for the one before, and leaves the map held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repair_leaves_a_hold_that_was_set_after_one_that_was_cut_off() {
+    let shop = Shop {
+        live: S3::start("live", "us-east-1").await,
+        dir: tempfile::tempdir().unwrap(),
+    };
+    let _node = shop.two_maps();
+    shop.keeper_back("users", true);
+    shop.live
+        .hold_matching(ASKS, |body| repair_of(body, "users"));
+    let one = ["--map", "kv/users"];
+    let (mut killed, log) = shop.repairs("killed.log", &one);
+    says(&log, "Repairing kv/users");
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    shop.live.release_puts();
+
+    let config = |name: &str, text: &str| {
+        let file = shop.dir.path().join(name);
+        std::fs::write(&file, text).unwrap();
+        format!("kv={}", file.display())
+    };
+    let deploy = ["deploy", "--app", "acme/shop", "--config"];
+    let none = config("none.env", "");
+    shop.good(&[&deploy[..], &[&none, "--lift-hold", "kv/users"]].concat());
+    let hold = config("hold.env", "WASMKEEP_SHARD_HOLD=users\n");
+    shop.good(&[&deploy[..], &[&hold]].concat());
+
+    let out = shop.repaired(2, &[&one[..], &["--take-over"]].concat());
+    let by_hand = "\nkv/users: clean, HELD by the deployed configuration, not by this command";
+    assert!(out.contains(by_hand), "{out}");
+    assert!(!out.contains("Lifting the hold"), "{out}");
 }
 
 /// The maps of an app that is encrypted in the bucket are found with its key alone.
