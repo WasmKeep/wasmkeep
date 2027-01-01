@@ -21,10 +21,13 @@
 
 /* The front page's ways in. */
 .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; margin-block: 1.4em; }
-.content main a.card { display: flex; flex-direction: column; gap: 4px; padding: 14px 16px; color: var(--fg);
-  text-decoration: none; border: 1px solid color-mix(in srgb, var(--fg) 22%, transparent); border-radius: 8px; }
-.content main a.card strong { color: var(--links); }
-.content main a.card span { font-size: 0.9em; line-height: 1.45; }
-.content main a.card:hover, .content main a.card:focus-visible { border-color: var(--brand); }
-.content main a.card.first { background: #5b3fd1; border-color: #5b3fd1; color: #fff; }
-.content main a.card.first strong { color: #fff; }
+.content main .cards ul { display: contents; }
+.content main .cards li { position: relative; margin: 0; padding: 14px 16px; list-style: none; font-size: 0.9em; line-height: 1.45;
+  border: 1px solid color-mix(in srgb, var(--fg) 22%, transparent); border-radius: 8px; }
+.content main .cards strong { display: inline-block; margin-block-end: 3px; font-size: 1.11em; }
+/* The whole card is the link. */
+.content main .cards a { text-decoration: none; }
+.content main .cards a::after { content: ""; position: absolute; inset: 0; border-radius: 8px; }
+.content main .cards li:hover, .content main .cards li:focus-within { border-color: var(--brand); }
+.content main .cards li:first-child { background: #5b3fd1; border-color: #5b3fd1; color: #fff; }
+.content main .cards li:first-child a { color: #fff; }

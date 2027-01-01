@@ -113,8 +113,9 @@
 
 # History
 
-- [0.31](changelog/0.31.md)
+- [0.32](changelog/0.32.md)
 - [Earlier releases]()
+  - [0.31](changelog/0.31.md)
   - [0.30](changelog/0.30.md)
   - [0.29](changelog/0.29.md)
   - [0.28](changelog/0.28.md)
