@@ -82,7 +82,7 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
         with:
-          version: '0.31.0'
+          version: '0.31.1'
           app: acme/shop
           bucket: s3://example/prod
           project: app/wasmkeep.toml
