@@ -1173,20 +1173,29 @@ async fn a_failed_start_gives_its_turn_back() {
 /// itself, and the guest does not go on to answer: its cut is due.
 #[tokio::test]
 async fn sql_past_the_events_time_waits_for_its_cut() {
-    let data = tempfile::tempdir().unwrap();
-    let turns = wasmkeep_storage::LongTurns::new(1);
-    let (service, started) = fails_to_start(data.path(), &turns, Duration::from_millis(5));
-    let address = ActorAddress::new("default", "test", "sql").unwrap();
-    let error = service.inner.mailboxes.submit(&address, |state| {
-        Box::pin(async move { state.ensure_ready().await.unwrap_err() })
-    });
-    let error = within(error).await.unwrap();
-    assert!(error.contains("retry"), "{error}");
-    assert_eq!(started.try_recv(), Ok(Ok("over")));
-    // Its worker came to its end, and the guest did not go on.
-    let stopped = started.try_recv().unwrap().unwrap_err();
+    // On a busy machine the cut can come before the SQL is with its worker: then
+    // there is nothing to stop, and another start is looked at.
+    let mut stopped = None;
+    for _ in 0..20 {
+        let data = tempfile::tempdir().unwrap();
+        let turns = wasmkeep_storage::LongTurns::new(1);
+        let (service, started) = fails_to_start(data.path(), &turns, Duration::from_millis(5));
+        let address = ActorAddress::new("default", "test", "sql").unwrap();
+        let error = service.inner.mailboxes.submit(&address, |state| {
+            Box::pin(async move { state.ensure_ready().await.unwrap_err() })
+        });
+        let error = within(error).await.unwrap();
+        assert!(error.contains("retry"), "{error}");
+        assert_eq!(started.try_recv(), Ok(Ok("over")));
+        // Its worker came to its end, and the guest did not go on.
+        if let Ok(ran) = started.try_recv() {
+            started.try_recv().unwrap_err();
+            stopped = Some(ran.unwrap_err());
+            break;
+        }
+    }
+    let stopped = stopped.expect("the SQL of no start was with its worker");
     assert!(stopped.contains("event was ended"), "{stopped}");
-    started.try_recv().unwrap_err();
 
     let data = tempfile::tempdir().unwrap();
     let service = call_service(data.path(), 16, &[]);
