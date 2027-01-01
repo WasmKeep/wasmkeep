@@ -118,7 +118,7 @@ plain values.
 | | |
 | --- | --- |
 | `storage.exec(sql, *params)` | Runs a statement; returns the rows changed |
-| `storage.exec_durable(sql, *params)` | The same, returning once the write is durable (inside a transaction, only `COMMIT`). In a class with `gated` writes it returns once committed on this node, and what leaves the actor waits for the bucket ([what saved means](../../docs/build/what-saved-means.md#gated-writes)) |
+| `storage.exec_durable(sql, *params)` | The same, returning once the write is durable (inside a transaction, only `COMMIT`). In a class with `gated` writes it returns once committed on this node, and what leaves the actor waits for the bucket ([what saved means](https://docs.wasmkeep.dev/build/what-saved-means.html#gated-writes)) |
 | `storage.query(sql, *params)` | Rows as dicts, by column name |
 | `storage.delete_self()` | Deletes this actor when the event ends |
 | `storage.delete_self_durable()` | Deletes this actor now; returns once the delete is durable (raises `SqlError`) |

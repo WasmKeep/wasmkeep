@@ -5,12 +5,14 @@ room, user or order, with its own SQLite database. When a server dies, another
 one goes on with the data.</p>
 
 <div class="cards">
-<a class="card first" href="start/quickstart.md"><strong>Quickstart</strong><span>Install it, make an app and change it while it runs. Five minutes.</span></a>
-<a class="card" href="start/use-cases.md"><strong>What to build with it</strong><span>Chat, rate limits, orders, reminders, AI assistants: one actor for each.</span></a>
-<a class="card" href="build/concepts.md"><strong>Concepts</strong><span>What an actor can do, how it lives and sleeps, and its limits.</span></a>
-<a class="card" href="start/first-app.md"><strong>Your first app</strong><span>A page, an API and sign-in, deployed and rolled back.</span></a>
-<a class="card" href="deploy/single-node.md"><strong>Put it online</strong><span>One server with HTTPS, or several that take over from each other.</span></a>
-<a class="card" href="reference/cli.md"><strong>Reference</strong><span>Every command, setting, limit and call.</span></a>
+
+- **[Quickstart](start/quickstart.md)**<br>Install it, make an app and change it while it runs. Five minutes.
+- **[What to build with it](start/use-cases.md)**<br>Chat, rate limits, orders, reminders, AI assistants: one actor for each.
+- **[Concepts](build/concepts.md)**<br>What an actor can do, how it lives and sleeps, and its limits.
+- **[Your first app](start/first-app.md)**<br>A page, an API and sign-in, deployed and rolled back.
+- **[Put it online](deploy/single-node.md)**<br>One server with HTTPS, or several that take over from each other.
+- **[Reference](reference/cli.md)**<br>Every command, setting, limit and call.
+
 </div>
 
 ## A chat server, complete
