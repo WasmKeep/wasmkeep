@@ -830,3 +830,13 @@ fn a_cancel_ends_at_a_target_of_the_released_sdk() {
         all_released(false);
     }
 }
+
+also_gated!(
+    a_setup_beside_the_released_sdk,
+    a_deploy_beside_the_released_sdk,
+    a_change_in_each_mix_beside_the_released_sdk,
+    #[cfg(wasmkeep_released_019)]
+    a_repair_of_a_map_beside_the_released_sdk,
+    #[cfg(wasmkeep_released_019)]
+    a_cancel_ends_at_a_target_of_the_released_sdk,
+);

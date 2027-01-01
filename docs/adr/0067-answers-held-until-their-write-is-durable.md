@@ -636,7 +636,7 @@ captures and the order of a hold's end are written in the model, because the ser
 (The upload task's capture is built now, and the model cannot call it: the simulations link the cluster crate only, and the capture is
 file reads of SQLite's log under the server's own runtime. It is tested on the real code instead, in the storage, the replica, the
 actor's state and on two nodes.)
-It has no snapshots, no frames of the log, no checkpoint and no transaction inside an event. The sharded map's fourth kind (below) is not written.
+It has no snapshots, no frames of the log, no checkpoint and no transaction inside an event. The SDK's sharded map model also runs with `gated` shards, a strict keeper and a strict directory.
 
 At 20,000 seeds (release build, 2026-12-29) the five checks held and every order below occurred. Each broken rule was found within the first 18 seeds.
 The one for G8 was not found in 150 seeds by chance, so its three late uploads are aimed.
@@ -708,7 +708,12 @@ The run also shows that one order does no harm: a gate that closes only after th
 
 **The sharded map has a model of its own** in the SDK. Its database makes `exec_durable` wait
 for the bucket. It gets a fourth kind, where that call does not and answers are held, and runs
-all its orders with it. The fence without its `flush` must be caught there.
+all its orders with it. An answer told too early and a call without its flush are caught there.
+The fence without its own `flush` is not, and cannot be: the source flushes again before the
+last page leaves (`last`, then `send_delta`), as before every page, and the host flushes in front of
+the call (G6). So the fence is in the bucket before the last page leaves with or without it. The
+model runs the split with that `flush` left out, and again with kills of the source, and every check holds.
+It stays in the code: the step then says by itself what the table above says of it.
 
 Then on the real code: the capture beside a writing connection, with a kill at each point; the
 closed list; a cluster test for each line of the table of ends; the golden trace of a strict
@@ -720,7 +725,7 @@ An estimate, in lines with their tests:
 
 | Part | Lines | Risk |
 | --- | --- | --- |
-| The model: written. The map's fourth kind: not yet | about 2,300, and about 300 | None: no product code |
+| The model: written. The map's fourth kind: written | about 2,300, and about 300 | None: no product code |
 | The capture leaves the mailbox | about 700 | **High.** It is the one place where a mistake loses data of `batched` classes that exist. |
 | The gate, the flush in front of each way out | about 1,300 | **High** |
 | The mode: project file, manifest, word, refusals | about 500 | Low: done twice before |

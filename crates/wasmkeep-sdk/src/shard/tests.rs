@@ -1955,7 +1955,7 @@ fn repair_vectors() {
         assert_eq!(planned(&report), p[4], "{line}");
         seen += 1;
     }
-    assert_eq!(seen, 66);
+    assert_eq!(seen, 68);
 }
 
 /// A repair's loop over reports given in turn, its steps recorded, its plan

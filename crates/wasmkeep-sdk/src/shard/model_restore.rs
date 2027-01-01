@@ -63,6 +63,7 @@ impl World {
         }
         {
             let mut a = self.actors[name].borrow_mut();
+            a.gate.end_hold();
             a.conn = restore(copy);
             a.bucket = copy.clone();
             a.restarts += 1;
@@ -83,6 +84,7 @@ impl World {
         self.unaware.set(true);
         {
             let mut a = self.actors[name].borrow_mut();
+            a.gate.end_hold();
             a.conn = restore(copy);
             a.bucket = copy.clone();
             a.restarts += 1;
@@ -398,3 +400,8 @@ impl World {
         }
     }
 }
+
+also_gated!(
+    the_hold_refuses_keys_and_stops_every_step,
+    check_names_a_range_two_shards_serve_after_a_restore,
+);

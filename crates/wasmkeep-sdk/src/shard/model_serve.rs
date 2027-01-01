@@ -1127,7 +1127,8 @@ fn a_keeper_that_dies_before_its_own_note_finds_it_in_the_map() {
         .collect();
     let now = sealed.last().expect("the merge, sealed");
     let (mut hit, mut ends) = (0, BTreeMap::<String, u64>::new());
-    for n in 1..60 {
+    let mut some = Cases::new();
+    for n in (1..60).filter(|_| some.take()) {
         let crash = || {
             let w = restored_with(small(), 7, now, &[]);
             {
@@ -2953,8 +2954,9 @@ fn committed(open: Fate) -> Vec<Frame> {
 fn a_target_that_only_lacks_rows_gets_them() {
     WHOLE.with_borrow_mut(|w| *w = None);
     let frames = committed_unheard();
-    let (now, mut half) = (frames.last().unwrap(), 0);
-    for (then, keeper) in frames.iter().flat_map(|f| [(f, false), (f, true)]) {
+    let (now, mut half, mut some) = (frames.last().unwrap(), 0, Cases::new());
+    let all = frames.iter().flat_map(|f| [(f, false), (f, true)]);
+    for (then, keeper) in all.filter(|_| some.take()) {
         let mut back = vec![("kv/m.1", then)];
         back.extend(keeper.then_some((KEEPER, &frames[0])));
         let w = restored_with(small(), 7, now, &back);
@@ -3337,7 +3339,7 @@ fn a_source_that_only_lacks_rows_loses_none() {
 fn a_change_waits_for_the_rows_that_its_target_kept() {
     WHOLE.with_borrow_mut(|w| *w = None);
     let mut met = BTreeMap::new();
-    let (parts, part) = part_of(3);
+    let (parts, part) = whole_part_of(3);
     for frames in [film(700, Second::Back).frames, three_entries()] {
         let some = |(at, _): &(usize, &Frame)| *at % parts == part;
         for (at, now) in frames.iter().enumerate().filter(some) {
@@ -4266,7 +4268,7 @@ fn a_commit_that_lands_in_the_middle_of_a_repair_leaves_the_range_served() {
     WHOLE.with_borrow_mut(|w| *w = Some(BTreeMap::new()));
     let film = film(700, Second::None);
     let point = directory::point(&film.keys[0]);
-    let (parts, part) = part_of(400);
+    let (parts, part) = whole_part_of(400);
     let (mut n, mut landed, mut made, mut waited) = (0, 0, 0, 0);
     for (at, f) in film.frames.iter().enumerate() {
         let sealed = live(f)
@@ -4534,3 +4536,84 @@ fn an_alarm_as_the_keepers_first_event_starts_nothing() {
     let asked = (0..3).any(|n| w.change_row(&shard(n)).is_some());
     assert!(!asked, "a keeper that was put back started a change");
 }
+
+also_gated!(
+    a_slow_commit_lands_after_its_source_was_put_back,
+    an_answer_given_again_lets_no_shard_serve,
+    a_clock_lets_no_shard_serve,
+    a_closed_range_waits_for_the_keeper,
+    a_held_range_is_released_only_where_the_map_says,
+    a_map_put_back_alone_goes_forward_again,
+    a_map_put_back_alone_has_nothing_moved,
+    an_open_that_names_no_copy_opens_none_that_was_put_back,
+    a_repair_sets_every_other_server_aside_before_a_shard_opens,
+    every_combination_of_steps_of_two_splits,
+    every_combination_of_steps_of_a_split_merged_back,
+    every_combination_of_steps_ends_repaired,
+    a_late_call_to_an_actor_put_back_takes_nothing,
+    one_restore_at_each_step_ends_without_an_operator,
+    a_node_that_says_no_incarnation_serves_no_shard,
+    a_first_shard_born_again_serves_nothing_of_others,
+    a_repair_from_before_0_19_confirms_no_keeper,
+    a_keeper_that_dies_before_its_own_note_finds_it_in_the_map,
+    a_repair_takes_out_the_note_of_no_running_change,
+    one_actor_put_back_twice_ends_repaired,
+    the_directory_and_a_member_put_back_in_turn_end_repaired,
+    the_directory_and_the_target_put_back_end_repaired,
+    a_last_write_on_a_shard_that_was_put_back_is_told,
+    the_whole_map_put_back_twice_ends_repaired,
+    any_actors_put_back_or_deleted_twice_end_repaired,
+    a_new_keeper_over_a_map_that_lived_gives_no_old_number,
+    a_number_of_the_past_opens_no_old_copy,
+    a_change_is_not_made_in_another_map_of_the_same_version,
+    a_drop_is_for_the_rows_that_were_read,
+    the_list_says_which_keys,
+    a_map_whose_changes_were_all_cancelled_has_lived,
+    a_keeper_over_a_map_that_looks_new_is_set_up_only_with_the_first_shards_word,
+    a_setup_whose_caller_died_between_its_steps_ends_at_the_next,
+    two_setups_at_once_make_one_confirmed_keeper,
+    a_setup_of_a_map_that_lives_asks_nobody,
+    a_keeper_without_its_map_is_told_and_made_again,
+    a_list_is_accepted_once,
+    rows_written_between_two_holds_are_not_accepted_yet,
+    a_list_with_rows_that_expire_can_be_accepted,
+    a_list_that_0_19_kept_is_asked_for_again,
+    an_operator_who_stops_at_the_list_has_no_old_rows_served,
+    an_operator_who_stops_at_the_list_has_no_key_read_as_absent,
+    a_commit_without_the_list_deletes_nothing_that_was_on_it,
+    a_target_that_only_lacks_rows_gets_them,
+    a_repair_of_a_map_that_is_not_held_asks_for_nothing,
+    a_shard_that_was_put_back_gives_no_version_again,
+    a_shard_that_is_named_again_gives_no_version_that_another_gave,
+    a_source_that_the_map_names_again_serves,
+    a_source_that_the_map_names_again_serves_though_its_target_had_opened,
+    a_source_that_the_map_names_again_serves_though_its_target_says_open,
+    a_source_does_not_serve_beside_a_target_that_does_not_know_of_its_restore,
+    a_source_that_only_lacks_rows_loses_none,
+    a_change_waits_for_the_rows_that_its_target_kept,
+    a_change_that_waits_ends_if_the_map_gives_the_range_back,
+    a_range_that_a_repair_takes_back_leaves_the_rest_serving,
+    a_step_for_a_change_that_ended_takes_no_range_that_serves,
+    the_keeper_takes_the_change_that_waits_and_not_a_later_leftover,
+    a_shard_that_serves_by_a_later_map_is_not_stopped_unasked,
+    a_change_that_is_ended_before_the_keeper_is_confirmed_serves_nothing_yet,
+    the_hold_lifted_after_any_step_serves_nothing_older,
+    a_raise_is_for_the_keeper_that_was_read,
+    the_directory_put_back_and_forward_again_ends_repaired,
+    a_keeper_that_dies_while_it_is_set_up_is_not_trusted,
+    a_shard_that_waits_asks_the_keeper_once_a_second_whatever_its_clients_do,
+    a_move_whose_source_or_target_is_put_back_ends,
+    a_commit_that_lands_after_its_grant_ended_changes_nothing,
+    a_commit_that_lands_after_a_repair_cancelled_it_changes_nothing,
+    a_source_that_forgets_its_change_serves_only_once_its_commit_is_shut_out,
+    a_commit_made_again_is_shut_out_before_the_target_drops_its_copy,
+    a_commit_that_lands_in_the_middle_of_a_repair_leaves_the_range_served,
+    an_unfinished_copy_is_never_served_after_a_restore,
+    a_range_half_cleaned_is_never_served_after_a_restore,
+    a_map_of_an_older_directory_goes_back_and_the_keeper_answers_nothing,
+    a_drop_beside_a_shard_of_an_older_sdk_goes_through,
+    a_change_whose_name_is_no_number_has_not_ended,
+    a_raise_says_that_the_directory_has_no_map,
+    a_listing_as_the_first_event_shows_nothing_given_away,
+    an_alarm_as_the_keepers_first_event_starts_nothing,
+);
