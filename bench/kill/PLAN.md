@@ -28,6 +28,10 @@ cannot be read is not counted as lost writes.
 | **Six nodes** | who takes the actors of one node, and what survives two deaths on one machine | one run of `tenures.sh RUN_DIR six` on the released binary and a real bucket |
 | **Gated answers** | what left an actor before its owner died | `gated.py`, 40 minutes, nine kills |
 
+**A node and its witness runs alone**, with no other cell on the same servers or bucket. How
+many writes it loses depends on how fast the uploads are, so a run beside another cell cannot be
+compared with one alone. If it has to share, its results page says so.
+
 Killing each node every nine minutes cannot test what happens when an
 actor stays on one node longer than the bucket keeps its history.
 

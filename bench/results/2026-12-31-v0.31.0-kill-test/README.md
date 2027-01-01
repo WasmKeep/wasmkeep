@@ -93,9 +93,21 @@ protects from. **All eight rounds in which the second holder was gone, or came b
 5.1 s. Later writes were given 388 of their numbers again. The four rounds in which the second holder came back in time lost none
 ([pairs.csv](pairs.csv)).
 
-The [test of 0.30.0](../2026-12-31-v0.30.0-kill-test/README.md#a-node-and-its-witness) lost 138 of 102,817, in seven of eight rounds, the
-oldest 1.9 s old. How many are lost depends on what was waiting for its upload at the moment of the kill, and it differs a lot between
-rounds. We have not looked into why it was more this time.
+**Not to be compared with the 138 of 102,817** in the [test of 0.30.0](../2026-12-31-v0.30.0-kill-test/README.md#a-node-and-its-witness),
+as this page did at first. That run had the three servers to itself. This one shared them, and their bucket, with *many deaths*. The
+actors then wait for their uploads more often, confirm fewer writes, and have more of them waiting at a kill. The raw records
+of three versions show the same difference each time:
+
+| Version | Cell | Peer-held writes confirmed before the kills | Lost |
+| --- | --- | --- | --- |
+| 0.29.0 | alone | 67,682 | 384 |
+| 0.30.0 | alone | 70,015 | 138 |
+| 0.29.0 | beside *many deaths* | 22,298 | 922 |
+| 0.30.0 | beside *many deaths* | 56,895 (13 rounds) | 626 |
+| 0.31.0 | beside *many deaths* | 42,305 | 459 |
+
+0.31.0 has not run this cell alone, so this does not show that it is as fast as 0.30.0 there. The two runs of 0.29.0 and 0.30.0 beside
+*many deaths* are not the ones on their pages, which say that the cell was run twice.
 
 **The limit held:** an actor confirms no new write while its oldest waiting one is more than 2 s old, so it can lose what it wrote
 within 2 s at most. The widest loss here was 1.7 s. Writes that are older than 2 s at the kill, as in two of the rounds, are those
