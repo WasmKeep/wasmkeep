@@ -28,6 +28,11 @@ PAGE = 2000  # rows of one answer of the guest
 READERS = 8  # callers that read one ledger
 
 
+def at_least(floor, needed=(0, 31)):
+    """The app is on the first version with this mode, or on a later one."""
+    return tuple(map(int, floor.split("."))) >= needed
+
+
 class Trial(live.Trial):
     def __init__(self, args, stack):
         super().__init__(args)
@@ -225,9 +230,9 @@ class Trial(live.Trial):
 
     async def exercise(self):
         state = self.data["initial"] = await asyncio.to_thread(self.status)
-        if (state["floor"] != "0.31" or not state["heads"] or state["gated"] != ["ledger"]
+        if (not at_least(state["floor"]) or not state["heads"] or state["gated"] != ["ledger"]
                 or set(state["versions"]) != set("abc")):
-            raise RuntimeError(f"need a gated ledger, recorded heads and floor 0.31 on all three nodes: {state}")
+            raise RuntimeError(f"need a gated ledger, recorded heads and a floor of 0.31 or later on all three nodes: {state}")
         await asyncio.gather(*(self.write_one(a, "seed", self.via[a], "seed") for a in ACTORS))
         self.data["baseline"] = await asyncio.gather(*(self.sample(n) for n in "abc"))
         begun = self.data["begun"] = now()

@@ -84,6 +84,10 @@ class Controls(unittest.TestCase):
         self.assertEqual(actual, code, out.getvalue())
         self.assertEqual(out.getvalue().splitlines()[-1], {0: "", 1: "FAIL ", 3: "VOID "}[code] + reason)
 
+    def test_the_floor_is_the_mode_s_first_version_or_later(self):
+        for floor, good in (("0.30", False), ("0.4", False), ("0.31", True), ("0.32", True), ("1.0", True)):
+            self.assertIs(gated_check.at_least(floor), good, floor)
+
     def test_green(self):
         self.expect()
 
