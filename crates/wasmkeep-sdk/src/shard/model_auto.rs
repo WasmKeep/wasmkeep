@@ -1346,3 +1346,22 @@ fn a_target_put_back_behind_a_committed_source_recovers_or_is_lost() {
         assert!(seen.contains_key(k), "no case {k}: {seen:?}");
     }
 }
+
+also_gated!(
+    automatic_changes_at_every_step_under_faults,
+    a_policy_that_would_split_forever_stops_with_its_reason,
+    a_start_the_policy_no_longer_stands_behind_is_refused_at_begin,
+    a_held_map_starts_nothing,
+    a_policy_on_without_an_alarm_is_woken_by_any_keeper_event,
+    restores_of_each_actor_stop_the_policy_or_start_nothing,
+    an_aside_range_is_reopened_or_dropped_only_under_the_hold,
+    a_reopened_copy_never_opened_takes_the_maps_version,
+    an_automatic_change_reopened_to_its_limit_stops_the_policy,
+    an_operator_cancel_of_an_automatic_change_stops_the_policy,
+    a_repairs_abandon_of_an_automatic_change_stops_the_policy,
+    three_refused_starts_stop_the_policy,
+    a_source_without_a_middle_stops_the_policy_refused,
+    a_shard_with_no_size_stops_the_policy,
+    a_keeper_behind_a_shard_stops_the_policy_rewound,
+    a_target_put_back_behind_a_committed_source_recovers_or_is_lost,
+);

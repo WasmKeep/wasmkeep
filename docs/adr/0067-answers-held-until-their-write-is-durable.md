@@ -636,7 +636,7 @@ captures and the order of a hold's end are written in the model, because the ser
 (The upload task's capture is built now, and the model cannot call it: the simulations link the cluster crate only, and the capture is
 file reads of SQLite's log under the server's own runtime. It is tested on the real code instead, in the storage, the replica, the
 actor's state and on two nodes.)
-It has no snapshots, no frames of the log, no checkpoint and no transaction inside an event. The sharded map's fourth kind (below) is not written.
+It has no snapshots, no frames of the log, no checkpoint and no transaction inside an event. The SDK's sharded map model also runs with `gated` shards, a strict keeper and a strict directory.
 
 At 20,000 seeds (release build, 2026-12-29) the five checks held and every order below occurred. Each broken rule was found within the first 18 seeds.
 The one for G8 was not found in 150 seeds by chance, so its three late uploads are aimed.
@@ -720,7 +720,7 @@ An estimate, in lines with their tests:
 
 | Part | Lines | Risk |
 | --- | --- | --- |
-| The model: written. The map's fourth kind: not yet | about 2,300, and about 300 | None: no product code |
+| The model: written. The map's fourth kind: written | about 2,300, and about 300 | None: no product code |
 | The capture leaves the mailbox | about 700 | **High.** It is the one place where a mistake loses data of `batched` classes that exist. |
 | The gate, the flush in front of each way out | about 1,300 | **High** |
 | The mode: project file, manifest, word, refusals | about 500 | Low: done twice before |
