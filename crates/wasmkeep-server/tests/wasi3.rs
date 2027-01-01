@@ -556,11 +556,11 @@ async fn serving_a_gated_wasi3_class_warns_and_runs_it_strict() {
         .finish();
 
     let (release, held) = tokio::sync::watch::channel(false);
-    let (count, mut attempts) = tokio::sync::watch::channel(0_u32);
+    let (sent, mut attempts) = tokio::sync::watch::channel(Vec::<String>::new());
     let bucket = hooked_bucket::Shared::new(0).hooked(move |op, key, when| {
         if op == Op::Put && when == When::Before && key.contains("/wal/") {
             let mut held = held.clone();
-            count.send_modify(|n| *n += 1);
+            sent.send_modify(|keys| keys.push(key.to_string()));
             return Box::pin(async move {
                 held.wait_for(|go| *go).await.unwrap();
                 Err(hooked_bucket::lost())
@@ -610,7 +610,7 @@ async fn serving_a_gated_wasi3_class_warns_and_runs_it_strict() {
             .expect("answer held"),
         1
     );
-    timeout(LIMIT, attempts.wait_for(|n| *n > 0))
+    timeout(LIMIT, attempts.wait_for(|keys| !keys.is_empty()))
         .await
         .expect("no upload")
         .unwrap();
@@ -633,8 +633,13 @@ async fn serving_a_gated_wasi3_class_warns_and_runs_it_strict() {
         .unwrap()
         .unwrap();
     assert_eq!(queued, (200, "0\n".into()));
+    // The tries of the write alone: the read finds no table, creates it, and
+    // uploads that in its own tenure.
+    let attempts = attempts.borrow();
+    let tries = attempts.iter().filter(|key| **key == attempts[0]).count();
     assert_eq!(
-        *attempts.borrow(),
-        wasmkeep_cluster::tenure::UPLOAD_ATTEMPTS
+        u32::try_from(tries).unwrap(),
+        wasmkeep_cluster::tenure::UPLOAD_ATTEMPTS,
+        "{attempts:?}"
     );
 }
