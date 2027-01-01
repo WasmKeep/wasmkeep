@@ -7,6 +7,13 @@ the command line.
 
 ## Unreleased
 
+Busy apps leave room for the others on their server, and a class can change how it writes while its actors are busy.
+
+- **Long SQL of one app slows the other apps of its node less.** Long queries of an app take turns, and no app takes all the threads for SQL.
+- **A new `writes` mode reaches busy actors too.** An actor changes between two events, however busy it is. Before, one that left `peer-held` could go on in the old mode for days.
+- **Repaired in `gated` classes:** many deletes at once, or one that failed early, could make actors wait for each other. And code of an older deploy no longer starts on data that a newer one has used.
+- **Before you upgrade, look at your error handling:** the database client now says `Call` (the outcome is unknown) where it said `Refused` for an answer that it could not read. `map repair` and `backup verify` no longer take a hold or a backup that is not theirs.
+
 [Full notes](docs/changelog/unreleased.md)
 
 ## 0.31

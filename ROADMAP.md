@@ -6,10 +6,11 @@ production**. This page gives priorities, not dates.
 
 ## Now
 
-**[0.31.0](CHANGELOG.md)** is the latest release, one of more than 60 since
-November 2026. It is for busy actors: many callers can write to one actor
-quickly, and nobody is told "saved" too early
-([`writes = "gated"`](docs/build/what-saved-means.md), a preview).
+**[0.32.0](CHANGELOG.md)** is the latest release, one of more than 60 since
+November 2026. It is for busy apps: long SQL of one app leaves room for the
+others, and a class can change how it writes while its actors are busy. Many
+callers can write to one actor quickly with
+[`writes = "gated"`](docs/build/what-saved-means.md), a preview.
 
 ## The way to 1.0
 
