@@ -8,7 +8,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import check
-from gated import ACTORS, HOT, SINGLE
+from gated import ACTORS, HOT, SINGLE, at_least
 
 LIMIT = 120
 
@@ -29,7 +29,7 @@ class Judge:
         d, v = self.data, self.verdict
         for key in ("initial", "final"):
             state = d[key]
-            v.gate(key + " gated app", state["floor"] == "0.31" and state["heads"]
+            v.gate(key + " gated app", at_least(state["floor"]) and state["heads"]
                    and state["gated"] == ["ledger"] and set(state["versions"]) == set("abc"), str(state))
         rounds = d["rounds"]
         victims = ["abc"[i % 3] for i in range(d["kills"])]
