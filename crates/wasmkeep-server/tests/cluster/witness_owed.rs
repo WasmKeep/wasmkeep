@@ -12,9 +12,9 @@ mod older;
 /// How long a tenure is quiet before its witness looks, on these nodes.
 const OWED: Duration = Duration::from_secs(1);
 /// By when its writes are in the bucket: the look, twice in that time, the
-/// owner's lease run out (6 s and its grace), and tries in between that came
+/// owner's lease run out (8 s and its grace), and tries in between that came
 /// too early, each a wait twice as long as the one before.
-const HOME: Duration = Duration::from_secs(30);
+const HOME: Duration = Duration::from_secs(35);
 
 fn soon(config: &mut ActorConfig) {
     config.cluster.as_mut().unwrap().witness_owed_after = OWED;
