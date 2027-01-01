@@ -15,7 +15,9 @@
 //!
 //! An actor whose class left `peer-held` goes the same way ([`Switching::left_its_mode`]): its
 //! hold acknowledges on a witness for as long as it lives (ADR 0046), and that of a busy actor
-//! may live for days. Its next hold runs the mode that was deployed.
+//! may live for days. Its next hold runs the mode that was deployed. Its writes are brought to
+//! the bucket before a socket is closed, and an attempt that could not do it is not repeated
+//! at once: behind a slow bucket the actor would send its clients away again and again.
 //!
 //! [ADR 0068]: ../../../../docs/adr/0068-which-history-is-an-actors.md
 
@@ -31,6 +33,12 @@ const PLACE: Duration = Duration::from_secs(2);
 const CLOSES: Duration = Duration::from_secs(5);
 /// An actor still held after this is named in the log.
 const NAMED_AFTER: Duration = Duration::from_secs(10);
+
+/// How long the events of an actor that left its mode wait for the bucket to hold its writes,
+/// before its sockets are closed.
+const FIRST_FLUSH: Duration = Duration::from_secs(5);
+/// Between an attempt to leave a mode that ended without the release, and the next.
+const PAUSE: Duration = Duration::from_secs(20);
 
 #[cfg(test)]
 mod tests;
@@ -117,7 +125,8 @@ impl Switching {
 
     /// Asked by an event of `address` that found its class deployed with another mode than
     /// `peer-held`, under a hold that keeps that one until it ends. Events go on meanwhile, in
-    /// the old mode; each asks again, so an attempt that ends without the release is repeated.
+    /// the old mode; each asks again, so an attempt that ends without the release is repeated
+    /// after [`PAUSE`].
     pub(super) fn left_its_mode(
         &self,
         inner: &Arc<ServiceInner>,
@@ -149,82 +158,122 @@ impl Switching {
         let address = address.clone();
         tokio::spawn(async move {
             let _ended = ended;
-            let place = places.acquire_owned().await;
-            let going = let_go(&inner, &cluster, &address, why);
-            tokio::pin!(going);
-            if tokio::time::timeout(PLACE, &mut going).await.is_ok() {
+            let Ok(place) = places.acquire_owned().await else {
                 return;
+            };
+            let done = attempt(&inner, &cluster, &address, why, place).await;
+            // The pause keeps nothing of the service.
+            drop((inner, cluster));
+            if !done && why == Why::OldMode {
+                tokio::time::sleep(PAUSE).await;
             }
-            drop(place);
-            let left = NAMED_AFTER.saturating_sub(PLACE);
-            if tokio::time::timeout(left, &mut going).await.is_ok() {
-                return;
-            }
-            tracing::warn!(
-                app = %crate::logging::app(&address),
-                actor = %crate::logging::actor(&address),
-                events_waiting = inner.mailboxes.waiting(&address),
-                sockets = inner.sockets.of(&address, None).len(),
-                "{}: it is let go once the event that runs now, and those that came before, have ended and its sockets are closed",
-                match why {
-                    Why::NoHead => "this actor holds up the switch to ownership records with a head",
-                    Why::OldMode => "this actor still runs the mode of writes that its class had before",
-                }
-            );
-            going.await;
         });
         true
     }
 }
 
-/// One attempt: the actor's sockets first, if it has any, then the job in its queue. An
-/// attempt ends without the release if a socket opened meanwhile, if the queue is full, or if
-/// a flush took too long.
+/// [`let_go`], which gives its place among [`PARALLEL`] to another after [`PLACE`] and is
+/// named in the log after [`NAMED_AFTER`].
+async fn attempt(
+    inner: &Arc<ServiceInner>,
+    cluster: &Arc<Cluster>,
+    address: &ActorAddress,
+    why: Why,
+    place: tokio::sync::OwnedSemaphorePermit,
+) -> bool {
+    let going = let_go(inner, cluster, address, why);
+    tokio::pin!(going);
+    if let Ok(done) = tokio::time::timeout(PLACE, &mut going).await {
+        return done;
+    }
+    drop(place);
+    let left = NAMED_AFTER.saturating_sub(PLACE);
+    if let Ok(done) = tokio::time::timeout(left, &mut going).await {
+        return done;
+    }
+    tracing::warn!(
+        app = %crate::logging::app(address),
+        actor = %crate::logging::actor(address),
+        events_waiting = inner.mailboxes.waiting(address),
+        sockets = inner.sockets.of(address, None).len(),
+        "{}: it is let go once the event that runs now, and those that came before, have ended and its sockets are closed",
+        match why {
+            Why::NoHead => "this actor holds up the switch to ownership records with a head",
+            Why::OldMode => "this actor still runs the mode of writes that its class had before",
+        }
+    );
+    going.await
+}
+
+/// Whether the class is deployed with another mode than `peer-held`.
+fn is_of_another_mode(inner: &ServiceInner, address: &ActorAddress) -> bool {
+    read(&inner.classes)
+        .get(address.class())
+        .is_some_and(|c| c.writes != crate::apps::Writes::PeerHeld)
+}
+
+/// Whether the bucket holds what the actor has written, within [`FIRST_FLUSH`]. Looked at in
+/// the actor's queue, with its sockets open. A failed upload counts as done: the hold is given
+/// up by what comes next.
+async fn is_in_the_bucket(inner: &Arc<ServiceInner>, address: &ActorAddress) -> bool {
+    let mailboxes = &inner.mailboxes;
+    let looked = mailboxes.submit_if_resident(address, |state: &mut ActorState| {
+        Box::pin(state.backlog_is_in_the_bucket())
+    });
+    looked.await.unwrap_or(false)
+}
+
+/// One attempt: the actor's sockets first, if it has any, then the job in its queue. It ends
+/// without the release, and says `false`, if a socket opened meanwhile, if the queue is full,
+/// or if a flush took too long.
 async fn let_go(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
     address: &ActorAddress,
     why: Why,
-) {
+) -> bool {
     let goes_on = || {
         let still = match why {
             Why::NoHead => cluster.is_without_head(address),
             // Not once it is deployed as `peer-held` again.
-            Why::OldMode => read(&inner.classes)
-                .get(address.class())
-                .is_some_and(|c| c.writes != crate::apps::Writes::PeerHeld),
+            Why::OldMode => is_of_another_mode(inner, address),
         };
         still && !inner.mailboxes.is_closed()
     };
+    if why == Why::OldMode && !is_in_the_bucket(inner, address).await {
+        return !goes_on();
+    }
     // As before a move: until the job has run, a client that connects again at once gets `503`
     // with a wait.
     let mut _closing = None;
     let keep: Keep = if inner.sockets.reserved_by(address) > 0 {
         let Some((pin, look)) = moving::look_held(inner, address) else {
-            return;
+            return false;
         };
         let moving::Pinned::Held(pin) = moving::Pinned::of(pin, look.await) else {
-            return;
+            return false;
         };
         _closing = Some(inner.rebalance.mark_closing(address));
         let keep: Keep = pin;
         let closed = moving::close_sockets_and_wait(inner, address, &keep, CLOSES, goes_on).await;
         if closed.1 == moving::Closes::CalledOff {
-            return;
+            return true;
         }
         keep
     } else {
         let Some(pin) = inner.mailboxes.pin(address) else {
-            return;
+            return false;
         };
         Arc::new(pin)
     };
     if !goes_on() {
-        return;
+        return true;
     }
     // Never given up: a job that runs late finds what there is to do.
     let claim = Arc::new(moving::Claim::default());
     let (job_keep, job_claim) = (Arc::clone(&keep), Arc::clone(&claim));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (job_done, job_inner) = (Arc::clone(&done), Arc::downgrade(inner));
     moving::submit_claimed(
         &inner.mailboxes,
         &inner.sockets,
@@ -234,27 +283,51 @@ async fn let_go(
         &claim,
         move |state: &mut ActorState| {
             Box::pin(async move {
+                // The class as it is now: no event may have run since it changed back.
+                let called_off = why == Why::OldMode
+                    && job_inner
+                        .upgrade()
+                        .is_none_or(|inner| !is_of_another_mode(&inner, &state.address));
                 if job_claim.claim() {
-                    state.let_go(why).await;
+                    let let_go = called_off || state.let_go(why).await;
+                    job_done.store(let_go, std::sync::atomic::Ordering::Release);
                 }
                 state.sockets.keep_closing(&state.address, &job_keep);
             })
         },
     )
     .await;
+    done.load(std::sync::atomic::Ordering::Acquire)
 }
 
 impl ActorState {
+    /// See [`is_in_the_bucket`].
+    async fn backlog_is_in_the_bucket(&mut self) -> bool {
+        if !self.in_a_mode_it_left() {
+            return true;
+        }
+        let Some(slot) = self.replica().cloned() else {
+            return true;
+        };
+        let until = tokio::time::Instant::now() + FIRST_FLUSH;
+        let drained = async { slot.lock().await.drain_backlog(Some(until)).await };
+        !matches!(
+            tokio::time::timeout_at(until, drained).await,
+            Ok(Ok(false)) | Err(_)
+        )
+    }
+
     /// Whether the hold acknowledges on a witness though the class is not `peer-held` any more.
     pub(super) fn in_a_mode_it_left(&self) -> bool {
         self.peer_held() && self.class.writes != crate::apps::Writes::PeerHeld
     }
 
     /// Runs in the actor's queue, after every event before it: releases the actor if the
-    /// reason for it still holds, as a move does. The events after it take it again.
-    async fn let_go(&mut self, why: Why) {
+    /// reason for it still holds, as a move does. The events after it take it again. Gives
+    /// whether there is nothing left to do.
+    async fn let_go(&mut self, why: Why) -> bool {
         let Some(cluster) = self.cluster.clone() else {
-            return;
+            return true;
         };
         // Looked at when the job runs, not when it was queued. The close event of a socket
         // has to run here, with the hold.
@@ -262,12 +335,15 @@ impl ActorState {
             Why::NoHead => cluster.is_without_head(&self.address),
             Why::OldMode => self.in_a_mode_it_left(),
         };
-        if !still || self.sockets.reserved_by(&self.address) > 0 {
-            return;
+        if !still {
+            return true;
+        }
+        if self.sockets.reserved_by(&self.address) > 0 {
+            return false;
         }
         if !self.held.as_ref().is_some_and(Held::is_valid) {
             self.drop_hold(self.invalid_hold_reason());
-            return;
+            return true;
         }
         let until = tokio::time::Instant::now() + drain::HAND_OVER_FLUSH;
         match self.flush_to_barrier(Some(until)).await {
@@ -278,9 +354,9 @@ impl ActorState {
             Some(Barrier::Flushed) => self.end_capture_at_barrier().await,
             Some(Barrier::GaveUp(reason)) => {
                 self.drop_hold(reason);
-                return;
+                return true;
             }
-            None => return,
+            None => return false,
         }
         self.live = None;
         self.db = None;
@@ -290,5 +366,6 @@ impl ActorState {
             // One that does not land is tried again in the background, and counts until then.
             let _ = hold.release(barrier).returned().await;
         }
+        true
     }
 }

@@ -348,17 +348,8 @@ async fn write_on_a(t: &Trio, expected: u32) {
     );
 }
 
-/// The class is deployed as `gated` while an actor of it acknowledges on its witness, and
-/// somebody always writes to it: it never sleeps. The actor is let go between two events
-/// and taken again with a gate, and no count is lost or told twice.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_busy_peer_held_actor_runs_gated_soon_after_its_class_does() {
-    if !over_tls() {
-        return;
-    }
-    let t = trio().await;
-    owned_by_a(&t).await;
-    assert_eq!(tenures(&metrics_page().await), (1, 0));
+/// Every node has read a deploy of the class as `gated`.
+fn deployed_as_gated(t: &Trio) {
     let none = std::collections::BTreeSet::new();
     for node in &t.nodes {
         let component = node.service.runtime().compile(test_actor_wasm()).unwrap();
@@ -377,6 +368,20 @@ async fn a_busy_peer_held_actor_runs_gated_soon_after_its_class_does() {
             )
             .unwrap();
     }
+}
+
+/// The class is deployed as `gated` while an actor of it acknowledges on its witness, and
+/// somebody always writes to it: it never sleeps. The actor is let go between two events
+/// and taken again with a gate, and no count is lost or told twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_peer_held_actor_runs_gated_soon_after_its_class_does() {
+    if !over_tls() {
+        return;
+    }
+    let t = trio().await;
+    owned_by_a(&t).await;
+    assert_eq!(tenures(&metrics_page().await), (1, 0));
+    deployed_as_gated(&t);
     let started = std::time::Instant::now();
     let mut count = 1;
     while tenures(&metrics_page().await) != (0, 0) {
@@ -403,6 +408,48 @@ async fn a_busy_peer_held_actor_runs_gated_soon_after_its_class_does() {
     // The first of its own count.
     assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
     write_on_a(&t, count + 2).await;
+}
+
+/// The same with a client connected and a bucket that answers nothing for a while: nobody is
+/// sent away for a change that cannot come yet. Once the bucket answers, it comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_mode_closes_no_socket_while_the_bucket_is_slow() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+    if !over_tls() {
+        return;
+    }
+    let t = trio().await;
+    owned_by_a(&t).await;
+    let url = format!("ws://{}/actor/t/x", t.node("a").addr);
+    let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    backlog_on_a(&t, 3).await;
+    deployed_as_gated(&t);
+    write_on_a(&t, 4).await;
+    // Two, for the first could be ahead of what the deploy began.
+    for echo in ["one", "two"] {
+        ws.send(Message::text(echo)).await.unwrap();
+        let said = tokio::time::timeout(Duration::from_secs(8), ws.next()).await;
+        let said = said.expect("no echo").expect("closed");
+        assert_eq!(said.unwrap(), Message::text(echo));
+    }
+    assert_eq!(tenures(&metrics_page().await).0, 1, "it changed already");
+    t.flaky[0].hold_wal_puts.send_replace(false);
+    let started = std::time::Instant::now();
+    let mut count = 4;
+    while tenures(&metrics_page().await) != (0, 0) {
+        assert!(
+            started.elapsed() < Duration::from_secs(40),
+            "after {count} writes the actor still runs in its old mode"
+        );
+        count += 1;
+        write_on_a(&t, count).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Now its socket was closed, once, and the count goes on.
+    let said = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
+    assert!(matches!(said, Ok(Some(Ok(Message::Close(_))))), "{said:?}");
+    write_on_a(&t, count + 1).await;
 }
 
 /// Writes on `a` while its uploads are held: acknowledged on the witness, since the

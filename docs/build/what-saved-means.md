@@ -259,9 +259,10 @@ events:
 - From `strict`: with its next event.
 - From `batched`: once its earlier writes are in the bucket. If that takes longer
   than one upload may, the event gets `503` with `Retry-After` and did not run.
-- From `peer-held`, to any mode: its sockets close, its writes go to the bucket,
-  and the node takes the actor again. Events that already wait run first, in the
-  old mode.
+- From `peer-held`, to any mode: its writes go to the bucket, its sockets close
+  once, and the node takes the actor again. Events run in the old mode until
+  then. Behind a slow bucket that can take longer: the node tries again every
+  20 seconds or so, and closes no socket before the writes are in the bucket.
 
 ### Rules for gated classes
 
@@ -277,8 +278,10 @@ Your code does not need a rebuild, but check these:
 3. **Logs are not held.** A log line, trace or count can name a write that is
    then lost.
 4. **A failed upload gives the caller `503` with `x-wasmkeep-outcome: unknown`**
-   in place of your answer. An actor that called gets an error. The write may or
-   may not be kept, so [make retries safe](#make-retries-safe).
+   in place of your answer. An actor that called with `call` gets this `503` as
+   a normal response, so look at the status and the header. A typed client
+   returns an error. The write may or may not be kept, so [make retries
+   safe](#make-retries-safe).
 5. **Calls wait for the bucket** when something was written since the last
    upload. An event that always calls out is no faster than in `strict`.
 6. **Use `delete-self-durable` before you tell anyone "deleted".** With
@@ -297,7 +300,8 @@ Your code does not need a rebuild, but check these:
     the bucket. They do not show a write that is not uploaded yet.
 
 Behind a slow bucket, answers queue. When 1,024 answers or 4 MiB are held for an
-actor, or 64 MiB for the node, the actor's next event waits.
+actor, or 64 MiB for the node, the actor's next event waits. Events that already
+run still add their answers, so leave some memory above these sizes.
 [Metrics](../reference/metrics.md#gated-writes) show the queue.
 
 ## Peer-held writes

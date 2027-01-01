@@ -153,6 +153,7 @@ mod front_sockets;
 mod gated;
 mod gated_ends;
 mod gated_out;
+mod gated_recipients;
 #[path = "generation_floor.rs"]
 mod generation_floor;
 #[path = "golden_trace.rs"]

@@ -3,9 +3,43 @@ verdict tells a lost write from a doubled one, and an alarm that ran twice or ne
 from pathlib import Path
 import runpy
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 PAIR = runpy.run_path(str(Path(__file__).with_name('mixed-version') / 'stopped-pair.py'))
+
+
+class Classes(unittest.TestCase):
+    def test_gated_needs_an_old_side_of_at_least_031(self):
+        for label, gated in [('0.19.1', False), ('0.30.9', False), ('0.31.0', True),
+                             ('0.31.1', True), ('0.100.0', True), ('1.0.0', True)]:
+            for held in (False, True):
+                with self.subTest(label=label, held=held):
+                    classes = PAIR['ledger_classes'](label, held)
+                    self.assertEqual(classes, ['strict', 'batch'] + ['held'] * held + ['gated'] * gated)
+
+    def test_only_one_note_for_both_apps_when_the_old_side_has_no_gated_class(self):
+        run = PAIR['run']
+        for label, count in [('0.30.0', 1), ('0.31.0', 0)]:
+            apps = [Mock(classes=PAIR['ledger_classes'](label, held)) for held in (True, False)]
+            say = Mock()
+            with patch.dict(run.__globals__, say=say, make=Mock(), each=Mock(), refused=Mock()):
+                run(Mock(old_label=label, race=False, refused='stop'), apps)
+            self.assertEqual(say.call_count, count)
+            if count:
+                self.assertEqual(say.call_args.args[0], 'NOTE')
+                self.assertIn('no gated class', say.call_args.args[1])
+
+    def test_each_deploy_uses_the_ledger_and_its_write_mode(self):
+        for held in (False, True):
+            for label in ('0.30.0', '0.31.0'):
+                app = MagicMock(held=held, classes=PAIR['ledger_classes'](label, held))
+                app.args.ledger = 'ledger.wasm'
+                for side in ('old', 'new', 'previous'):
+                    PAIR['App'].deploy(app, side, 'test')
+                    words = app.cli.call_args.args
+                    for flag, value in [('--actor', 'gated=ledger.wasm'), ('--writes', 'gated=gated'),
+                                        ('--access', 'gated=open')]:
+                        self.assertEqual((flag, value) in zip(words, words[1:]), label == '0.31.0')
 
 
 class Verdict(unittest.TestCase):

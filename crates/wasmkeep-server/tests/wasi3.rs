@@ -505,3 +505,136 @@ async fn a_0_3_actor_holds_one_fiber_stack() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+
+#[path = "support/hooked_bucket.rs"]
+mod hooked_bucket;
+
+#[tokio::test]
+async fn a_gated_wasi3_deploy_names_the_class_and_how_to_fix_it() {
+    use wasmkeep_server::apps::Writes;
+
+    let app = AppRef::new(Arc::new(InMemory::new()), "", "default", "shop");
+    let rt = runtime(true);
+    let changes = |mode| Changes {
+        classes: Some(vec![("orders".into(), probe().to_vec())]),
+        writes: vec![("orders".into(), mode)],
+        ..Changes::default()
+    };
+    let e = app
+        .deploy_changes(&rt, changes(Writes::Gated))
+        .await
+        .unwrap_err();
+    let text = e.to_string();
+    assert!(
+        matches!(e, DeployError::Refused(_))
+            && text.contains("class orders")
+            && text.contains("WASI 0.3")
+            && text.contains("writes = \"gated\"")
+            && text.contains("Build it for WASI 0.2, or use another mode of writes"),
+        "{text}"
+    );
+    assert!(app.current().await.unwrap().is_none());
+    app.deploy_changes(&rt, changes(Writes::Strict))
+        .await
+        .unwrap();
+}
+
+/// Strict answers a plain write at once but keeps the actor until the
+/// upload ends. The next read sees the restore if that upload fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn serving_a_gated_wasi3_class_warns_and_runs_it_strict() {
+    use hooked_bucket::{Op, When};
+    use tokio::time::timeout;
+
+    const PATH: &str = "/actor/orders/x";
+    const LIMIT: Duration = Duration::from_secs(10);
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let to = log.reopen().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || to.try_clone().unwrap())
+        .finish();
+
+    let (release, held) = tokio::sync::watch::channel(false);
+    let (count, mut attempts) = tokio::sync::watch::channel(0_u32);
+    let bucket = hooked_bucket::Shared::new(0).hooked(move |op, key, when| {
+        if op == Op::Put && when == When::Before && key.contains("/wal/") {
+            let mut held = held.clone();
+            count.send_modify(|n| *n += 1);
+            return Box::pin(async move {
+                held.wait_for(|go| *go).await.unwrap();
+                Err(hooked_bucket::lost())
+            });
+        }
+        Box::pin(std::future::ready(Ok(())))
+    });
+
+    let data = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut config = ActorConfig::new(data.path());
+    config.gated.insert("orders".into());
+    config.mailbox.queue_capacity = 1;
+    let mut cluster =
+        wasmkeep_server::ClusterConfig::over_one_client("a", format!("http://{addr}"), bucket);
+    cluster.lease = wasmkeep_server::LeaseConfig::new(3_000, 200, 200, 100).unwrap();
+    cluster.heartbeat = Duration::from_millis(100);
+    config.cluster = Some(cluster);
+    let rt = runtime(true);
+    let class = (
+        "orders".into(),
+        rt.compile(probe()).unwrap(),
+        probe().to_vec(),
+    );
+    let service = tracing::subscriber::with_default(subscriber, || {
+        ActorService::new(rt, config, vec![class]).unwrap()
+    });
+    let log = std::fs::read_to_string(log.path()).unwrap();
+    assert!(
+        log.lines().any(|line| line.contains("WARN")
+            && line.contains("class=orders")
+            && line.contains("writes = \"gated\"")
+            && line.contains("WASI 0.3 and runs strict")),
+        "{log}"
+    );
+    service.node_id_checked().await.unwrap();
+    tokio::spawn(wasmkeep_server::serve(
+        listener,
+        service,
+        std::future::pending(),
+    ));
+
+    assert_eq!(
+        timeout(LIMIT, value(addr, "POST", PATH))
+            .await
+            .expect("answer held"),
+        1
+    );
+    timeout(LIMIT, attempts.wait_for(|n| *n > 0))
+        .await
+        .expect("no upload")
+        .unwrap();
+
+    // One read fills the only queue slot. The other proves it is full.
+    let mut reads = tokio::task::JoinSet::new();
+    for _ in 0..2 {
+        reads.spawn(request(addr, "GET", PATH));
+    }
+    let first = timeout(LIMIT, reads.join_next())
+        .await
+        .expect("no refusal")
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, (429, "actor overloaded\n".into()));
+    release.send_replace(true);
+    let queued = timeout(LIMIT, reads.join_next())
+        .await
+        .expect("no read after restore")
+        .unwrap()
+        .unwrap();
+    assert_eq!(queued, (200, "0\n".into()));
+    assert_eq!(
+        *attempts.borrow(),
+        wasmkeep_cluster::tenure::UPLOAD_ATTEMPTS
+    );
+}

@@ -110,9 +110,10 @@ async fn says(store: &Arc<dyn ObjectStore>, id: &str, why: Option<&str>) -> Seal
     said(store, id).await.unwrap()
 }
 
-/// `GET x`, sent again while the node that has it is not there yet.
+/// `GET x`, sent again while the node that has it is not there yet: on a slow machine
+/// with an S3 server beside it, that took more than 15 seconds.
 async fn x_on(node: &Node) -> (String, Option<String>) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let r = send(node.addr, "GET", "/actor/t/x/durable", "").await;
         if r.status == 200 || tokio::time::Instant::now() > deadline {

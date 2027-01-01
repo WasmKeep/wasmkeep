@@ -117,7 +117,7 @@ mod script;
 
 use wasmkeep_sdk::actors::{self, CallError};
 use wasmkeep_sdk::http::{self, IncomingRequest, Method, ResponseOutparam};
-use wasmkeep_sdk::{Actor, Value, alarms, calls, env, now_ms, params, storage};
+use wasmkeep_sdk::{Actor, Value, alarms, blobs, calls, env, now_ms, params, redis, storage};
 
 struct TestActor;
 
@@ -656,17 +656,30 @@ impl http::Guest for TestActor {
                 let _ = storage::exec("BEGIN", &[]);
             }
             add();
-            let call = || {
+            let call = |path: &str| {
                 let request = actors::Request {
                     method: "POST".into(),
-                    path: "/fired".into(),
+                    path: path.into(),
                     headers: vec![],
                     body: vec![],
                 };
                 answer(actors::call(&to, &request))
             };
             let said = match what.as_str() {
-                "call" | "tx-call" => call(),
+                "call" | "tx-call" => call("/fired"),
+                "count" => call("/plain"),
+                "put" => {
+                    blobs::put("note", b"hello", &blobs::PutOptions::new()).unwrap();
+                    "put".into()
+                }
+                "delete" => {
+                    blobs::delete("note").unwrap();
+                    "deleted".into()
+                }
+                "redis" => {
+                    let reply = redis::command("main", &["INCR", "visits"]).unwrap();
+                    format!("{reply:?}")
+                }
                 "fetch" => fetch_raw(&to).unwrap_or_else(|e| format!("error: {e}")),
                 "stream" => stream_out(&to, &add).unwrap_or_else(|e| format!("error: {e}")),
                 "send" => {
