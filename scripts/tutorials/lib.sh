@@ -2,8 +2,10 @@
 # each scripts/tutorials/<name>.sh. A test runs the commands of
 # the page as written: each fenced block that follows a
 # `<!-- test: ID -->` comment is run by `run ID`, in this one shell, as a
-# reader would paste it into one terminal. The test file adds only the
-# checks of what the page says you should see.
+# reader would paste it into one terminal. A file that the page shows is a
+# block in the file's own language, under a line that is its name alone,
+# **`src/counter.ts`**: `write ID` writes it there. The test file adds only
+# the checks of what the page says you should see.
 #
 # A test exits 77 to say it was skipped (a tool it needs is missing).
 
@@ -46,6 +48,28 @@ run() {
   OUT=$(tr -d '\r' <"$_out_file")
   [ -z "$OUT" ] || printf '%s\n' "$OUT" | sed 's/^/  > /'
   sed 's/^/  2> /' "$_err_file"
+}
+
+# The name over block ID: what the reader sees is what the test writes.
+block_file() {
+  local name
+  name=$(awk -v id="$1" '
+    $0 == "<!-- test: " id " -->" { print name; exit }
+    /^\*\*`[^`]+`\*\*$/ { name = substr($0, 4, length($0) - 6); next }
+    NF { name = "" }
+  ' "$TUTORIAL")
+  [ -n "$name" ] || fail "no file name over <!-- test: $1 --> in $TUTORIAL"
+  printf '%s\n' "$name"
+}
+
+# Write block ID to the file that the page names, as a reader does in an editor.
+write() {
+  local name text
+  name=$(block_file "$1") || exit 1
+  text=$(block "$1") || exit 1
+  printf '\n-- %s: writes %s\n' "$1" "$name"
+  mkdir -p "$(dirname "$name")"
+  printf '%s\n' "$text" > "$name"
 }
 
 # Run block ID until `expect`-style check CHECK (a function name) passes,

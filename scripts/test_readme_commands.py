@@ -11,7 +11,9 @@ import re
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
-BLOCK = re.compile(r'<!-- test: ([a-z0-9-]+) -->\n```bash\n(.*?)\n```\n', re.S)
+BLOCK = re.compile(r'<!-- test: ([a-z0-9-]+) -->\n```[a-z]+\n(.*?)\n```\n', re.S)
+# A file's name alone on its line, over the file's text or a part of it.
+NAMED = re.compile(r'^\*\*`([^`\n]+)`\*\*\n\n(?:<!-- test: [a-z0-9-]+ -->\n)?```[a-z]+\n(.*?\n)```$', re.S | re.M)
 PAGES = ['docs/start/quickstart.md', 'docs/start/install.md', 'docs/start/kill-a-node.md']
 
 
@@ -23,6 +25,7 @@ class ReadmeCommands(unittest.TestCase):
     def test_the_readme_repeats_the_tested_page(self):
         page = blocks('docs/start/quickstart.md')
         readme = blocks('README.md')
+        del readme['room']  # no command: the next test
         self.assertLessEqual({'install-script', 'new-typescript', 'dev', 'try'}, set(readme))
         for name, text in readme.items():
             self.assertIn(name, page)
@@ -38,6 +41,20 @@ class ReadmeCommands(unittest.TestCase):
             code = (ROOT / f'sdks/typescript/test/fixtures/{name}.ts').read_text()
             self.assertIn(f'```ts\n{code}```\n', (ROOT / f'docs/{page}.md').read_text(), f'{page}: not {name}.ts')
 
+    def test_the_code_of_the_react_page_is_the_apps(self):
+        named = NAMED.findall((ROOT / 'docs/build/react.md').read_text())
+        self.assertGreater(len(named), 5)
+        for name, code in named:
+            app = (ROOT / 'examples/react-todos' / name).read_text()
+            self.assertIn('\n' + code, '\n' + app, f'docs/build/react.md: not the lines of {name}')
+
+    def test_a_file_is_shown_as_a_file(self):
+        # Written by `cat > FILE <<END`, its text has a shell's colours.
+        for page in [ROOT / 'README.md', *(ROOT / 'docs').rglob('*.md'), *(ROOT / 'examples').glob('*/README.md')]:
+            if {'adr', 'changelog'} & set(page.parts):
+                continue
+            self.assertNotRegex(page.read_text(), r'(?m)^cat *>+ *\S+ *<<', f'{page}: put the name over a block instead')
+
     def test_the_code_and_the_commands_come_first(self):
         lines = (ROOT / 'README.md').read_text().splitlines()
         self.assertLess(lines.index('```ts'), 40, 'the first code is below the first screen')
@@ -49,7 +66,7 @@ class ReadmeCommands(unittest.TestCase):
         by_variable = {'new-rust', 'new-typescript', 'change-rust', 'change-typescript', 'moto-uvx', 'moto-pip', 'dev'}
         for page in PAGES:
             for name in set(blocks(page)) - by_variable:
-                self.assertRegex(script, rf'\brun {name}\b')
+                self.assertRegex(script, rf'\b(run|write) {name}\b')
 
 
 if __name__ == '__main__':

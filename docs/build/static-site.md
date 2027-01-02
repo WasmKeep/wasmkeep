@@ -6,22 +6,33 @@ the world, use a CDN.
 
 ## 1. The smallest site
 
-[Install WasmKeep](../start/install.md). Start in an empty folder. If you
-already have HTML, skip the first two lines and put your folder's name in place
-of `public`. **Everything in that folder becomes public: keep secrets out of
-it.**
+[Install WasmKeep](../start/install.md). In an empty folder, make a folder
+`public` with a page in it. **Everything in that folder becomes public: keep
+secrets out of it.**
 
-```bash
-mkdir public
-printf '%s\n' '<!doctype html><title>Home</title><h1>Hello</h1>' > public/index.html
-cat > wasmkeep.toml <<'EOF'
+**`public/index.html`**
+
+```html
+<!doctype html><title>Home</title><h1>Hello</h1>
+```
+
+Beside `public`, write the project file. If you already have HTML, put your
+folder's name in `dir`:
+
+**`wasmkeep.toml`**
+
+```toml
 [app]
 tenant = "acme"
 name = "site"
 
 [assets]
 dir = "public"
-EOF
+```
+
+Start it:
+
+```bash
 wasmkeep dev
 ```
 

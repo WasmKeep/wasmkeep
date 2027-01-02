@@ -147,7 +147,9 @@ printf 'WATCH_KEY=%s\nPROBE_KEYS=home:%s\n' \
 wasmkeep serve --project . --data-dir ~/watch/data --env board="$HOME/watch/board.env"
 ```
 
-Write what to watch in `~/watch/checks.json`:
+Write what to watch:
+
+**`~/watch/checks.json`**
 
 ```json
 {
@@ -159,20 +161,24 @@ Write what to watch in `~/watch/checks.json`:
 }
 ```
 
-In another terminal, send it, then say what the probe may do in
-`~/watch/probe.json`, and run a round:
+Say what the probe may do:
 
-```bash
-H=http://localhost:8080/actor/board/main
-printf 'Authorization: Bearer %s' "$(cat ~/watch/owner.key)" > ~/watch/header
-curl -H @"$HOME/watch/header" -T ~/watch/checks.json $H/list
-cat > ~/watch/probe.json <<'JSON'
+**`~/watch/probe.json`**
+
+```json
 {
   "watch": "http://127.0.0.1:8080/actor/board/main",
   "name": "home",
   "allow": { "kinds": ["http", "smtp"], "ports": [80, 443, 465] }
 }
-JSON
+```
+
+In another terminal, send the list, and run a round:
+
+```bash
+H=http://localhost:8080/actor/board/main
+printf 'Authorization: Bearer %s' "$(cat ~/watch/owner.key)" > ~/watch/header
+curl -H @"$HOME/watch/header" -T ~/watch/checks.json $H/list
 probe/target/release/watch-probe run ~/watch/probe.json ~/watch/probe.key
 ```
 

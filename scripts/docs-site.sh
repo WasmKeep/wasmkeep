@@ -31,6 +31,8 @@ docs = os.path.abspath("docs")
 root = os.path.abspath(".")
 summary = open(os.path.join(docs, "SUMMARY.md")).read()
 pages = {os.path.normpath(p) for p in re.findall(r"\]\(([^)#]+\.md)\)", summary)}
+# A line that is a file's name alone, over the file's text: its caption.
+file_name = re.compile(r"^\*\*`([^`<>&]+)`\*\*$")
 link = re.compile(r"(?<!!)\[([^\]]*)\]\(([^)\s]+)\)")
 errors = []
 for page in sorted(pages | {"SUMMARY.md"}):
@@ -41,9 +43,17 @@ for page in sorted(pages | {"SUMMARY.md"}):
     text = open(src).read()
     in_code = False
     out = []
-    for line in text.split("\n"):
+    lines = text.split("\n")
+    def over_a_block(at):
+        rest = (l for l in lines[at + 1:] if l.strip() and not l.startswith("<!--"))
+        return next(rest, "").startswith("```")
+    for at, line in enumerate(lines):
         if line.lstrip().startswith("```"):
             in_code = not in_code
+            # The site's highlighter knows TSX under the name of TypeScript.
+            line = re.sub(r"```tsx$", "```ts", line)
+        elif not in_code and (name := file_name.match(line)) and over_a_block(at):
+            line = f'<p class="file-name"><code>{name.group(1)}</code></p>'
         if in_code or page == "SUMMARY.md":
             out.append(line)
             continue

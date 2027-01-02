@@ -70,12 +70,13 @@ port.
 ## 4. Change it
 
 This counter has a problem. If an answer is lost and the client asks again, the
-hit counts twice. Give each hit an ID, so that it counts once. Stay in the
-second terminal, in the directory `hits`:
+hit counts twice. Give each hit an ID, so that it counts once. In `hits`,
+open this file in your editor and replace all of it:
+
+**`src/counter.ts`**
 
 <!-- test: change-typescript -->
-```bash
-cat > src/counter.ts <<'END'
+```ts
 import { defineActor, storage } from "@wasmkeep/sdk";
 
 /** How many hits, and their ids. */
@@ -103,15 +104,15 @@ export default defineActor({
     return hits();
   },
 });
-END
 ```
 
 <details>
 <summary>In Rust</summary>
 
+**`counter/src/lib.rs`**
+
 <!-- test: change-rust -->
-```bash
-cat > counter/src/lib.rs <<'END'
+```rust
 use wasmkeep_sdk::http::{self, IncomingRequest, Method, ResponseOutparam};
 use wasmkeep_sdk::{Actor, SqlError, Value, params, storage};
 
@@ -166,7 +167,6 @@ impl http::Guest for Counter {
 }
 
 wasmkeep_sdk::export!(Counter);
-END
 ```
 
 </details>
