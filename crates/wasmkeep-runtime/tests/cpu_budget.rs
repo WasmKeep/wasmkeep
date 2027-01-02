@@ -455,3 +455,33 @@ async fn fuel_is_repeatable_resets_and_preserves_cpu_traps() {
         }
     }
 }
+
+/// The time between two events of a reused store is not the second one's: a
+/// short event is not interrupted for it at its first check.
+#[test]
+fn a_short_event_after_a_rest_does_not_give_way() {
+    const EVENTS: usize = 40;
+    let runtime = runtime(Duration::from_millis(50));
+    let component = runtime.compile(&wat::parse_str(WORK_WAT).unwrap()).unwrap();
+    let pre = runtime
+        .instantiate_pre(&Linker::<()>::new(runtime.engine()), &component)
+        .unwrap();
+    let (mut store, meter) = runtime.new_metered_async_store(());
+    let instance = block_on(pre.instantiate_async(&mut store)).unwrap();
+    let work = instance
+        .get_typed_func::<(i64,), ()>(&mut store, "work")
+        .unwrap();
+    let mut gave_way = 0;
+    for _ in 0..EVENTS {
+        std::thread::sleep(Duration::from_millis(5)); // some ticks
+        meter.reset_event(&mut store);
+        let mut call = std::pin::pin!(work.call_async(&mut store, (10,)));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        if call.as_mut().poll(&mut context).is_pending() {
+            gave_way += 1;
+            block_on(call).unwrap();
+        }
+    }
+    // A tick may fall into a short event, above all on a busy machine.
+    assert!(gave_way <= EVENTS / 2, "{gave_way} of {EVENTS} gave way");
+}

@@ -255,6 +255,9 @@ impl CpuMeter {
     /// Starts a new event, resetting CPU accounting and the optional fuel meter.
     pub fn reset_event<T>(&self, store: &mut Store<T>) {
         self.meter.lock().unwrap_or_else(|p| p.into_inner()).reset();
+        // A check is due one tick from here, as on a fresh store, and not at once
+        // because the store rested since its last event.
+        store.set_epoch_deadline(1);
         if self.fuel_enabled {
             // Enabled on this store: setting fuel cannot fail.
             let _ = store.set_fuel(u64::MAX);
