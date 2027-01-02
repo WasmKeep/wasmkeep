@@ -3,7 +3,8 @@
 
 import * as wkStorage from "wasmkeep:actor/storage@0.2.0";
 import type { Value } from "wasmkeep:actor/types@0.2.0";
-import { fromSql, rowObject, sqlValue, type SqlValue } from "./sql-value";
+import { sqlRows, sqlValue, type SqlValue } from "./sql-value";
+import { hostText } from "./text";
 
 /** A value bound to or read from SQL. Integers that do not fit a JS number
  * exactly are `bigint`. */
@@ -24,16 +25,28 @@ export class SqlError extends Error {
   }
 }
 
-const toValue = (v: SqlValue): Value => sqlValue(v);
+/** `params` as the host takes them. A lone surrogate in a text is U+FFFD. */
+function bind(params: SqlValue[]): Value[] {
+  const out = new Array<Value>(params.length);
+  for (let i = 0; i < params.length; i++) {
+    const v = params[i];
+    out[i] = typeof v === "string" ? { tag: "text", val: hostText(v) } : sqlValue(v);
+  }
+  return out;
+}
+
+/** What a failed host call threw, as a `SqlError` when it is one of SQL's. */
+function sqlError(e: unknown): unknown {
+  // jco throws WIT errors as an object whose `payload` is the error value.
+  const p = (e as { payload?: { kind?: string; message?: string } }).payload;
+  return p && typeof p.message === "string" ? new SqlError(p.kind ?? "internal", p.message) : e;
+}
 
 function sql<T>(f: () => T): T {
   try {
     return f();
   } catch (e) {
-    // jco throws WIT errors as an object whose `payload` is the error value.
-    const p = (e as { payload?: { kind?: string; message?: string } }).payload;
-    if (p && typeof p.message === "string") throw new SqlError(p.kind ?? "internal", p.message);
-    throw e;
+    throw sqlError(e);
   }
 }
 
@@ -41,7 +54,11 @@ function sql<T>(f: () => T): T {
 export const storage = {
   /** Runs a statement that returns no rows; returns the rows changed. */
   exec(statement: string, ...params: SqlValue[]): number {
-    return Number(sql(() => wkStorage.exec(statement, params.map(toValue))));
+    try {
+      return Number(wkStorage.exec(hostText(statement), bind(params)));
+    } catch (e) {
+      throw sqlError(e);
+    }
   },
   /** Like `exec`, but returns only once the write is durable (replicated to
    * the cluster's bucket, or fsynced on a single node). Inside a transaction
@@ -51,12 +68,21 @@ export const storage = {
    * node: the host holds back what leaves the actor until the bucket has the
    * write, and flush is the call that waits for the bucket. */
   execDurable(statement: string, ...params: SqlValue[]): number {
-    return Number(sql(() => wkStorage.execDurable(statement, params.map(toValue))));
+    try {
+      return Number(wkStorage.execDurable(hostText(statement), bind(params)));
+    } catch (e) {
+      throw sqlError(e);
+    }
   },
   /** Runs a statement and returns its rows as objects. */
   query(statement: string, ...params: SqlValue[]): Row[] {
-    const rows = sql(() => wkStorage.query(statement, params.map(toValue)));
-    return rows.values.map((values) => rowObject(rows.columns, values.map(fromSql)));
+    let rows;
+    try {
+      rows = wkStorage.query(hostText(statement), bind(params));
+    } catch (e) {
+      throw sqlError(e);
+    }
+    return sqlRows(rows.columns, rows.values);
   },
   /** Deletes this actor once the current event ends. */
   deleteSelf(): void {

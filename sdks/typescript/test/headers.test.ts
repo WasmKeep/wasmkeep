@@ -118,3 +118,64 @@ test("a call sends every header it is given and a response keeps every header it
 test("the wire helper looks a header up without case in a record too", () => {
   assert.equal(wireHeader({ "X-Wasmkeep-Caller": "c" }, "x-wasmkeep-caller"), "c");
 });
+
+test("the record of first values has every name as its own field, in the order received", () => {
+  const rec = firstValues([
+    ["b", "1"],
+    ["__proto__", "p"],
+    ["a", "2"],
+    ["toString", "t"],
+    ["b", "3"],
+    ["__proto__", "q"],
+    ["hasOwnProperty", "h"],
+  ]);
+  assert.equal(Object.getPrototypeOf(rec), Object.prototype);
+  assert.deepEqual(Object.keys(rec), ["b", "__proto__", "a", "toString", "hasOwnProperty"]);
+  assert.equal(rec["__proto__"], "p");
+  assert.equal(rec.b, "1");
+  assert.equal(rec.toString, "t");
+  assert.equal(JSON.stringify(rec), '{"b":"1","__proto__":"p","a":"2","toString":"t","hasOwnProperty":"h"}');
+  assert.deepEqual(firstValues([]), {});
+});
+
+test("a response's headers are copies, from a record, pairs or a list, and the default type comes first", () => {
+  const pairs: [string, string][] = [["X-A", "1"], ["x-a", "2"]];
+  const list = new HeaderList([["Set-Cookie", "c=1"]]);
+  const got = responsePairs(pairs, list);
+  assert.deepEqual(got, [
+    ["content-type", "text/plain; charset=utf-8"],
+    ["x-a", "1"],
+    ["x-a", "2"],
+    ["set-cookie", "c=1"],
+  ]);
+  // What was given is as it was: the names in lower case are the copies'.
+  assert.deepEqual(pairs, [["X-A", "1"], ["x-a", "2"]]);
+  assert.deepEqual(list.entries(), [["Set-Cookie", "c=1"]]);
+  got[3][1] = "changed";
+  assert.equal(list.get("set-cookie"), "c=1");
+  assert.deepEqual(responsePairs(), [["content-type", "text/plain; charset=utf-8"]]);
+  assert.deepEqual(responsePairs(undefined, [["CONTENT-TYPE", "a/b"]]), [["content-type", "a/b"]]);
+  assert.deepEqual(responsePairs({ a: [] }), [["content-type", "text/plain; charset=utf-8"]]);
+  const entries = list.entries();
+  entries[0][1] = "changed";
+  assert.equal(list.get("set-cookie"), "c=1");
+  const held: [string, string][] = [["a", "1"]];
+  const copy = new HeaderList(held);
+  held[0][1] = "changed";
+  assert.equal(copy.get("a"), "1");
+});
+
+test("headers from the host are decoded as UTF-8, a byte order mark kept, a bad byte replaced", () => {
+  const pairs = fieldsToPairs([
+    ["a", new Uint8Array([0xef, 0xbb, 0xbf, 0x78])],
+    ["b", new Uint8Array([0x68, 0xc3, 0xa9])],
+    ["c", new Uint8Array([0xff, 0x41])],
+    ["d", new Uint8Array()],
+  ]);
+  assert.deepEqual(pairs, [
+    ["a", "\ufeffx"],
+    ["b", "h\u00e9"],
+    ["c", "\ufffdA"],
+    ["d", ""],
+  ]);
+});

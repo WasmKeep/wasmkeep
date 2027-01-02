@@ -104,13 +104,23 @@ export class DbError extends Error {
 
 // ---------------------------------------------------------------- values
 
+const MAX_SAFE = Number.MAX_SAFE_INTEGER;
 const I64_MIN = -(2n ** 63n);
 const I64_MAX = 2n ** 63n - 1n;
 const DIGITS = "0123456789abcdef";
 
+/** The engine's own check (ES2024), where it has one: a loop in JavaScript
+ * costs an interpreter about fifty times as much per character. */
+const isWellFormed = (String.prototype as { isWellFormed?: () => boolean }).isWellFormed;
+
 /** Whether `s` holds no lone surrogate (it is valid Unicode, as every
  * Rust string is). */
 export function wellFormed(s: string): boolean {
+  return isWellFormed !== undefined ? isWellFormed.call(s) : wellFormedLoop(s);
+}
+
+/** {@link wellFormed}, one character at a time. */
+export function wellFormedLoop(s: string): boolean {
   for (let i = 0; i < s.length; i++) {
     const c = s.charCodeAt(i);
     if (c >= 0xd800 && c <= 0xdbff) {
@@ -147,7 +157,13 @@ function realString(v: number): string {
 // budget, and string concatenation per digit is slow on interpreters.
 const BYTE_HEX: string[] = Array.from({ length: 256 }, (_, b) => DIGITS[b >> 4] + DIGITS[b & 0x0f]);
 
+// The engine's own hex (ES2026), where it has it, for the same reason.
+const toHex = (Uint8Array.prototype as { toHex?: () => string }).toHex;
+const fromHex = (Uint8Array as { fromHex?: (s: string) => Uint8Array }).fromHex;
+
 function hex(bytes: Uint8Array): string {
+  // A `Uint8Array` of this realm only: another view, or another realm's, takes the loop.
+  if (toHex !== undefined && bytes instanceof Uint8Array) return toHex.call(bytes);
   const parts = new Array<string>(bytes.length);
   for (let i = 0; i < bytes.length; i++) parts[i] = BYTE_HEX[bytes[i]];
   return parts.join("");
@@ -155,6 +171,7 @@ function hex(bytes: Uint8Array): string {
 
 function unhex(s: string): Uint8Array | undefined {
   if (s.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(s)) return undefined;
+  if (fromHex !== undefined) return fromHex(s);
   const out = new Uint8Array(s.length / 2);
   for (let i = 0; i < out.length; i++) out[i] = parseInt(s.slice(2 * i, 2 * i + 2), 16);
   return out;
@@ -265,6 +282,19 @@ function count(j: unknown): number | undefined {
   return typeof j === "number" && Number.isSafeInteger(j) && j >= 0 ? j : undefined;
 }
 
+/** The number of `{"integer": "<decimal>"}` when it is one that a number
+ * holds exactly, as {@link valueFrom} then {@link fromValue} give it, without
+ * a `bigint` on the way; `undefined` for anything else, which they decide.
+ * A number that is whole, in the safe range and spelled back as the very
+ * same text is that decimal: no sign of `-0`, no leading zero, no exponent. */
+function safeInteger(cell: unknown): number | undefined {
+  const s = (cell as { integer?: unknown }).integer;
+  if (typeof s !== "string") return undefined;
+  const n = +s;
+  if (!(n >= -MAX_SAFE && n <= MAX_SAFE) || n % 1 !== 0 || `${n}` !== s) return undefined;
+  return Object.keys(cell as object).length === 1 ? n : undefined;
+}
+
 function decodeOutcome(j: unknown, rows: boolean): Outcome | undefined {
   if (!rows) {
     if (!only(j, ["changes"])) return undefined;
@@ -278,11 +308,25 @@ function decodeOutcome(j: unknown, rows: boolean): Outcome | undefined {
   const out: SqlValue[][] = [];
   for (const row of list) {
     if (!Array.isArray(row) || row.length !== columns.length) return undefined;
-    const values: SqlValue[] = [];
-    for (const cell of row) {
-      const v = valueFrom(cell);
-      if (v === undefined) return undefined;
-      values.push(fromValue(v));
+    const values = new Array<SqlValue>(row.length);
+    for (let i = 0; i < row.length; i++) {
+      const cell: unknown = row[i];
+      // Text and null are themselves; any other value goes the long way.
+      if (cell === null) {
+        values[i] = null;
+      } else if (typeof cell === "string") {
+        if (!wellFormed(cell)) return undefined;
+        values[i] = cell;
+      } else {
+        const n = safeInteger(cell);
+        if (n !== undefined) {
+          values[i] = n;
+          continue;
+        }
+        const v = valueFrom(cell);
+        if (v === undefined) return undefined;
+        values[i] = fromValue(v);
+      }
     }
     out.push(values);
   }

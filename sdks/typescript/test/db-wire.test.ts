@@ -12,6 +12,11 @@ import {
   type Statement,
   decodeReply,
   encodeRequest,
+  fromValue,
+  valueFrom,
+  wellFormed,
+  wellFormedLoop,
+  wireValue,
 } from "../src/db-wire";
 
 const enc = new TextEncoder();
@@ -92,4 +97,41 @@ test("the wire is the one of every SDK", () => {
     }
   }
   assert.equal(wrong.length, 0, wrong.join("\n"));
+});
+
+test("an integer of an answer is read the same whether a number holds it or not", () => {
+  const spellings = [
+    "0", "-0", "1", "-1", "7", "007", "+7", " 7", "7 ", "7.0", "7e0", "1e3", "0x10", "", "-", "NaN", "Infinity", "1_000",
+    "9007199254740991", "-9007199254740991", "9007199254740992", "-9007199254740992", "9007199254740993",
+    "9223372036854775807", "-9223372036854775808", "9223372036854775808", "-9223372036854775809",
+    "123456789012345", "1234567890123456", "12345678901234567", "99999999999999999999", "1e21", "٣",
+  ];
+  const statements: Statement[] = [{ sql: "x", rows: true }];
+  for (const s of spellings) {
+    for (const cell of [{ integer: s }, { integer: s, real: "1" }, { integer: 7 }, { real: s }]) {
+      const raw = enc.encode(JSON.stringify({ results: [{ columns: ["n"], rows: [[cell]] }] }));
+      const v = valueFrom(JSON.parse(JSON.stringify(cell)));
+      let got: unknown;
+      try {
+        got = (decodeReply(200, raw, statements)[0] as { rows: SqlValue[][] }).rows[0][0];
+      } catch (e) {
+        got = e;
+      }
+      if (v === undefined) assert(got instanceof DbError, `${JSON.stringify(cell)} is refused`);
+      else assert.equal(got, fromValue(v), JSON.stringify(cell));
+    }
+  }
+});
+
+test("well-formed text is told by the engine as by the loop; a blob's hex is read in either case", () => {
+  for (const s of ["", "a", "\ud83d\ude00", "\ud83d", "\ude00", "a\ud800", "\udc00a", "\ud800\ud800\udc00", "\ud800\udc00\udc00", "x".repeat(70) + "\udfff"]) {
+    assert.equal(wellFormed(s), wellFormedLoop(s), JSON.stringify(s));
+    assert.equal(wellFormed(s), (s as unknown as { isWellFormed(): boolean }).isWellFormed(), JSON.stringify(s));
+  }
+  assert.deepEqual(valueFrom({ blob: "00fFAb10" }), { tag: "blob", val: new Uint8Array([0, 255, 171, 16]) });
+  assert.deepEqual(valueFrom({ blob: "" }), { tag: "blob", val: new Uint8Array() });
+  for (const bad of ["0", "0g", "00 ", " 00", "0x00", "00\n"]) assert.equal(valueFrom({ blob: bad }), undefined, bad);
+  assert.deepEqual(wireValue({ tag: "blob", val: new Uint8Array([0, 255, 171, 16]) }), { blob: "00ffab10" });
+  // A view of another kind over the same bytes: two digits a byte all the same.
+  assert.deepEqual(wireValue({ tag: "blob", val: new Uint8Array(new Uint8Array([1, 2, 3, 4]).buffer, 1, 2) }), { blob: "0203" });
 });
