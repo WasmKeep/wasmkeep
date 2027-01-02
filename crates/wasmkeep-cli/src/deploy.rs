@@ -168,7 +168,7 @@ pub(super) struct DeployArgs {
     /// (several events to a segment, ADR 0034), `peer-held` (a write is
     /// acknowledged once another node holds it, ADR 0046; needs the app's
     /// upgrade floor at 0.12, every live node announcing `witness` and the
-    /// recorded-head format) or `gated` (a preview, ADR 0067: writes share
+    /// recorded-head format) or `gated` (ADR 0067: writes share
     /// uploads, and everything that leaves the actor waits until the
     /// bucket has them; `exec-durable` returns once committed on the node,
     /// before the bucket has the write; needs the app's upgrade floor at

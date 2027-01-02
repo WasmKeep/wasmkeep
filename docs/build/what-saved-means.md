@@ -44,7 +44,7 @@ that writes to one actor are too slow.
 | `strict` (default) | the bucket has it. The actor waits | Plain writes of the event that was uploading | You have not measured, or each actor writes little |
 | [`batched`](#batched-writes) | the bucket has it. The actor waits | Plain writes of several events | Most writes are plain, and your app can repair a loss |
 | [`peer-held`](#peer-held-writes) | a second node has it on disk. The actor waits | Plain writes. Durable writes too, if both nodes are lost before the upload | The bucket is slow and the nodes are close together |
-| [`gated`](#gated-writes) (preview) | the bucket has it. The actor goes on with other events | Nothing | Many callers write to one actor, and it seldom calls out |
+| [`gated`](#gated-writes) | the bucket has it. The actor goes on with other events | Nothing | Many callers write to one actor, and it seldom calls out |
 
 Set it in `wasmkeep.toml`, or with `deploy --writes CLASS=MODE`. For a class
 given with `serve --actor`, use `serve --writes CLASS=MODE`:
@@ -232,7 +232,7 @@ This is one test, not a limit.
 
 ## Gated writes
 
-**This mode is a preview.** `exec-durable` returns at once, as `exec` does. The
+`exec-durable` returns at once, as `exec` does. The
 node then holds back everything that leaves the actor until the bucket has the
 writes behind it: answers, calls, outbound requests, socket messages, files and
 connector calls. So nobody hears of a write that can still be lost. The actor

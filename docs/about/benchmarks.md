@@ -10,8 +10,8 @@ WasmKeep 0.32.0 beside three other ways to run actors on your own servers:
 
 - **Many actors at once: WasmKeep writes the most,** with a bucket and without.
 - **One single busy actor keeps up with workerd's cluster,** with [`gated`
-  writes](../build/what-saved-means.md#gated-writes), a preview. The default mode, `strict`,
-  wrote a quarter of that.
+  writes](../build/what-saved-means.md#gated-writes), a setting of each class. The default
+  mode, `strict`, wrote a quarter of that.
 - **After a server dies, actors are back in about 15 seconds.** celld needed 10,
   workerd 23 and Rivet 84. None of them lost a confirmed write.
 
@@ -21,7 +21,7 @@ Here a write is confirmed only once the bucket has it, so it survives the loss
 of the server. Each product ran as one server; only the last row has three.
 **Bold** is the best of a row.
 
-| | WasmKeep | WasmKeep, `gated` (preview) | workerd cluster (experimental) | celld |
+| | WasmKeep | WasmKeep, `gated` | workerd cluster (experimental) | celld |
 | --- | --- | --- | --- | --- |
 | Writes per second, 100 actors | 1,107 | **1,115** | 1,005 | 509 |
 | The slowest 1% of those writes took at least | 8.1 ms | **8.0 ms** | 31.0 ms | 27.5 ms |

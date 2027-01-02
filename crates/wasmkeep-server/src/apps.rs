@@ -192,7 +192,7 @@ pub enum Writes {
     /// `storage.flush` still waits for the bucket. A tenure without a
     /// witness is strict throughout.
     PeerHeld,
-    /// Opt in, a preview (ADR 0067): writes share uploads as in a batched
+    /// Opt in (ADR 0067): writes share uploads as in a batched
     /// class, and every answer of the actor waits until the bucket has the
     /// writes it can speak of. `exec-durable` returns once committed on
     /// this node; `storage.flush` still waits for the bucket.

@@ -89,7 +89,7 @@ Only classes take these:
 | --- | --- | --- |
 | `access` | `internal` | Who may reach the class from outside. `internal`: nobody. `existing`: only actors that exist. `existing:NAME,...`: these names too. `open`: everybody, and a new name creates an actor |
 | `expire-after-idle` | Never | **Deletes** an actor that nobody used for this long: `"36h"`, `"7d"`. One unit: `s`, `m`, `h` or `d`. At least `"1h"`. Clusters only. See [idle expiry](../operate/cluster-operations.md#idle-expiry) for what never expires |
-| `writes` | `"strict"` | How writes are saved: `"strict"`, `"batched"`, `"peer-held"` or `"gated"` (a preview). [Read what each one can lose](../build/what-saved-means.md) |
+| `writes` | `"strict"` | How writes are saved: `"strict"`, `"batched"`, `"peer-held"` or `"gated"`. [Read what each one can lose](../build/what-saved-means.md) |
 | `apart-from` | See right | Another class of the file. An actor and the one with the same name in that class run on different nodes when possible. A class named `pusher` is kept apart from `room` without this key. `false` turns that off |
 | `spread` | See right | `true` spreads the class's actors over the nodes by name. A class named `edge`, beside `room` and `pusher`, is spread without this key. `false` turns that off |
 

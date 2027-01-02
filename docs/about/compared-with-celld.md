@@ -41,7 +41,7 @@ three ran for the row in which one is killed.
 | --- | --- | --- |
 | Writes per second, 100 actors | **1,107** | 509 |
 | Writes per second, one actor | 205 | **367** |
-| The same, with [`gated` writes](../build/what-saved-means.md#gated-writes) (preview) | **841** | 367 |
+| The same, with [`gated` writes](../build/what-saved-means.md#gated-writes) | **841** | 367 |
 | A room's message at the last of 100 sockets, slowest | **9.5 ms** | 32.4 ms |
 | First read of an actor that slept, median | **14.5 ms** | 35.9 ms |
 | Server killed, until its last actor takes writes again | 15.5 s | **9.8 s** |

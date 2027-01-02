@@ -2,8 +2,8 @@
 
 Three servers and a real S3-compatible bucket, on 2027-01-02. In a class with
 [`writes = "gated"`](../../../docs/build/what-saved-means.md#gated-writes) an actor goes on with its next event while the
-answers wait until the bucket has their writes. Two questions before it stops being a preview: what happens to the answers
-when the bucket stops, and how much memory they take.
+answers wait until the bucket has their writes. Three questions before it stops being a preview: what happens to the answers
+when the bucket stops, how much memory they take, and whether a confirmed write survives two hours of killed servers.
 
 ## The bucket stops for a minute, five times
 
@@ -31,3 +31,13 @@ many is rare, so a run without one proves little. Two tests in the repository br
 
 **What the figures do not show.** Each column is one run. The servers also ran two small live apps. The writes per second in the verdicts are no
 measurement of speed: a test between two outages lasts 12 s.
+
+## Two hours, a server killed every four minutes
+
+[`gated.py`](../../kill/gated.py), as in the [kill test of 0.32.0](../2027-01-01-v0.32.0-kill-test/README.md) but three times as long, with the
+0.33 work: four ledgers with 32 callers each and 20 with one. [**PASS**](verdict-kills.txt).
+
+- **1,012,736 confirmed writes, none lost,** and no answer told before its write was saved.
+- **All 29 SIGKILLs hit a node that held answers,** 64 to 132 of them.
+- **After a kill every ledger was read again within 17 to 37 s** ([each kill](kills.csv)), half of the time within 29 s. The longest request
+  took 9.6 s.

@@ -6,8 +6,8 @@
   ([as built](#as-built-the-mode-and-the-gate)), the flush in front of [every other way out](#as-built-the-other-ways-out),
   [what the host does by itself](#as-built-what-the-host-does-by-itself), [how a hold ends](#as-built-how-a-hold-ends),
   its [metrics](../reference/metrics.md#batched-writes) and its
-  [page in the guide](../build/what-saved-means.md#gated-writes). It stays a preview until it has run under kills on
-  a real cluster and a mixed-version run. Not built: a component of WASI 0.3 in such a class. There is
+  [page in the guide](../build/what-saved-means.md#gated-writes). It was a preview until 0.33, when it had run
+  [under kills and bucket trouble](../../bench/results/2027-01-02-gated-writes/README.md) on a real cluster. Not built: a component of WASI 0.3 in such a class. There is
   a model of it, `sim/tests/madsim_gated.rs`, and it [changed the design](#what-the-model-changed).
 - Amendment **built**, 2027-01-01: [room for held answers](#amendment-of-2027-01-01-room-for-held-answers).
   The limits of section 5 were looked at after an answer was there, so they could be passed. The amendment makes them a

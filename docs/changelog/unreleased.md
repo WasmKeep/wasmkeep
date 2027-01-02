@@ -19,6 +19,9 @@
 
 ### Changed
 
+- **`writes = "gated"` is no longer a preview.** In two hours, a node was killed 29 times while
+  callers wrote, and the bucket was stopped for a minute five times: no confirmed write was
+  lost ([results](../../bench/results/2027-01-02-gated-writes/README.md)).
 - **A node never holds more than 64 MiB of `gated` answers,** and for one actor never
   more than 4 MiB or 1,024 answers. What a connection is already writing to its
   caller is not in it, as in every class. A request now takes its room before it runs, and
