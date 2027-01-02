@@ -612,12 +612,12 @@ fn try_lock(capture: &Arc<Mutex<WalCapture>>) -> Option<MutexGuard<'_, WalCaptur
 fn refuse_writes_if(
     wal_full: impl FnOnce() -> bool,
     why: WalFull,
-    stmt: rusqlite::Statement<'_>,
-) -> Result<rusqlite::Statement<'_>, SqlError> {
+    stmt: &rusqlite::Statement<'_>,
+) -> Result<(), SqlError> {
     if !stmt.readonly() && wal_full() {
         return Err(wal_full_error(why));
     }
-    Ok(stmt)
+    Ok(())
 }
 
 /// Why the write-ahead log would be full.
@@ -650,6 +650,169 @@ fn wal_full_error(why: WalFull) -> SqlError {
     )
 }
 
+/// What the authorizer notes of a guest statement as SQLite prepares it.
+#[derive(Debug, Clone)]
+struct Seen {
+    commit: Arc<AtomicBool>,
+    tx: Arc<AtomicBool>,
+    rollback: Arc<AtomicBool>,
+    ddl: Arc<AtomicBool>,
+}
+
+impl Seen {
+    fn any(&self) -> bool {
+        [&self.commit, &self.tx, &self.rollback, &self.ddl]
+            .iter()
+            .any(|seen| seen.load(Ordering::Relaxed))
+    }
+}
+
+/// The longest guest statement that is kept prepared.
+const KEPT_SQL_BYTES: usize = 1024;
+
+/// The most memory that a guest statement kept prepared takes: a short text
+/// over views may stand for a large program. With how many the connection
+/// keeps (rusqlite's sixteen, the host's own among them), it bounds what an
+/// actor at rest holds of SQLite's memory, which all apps share. A plain
+/// statement takes some 4 KiB.
+const KEPT_BYTES: i32 = 16 << 10;
+
+/// The statements that the host keeps prepared for itself. None starts as a
+/// guest's that is kept does ([`keepable`]), so neither is ever the other's.
+const HOST_KEPT: [&str; 4] = [
+    "SAVEPOINT _wasmkeep_returning",
+    "ROLLBACK TO _wasmkeep_returning",
+    "RELEASE _wasmkeep_returning",
+    "ROLLBACK",
+];
+
+/// Whether a guest statement with this text may be kept prepared for the
+/// next time it comes: a short one that starts as a `SELECT`, an `INSERT`,
+/// an `UPDATE` or a `DELETE`. Those control no transaction and change no
+/// schema, so the authorizer notes nothing of them that a later run, which
+/// does not ask it, would miss. The spaces around it are dropped before it
+/// is prepared: only what SQLite takes for one anywhere may be there.
+fn keepable(sql: &str) -> bool {
+    let text = sql.trim_matches([' ', '\t', '\n', '\x0c', '\r']);
+    let word = text
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or_default();
+    sql.len() <= KEPT_SQL_BYTES
+        && text.trim() == text
+        && ["SELECT", "INSERT", "UPDATE", "DELETE"]
+            .iter()
+            .any(|plain| plain.eq_ignore_ascii_case(word))
+}
+
+/// One of [`HOST_KEPT`], kept prepared. Preparing it undoes nothing: what is
+/// kept of the guest's stays.
+fn host_kept<'c>(
+    conn: &'c Connection,
+    stops: &GuestStops,
+    sql: &'static str,
+) -> rusqlite::Result<rusqlite::CachedStatement<'c>> {
+    let stale = stops.kept_stale.load(Ordering::Relaxed);
+    let stmt = conn.prepare_cached(sql);
+    stops.kept_stale.store(stale, Ordering::Relaxed);
+    stmt
+}
+
+/// A guest statement, prepared for one call.
+///
+/// A [`keepable`] one is kept for the next call if it ran to its end
+/// ([`Self::ran`]), the authorizer noted nothing of it, nothing was prepared
+/// or undone meanwhile that can change the schema
+/// ([`GuestStops::kept_stale`]), SQLite did not prepare it again by itself,
+/// and it is small ([`KEPT_BYTES`]). Any other is dropped, with what was
+/// bound to it and wherever it stopped.
+struct GuestStatement<'c> {
+    stmt: Prepared<'c>,
+    stops: &'c GuestStops,
+    plain: bool,
+    ran: bool,
+}
+
+enum Prepared<'c> {
+    Once(rusqlite::Statement<'c>),
+    /// Taken from what is kept, or new. `None` once dropped.
+    Kept(Option<rusqlite::CachedStatement<'c>>),
+}
+
+/// Whether SQLite prepared `stmt` again by itself since the host did: the
+/// schema changed under it, or a value bound to it may change its plan.
+fn prepared_again(stmt: &rusqlite::Statement<'_>) -> bool {
+    stmt.get_status(rusqlite::StatementStatus::RePrepare) != 0
+}
+
+impl<'c> GuestStatement<'c> {
+    /// The statement ran to its end, without an error.
+    fn ran(&mut self) {
+        self.ran = true;
+    }
+
+    /// Whether it may be kept for its size. Asked after its first run alone:
+    /// SQLite adds it up each time, and only preparing it changes it.
+    fn small(&self) -> bool {
+        self.get_status(rusqlite::StatementStatus::Run) > 1
+            || self.get_status(rusqlite::StatementStatus::MemUsed) <= KEPT_BYTES
+    }
+}
+
+impl<'c> std::ops::Deref for GuestStatement<'c> {
+    type Target = rusqlite::Statement<'c>;
+
+    fn deref(&self) -> &Self::Target {
+        match &self.stmt {
+            Prepared::Once(stmt) => stmt,
+            Prepared::Kept(Some(stmt)) => stmt,
+            Prepared::Kept(None) => unreachable!("taken as it is dropped"),
+        }
+    }
+}
+
+impl std::ops::DerefMut for GuestStatement<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match &mut self.stmt {
+            Prepared::Once(stmt) => stmt,
+            Prepared::Kept(Some(stmt)) => stmt,
+            Prepared::Kept(None) => unreachable!("taken as it is dropped"),
+        }
+    }
+}
+
+impl Drop for GuestStatement<'_> {
+    fn drop(&mut self) {
+        let keep = self.ran
+            && self.plain
+            && !self.stops.kept_stale.load(Ordering::Relaxed)
+            && !prepared_again(self)
+            && self.small();
+        if let Prepared::Kept(stmt) = &mut self.stmt
+            && let Some(stmt) = stmt.take()
+            && !keep
+        {
+            stmt.discard();
+        }
+    }
+}
+
+/// Prepares a guest statement for one call. Without memory for it, what is
+/// kept is given back first: that takes none from a statement that runs.
+fn prepare_once<'c>(
+    conn: &'c Connection,
+    sql: &str,
+    stops: &GuestStops,
+) -> rusqlite::Result<rusqlite::Statement<'c>> {
+    match stops.prepares(|| conn.prepare(sql)) {
+        Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::OutOfMemory) => {
+            conn.flush_prepared_statement_cache();
+            stops.prepares(|| conn.prepare(sql))
+        }
+        prepared => prepared,
+    }
+}
+
 /// Prepares a guest statement. Schema changes that name the reserved prefix
 /// anywhere (a foreign key to a host table, a rename onto a reserved name)
 /// are refused: the authorizer sees neither foreign key parents nor rename
@@ -657,12 +820,38 @@ fn wal_full_error(why: WalFull) -> SqlError {
 fn prepare_guest<'c>(
     conn: &'c Connection,
     sql: &str,
-    ddl_seen: &AtomicBool,
-    stops: &GuestStops,
-) -> Result<rusqlite::Statement<'c>, SqlError> {
-    ddl_seen.store(false, Ordering::Relaxed);
-    let stmt = stops.prepares(|| conn.prepare(sql))?;
-    if ddl_seen.load(Ordering::Relaxed) && (names_reserved(sql) || renames_onto_bare(sql)) {
+    seen: &Seen,
+    stops: &'c GuestStops,
+) -> Result<GuestStatement<'c>, SqlError> {
+    seen.ddl.store(false, Ordering::Relaxed);
+    let stmt = if keepable(sql) {
+        // A kept one is not prepared: all that the authorizer would note of
+        // it is as if it had been, and noted nothing.
+        seen.commit.store(false, Ordering::Relaxed);
+        seen.tx.store(false, Ordering::Relaxed);
+        seen.rollback.store(false, Ordering::Relaxed);
+        // None outlives what may have changed the schema, or made SQLite
+        // prepare it again by itself, where the authorizer does not look.
+        if stops.kept_stale.swap(false, Ordering::Relaxed) {
+            conn.flush_prepared_statement_cache();
+        }
+        match stops.prepares(|| conn.prepare_cached(sql)) {
+            Ok(stmt) => Prepared::Kept(Some(stmt)),
+            // As if none were kept: it was prepared without the spaces around
+            // it, and with them it may be no error, or one at another place.
+            Err(_) => Prepared::Once(prepare_once(conn, sql, stops)?),
+        }
+    } else {
+        Prepared::Once(prepare_once(conn, sql, stops)?)
+    };
+    let stmt = GuestStatement {
+        stmt,
+        stops,
+        // Noted as it was prepared, just now: it is for this call alone.
+        plain: !seen.any(),
+        ran: false,
+    };
+    if seen.ddl.load(Ordering::Relaxed) && (names_reserved(sql) || renames_onto_bare(sql)) {
         return Err(SqlError::new(
             crate::SqlErrorKind::NotAllowed,
             "_wasmkeep and names starting with _wasmkeep_ are reserved for the host; a \
@@ -808,11 +997,12 @@ impl<'c> Undo<'c> {
             open: None,
         };
         if returning(stmt) && !conn.is_autocommit() {
-            let mut savepoint = conn.prepare_cached("SAVEPOINT _wasmkeep_returning")?;
+            let [savepoint, undo, release, rollback] = HOST_KEPT;
+            let mut savepoint = host_kept(conn, stops, savepoint)?;
             let points = Points {
-                undo: conn.prepare_cached("ROLLBACK TO _wasmkeep_returning")?,
-                release: conn.prepare_cached("RELEASE _wasmkeep_returning")?,
-                rollback: conn.prepare_cached("ROLLBACK")?,
+                undo: host_kept(conn, stops, undo)?,
+                release: host_kept(conn, stops, release)?,
+                rollback: host_kept(conn, stops, rollback)?,
             };
             stops.unstopped(|| host_step("savepoint", &mut savepoint))?;
             this.open = Some(points);
@@ -1179,6 +1369,27 @@ impl ActorDb {
                 // (`internal`): nothing of the guest's runs in one.
                 return Authorization::Allow;
             }
+            // Nothing else is prepared for a statement that is kept, or leaves
+            // the schema as the kept ones know it.
+            if !matches!(
+                ctx.action,
+                AuthAction::Select
+                    | AuthAction::Recursive
+                    | AuthAction::Read { .. }
+                    | AuthAction::Insert { .. }
+                    | AuthAction::Update { .. }
+                    | AuthAction::Delete { .. }
+                    | AuthAction::Function { .. }
+                    | AuthAction::Transaction {
+                        operation: TransactionOperation::Begin | TransactionOperation::Unknown
+                    }
+                    | AuthAction::Savepoint {
+                        operation: TransactionOperation::Begin | TransactionOperation::Release,
+                        ..
+                    }
+            ) {
+                prepares.kept_stale.store(true, Ordering::Relaxed);
+            }
             // Asked for each subquery (a view) that is folded into the query,
             // which walks all of it again. The answer reads "not authorized":
             // [`Self::guest`] says why it was given.
@@ -1256,6 +1467,8 @@ impl ActorDb {
         let rolled_back = Arc::clone(&guest_stops);
         conn.rollback_hook(Some(move || {
             rolled_back.rolled_back.store(true, Ordering::Relaxed);
+            // A schema change may be undone with it.
+            rolled_back.kept_stale.store(true, Ordering::Relaxed);
         }))
         .map_err(open_err)?;
         let mut look = Look::new(&budget);
@@ -1804,6 +2017,16 @@ impl ActorDb {
         &self.path
     }
 
+    /// What the authorizer notes, for who prepares a guest statement.
+    fn seen(&self) -> Seen {
+        Seen {
+            commit: Arc::clone(&self.commit_seen),
+            tx: Arc::clone(&self.tx_seen),
+            rollback: Arc::clone(&self.rollback_seen),
+            ddl: Arc::clone(&self.ddl_seen),
+        }
+    }
+
     /// Runs one statement that returns no rows; returns rows changed. A write
     /// that does return one (`RETURNING`) is refused, and writes nothing.
     pub fn exec(&mut self, sql: &str, params: &[SqlValue]) -> Result<u64, SqlError> {
@@ -1816,19 +2039,19 @@ impl ActorDb {
         }
         let wal = self.wal_limit();
         let why = self.wal_full_why();
-        let ddl_seen = Arc::clone(&self.ddl_seen);
+        let seen = self.seen();
         let wal_cap = Arc::clone(&self.wal_cap);
         let stops = Arc::clone(&self.guest_stops);
-        let rollback = Arc::clone(&self.rollback_seen);
         self.guest(|conn| {
-            let stmt = prepare_guest(conn, sql, &ddl_seen, &stops)?;
-            let mut stmt = refuse_writes_if(|| wal_over(wal.as_ref()), why, stmt)?;
+            let mut stmt = prepare_guest(conn, sql, &seen, &stops)?;
+            refuse_writes_if(|| wal_over(wal.as_ref()), why, &stmt)?;
             watch(&stmt, wal.as_ref(), &wal_cap, &stops);
             stops
                 .rollback
-                .store(rollback.load(Ordering::Relaxed), Ordering::Relaxed);
+                .store(seen.rollback.load(Ordering::Relaxed), Ordering::Relaxed);
             if !returning(&stmt) {
                 let changed = stmt.execute(bind(params))?;
+                stmt.ran();
                 return Ok(u64::try_from(changed).unwrap_or(u64::MAX));
             }
             // It may return no row (`ON CONFLICT DO NOTHING`). By the time
@@ -1840,6 +2063,7 @@ impl ActorDb {
                     let changed = conn.changes();
                     drop(rows);
                     undo.close(true)?;
+                    stmt.ran();
                     Ok(changed)
                 }
                 Ok(Some(_)) => {
@@ -2286,42 +2510,45 @@ impl ActorDb {
         let max = self.max_result_bytes;
         let wal = self.wal_limit();
         let why = self.wal_full_why();
-        let ddl_seen = Arc::clone(&self.ddl_seen);
+        let seen = self.seen();
         let wal_cap = Arc::clone(&self.wal_cap);
         let stops = Arc::clone(&self.guest_stops);
-        let rollback = Arc::clone(&self.rollback_seen);
         self.guest(|conn| {
-            let stmt = prepare_guest(conn, sql, &ddl_seen, &stops)?;
-            let mut stmt = refuse_writes_if(|| wal_over(wal.as_ref()), why, stmt)?;
+            let mut stmt = prepare_guest(conn, sql, &seen, &stops)?;
+            refuse_writes_if(|| wal_over(wal.as_ref()), why, &stmt)?;
             watch(&stmt, wal.as_ref(), &wal_cap, &stops);
             stops
                 .rollback
-                .store(rollback.load(Ordering::Relaxed), Ordering::Relaxed);
-            let mut remaining = max;
-            let mut charge = |bytes: usize| {
-                remaining = remaining.checked_sub(bytes).ok_or_else(|| {
+                .store(seen.rollback.load(Ordering::Relaxed), Ordering::Relaxed);
+            let remaining = std::cell::Cell::new(max);
+            let charge = |bytes: usize| {
+                let left = remaining.get().checked_sub(bytes).ok_or_else(|| {
                     SqlError::new(
                         crate::SqlErrorKind::QuotaExceeded,
                         format!("result larger than {max} bytes; select less or page through it"),
                     )
                 })?;
+                remaining.set(left);
                 Ok::<_, SqlError>(())
             };
             // Check borrowed names before allocating either the vector or its
             // strings. Even an empty result retains its column names.
             charge(RESULT_BASE_OVERHEAD)?;
-            for name in stmt.column_names() {
-                charge(RESULT_COLUMN_OVERHEAD)?;
-                charge(name.len())?;
-            }
-            let width = stmt.column_count();
-            let mut columns = Vec::with_capacity(width);
-            columns.extend(stmt.column_names().map(String::from));
+            let names = |stmt: &rusqlite::Statement<'_>| {
+                for name in stmt.column_names() {
+                    charge(RESULT_COLUMN_OVERHEAD)?;
+                    charge(name.len())?;
+                }
+                let mut columns = Vec::with_capacity(stmt.column_count());
+                columns.extend(stmt.column_names().map(String::from));
+                Ok::<_, SqlError>(columns)
+            };
+            let mut columns = names(&stmt)?;
             let writes = returning(&stmt);
             let mut undo = Undo::before(&stmt, conn, &stops)?;
             let mut rows = stmt.query(bind(params))?;
             let mut values = Vec::new();
-            let mut read = |row: &rusqlite::Row<'_>| {
+            let read = |row: &rusqlite::Row<'_>, width: usize| {
                 charge(RESULT_ROW_OVERHEAD)?;
                 for _ in 0..width {
                     charge(RESULT_CELL_OVERHEAD)?;
@@ -2364,7 +2591,17 @@ impl ActorDb {
             loop {
                 let out = match rows.next() {
                     Ok(None) => break,
-                    Ok(Some(row)) => read(row),
+                    Ok(Some(row)) => {
+                        // Prepared again by SQLite as it started, if another
+                        // connection changed the schema: its columns may be
+                        // others than those read before.
+                        let named = if values.is_empty() && prepared_again(row.as_ref()) {
+                            names(row.as_ref()).map(|now| columns = now)
+                        } else {
+                            Ok(())
+                        };
+                        named.and_then(|()| read(row, columns.len()))
+                    }
                     // SQLite undid the statement, or the transaction.
                     Err(e) => {
                         drop(rows);
@@ -2389,7 +2626,11 @@ impl ActorDb {
                 values.push(out);
             }
             drop(rows);
+            if values.is_empty() && prepared_again(&stmt) {
+                columns = names(&stmt)?;
+            }
             undo.close(true)?;
+            stmt.ran();
             Ok(Rows { columns, values })
         })
     }
@@ -2603,6 +2844,9 @@ impl ActorDb {
     ) -> Result<T, SqlError> {
         use rusqlite::config::DbConfig;
         self.ready()?;
+        // The settings below make SQLite prepare every statement again, and
+        // the host's statements may change the schema.
+        self.guest_stops.kept_stale.store(true, Ordering::Relaxed);
         // `PRAGMA foreign_keys` cannot change inside a transaction (host
         // statements run in the guest's); the connection setting can.
         let fkeys = self.conn.db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY)?;
@@ -3206,7 +3450,7 @@ mod tests {
             ),
             ("SELECT docid FROM f4 WHERE f4 MATCH 'two'", false),
             ("SELECT id FROM r WHERE x0 > 1", false),
-            ("SELECT count(*) FROM w", false),
+            ("SELECT a FROM w LIMIT 1", false),
         ] {
             let run = |db: &mut ActorDb| {
                 if writes {
@@ -4215,5 +4459,469 @@ mod tests {
         ] {
             assert!(!renames_onto_bare(sql), "{sql}");
         }
+    }
+
+    /// Whether running `sql` prepares it: the one look that a preparation
+    /// takes, as its SELECT is authorized, is then the look that stops it. A
+    /// statement this small is not looked at as it runs.
+    fn prepared(db: &mut ActorDb, sql: &str, params: &[SqlValue]) -> bool {
+        db.guest_stops.looks_left.store(1, Ordering::Relaxed);
+        let refused = db.query(sql, params).is_err();
+        db.guest_stops.looks_left.store(0, Ordering::Relaxed);
+        refused
+    }
+
+    /// A short text may stand for a large program, as a view of views does:
+    /// it is not kept for that, since an actor at rest would hold it.
+    #[test]
+    fn a_large_statement_is_not_kept() {
+        let (_dir, mut db) = with_t();
+        let many = |from: &str| vec![format!("SELECT a FROM {from}"); 20].join(" UNION ALL ");
+        db.exec(&format!("CREATE VIEW v AS {}", many("t")), &[])
+            .unwrap();
+        db.exec(&format!("CREATE VIEW w AS {}", many("v")), &[])
+            .unwrap();
+        for (sql, kept) in [
+            ("SELECT a FROM t LIMIT 1", true),
+            ("SELECT a FROM w LIMIT 1", false),
+        ] {
+            db.query(sql, &[]).unwrap();
+            assert_eq!(!prepared(&mut db, sql, &[]), kept, "{sql}");
+        }
+    }
+
+    fn ints(rows: &Rows) -> Vec<i64> {
+        let int = |v: &SqlValue| match v {
+            SqlValue::Integer(n) => *n,
+            other => panic!("{other:?}"),
+        };
+        rows.values.iter().flatten().map(int).collect()
+    }
+
+    /// A table `t (a)` with the rows 1, 2 and 3.
+    fn with_t() -> (tempfile::TempDir, ActorDb) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(crate::StorageConfig::new(dir.path()));
+        db.exec("CREATE TABLE t (a)", &[]).unwrap();
+        db.exec("INSERT INTO t VALUES (1), (2), (3)", &[]).unwrap();
+        (dir, db)
+    }
+
+    /// A plain statement that comes again is prepared the first time only,
+    /// and answers each time for the values it is given then.
+    #[test]
+    fn a_statement_that_comes_again_is_prepared_once() {
+        let (_dir, mut db) = with_t();
+        let sql = "SELECT a FROM t WHERE a >= ?1 ORDER BY a";
+        assert!(prepared(&mut db, sql, &[SqlValue::Integer(1)]), "new");
+        assert_eq!(
+            ints(&db.query(sql, &[SqlValue::Integer(2)]).unwrap()),
+            [2, 3]
+        );
+        assert!(!prepared(&mut db, sql, &[SqlValue::Integer(1)]), "kept");
+        assert_eq!(ints(&db.query(sql, &[SqlValue::Integer(3)]).unwrap()), [3]);
+        assert_eq!(
+            ints(&db.query(sql, &[SqlValue::Integer(1)]).unwrap()),
+            [1, 2, 3]
+        );
+        // With spaces around it, it is the same statement to SQLite.
+        assert!(!prepared(
+            &mut db,
+            &format!("\n  {sql}\t\r\n"),
+            &[SqlValue::Integer(1)]
+        ));
+        // Writes too, each with its own values, and counted each time.
+        for n in 4..7 {
+            let changed = db.exec("INSERT INTO t VALUES (?1)", &[SqlValue::Integer(n)]);
+            assert_eq!(changed.unwrap(), 1);
+        }
+        assert_eq!(
+            db.exec(
+                "UPDATE t SET a = a + 10 WHERE a > ?1",
+                &[SqlValue::Integer(4)]
+            )
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            db.exec(
+                "UPDATE t SET a = a + 10 WHERE a > ?1",
+                &[SqlValue::Integer(20)]
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.exec("DELETE FROM t WHERE a = ?1", &[SqlValue::Integer(15)])
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.exec("DELETE FROM t WHERE a = ?1", &[SqlValue::Integer(15)])
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            ints(&db.query(sql, &[SqlValue::Integer(0)]).unwrap()),
+            [1, 2, 3, 4, 16]
+        );
+        // An event's end, and the host's own statements after it, leave
+        // nothing of another schema behind: the next one is prepared anew.
+        db.end_event().unwrap();
+        assert!(
+            !prepared(&mut db, sql, &[SqlValue::Integer(1)]),
+            "the next event"
+        );
+        db.set_meta("k", "v").unwrap();
+        assert!(db.guest_stops.kept_stale.load(Ordering::Relaxed));
+        assert!(
+            prepared(&mut db, sql, &[SqlValue::Integer(1)]),
+            "after the host's"
+        );
+        assert!(!db.guest_stops.kept_stale.load(Ordering::Relaxed));
+    }
+
+    /// Only a short text that starts as a SELECT, an INSERT, an UPDATE or a
+    /// DELETE is kept, and only with what SQLite takes for spaces around it.
+    #[test]
+    fn what_is_kept_is_short_and_plain() {
+        let (_dir, mut db) = with_t();
+        let long = format!("SELECT a FROM t WHERE a > 0 {}", " ".repeat(KEPT_SQL_BYTES));
+        for sql in [
+            "/* first */ SELECT a FROM t",
+            "WITH c AS (SELECT a FROM t) SELECT a FROM c",
+            "VALUES ((SELECT a FROM t))",
+            "EXPLAIN SELECT a FROM t",
+            "SELECT name FROM pragma_table_info('t')",
+            long.as_str(),
+        ] {
+            assert!(prepared(&mut db, sql, &[]), "{sql}: new");
+            db.query(sql, &[]).unwrap();
+            assert!(prepared(&mut db, sql, &[]), "{sql}: again");
+            assert!(!keepable(sql) || sql.contains("pragma"), "{sql}");
+        }
+        for sql in [
+            "select a from t",
+            "\n\tSELECT a FROM t;\r\n ",
+            "SeLeCt(a)FROM t",
+        ] {
+            db.query(sql, &[]).unwrap();
+            assert!(!prepared(&mut db, sql, &[]), "{sql}");
+        }
+        // What Rust takes for a space and SQLite does not stays an error,
+        // and the other way round.
+        let refused = Err(crate::SqlErrorKind::Syntax);
+        for (sql, expected) in [
+            ("\u{b}SELECT a FROM t", refused),
+            ("SELECT a FROM t \u{b}", Ok(())),
+            // A comment left open, and nothing but a division by all.
+            ("SELECT a FROM t /* ", Ok(())),
+            ("SELECT a FROM t /*", refused),
+            ("\u{feff}SELECT a FROM t", Ok(())),
+            ("SELECT a FROM t\u{feff}", refused),
+            ("\u{a0}SELECT a FROM t", refused),
+            ("SELECT a FROM t\u{a0}", refused),
+            ("\u{85}SELECT a FROM t", refused),
+            ("SELECT a FROM t\u{2003}", refused),
+        ] {
+            for _ in 0..2 {
+                let kind = db.query(sql, &[]).map(drop).map_err(|e| e.kind);
+                assert_eq!(kind, expected, "{sql:?}");
+            }
+        }
+        // The place of an error is that in the text as it was sent.
+        for sql in ["SELECT FROM t", "  SELECT FROM t", "  SELECT FROM t "] {
+            let told = db.query(sql, &[]).unwrap_err().message;
+            let sent = db.conn.prepare(sql).map(drop).unwrap_err();
+            assert_eq!(told, SqlError::from(sent).message, "{sql:?}");
+        }
+        // The host's own are none that a guest's text could be.
+        for sql in HOST_KEPT {
+            assert!(!keepable(sql), "{sql}");
+        }
+    }
+
+    /// What the authorizer notes of a statement, it notes each time: a
+    /// ROLLBACK is the guest's own each time, a COMMIT is one for
+    /// `exec-durable` each time, and so is what opens a transaction.
+    #[test]
+    fn what_controls_a_transaction_is_prepared_each_time() {
+        let (_dir, mut db) = with_t();
+        for round in 0..3 {
+            db.exec("BEGIN", &[]).unwrap();
+            db.exec("INSERT INTO t VALUES (9)", &[]).unwrap();
+            db.exec("ROLLBACK", &[]).unwrap();
+            assert!(!db.in_transaction(), "round {round}");
+            db.exec("SAVEPOINT s", &[]).unwrap();
+            db.exec("INSERT INTO t VALUES (9)", &[]).unwrap();
+            db.exec("ROLLBACK TO s", &[]).unwrap();
+            db.exec("RELEASE s", &[]).unwrap();
+            db.exec("BEGIN", &[]).unwrap();
+            db.exec(
+                "INSERT INTO t VALUES (?1)",
+                &[SqlValue::Integer(10 + round)],
+            )
+            .unwrap();
+            let err = db
+                .exec_durable("INSERT INTO t VALUES (9)", &[])
+                .unwrap_err();
+            assert_eq!(
+                err.kind,
+                crate::SqlErrorKind::NotAllowed,
+                "round {round}: {err:?}"
+            );
+            db.exec_durable("COMMIT", &[]).unwrap();
+            for sql in ["BEGIN", "SAVEPOINT s", "ROLLBACK"] {
+                let err = db.exec_durable(sql, &[]).unwrap_err();
+                assert_eq!(err.kind, crate::SqlErrorKind::NotAllowed, "{sql}: {err:?}");
+            }
+            assert!(!db.in_transaction(), "round {round}");
+        }
+        let all = db.query("SELECT a FROM t ORDER BY a", &[]).unwrap();
+        assert_eq!(ints(&all), [1, 2, 3, 10, 11, 12]);
+    }
+
+    /// A schema change that names a reserved table is refused however often
+    /// it comes, and so is what the authorizer refuses.
+    #[test]
+    fn what_is_refused_is_refused_again() {
+        let (_dir, mut db) = with_t();
+        for sql in [
+            "CREATE TABLE g (a REFERENCES _wasmkeep_alarm)",
+            "ALTER TABLE t RENAME TO _wasmkeep",
+            "SELECT at FROM _wasmkeep_alarm",
+            "SELECT at FROM main._wasmkeep_alarm WHERE id = 1",
+            "DELETE FROM _wasmkeep_meta",
+            "INSERT INTO _wasmkeep_alarm (id, at) VALUES (1, 1)",
+            "SELECT load_extension('x')",
+            "SELECT * FROM dbstat",
+        ] {
+            for round in 0..3 {
+                let err = db.exec(sql, &[]).unwrap_err();
+                assert_eq!(
+                    err.kind,
+                    crate::SqlErrorKind::NotAllowed,
+                    "{sql} {round}: {err:?}"
+                );
+                let err = db.query(sql, &[]).unwrap_err();
+                assert_eq!(
+                    err.kind,
+                    crate::SqlErrorKind::NotAllowed,
+                    "{sql} {round}: {err:?}"
+                );
+            }
+        }
+        // The host's own reads of them go on, and leave nothing for the guest.
+        db.set_alarm(7).unwrap();
+        assert_eq!(db.alarm().unwrap(), Some(7));
+        let err = db.query("SELECT at FROM main._wasmkeep_alarm WHERE id = 1", &[]);
+        assert_eq!(err.unwrap_err().kind, crate::SqlErrorKind::NotAllowed);
+    }
+
+    /// A statement that was allowed is refused once the schema makes of it
+    /// what a guest may not run, and a table that changed is read as it is:
+    /// changed by a statement, or back as it was when one is undone.
+    #[test]
+    fn a_kept_statement_is_of_the_schema_there_is() {
+        let (_dir, mut db) = with_t();
+        let all = "SELECT * FROM t ORDER BY 1";
+        let width = |db: &mut ActorDb| db.query(all, &[]).map(|r| r.columns.len());
+        assert_eq!(width(&mut db), Ok(1));
+        db.exec("ALTER TABLE t ADD COLUMN b", &[]).unwrap();
+        assert_eq!(width(&mut db), Ok(2));
+        // Undone to a savepoint, by the guest's ROLLBACK, and by SQLite's own.
+        db.exec("SAVEPOINT s", &[]).unwrap();
+        db.exec("ALTER TABLE t ADD COLUMN c", &[]).unwrap();
+        assert_eq!(width(&mut db), Ok(3));
+        db.exec("ROLLBACK TO s", &[]).unwrap();
+        assert_eq!(width(&mut db), Ok(2));
+        db.exec("RELEASE s", &[]).unwrap();
+        db.exec("BEGIN", &[]).unwrap();
+        db.exec("ALTER TABLE t ADD COLUMN c", &[]).unwrap();
+        assert_eq!(width(&mut db), Ok(3));
+        db.exec("ROLLBACK", &[]).unwrap();
+        assert_eq!(width(&mut db), Ok(2));
+        db.exec("CREATE UNIQUE INDEX i ON t (a)", &[]).unwrap();
+        db.exec("BEGIN", &[]).unwrap();
+        db.exec("ALTER TABLE t ADD COLUMN c", &[]).unwrap();
+        assert_eq!(width(&mut db), Ok(3));
+        db.exec("INSERT OR ROLLBACK INTO t (a) VALUES (1)", &[])
+            .unwrap_err();
+        db.end_event().unwrap();
+        assert_eq!(width(&mut db), Ok(2));
+        // Left open by the event, and rolled back by the host at its end.
+        db.exec("BEGIN", &[]).unwrap();
+        db.exec("ALTER TABLE t ADD COLUMN c", &[]).unwrap();
+        assert_eq!(width(&mut db), Ok(3));
+        assert!(db.end_event().unwrap());
+        assert_eq!(width(&mut db), Ok(2));
+        // A view in the table's place, of what a guest may not call.
+        db.exec("DROP TABLE t", &[]).unwrap();
+        db.exec("CREATE VIEW t AS SELECT name AS a FROM dbstat", &[])
+            .unwrap();
+        for _ in 0..2 {
+            let err = db.query(all, &[]).unwrap_err();
+            assert!(err.message.contains("unsafe use"), "{err:?}");
+        }
+        db.exec("DROP VIEW t", &[]).unwrap();
+        let err = db.query(all, &[]).unwrap_err();
+        assert_eq!(err.kind, crate::SqlErrorKind::Syntax, "{err:?}");
+    }
+
+    /// The statements that the host keeps for itself are not the guest's, in
+    /// whichever order the two come: a guest's ROLLBACK is prepared as one.
+    #[test]
+    fn a_guests_statement_is_not_one_of_the_hosts() {
+        let (_dir, mut db) = with_t();
+        let returning = "UPDATE t SET a = a + 10 RETURNING a";
+        for round in 0..3 {
+            db.exec("BEGIN", &[]).unwrap();
+            // The host opens, releases and keeps a savepoint around it.
+            assert_eq!(db.query(returning, &[]).unwrap().values.len(), 3);
+            // The same texts, sent by the guest.
+            for sql in HOST_KEPT {
+                db.exec(sql, &[]).unwrap();
+            }
+            assert!(!db.in_transaction(), "round {round}");
+        }
+        assert_eq!(
+            ints(&db.query("SELECT a FROM t ORDER BY a", &[]).unwrap()),
+            [1, 2, 3]
+        );
+    }
+
+    /// The savepoint of a RETURNING statement inside a transaction undoes
+    /// that statement's rows alone: what is kept stays.
+    #[test]
+    fn a_hosts_savepoint_leaves_what_is_kept() {
+        let (_dir, mut db) = with_t();
+        let sql = "SELECT a FROM t ORDER BY a";
+        db.exec("BEGIN", &[]).unwrap();
+        db.query(sql, &[]).unwrap();
+        for _ in 0..2 {
+            db.query("UPDATE t SET a = a + 10 RETURNING a", &[])
+                .unwrap();
+            db.exec("UPDATE t SET a = a + 10 RETURNING a", &[])
+                .unwrap_err();
+            assert!(!prepared(&mut db, sql, &[]));
+        }
+        assert_eq!(ints(&db.query(sql, &[]).unwrap()), [21, 22, 23]);
+        db.exec("COMMIT", &[]).unwrap();
+        assert!(!prepared(&mut db, sql, &[]), "a commit undoes nothing");
+    }
+
+    /// A statement whose rows were given up on, or that failed, starts from
+    /// its first row the next time, holds no transaction open, and has none
+    /// of the values it was given before.
+    #[test]
+    fn a_statement_that_did_not_end_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(crate::StorageConfig {
+            max_result_bytes: 4096,
+            ..crate::StorageConfig::new(dir.path())
+        });
+        db.exec("CREATE TABLE t (a, b)", &[]).unwrap();
+        let big = SqlValue::Text("x".repeat(1500));
+        for n in 1..4 {
+            db.exec(
+                "INSERT INTO t VALUES (?1, ?2)",
+                &[SqlValue::Integer(n), big.clone()],
+            )
+            .unwrap();
+        }
+        let read = "SELECT a, b FROM t WHERE a >= ?1 ORDER BY a";
+        let write = "UPDATE t SET a = a + ?1 RETURNING a, b";
+        for round in 0..3 {
+            // Too large after two rows.
+            let err = db.query(read, &[SqlValue::Integer(1)]).unwrap_err();
+            assert_eq!(err.kind, crate::SqlErrorKind::QuotaExceeded, "{err:?}");
+            let one = db.query(read, &[SqlValue::Integer(3)]).unwrap();
+            assert_eq!(one.values.len(), 1, "round {round}");
+            assert_eq!(one.values[0][0], SqlValue::Integer(3));
+            // Undone, alone and inside a transaction.
+            let err = db.query(write, &[SqlValue::Integer(100)]).unwrap_err();
+            assert_eq!(err.kind, crate::SqlErrorKind::QuotaExceeded, "{err:?}");
+            db.exec(write, &[SqlValue::Integer(100)]).unwrap_err();
+            db.exec("BEGIN", &[]).unwrap();
+            db.query(write, &[SqlValue::Integer(100)]).unwrap_err();
+            db.exec(write, &[SqlValue::Integer(100)]).unwrap_err();
+            db.exec("COMMIT", &[]).unwrap();
+            assert!(!db.in_transaction());
+            // A value it is not given is an error, not the one before.
+            let err = db.query(read, &[]).unwrap_err();
+            assert_eq!(err.kind, crate::SqlErrorKind::Bind, "{err:?}");
+            let sum = db.query("SELECT sum(a), count(*) FROM t", &[]).unwrap();
+            assert_eq!(ints(&sum), [6, 3], "round {round}");
+        }
+    }
+
+    /// Another connection changed the table. The statement kept from before
+    /// answers with the columns there are, not with those it had.
+    #[test]
+    fn a_table_that_another_connection_changed_is_not_read_as_it_was() {
+        let (_dir, mut db) = with_t();
+        let sql = "SELECT * FROM t ORDER BY 1";
+        assert_eq!(db.query(sql, &[]).unwrap().columns, ["a"]);
+        assert!(!prepared(&mut db, sql, &[]), "kept");
+        let other = Connection::open(db.path()).unwrap();
+        other
+            .execute_batch("ALTER TABLE t ADD COLUMN b DEFAULT 7")
+            .unwrap();
+        drop(other);
+        let rows = db.query(sql, &[]).unwrap();
+        assert_eq!(rows.columns, ["a", "b"]);
+        assert_eq!(rows.values[0], [SqlValue::Integer(1), SqlValue::Integer(7)]);
+        // So does one without a row, and a write: done once, and told so.
+        let none = "SELECT * FROM t WHERE a > 100";
+        let write = "INSERT INTO t (a) VALUES (50) RETURNING *";
+        for columns in [2, 3] {
+            assert_eq!(db.query(none, &[]).unwrap().columns.len(), columns);
+            let rows = db.query(write, &[]).unwrap();
+            assert_eq!(
+                (rows.columns.len(), rows.values[0].len()),
+                (columns, columns)
+            );
+            let written = db
+                .query("SELECT count(*) FROM t WHERE a = 50", &[])
+                .unwrap();
+            assert_eq!(ints(&written), [columns as i64 - 1]);
+            if columns == 2 {
+                let other = Connection::open(db.path()).unwrap();
+                other.execute_batch("ALTER TABLE t ADD COLUMN c").unwrap();
+            }
+        }
+        // How often the one that is kept has run: none is new.
+        let runs = |db: &ActorDb| {
+            let kept = db.conn.prepare_cached(sql).unwrap();
+            kept.get_status(rusqlite::StatementStatus::Run)
+        };
+        for _ in 0..2 {
+            db.query(sql, &[]).unwrap();
+        }
+        assert_eq!(runs(&db), 2, "kept");
+        // With the same columns, it is the answer.
+        let other = Connection::open(db.path()).unwrap();
+        other.execute_batch("CREATE INDEX i ON t (a)").unwrap();
+        drop(other);
+        assert_eq!(db.query(sql, &[]).unwrap().values.len(), 5);
+        // SQLite prepared it by itself: the host does, with all its checks,
+        // before it is kept again.
+        assert_eq!(runs(&db), 0, "dropped");
+        db.query(sql, &[]).unwrap();
+        assert_eq!(runs(&db), 1, "kept again");
+    }
+
+    /// No more statements are kept than a few, whatever the guest sends.
+    #[test]
+    fn few_statements_are_kept() {
+        let (_dir, mut db) = with_t();
+        let sql = |n: usize| format!("SELECT a FROM t WHERE a > {n}");
+        for n in 0..40 {
+            db.query(&sql(n), &[]).unwrap();
+        }
+        let kept = (0..40)
+            .filter(|n| !prepared(&mut db, &sql(*n), &[]))
+            .count();
+        assert!((1..=16).contains(&kept), "{kept}");
     }
 }

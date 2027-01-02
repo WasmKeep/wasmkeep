@@ -62,6 +62,11 @@ pub(crate) struct GuestStops {
     /// Not for what a running statement prepares inside it, as fts and rtree
     /// do: refused there, it would fail as another error than a stop.
     pub(crate) preparing: AtomicBool,
+    /// Something was prepared, or undone, that the guest's kept statements
+    /// may not outlive: it can change the schema, or makes SQLite prepare
+    /// them again by itself. They are dropped before the next one is looked
+    /// for, and none that ran meanwhile is kept.
+    pub(crate) kept_stale: AtomicBool,
     /// For a test: how many looks are left before the one that stops; 0: none
     /// does. Every look counts then, however soon after the last.
     #[cfg(test)]
@@ -106,6 +111,7 @@ impl GuestStops {
             rolled_back: AtomicBool::default(),
             stopping: AtomicBool::default(),
             preparing: AtomicBool::default(),
+            kept_stale: AtomicBool::default(),
             #[cfg(test)]
             looks_left: AtomicU64::default(),
             began: AtomicU64::default(),
