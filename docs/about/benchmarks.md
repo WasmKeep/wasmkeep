@@ -95,33 +95,33 @@ workflow, is in [More measurements](measurements.md).
 ## When a server dies
 
 Three servers (4 vCPUs and 8 GB each) and a real bucket in the same region. WasmKeep
-0.32.0 was killed again and again while clients wrote, in [eight
-tests](../../bench/results/2027-01-01-v0.32.0-kill-test/README.md) on 2027-01-01. **No test lost a write that
+0.33.0 was killed again and again while clients wrote, in [eight
+tests](../../bench/results/2027-01-02-v0.33.0-kill-test/README.md) on 2027-01-02. **No test lost a write that
 it had promised to keep.** We checked every write at the end, through every node
 and in the bucket alone.
 
 | Test | Result |
 | --- | --- |
-| 39 kills in two hours, with an upgrade from 0.31.1 under load | 873,044 confirmed writes, none lost or doubled. No stale read, no missed alarm |
-| Nine kills with [`gated`](../build/what-saved-means.md#gated-writes) writes | 705,936 confirmed writes. Nobody was told of a write that was then lost |
-| Six kills in 115 minutes, and the bucket keeps only 300 s of history | 922,943 confirmed writes, none lost or doubled |
-| Both nodes of one server killed at once, of six | 94,453 confirmed writes, none lost. Some actors waited 64 s for a node with their last writes |
-| Two new apps, one encrypted, 12 kills | 26,103 writes and 1,637 files whole. 768 scheduled runs recorded once each |
-| Uploads that hang, and reads just before a takeover | None lost, and every answer stood. **One actor stayed down for almost eight minutes,** until a killed node was back: [a fault](../../bench/results/2027-01-01-v0.32.0-kill-test/README.md#the-failure-an-actor-that-stayed-down) that 0.32.1 mends. With the repair this test passed |
-| **Both holders of a [peer-held write](../build/what-saved-means.md#peer-held-writes) lost at once** | **86 confirmed writes lost in eight rounds.** That is more than this mode protects from. None lost in the four rounds where the second holder came back in time |
+| 39 kills in two hours, with an upgrade from 0.32.1 under load | 819,497 confirmed writes, none lost or doubled. No stale read, no missed alarm |
+| 29 kills in two hours with [`gated`](../build/what-saved-means.md#gated-writes) writes | [1,012,736 confirmed writes](../../bench/results/2027-01-02-gated-writes/README.md). Nobody was told of a write that was then lost |
+| Six kills in 115 minutes, and the bucket keeps only 300 s of history | 922,859 confirmed writes, none lost or doubled |
+| Both nodes of one server killed at once, of six | 94,560 confirmed writes, none lost. Some actors waited 67 s for a node with their last writes |
+| Two new apps, one encrypted, 12 kills | 26,101 writes and 1,636 files whole. 755 scheduled runs recorded once each |
+| Uploads that hang, and reads just before a takeover | None lost, every answer stood, and every actor took writes again while a node was away |
+| **Both holders of a [peer-held write](../build/what-saved-means.md#peer-held-writes) lost at once** | **361 confirmed writes lost in eight rounds.** That is more than this mode protects from. None lost in the four rounds where the second holder came back in time |
 
-**An actor took writes again 17.4 s after the kill** (median; the slowest 26.6 s),
-a chat room 17.8 s. About 14 seconds of it are the dead node's lease, which has to
-run out first ([times](../../bench/results/2027-01-01-v0.32.0-kill-test/pause.txt)).
+**An actor took writes again 18.3 s after the kill** (median; the slowest 22.4 s),
+a chat room 19.6 s. About 14 seconds of it are the dead node's lease, which has to
+run out first ([times](../../bench/results/2027-01-02-v0.33.0-kill-test/pause.txt)).
 
-Plain writes, which answer before the bucket has them, lost 8 of 679,910.
+Plain writes, which answer before the bucket has them, lost 4 of 690,907.
 
 If both holders of a peer-held write are gone, its actor answers `503` until one
 of them is back. You can also [accept the
 loss](../operate/cluster-operations.md#an-actor-that-waits-for-its-witness).
 
 **Not tested:** power cuts, a cut network, a slow bucket, other buckets and going
-back a version. The [criteria](../../bench/results/2027-01-01-v0.32.0-kill-test/gates.md) were
+back a version. The [criteria](../../bench/results/2027-01-02-v0.33.0-kill-test/gates.md) were
 written before the tests ran.
 
 ## Why these three

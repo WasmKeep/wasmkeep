@@ -1,0 +1,17 @@
+round,ending,pair,verdict,actors_that_lost_both,actors_that_lost_writes,writes_lost,oldest_lost_ms,widest_loss_ms,numbers_given_twice
+0,hung-lost,ab,PASS: given_up 5, of_the_third 2, only_kept 198, refused_writes 5, slowest_answer_ms 4269
+1,hung-late,bc,PASS: given_up 6, of_the_third 3, only_kept 210, refused_writes 6, slowest_answer_ms 9578
+2,hung-lost,ca,PASS: given_up 5, of_the_third 2, only_kept 153, refused_writes 5, slowest_answer_ms 2687
+3,hung-late,ba,PASS: given_up 6, of_the_third 3, only_kept 222, refused_writes 6, slowest_answer_ms 4053
+4,hung-lost,cb,PASS: given_up 4, of_the_third 1, only_kept 100, refused_writes 4, slowest_answer_ms 2548
+5,hung-late,ac,PASS: given_up 8, of_the_third 6, only_kept 351, refused_writes 8, slowest_answer_ms 5727
+6,told-kill,ab,PASS: about 16, anchors 16, late_left_out 16
+7,told-stop,bc,PASS: about 16, anchors 16, late_left_out 16
+8,told-kill,ca,PASS: about 16, anchors 16, late_left_out 16
+9,told-stop,ba,PASS: about 16, anchors 16, late_left_out 16
+totals: given_up 34, of_the_third 17, only_kept 1234, refused_writes 34, acknowledged 44375, about 64, anchors 64, late_left_out 64
+kill/held goes by its ownership records: yes: from 0 s on, 16 looks, 0 later ones with a node that did not say so
+kill/main goes by its ownership records: yes: from 0 s on, 16 looks, 0 later ones with a node that did not say so
+no sleeping actor whose restore failed: yes: not tried: no node went through them in this cell
+records written before an actor ran: yes: ownership_anchors_total/written 67, restore_late_objects_total 96
+RESULT PASS: valid rounds {'hung': 6, 'told': 4}, 0 of them lost an acknowledged write

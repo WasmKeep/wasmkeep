@@ -1,0 +1,12 @@
+2027-01-02T10:04:01Z versions: a=0.32.1 b=0.32.1 c=0.32.1
+2027-01-02T10:07:21Z versions: a= b=0.32.1 c=0.32.1
+2027-01-02T10:08:38Z versions: a=0.33.0 b=0.32.1 c=0.32.1
+2027-01-02T10:10:21Z versions: a=0.33.0 b= c=0.32.1
+2027-01-02T10:11:38Z versions: a=0.33.0 b=0.33.0 c=0.32.1
+2027-01-02T10:13:21Z versions: a=0.33.0 b=0.33.0 c=
+2027-01-02T10:14:39Z versions: a=0.33.0 b=0.33.0 c=0.33.0
+2027-01-02T10:15:05Z kill/main: kill/main: finalized at 0.33
+2027-01-02T10:15:31Z kill/held: kill/held: finalized at 0.33
+2027-01-02T10:15:32Z kill/main: kill/main: the recorded-head format is already enabled
+2027-01-02T10:15:33Z kill/held: kill/held: the recorded-head format is already enabled
+upgraded

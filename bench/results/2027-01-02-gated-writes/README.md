@@ -41,3 +41,5 @@ measurement of speed: a test between two outages lasts 12 s.
 - **All 29 SIGKILLs hit a node that held answers,** 64 to 132 of them.
 - **After a kill every ledger was read again within 17 to 37 s** ([each kill](kills.csv)), half of the time within 29 s. The longest request
   took 9.6 s.
+- **Fewer writes a second than on the day before,** for the older version too. Nine minutes each on this day: a busy ledger wrote 39 times a
+  second with 0.32.0, 35 with 0.32.1 and 37 with the 0.33 work. On 2027-01-01 it was 67 to 70 with 0.32.0. So it is the day, not the version.
