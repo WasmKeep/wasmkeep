@@ -92,7 +92,9 @@ goes on with the order about a minute later. If it restarts again and again, the
 order can wait 15 minutes.
 
 In a cluster, turn this on only when every node runs the same version of
-WasmKeep.
+WasmKeep. Let's Encrypt asks any of the addresses in your DNS, so the first try
+can fail while another node still starts. The next try comes a minute later by
+itself. If a server is gone for good, take its address out of the DNS.
 
 Without a node file, add these flags to the command of
 [your node](three-nodes.md#3-start-the-nodes):
@@ -117,9 +119,10 @@ Browsers do not trust the certificate that you get. When `cluster status` shows
 it, remove the line and restart each node. The real one replaces it at once. The
 other way does nothing: a node set to staging never replaces a real certificate.
 
-We test this with an authority of our own, not yet with Let's Encrypt itself. If
-something differs, please
-[tell us](https://github.com/WasmKeep/wasmkeep/issues).
+We ran these steps with Let's Encrypt itself on 2027-01-01, with WasmKeep 0.32.0
+on three servers: the staging certificate, then the real one. Then we stopped the
+server that had ordered it, and another one ordered the next. Every server used
+each certificate within a minute or so, without a restart.
 
 ### Settings
 

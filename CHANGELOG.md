@@ -7,6 +7,10 @@ the command line.
 
 ## Unreleased
 
+- **Repaired in `peer-held` classes:** after a break of the bucket, an actor could stay down until a dead node was back, although nothing was lost. Its own node now takes it up again.
+- **Automatic HTTPS is tested with Let's Encrypt itself,** on three servers.
+- **New figures in the docs:** the kill test of 0.32.0 (no write lost that may not be lost), WasmKeep's speed, and the comparison with workerd, celld and Rivet.
+
 [Full notes](docs/changelog/unreleased.md)
 
 ## 0.32

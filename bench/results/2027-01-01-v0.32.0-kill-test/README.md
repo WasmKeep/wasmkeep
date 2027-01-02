@@ -2,7 +2,7 @@
 
 Nodes on three servers and a real S3-compatible bucket, on 2027-01-01, with the published 0.32.0. **No cell lost a write that it
 may not lose. One of the eight cells failed:** in one of its ten rounds, one actor stayed out of reach for almost eight minutes, until a
-killed node came back. We found [the cause](#the-failure-an-actor-that-stayed-down), and 0.32.1 mends it. The
+killed node came back. We found [the cause](#the-failure-an-actor-that-stayed-down), and 0.32.1 mends it: with the repair the cell passed. The
 [plan](../../kill/PLAN.md) says what each cell is for. The [gates](gates.md) were committed before the first cell and did not change.
 
 | Cell | What ran | Result |
@@ -40,7 +40,9 @@ The other nine rounds passed. In all ten, 33 actors were given up by their node,
 peer only. The slowest answer took 7.5 s. In the four rounds `told`, all 64 answers to a read stood though an upload of the dead
 node landed after them.
 
-The cell runs again with the repair before 0.32.1 is released. This page keeps the result of 0.32.0.
+**With the repair the cell passed,** on the same evening: a build of `a315a1cad`, which is 0.32.0 with that repair, in all ten rounds ([its
+verdict](verdict-hung-repaired.txt)). 34 actors were given up, 1,441 acknowledged writes were then held by a peer only, and every actor took
+writes again while the second node was away. Two of them were in the very case that failed before. The verdict of 0.32.0 stays FAIL.
 
 ## Gated answers
 

@@ -107,7 +107,7 @@ and in the bucket alone.
 | Six kills in 115 minutes, and the bucket keeps only 300 s of history | 922,943 confirmed writes, none lost or doubled |
 | Both nodes of one server killed at once, of six | 94,453 confirmed writes, none lost. Some actors waited 64 s for a node with their last writes |
 | Two new apps, one encrypted, 12 kills | 26,103 writes and 1,637 files whole. 768 scheduled runs recorded once each |
-| Uploads that hang, and reads just before a takeover | None lost, and every answer stood. **One actor stayed down for almost eight minutes,** until a killed node was back: [a fault](../../bench/results/2027-01-01-v0.32.0-kill-test/README.md#the-failure-an-actor-that-stayed-down) that 0.32.1 mends |
+| Uploads that hang, and reads just before a takeover | None lost, and every answer stood. **One actor stayed down for almost eight minutes,** until a killed node was back: [a fault](../../bench/results/2027-01-01-v0.32.0-kill-test/README.md#the-failure-an-actor-that-stayed-down) that 0.32.1 mends. With the repair this test passed |
 | **Both holders of a [peer-held write](../build/what-saved-means.md#peer-held-writes) lost at once** | **86 confirmed writes lost in eight rounds.** That is more than this mode protects from. None lost in the four rounds where the second holder came back in time |
 
 **An actor took writes again 17.4 s after the kill** (median; the slowest 26.6 s),
