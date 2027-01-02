@@ -668,23 +668,114 @@ mod tests {
         assert!(reads.get() <= most, "{} in {quarters}", reads.get());
     }
 
+    /// A meter that shares readings: one long stretch by the wall clock (1 ms
+    /// charged), then a run of short ones of no length at `at`, on thread 1,
+    /// whose CPU clock stands at `cpu`.
+    fn sharing(at: Instant, cpu: Duration) -> Meter {
+        let mut m = Meter::new(TICK);
+        m.enter_guest(at - ms(1), 1, || unreachable!());
+        m.leave_guest(at, || unreachable!());
+        for _ in 0..SHORT_RUN {
+            m.enter_guest(at, 1, || cpu);
+            m.leave_guest(at, || unreachable!());
+        }
+        assert_eq!(m.used, ms(1));
+        m
+    }
+
     #[test]
     fn a_reading_of_another_thread_is_not_used() {
         let t0 = Instant::now();
-        let mut m = Meter::new(TICK);
-        m.enter_guest(t0, 1, || unreachable!());
-        m.leave_guest(t0 + ms(1), || unreachable!());
-        m.enter_guest(t0 + ms(1), 1, || ms(5_000));
-        m.leave_guest(t0 + ms(1), || unreachable!());
-        // The store moved at once to a thread that had run for less.
-        m.enter_guest(t0 + ms(1), 2, || ms(10));
+        // The store moves at once to a thread that has run for less.
+        let mut m = sharing(t0, ms(5_000));
+        m.enter_guest(t0, 2, || ms(10));
         m.leave_guest(t0 + ms(3), || ms(12));
         assert_eq!(m.used, ms(1) + ms(2));
-        assert_ne!(
-            this_thread(),
-            std::thread::spawn(this_thread).join().unwrap()
-        );
+        // And to one that has run for more.
+        let mut m = sharing(t0, ms(10));
+        m.enter_guest(t0, 2, || ms(5_000));
+        m.leave_guest(t0 + ms(3), || ms(5_002));
+        assert_eq!(m.used, ms(1) + ms(2));
+        // Away for a short stretch and back: a reading of its own again.
+        let mut m = sharing(t0, ms(10));
+        m.enter_guest(t0, 2, || ms(5_000));
+        m.leave_guest(t0, || unreachable!());
+        m.enter_guest(t0, 1, || ms(10));
+        m.leave_guest(t0 + ms(3), || ms(12));
+        assert_eq!(m.used, ms(1) + ms(2));
+    }
+
+    #[test]
+    fn each_thread_has_a_number_of_its_own() {
+        let other = std::thread::spawn(this_thread).join().unwrap();
+        assert_ne!(this_thread(), other);
         assert_eq!(this_thread(), this_thread());
+    }
+
+    #[test]
+    fn a_shared_reading_charges_host_work_since_it_up_to_a_quarter_tick() {
+        let us = Duration::from_micros;
+        let t0 = Instant::now();
+        let quarter = TICK / 4;
+        // `host` on the same thread since the reading, then a stretch that runs
+        // for 100 us and is preempted: 5 ms pass.
+        for (host, shared) in [(us(200), true), (quarter, true), (us(251), false)] {
+            let mut m = sharing(t0, ms(10));
+            let start = ms(10) + host;
+            let reads = std::cell::Cell::new(0);
+            m.enter_guest(t0 + host, 1, || {
+                reads.set(reads.get() + 1);
+                start
+            });
+            assert_eq!(reads.get(), u32::from(!shared), "{host:?}");
+            let charged = us(100) + if shared { host } else { Duration::ZERO };
+            let (end, cpu) = (t0 + host + ms(5), start + us(100));
+            assert_eq!(m.total(end, || cpu), ms(1) + charged, "{host:?}");
+            m.leave_guest(end, || cpu);
+            assert_eq!(m.used, ms(1) + charged, "{host:?}");
+            // The next has a reading of its own.
+            m.enter_guest(end, 1, || {
+                reads.set(reads.get() + 1);
+                cpu
+            });
+            assert_eq!(reads.get(), 1 + u32::from(!shared), "{host:?}");
+        }
+        // Not preempted, it is charged what it took, whatever came before.
+        let mut m = sharing(t0, ms(10));
+        m.enter_guest(t0 + us(200), 1, || unreachable!("shared"));
+        m.leave_guest(t0 + us(300), || ms(10) + us(300));
+        assert_eq!(m.used, ms(1) + us(100));
+    }
+
+    #[test]
+    fn a_thread_kept_from_its_core_since_the_reading_reads_again() {
+        // The host work was preempted: old by the wall clock, whatever the thread did.
+        let t0 = Instant::now();
+        let mut m = sharing(t0, ms(10));
+        m.enter_guest(t0 + ms(30), 1, || ms(10) + Duration::from_micros(40));
+        m.leave_guest(t0 + ms(33), || ms(11) + Duration::from_micros(40));
+        assert_eq!(m.used, ms(1) + ms(1));
+    }
+
+    #[test]
+    fn after_an_epoch_check_a_shared_reading_is_not_used() {
+        let t0 = Instant::now();
+        let mut m = sharing(t0, ms(10));
+        m.enter_guest(t0, 1, || unreachable!("shared"));
+        m.leave_guest(t0, || unreachable!());
+        m.checked();
+        m.enter_guest(t0, 1, || ms(11));
+        m.leave_guest(t0 + ms(3), || ms(12));
+        assert_eq!(m.used, ms(1) + ms(1));
+    }
+
+    #[test]
+    fn the_next_event_shares_nothing_with_the_one_before() {
+        // Its first long stretch would end the run and age the reading anyway.
+        let mut m = sharing(Instant::now(), ms(10));
+        assert!(m.latest.is_some() && m.short_run == SHORT_RUN);
+        m.reset();
+        assert!(m.latest.is_none() && m.short_run == 0);
     }
 
     #[test]
@@ -697,14 +788,24 @@ mod tests {
             (seed >> 33) % n
         };
         let us = Duration::from_micros;
+        let mut more = 0;
         for _ in 0..200 {
             let (mut t, mut m) = (Thread::new(), Meter::new(TICK));
             // Measured by the wall clock: it turns the readings on.
             t.segment(&mut m, us(300), us(300));
-            for _ in 0..500 {
+            for n in 0..500 {
                 let before = m.used;
-                let cpu = us([below(4), below(60), below(900)][below(3) as usize]);
-                let away = us([0, 0, 0, below(5_000)][below(4) as usize]);
+                // Runs of very short ones, so that readings are shared.
+                let cpu = us(if n % 40 < 30 {
+                    below(3)
+                } else {
+                    [below(4), below(60), below(900)][below(3) as usize]
+                });
+                let away = us(if n % 40 < 30 {
+                    0
+                } else {
+                    [0, 0, 0, below(5_000)][below(4) as usize]
+                });
                 t.segment(&mut m, cpu + away, cpu);
                 let charged = m.used - before;
                 assert!(charged >= cpu, "{charged:?} for {cpu:?}");
@@ -712,10 +813,16 @@ mod tests {
                 // Or up to the length of a segment too short for a reading.
                 let most = (TICK / 4).max(SHORT_CPU_SEGMENT);
                 assert!(charged <= cpu + most, "{charged:?} for {cpu:?}");
-                let host = us([0, 1, below(400)][below(3) as usize]);
+                more += u32::from(charged > cpu + SHORT_CPU_SEGMENT);
+                let host = us(if n % 40 < 30 {
+                    below(3)
+                } else {
+                    [0, 1, below(400)][below(3) as usize]
+                });
                 t.host(host, host);
             }
         }
+        assert!(more > 100, "too few of them had a shared reading: {more}");
     }
 
     #[test]
