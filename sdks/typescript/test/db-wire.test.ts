@@ -135,3 +135,14 @@ test("well-formed text is told by the engine as by the loop; a blob's hex is rea
   // A view of another kind over the same bytes: two digits a byte all the same.
   assert.deepEqual(wireValue({ tag: "blob", val: new Uint8Array(new Uint8Array([1, 2, 3, 4]).buffer, 1, 2) }), { blob: "0203" });
 });
+
+test("a field that every object inherits is no value of a cell", () => {
+  Object.defineProperty(Object.prototype, "integer", { value: "42", configurable: true });
+  try {
+    const raw = new TextEncoder().encode(JSON.stringify({ results: [{ columns: ["a", "b"], rows: [[{ real: "1.5" }, { blob: "00ff" }]] }] }));
+    const [got] = decodeReply(200, raw, [{ sql: "x", rows: true }]) as { rows: SqlValue[][] }[];
+    assert.deepEqual(got.rows, [[1.5, new Uint8Array([0, 255])]]);
+  } finally {
+    delete (Object.prototype as { integer?: string }).integer;
+  }
+});

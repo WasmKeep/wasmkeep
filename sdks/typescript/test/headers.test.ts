@@ -179,3 +179,15 @@ test("headers from the host are decoded as UTF-8, a byte order mark kept, a bad 
     ["d", ""],
   ]);
 });
+
+test("a response's list of headers is what its class says it is", () => {
+  const shared: [string, string][] = [["X-Kept", "1"]];
+  class Filtered extends HeaderList {
+    override entries(): [string, string][] {
+      return shared;
+    }
+  }
+  const list = new Filtered([["x-kept", "1"], ["x-secret", "2"]]);
+  assert.deepEqual(responsePairs({ "content-type": "a/b" }, list), [["content-type", "a/b"], ["x-kept", "1"]]);
+  assert.deepEqual(shared, [["X-Kept", "1"]]);
+});

@@ -2602,7 +2602,11 @@ impl ActorDb {
             // Check borrowed names before allocating either the vector or its
             // strings. Even an empty result retains its column names.
             charge(RESULT_BASE_OVERHEAD)?;
+            // Charged once: SQLite may prepare a statement again as it starts,
+            // and its names are then read again in place of the first.
+            let before_names = remaining.get();
             let names = |stmt: &rusqlite::Statement<'_>| {
+                remaining.set(before_names);
                 for name in stmt.column_names() {
                     charge(RESULT_COLUMN_OVERHEAD)?;
                     charge(name.len())?;
@@ -2695,7 +2699,14 @@ impl ActorDb {
             }
             drop(rows);
             if values.is_empty() && prepared_again(&stmt) {
-                columns = names(&stmt)?;
+                match names(&stmt) {
+                    Ok(now) => columns = now,
+                    // It is saved by now: no refusal may follow.
+                    Err(_) if writes => {
+                        columns = stmt.column_names().map(String::from).collect();
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             undo.close(true)?;
             stmt.ran();
@@ -3519,6 +3530,7 @@ mod tests {
             ("SELECT docid FROM f4 WHERE f4 MATCH 'two'", false),
             ("SELECT id FROM r WHERE x0 > 1", false),
             ("SELECT a FROM w LIMIT 1", false),
+            ("SELECT count(*) FROM w", false),
         ] {
             let run = |db: &mut ActorDb| {
                 if writes {
@@ -5061,5 +5073,57 @@ mod tests {
             assert_eq!(db.query(number, &[]).unwrap().values.len(), 2);
         }
         assert_eq!((known(&db, number), runs(&db, number)), (Some(true), 2));
+    }
+
+    /// SQLite prepares a statement again for the value of a bound `LIMIT`. Its
+    /// names are not charged twice then: a write that is saved by that time
+    /// would be told as refused, and come twice from a caller that repeats it.
+    #[test]
+    fn names_are_charged_once_when_sqlite_prepares_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::StorageConfig::new(dir.path());
+        config.max_result_bytes = 4096;
+        let mut db = open(config);
+        for sql in [
+            "CREATE TABLE src (a)",
+            "INSERT INTO src VALUES (1)",
+            "CREATE TABLE dst (a UNIQUE)",
+            "INSERT INTO dst VALUES (1)",
+            "CREATE TABLE log (a)",
+            "CREATE TRIGGER rec BEFORE INSERT ON dst BEGIN INSERT INTO log VALUES (new.a); END",
+        ] {
+            db.exec(sql, &[]).unwrap();
+        }
+        let name = "x".repeat(2500);
+        let one = [SqlValue::Integer(1)];
+        let logged = |db: &mut ActorDb| db.query("SELECT a FROM log", &[]).unwrap().values.len();
+        // No row comes back, and the trigger's write is saved.
+        let write = format!(
+            "INSERT OR IGNORE INTO dst SELECT a FROM src ORDER BY a LIMIT ?1 RETURNING a AS {name}"
+        );
+        for in_transaction in [false, true] {
+            let before = logged(&mut db);
+            if in_transaction {
+                db.exec("BEGIN", &[]).unwrap();
+            }
+            let rows = db.query(&write, &one).unwrap();
+            assert_eq!((rows.columns, rows.values.len()), (vec![name.clone()], 0));
+            if in_transaction {
+                db.exec("COMMIT", &[]).unwrap();
+            }
+            assert_eq!(logged(&mut db), before + 1);
+        }
+        // A read, with a row and without.
+        for (from, rows) in [("src", 1), ("src WHERE a > 1", 0)] {
+            let read = format!("SELECT a AS {name} FROM {from} ORDER BY a LIMIT ?1");
+            let got = db.query(&read, &one).unwrap();
+            assert_eq!((got.columns, got.values.len()), (vec![name.clone()], rows));
+        }
+        // And names that are too long are still refused before anything ran.
+        let long = write.replace(&name, &"x".repeat(5000));
+        let before = logged(&mut db);
+        let e = db.query(&long, &one).unwrap_err();
+        assert_eq!(e.kind, crate::SqlErrorKind::QuotaExceeded);
+        assert_eq!(logged(&mut db), before);
     }
 }

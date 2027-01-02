@@ -292,7 +292,8 @@ function safeInteger(cell: unknown): number | undefined {
   if (typeof s !== "string") return undefined;
   const n = +s;
   if (!(n >= -MAX_SAFE && n <= MAX_SAFE) || n % 1 !== 0 || `${n}` !== s) return undefined;
-  return Object.keys(cell as object).length === 1 ? n : undefined;
+  // Its own field and its only one: what every object inherits is no value.
+  return Object.hasOwn(cell as object, "integer") && Object.keys(cell as object).length === 1 ? n : undefined;
 }
 
 function decodeOutcome(j: unknown, rows: boolean): Outcome | undefined {

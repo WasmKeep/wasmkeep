@@ -89,7 +89,8 @@ function copyPairs(out: [string, string][], list: ReadonlyArray<readonly [string
 function addPairs(out: [string, string][], init: HeadersInit | undefined): void {
   if (init === undefined || init === null) return;
   if (init instanceof HeaderList) {
-    copyPairs(out, (init as unknown as { list: [string, string][] }).list);
+    // A subclass may have its own say of what is in it.
+    copyPairs(out, init.entries());
     return;
   }
   if (Array.isArray(init)) {
