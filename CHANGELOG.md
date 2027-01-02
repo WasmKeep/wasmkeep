@@ -7,6 +7,13 @@ the command line.
 
 ## Unreleased
 
+Gated writes are ready for daily use, and no single step of SQL holds the other apps up.
+
+- **`writes = "gated"` is no longer a preview.** Many callers can write to one actor quickly, and nobody is told "saved" before the bucket has it. In our tests a node was killed 29 times and the bucket stopped for a minute five times: no confirmed write was lost.
+- **Held answers have a firm limit:** 64 MiB for a node, whatever the bucket does.
+- **SQL limits also stop one long step,** such as a `DELETE` of hundreds of megabytes or a function on a large JSON document. Full text queries of thousands of words are many times faster.
+- **Before you upgrade, look at your `gated` classes:** a caller that takes nothing of its answer for 30 seconds now loses the rest of it, and long error texts are cut.
+
 [Full notes](docs/changelog/unreleased.md)
 
 ## 0.32

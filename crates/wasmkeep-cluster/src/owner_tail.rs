@@ -103,7 +103,7 @@ impl Kept {
     #[must_use]
     pub fn all_landed(&self) -> Self {
         Self {
-            tail: self.tail.clone(),
+            tail: self.tail,
             life: self.life.clone(),
             landed: self.entries.last().map(|a| a.segment.txid).or(self.landed),
             entries: Vec::new(),
@@ -201,7 +201,8 @@ mod tests {
         assert!(txids(none.above(at(4, 8))).is_empty());
         assert_eq!(none.above(at(4, 7)), Sealed::Behind);
         assert_eq!(none.above(at(3, 9)), Sealed::Behind);
-        let nothing_owed = kept(Some(5), 6..=5).all_landed();
+        let nothing_owed =
+            Kept::new(*none.tail(), "first".into(), Some(5), Vec::new()).all_landed();
         assert!(txids(nothing_owed.above(at(4, 5))).is_empty());
         assert_eq!(nothing_owed.above(at(4, 4)), Sealed::Behind);
     }
