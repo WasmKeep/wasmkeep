@@ -7,6 +7,7 @@ import re
 import sqlite3
 from pathlib import Path
 import sys
+import tomllib
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
@@ -14,11 +15,11 @@ from unittest.mock import Mock, call, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import measure_load
 from measure import collect, main, release, smoke_plan
-from measure_nodes import APP, GUESTS, Nodes, placed
-from measure_load import audit, cold, deliveries, drive, first_write
+from measure_nodes import APP, GUESTS, Nodes, Restate, placed
+from measure_load import Ingress, audit, cold, deliveries, drive, first_write
 from measure_table import FIELDS, SETTINGS, parse, schedule, table
 
-PINS = {p: "1.0.0" for p in ("wasmkeep", "workerd", "celld", "rivet")}
+PINS = {p: "1.0.0" for p in ("wasmkeep", "workerd", "celld", "rivet", "restate")}
 
 
 def fake(workload="room", failure=None, speed=300):
@@ -73,6 +74,35 @@ class Evidence(unittest.TestCase):
             self.assertIn("| wasmkeep-gated |", text)
             with self.assertRaises(ValueError):
                 parse(encode([r for r in rows if r["mode"] != "wasmkeep-gated"]))
+
+    def test_restate_rotates_only_where_supported(self):
+        for workload in ("counter", "failover", "room", "wake"):
+            rows, _ = parse(fake(workload))
+            runs = [r for r in rows if r["mode"].startswith("restate-")]
+            if workload in ("room", "wake"):
+                self.assertFalse(runs)
+                continue
+            mode = "restate-local" if workload == "counter" else "restate-cluster"
+            self.assertEqual({r["mode"] for r in runs}, {mode})
+            for case in {r["case"] for r in rows}:
+                slots = [r["position"] for r in runs if r["case"] == case]
+                self.assertEqual(len(slots), 5)
+                self.assertEqual(len(set(slots)), 5)
+            with self.assertRaises(ValueError):
+                parse(encode([r for r in rows if r not in runs]))
+        rows, _ = parse(fake("failover"))
+        for r in rows:
+            if r["mode"] == "restate-cluster":
+                r["version"] = "2.0.0"
+        with self.assertRaises(ValueError):
+            table([fake("counter"), fake("room"), encode(rows)])
+
+    def test_all_before_restate_still_uses_its_own_rotation(self):
+        paths = (Path(__file__).parent / "results").glob("*-c683dd6d03d6-measure-counter.csv")
+        path, = paths
+        rows, _ = parse(io.StringIO(path.read_text()))
+        self.assertIn("wasmkeep-gated", {r["mode"] for r in rows})
+        self.assertNotIn("restate-local", {r["mode"] for r in rows})
 
     def test_wrong_node_count_or_write_mode_invalidates_the_suite(self):
         for workload in ("room", "failover"):
@@ -262,6 +292,14 @@ class Evidence(unittest.TestCase):
 
 
 class Selection(unittest.TestCase):
+    def test_restate_smoke(self):
+        self.assertEqual(smoke_plan("restate", None, None), [
+            ("restate-local", "hot"), ("restate-local", "many"), ("restate-cluster", "failover")])
+        for case in ("room", "wake"):
+            self.assertEqual(smoke_plan("restate", None, [case]), [])
+            with self.assertRaises(ValueError):
+                list(schedule(case, ["restate-local"]))
+
     def test_gated_smoke_only_runs_the_requested_case(self):
         @asynccontextmanager
         async def bucket():
@@ -440,6 +478,67 @@ class Answers(unittest.TestCase):
             self.assertFalse(placed(dict(manifest, partitions=[dict(part, **{key: value})]), 3))
         replicas["disks"][1] = replicas["disks"][0]
         self.assertFalse(placed(manifest, 3))
+
+    def test_restate_calls_wait_for_the_ingress_reply(self):
+        port = Ingress(1234)
+        with patch("measure_load.HTTPConnection") as connect:
+            conn = connect.return_value
+            response = conn.getresponse.return_value
+            response.status = 200
+            response.read.side_effect = [b"1", b'"1 a0"']
+            self.assertEqual(first_write(port, "a0", []), ("a0", "a0", 1))
+            self.assertEqual(measure_load.get(port, "ledger/a0/export"), "1 a0")
+            headers = {"content-type": "application/json"}
+            self.assertEqual(conn.request.call_args_list, [
+                call("POST", "/ledger/a0/increment", '"a0"', headers),
+                call("POST", "/ledger/a0/read", "null", headers)])
+        with patch("measure_load.subprocess.check_output", return_value='20\n["a0","w0",4,"2"]\n') as run:
+            _, answers = drive("client", dict(actors=1, clients=1, seconds=1), port)
+            self.assertEqual(answers, {"w0": ("a0", "2")})
+            self.assertEqual(run.call_args.args[0][-3:], ["--restate", "--port", "1234"])
+
+    def test_restate_cluster_shares_metadata_and_snapshot_prefix(self):
+        nodes = Restate(Path("."), "restate-cluster", "failover", True,
+                        {"PATH": ""}, "s3://measure/trial")
+        nodes.ready = Mock(side_effect=lambda pair: pair)
+        nodes.register = Mock()
+        with (patch("measure_nodes.free_port", side_effect=range(100, 110)),
+              patch.object(Path, "mkdir"), patch.object(Path, "write_text") as config,
+              patch("measure_nodes.subprocess.Popen") as launch):
+            nodes.start()
+        self.assertEqual(launch.call_count, 4)
+        self.assertEqual(len(nodes.join_pair()), 2)
+        self.assertEqual(config.call_count, 3)
+        for i, saved in enumerate(config.call_args_list):
+            data = tomllib.loads(saved.args[0])
+            self.assertEqual(data["auto-provision"], i == 0)
+            self.assertEqual(data["default-replication"], 2)
+            self.assertEqual(data["metadata-client"]["addresses"],
+                             [f"http://127.0.0.1:{p}" for p in range(100, 103)])
+            self.assertEqual(data["worker"]["snapshots"]["destination"], nodes.bucket)
+            env = launch.call_args_list[i].kwargs["env"]
+            self.assertEqual(env["RESTATE_DISABLE_TELEMETRY"], "true")
+            self.assertEqual(env["RESTATE_BIND_IP"], "127.0.0.1")
+            for service in ("ADMIN", "INGRESS"):
+                self.assertTrue(env[f"RESTATE_{service}__BIND_ADDRESS"].startswith("127.0.0.1:"))
+
+    def test_restate_seeds_only_keys_run_by_the_victim(self):
+        nodes = Restate(Path("."), "restate-cluster", "failover", True, {}, "s3://measure/trial")
+        nodes.metrics, nodes.peers = [123], []
+        def page(n):
+            return 200, (f'restate_invoker_invocation_tasks_total{{status="completed",partition_id="1"}} {n}\n'
+                         f'restate_invoker_invocation_tasks_total{{status="started",partition_id="1"}} {n}\n')
+        with patch("measure_nodes.ask", side_effect=map(page, [1, 1, 1, 2])), patch(
+                "measure_nodes.get", return_value=""):
+            self.assertEqual(nodes.owned_names(Ingress(1234), 1), ["a1"])
+
+    def test_restate_rejects_a_move_before_the_kill(self):
+        nodes = Mock()
+        nodes.completed.side_effect = [10, 12]
+        with (patch("measure_load.get", return_value="1 a0"), patch("measure_load.write", return_value=2),
+              self.assertRaisesRegex(ValueError, "wrong owner")):
+            measure_load.failover(SimpleNamespace(map=map), nodes, [Ingress(1), Ingress(2)], [("a0", "a0", 1)])
+        nodes.kill_owner.assert_not_called()
 
     def test_rivet_uses_the_same_counter_sql(self):
         def statements(path):

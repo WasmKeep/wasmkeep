@@ -42,6 +42,8 @@ def enabled(mode):
 
 
 def systems_for(workload):
+    if workload in ("hot", "many", "counter"):
+        return SETTINGS["standard"] + SETTINGS["counter_extra"]
     return SETTINGS["failover" if workload == "failover" else "standard"]
 
 
@@ -62,13 +64,13 @@ def schedule(workload, systems=None):
                 yield case, r + 1, pos, mode
 
 
-def record(workload, slot, versions, commit, machine, systems=None, *, legacy=False):
+def record(workload, slot, versions, commit, machine, systems=None, *, legacy=False, rotation="all-v2"):
     case, repeat, position, mode = slot
     settings = dict(SETTINGS["load"][case], profile=SETTINGS["profiles"][mode],
                     nodes=3 if case == "failover" else 1)
     if not legacy:
         # Declare the selection so a truncated suite cannot pass as a smaller run.
-        settings["systems"] = sorted(systems) if systems else "all"
+        settings["systems"] = sorted(systems) if systems else rotation
         if mode in WRITES:
             settings["writes"] = WRITES[mode]
     if case == "wake":
@@ -95,8 +97,11 @@ def parse(stream):
     selection = settings.get("systems")
     if selection is None:
         # Before system selection, every run used the full rotation without gated.
-        systems = [m for m in systems_for(workload) if m != "wasmkeep-gated"]
+        systems = [m for m in systems_for(workload) if m != "wasmkeep-gated" and not m.startswith("restate-")]
     elif selection == "all":
+        # The first selectable rotation predates Restate.
+        systems = [m for m in systems_for(workload) if not m.startswith("restate-")]
+    elif selection == "all-v2":
         systems = None
     else:
         require(isinstance(selection, list) and all(isinstance(m, str) for m in selection),
@@ -109,7 +114,9 @@ def parse(stream):
         version = row["version"]
         require(re.fullmatch(r"\d+\.\d+\.\d+", version), "bad version")
         versions.setdefault(product, version)
-        expected = record(workload, slot, versions, commit, machine, systems, legacy=selection is None)
+        expected = record(workload, slot, versions, commit, machine,
+                          systems if isinstance(selection, list) else None,
+                          legacy=selection is None, rotation=selection)
         status = row["status"]
         measured = status in ("ok", LIMITED)
         keys = set()
@@ -146,8 +153,13 @@ def table(streams):
     groups = defaultdict(list)
     seen = set()
     metadata = None
+    pins = {}
     for stream in streams:
-        rows, meta = parse(stream)
+        rows, (commit, machine, versions, selection) = parse(stream)
+        meta = commit, machine, selection
+        # Some products only take part in a subset of workloads.
+        for product, version in versions.items():
+            require(pins.setdefault(product, version) == version, "mixed versions")
         workload = rows[0]["workload"]
         require(workload not in seen and (not metadata or metadata == meta), "mixed or repeated suite")
         metadata = meta
@@ -155,7 +167,7 @@ def table(streams):
         for row in rows:
             groups[row["case"], row["mode"]].append(row)
     require(metadata, "no runs")
-    commit, machine, _, selection = metadata
+    commit, machine, selection = metadata
     lines = [f"Commit `{commit}` on {machine}. Median [min, max] over {SETTINGS['rounds']} runs.", "",
              "| Workload | Mode | Version | What is saved | Requests/s | p50 ms | p99 ms | Time ms | First writes refused | Check |",
              "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]

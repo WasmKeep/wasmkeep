@@ -29,7 +29,9 @@
     "celld-bucket": "Bucket holds the write before reply",
     "celld-fleet": "Every follower disk or bucket before reply, whichever comes first",
     "rivet-local": "SQLite on one engine with file system storage",
-    "rivet-bucket": "SQLite on three engines. Majority of volume holders on disk"
+    "rivet-bucket": "SQLite on three engines. Majority of volume holders on disk",
+    "restate-local": "One log server with WAL fsync",
+    "restate-cluster": "Replicated log on two of three servers with WAL fsync"
   },
   "profiles": {
     "wasmkeep-local": "exec-durable, standalone",
@@ -40,9 +42,12 @@
     "celld-bucket": "SQLite Durable Objects, CELLD_DURABILITY=bucket",
     "celld-fleet": "SQLite Durable Objects, CELLD_DURABILITY=fleet",
     "rivet-local": "One engine, auto_provision_partitions=1, SQLite, HTTP actions, room bridge",
-    "rivet-bucket": "Three engines, shared S3 prefix, one application per engine"
+    "rivet-bucket": "Three engines, shared S3 prefix, one application per engine",
+    "restate-local": "Virtual Objects, default replicated log, one server",
+    "restate-cluster": "Virtual Objects, default-replication=2, S3 snapshots"
   },
   "standard": ["wasmkeep-local", "workerd-local", "wasmkeep-gated", "celld-bucket", "rivet-local", "wasmkeep-bucket", "workerd-bucket"],
-  "failover": ["wasmkeep-bucket", "workerd-bucket", "celld-fleet", "wasmkeep-gated", "rivet-bucket", "celld-bucket"],
+  "counter_extra": ["restate-local"],
+  "failover": ["wasmkeep-bucket", "workerd-bucket", "celld-fleet", "wasmkeep-gated", "rivet-bucket", "celld-bucket", "restate-cluster"],
   "celld": "0.6.3"
 }

@@ -13,7 +13,7 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 
-from measure_load import Gateway, get, request, require, write
+from measure_load import Gateway, Ingress, get, post, request, require, write
 from restart import ask, free_port
 
 HERE = Path(__file__).resolve().parent
@@ -35,6 +35,10 @@ def engine():
     return HERE / "rivet/node_modules/@rivetkit/engine-cli-linux-x64-musl/rivet-engine"
 
 
+def restate():
+    return HERE / "restate/node_modules/@restatedev/restate-server-linux-x64/bin/restate-server"
+
+
 def celld():
     return ROOT / "target/celld" / ("v" + SETTINGS["celld"]) / "celld"
 
@@ -54,6 +58,11 @@ def versions(smoke, products):
                 and re.fullmatch(r"\d+\.\d+\.\d+", pin), "check package pins")
         return pin
 
+    if "restate" in products:
+        result["restate"] = installed("restate", "@restatedev/restate-server")
+        installed("restate", "@restatedev/restate-sdk")
+        require(subprocess.check_output([restate(), "--version"], text=True).strip()
+                == "restate-server " + result["restate"], "wrong server")
     if "rivet" in products:
         result["rivet"] = installed("rivet", "rivetkit")
         installed("rivet", "ws")
@@ -127,7 +136,7 @@ class Nodes:
         self.metrics = []
         self.guest = "room" if case == "room" else "ledger"
         self.key = secrets.token_hex(32)
-        self.idle = SETTINGS["wake_options"][mode.split("-")[0]]
+        self.idle = SETTINGS["wake_options"][mode.split("-")[0]] if case == "wake" else None
         if mode.startswith("celld"):
             project = root / "project"
             project.mkdir()
@@ -358,7 +367,10 @@ class Nodes:
         return self.ready(pair)
 
     def kill_owner(self):
-        victims = self.children[:1] + self.apps[:1]
+        # Restate's shared HTTP/2 endpoint runs outside the server cluster.
+        victims = self.children[:1]
+        if self.mode != "restate-cluster":
+            victims += self.apps[:1]
         require(all(p.poll() is None for p in victims), "victim exited")
         start = time.monotonic_ns()
         for p in victims:
@@ -381,6 +393,7 @@ class Nodes:
         pair = (port, child)
         if isinstance(port, Gateway):
             self.placement()
+        if isinstance(port, (Gateway, Ingress)):
             pair = self.application(pair)
         self.ready(pair)
         require(get(port, "ledger/check/export") == "1 disk", "lost acknowledged write")
@@ -397,6 +410,92 @@ class Nodes:
             self.check_cluster(deployed=True)
             return [node[0] for node in pair]
         return [self.ready(node)[0] for node in pair]
+
+
+class Restate(Nodes):
+    # 1.8.2 --dump-config: bifrost.default-provider = "replicated",
+    # log-server.rocksdb-disable-wal-fsync = false. A reply waits for
+    # the log on one disk by default, or at least two with default-replication=2.
+    def start(self):
+        count = 3 if self.bucket else 1
+        self.metrics = [free_port() for _ in range(count)]
+        self.app_port = free_port()
+        pairs = []
+        for i, fabric in enumerate(self.metrics):
+            root = self.root / str(i)
+            root.mkdir()
+            port, admin = free_port(), free_port()
+            env = dict(self.env, HOME=str(root), RESTATE_DISABLE_TELEMETRY="true",
+                       RESTATE_NODE_NAME=f"n{i}", RESTATE_BIND_IP="127.0.0.1",
+                       RESTATE_ADVERTISED_HOST="127.0.0.1", RESTATE_BIND_PORT=str(fabric),
+                       RESTATE_ADMIN__BIND_ADDRESS=addr(admin),
+                       RESTATE_INGRESS__BIND_ADDRESS=addr(port))
+            cmd = [restate()]
+            if self.bucket:
+                addresses = ["http://" + addr(p) for p in self.metrics]
+                (root / "cluster.toml").write_text(
+                    f"auto-provision = {str(i == 0).lower()}\n"
+                    "default-replication = 2\n"
+                    f"metadata-client.addresses = {json.dumps(addresses)}\n"
+                    f"worker.snapshots.destination = {json.dumps(self.bucket)}\n")
+                cmd += ["-c", "cluster.toml"]
+            child = subprocess.Popen(cmd, cwd=root, env=env, stdout=NULL, stderr=NULL)
+            self.children.append(child)
+            pairs.append((Ingress(port), child))
+            if i == 0:
+                self.launch_env = env
+                self.admin = admin
+        pair = self.application(pairs[0])
+        self.register()
+        self.peers = [self.ready(peer) for peer in pairs[1:]]
+        return self.ready(pair)
+
+    def application(self, pair):
+        env = dict(PATH=self.env["PATH"], HOME=str(self.root), PORT=str(self.app_port))
+        self.apps.append(subprocess.Popen(["node", HERE / "restate/server.mjs"],
+                                          cwd=self.root, env=env, stdout=NULL, stderr=NULL))
+        return pair
+
+    def register(self):
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            require(all(c.poll() is None for c in self.children + self.apps), "server exited")
+            try:
+                if ask(self.admin, "GET", "health")[0] == 200:
+                    status, deployment = post(self.admin, "deployments",
+                                              {"uri": "http://" + addr(self.app_port)})
+                    if status in (200, 201):
+                        service, = deployment["services"]
+                        require(service["name"] == "ledger" and service["ty"] == "VirtualObject")
+                        return
+            except (OSError, HTTPException):
+                pass
+            time.sleep(.2)
+        raise ValueError("applications unavailable")
+
+    def join_pair(self):
+        return [node[0] for node in self.peers]
+
+    def completed(self):
+        status, page = ask(self.metrics[0], "GET", "metrics")
+        require(status == 200, "cluster not ready")
+        return sum(int(n) for n in re.findall(
+            r'^restate_invoker_invocation_tasks_total\{[^}]*status="completed"[^}]*\} (\d+)$',
+            page, re.M))
+
+    def owned_names(self, port, count):
+        # Leave partition placement at its default. Only seed keys whose
+        # read ran on the server we will kill.
+        names = []
+        for i in range(100 * count):
+            name = f"a{i}"
+            before = self.completed()
+            require(get(port, f"ledger/{name}/export") == "")
+            if self.completed() == before + 1:
+                names.append(name)
+                if len(names) == count:
+                    return names
+        raise ValueError("wrong owner")
 
 
 @contextmanager
@@ -420,11 +519,12 @@ def trial(mode, case, smoke=False, fixture=None):
         env.update(AWS_ENDPOINT_URL=env["AWS_ENDPOINT"], AWS_ALLOW_HTTP="true")
         bucket = "/".join((bucket.rstrip("/"), "measure-" + secrets.token_hex(12)))
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as tmp:
-        nodes = Nodes(Path(tmp), mode, case, smoke, env, bucket)
+        group = Restate if mode.startswith("restate-") else Nodes
+        nodes = group(Path(tmp), mode, case, smoke, env, bucket)
         try:
             yield nodes
             first = int(case == "failover")
-            live = nodes.children[first:] + nodes.apps[first:]
+            live = nodes.children[first:] + nodes.apps[0 if mode == "restate-cluster" else first:]
             require(all(p.poll() is None for p in live), "server exited")
         finally:
             for child in nodes.apps + nodes.children:
