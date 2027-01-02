@@ -264,6 +264,7 @@ impl App {
 pub(crate) mod apps;
 mod begun;
 mod edge;
+pub(crate) mod ending;
 pub use edge::{Edge, HttpPort};
 #[cfg(test)]
 mod front_limits_tests;

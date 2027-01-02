@@ -2095,6 +2095,9 @@ pub(crate) struct ActorHost {
     opening: Option<u64>,
     wasi: WasiCtx,
     http: WasiHttpCtx,
+    /// Sends the guest's outbound HTTP under the node's egress policy.
+    /// Before `table`, as in a front's host: dropped first.
+    egress: crate::egress::EgressHooks,
     table: ResourceTable,
     db: Option<ResidentDb>,
     /// Kept across a cancelled guest future; drained before event cleanup.
@@ -2119,8 +2122,6 @@ pub(crate) struct ActorHost {
     /// Replication, so `exec-durable` can wait for the bucket.
     replica: Option<SharedReplica>,
     replica_stop: Option<tokio::sync::watch::Receiver<Option<crate::replica::Stop>>>,
-    /// Sends the guest's outbound HTTP under the node's egress policy.
-    egress: crate::egress::EgressHooks,
     /// Where a call that runs the guest's SQL waits for a thread.
     sql_threads: crate::sql_threads::SqlThreads,
     /// The class's `env` values.

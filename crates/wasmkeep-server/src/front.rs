@@ -56,9 +56,11 @@ const BUSY_NODE: &str = "front busy: too many front calls waiting on this node";
 pub(crate) struct FrontHost {
     wasi: WasiCtx,
     http: WasiHttpCtx,
-    table: ResourceTable,
-    /// Outbound HTTP under the egress policy.
+    /// Outbound HTTP under the egress policy. Before `table`, as it is
+    /// dropped: a request still being sent is cut before its body, which the
+    /// table holds, closes and could pass for a whole one.
     egress: crate::egress::EgressHooks,
+    table: ResourceTable,
     /// The node's actors, which the front's calls reach; `None` on a node
     /// without actors (every call fails `invalid-address`).
     actors: Option<ActorService>,
@@ -1467,7 +1469,11 @@ impl HttpComponent {
                 strip_wasmkeep_headers(response.headers_mut());
                 // From here the instance's own end says how the request
                 // went: a cut while the body streams is not `ok`.
-                let Running { mut abort, sent } = running;
+                let Running {
+                    mut abort,
+                    answers,
+                    sent,
+                } = running;
                 let _ = sent.send(());
                 // The client has its whole answer once the declared length
                 // went out, or at once when the answer has no body: hyper
@@ -1492,6 +1498,7 @@ impl HttpComponent {
                         inner: body,
                         observe: Some(Box::new(observe)),
                         abort,
+                        run: answers,
                         left,
                     }
                     .boxed_unsync()
@@ -1575,16 +1582,21 @@ impl HttpComponent {
         // response, so it runs in its own task, which holds the slot for as
         // long as the instance lives.
         let wall = self.wall;
+        let (ending, answers) = crate::http::ending::Run::begins();
         let task = tokio::task::spawn(async move {
             trace
                 .run(async move {
                     let _slot = slot;
+                    // Dropped with this future, so before the store.
                     let run = async {
+                        let ending = ending;
                         let proxy = pre.instantiate_async(&mut store).await?;
                         proxy
                             .wasi_http_incoming_handler()
                             .call_handle(&mut store, req, out)
-                            .await
+                            .await?;
+                        ending.ended_well();
+                        Ok(())
                     };
                     // Past the wall the instance is dropped, which also ends a
                     // response still streaming.
@@ -1639,7 +1651,14 @@ impl HttpComponent {
         };
         // Every failure below is counted by the caller.
         match received {
-            Ok(Ok(response)) => Ok((response, Running { abort, sent })),
+            Ok(Ok(response)) => Ok((
+                answers.answer(response),
+                Running {
+                    abort,
+                    sent,
+                    answers,
+                },
+            )),
             Ok(Err(code)) => {
                 abort.silence();
                 Err(NoResponse(format!("guest answered an error: {code}")).into())
@@ -1814,6 +1833,7 @@ fn unavailable(text: &str) -> Response<HyperOutgoingBody> {
 /// dropped before the response ends.
 struct Running {
     abort: AbortOnDrop,
+    answers: crate::http::ending::Answers,
     sent: tokio::sync::oneshot::Sender<()>,
 }
 
@@ -1900,6 +1920,7 @@ struct Timed {
     inner: HyperOutgoingBody,
     observe: Option<Box<dyn FnOnce() + Send>>,
     abort: AbortOnDrop,
+    run: crate::http::ending::Answers,
     /// Bytes of the declared `Content-Length` not sent yet.
     left: Option<u64>,
 }
@@ -1933,6 +1954,8 @@ impl hyper::body::Body for Timed {
         let polled = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
         match polled {
             std::task::Poll::Ready(None) => self.ended(),
+            // The guest was stopped: its end is the request's outcome.
+            std::task::Poll::Ready(Some(Err(_))) if self.run.cut() => self.abort.disarm(),
             std::task::Poll::Ready(Some(Ok(frame))) => {
                 if frame.is_trailers() {
                     let frame = strip_wasmkeep_trailers(frame);

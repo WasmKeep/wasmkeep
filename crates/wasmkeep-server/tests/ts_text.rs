@@ -163,10 +163,11 @@ async fn starlingmonkey_encodes_and_decodes_as_the_standard_says() {
     the_engine_follows_the_standard("starlingmonkey").await;
 }
 
-/// Text in and out, with the default CPU budget: what the host receives is
-/// held to what Rust makes of the same text.
+/// Text in and out: what the host receives is held to what Rust makes of the
+/// same text.
 async fn text_crosses_unchanged(engine: &str) {
-    let (addr, _stop, _data) = serve(engine, None).await;
+    // The large answers take some 30 ms, more than the default on a slow machine.
+    let (addr, _stop, _data) = serve(engine, Some(Duration::from_secs(2))).await;
     let long = |s: &str| s.repeat(300 / s.len() + 1);
     let mut texts: Vec<String> = [
         "",

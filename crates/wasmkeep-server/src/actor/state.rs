@@ -1556,6 +1556,8 @@ impl ActorState {
         // otherwise its sender is dropped with the event, and the caller
         // learns why from what this returns (#814).
         let mut answered = false;
+        // Goes before the instance does, however the event ends.
+        let (run, answers) = crate::http::ending::Run::begins();
         let outcome = async {
             // `limit` may first wait for a batched replica's mutex. The
             // selected version must still hold when it polls the guest.
@@ -1578,7 +1580,7 @@ impl ActorState {
                 let mut result = match out_rx.await {
                     #[cfg(feature = "test-hooks")]
                     Ok(Ok(_)) if panic_after_guest => request_panic_for_tests(),
-                    Ok(Ok(response)) => Outcome::Served(response),
+                    Ok(Ok(response)) => Outcome::Served(answers.answer(response)),
                     Ok(Err(code)) => Outcome::Failed(format!("guest error code: {code:?}")),
                     Err(_) => return false,
                 };
@@ -1628,8 +1630,12 @@ impl ActorState {
                 (!answered).then_some(Ended::Cut(cut)),
             ),
         };
-        if let Err(e) = &result {
-            crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %crate::logging::text(e), "guest trapped; instance discarded");
+        match &result {
+            Ok(()) => run.ended_well(),
+            Err(e) => {
+                drop(run);
+                crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %crate::logging::text(e), "guest trapped; instance discarded");
+            }
         }
         // What the event had of its room and its answer does not need goes
         // back before anything is waited for (rule 5). The host's words for

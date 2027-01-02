@@ -27,6 +27,11 @@
 
 ### Fixed
 
+- **An answer that broke off could pass for a whole one.** When an actor or a front was
+  stopped in the middle of its answer (a trap, or its CPU or time limit), a client saw a
+  `200` that ended normally, and another actor's call gave it the part as the whole. Now
+  the connection breaks off, and the call fails. Answers with a `Content-Length` were
+  always seen as cut short by clients.
 - **A request that came just as a node stopped was told "it may have run", though it had
   not.** It now gets `503`, so a client can send it again.
 - **`wasmkeep new`: the TypeScript projects install without a security advisory** in one of
