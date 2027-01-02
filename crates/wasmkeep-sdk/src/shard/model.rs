@@ -437,6 +437,7 @@ struct Ctx<'w> {
     me: String,
     /// Reads of the checker and inits after a restart: no faults.
     quiet: bool,
+    lost_named: bool,
 }
 type Keys = BTreeSet<Vec<u8>>;
 type Given = BTreeMap<(Vec<u8>, u64), Told>;
@@ -766,6 +767,7 @@ impl World {
             w: self,
             me: me.to_owned(),
             quiet,
+            lost_named: false,
         }
     }
     fn tick(&self, me: &str) -> Result<(), String> {
@@ -1086,11 +1088,17 @@ impl World {
             let e = e.to_string();
             // With a gate, a callee that died says so in the host's words.
             let unknown = gated::enabled().then_some(gated::UNKNOWN);
+            let retry = ctx.lost_named
+                && e == "storage: lost"
+                && self.actors[name].borrow().restores > 0
+                && self.actors[name].borrow().alarm == Some(self.now.get() + 1_000)
+                && repairs::life_in(&self.bucket_of(name)).is_none();
             assert!(
-                ["killed", "still uploading", "timed out", "callee died"]
-                    .into_iter()
-                    .chain(unknown)
-                    .any(|w| e.contains(w)),
+                retry
+                    || ["killed", "still uploading", "timed out", "callee died"]
+                        .into_iter()
+                        .chain(unknown)
+                        .any(|w| e.contains(w)),
                 "{name}'s alarm failed: {e}"
             );
             let now = self.now.get();
@@ -1467,6 +1475,7 @@ impl Env for Ctx<'_> {
             }
             fate
         };
+        self.lost_named = matches!(fate, Fate::LostBefore) && to == KEEPER && op == "named";
         if !matches!(fate, Fate::LostBefore | Fate::Answer(..)) {
             self.w.check_send(&self.me, op);
         }

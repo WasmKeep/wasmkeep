@@ -52,9 +52,12 @@ fn seeds_from(from: u64, n: u64) -> std::ops::Range<u64> {
 ///   once it does, its old rows block the source with no line in the report.
 /// - 9100236: right. A source put back after its commit, while the copy of its target
 ///   was being emptied to be made again: no copy of the range is known to be whole.
-const FAILED: [u64; 14] = [
+/// - 9300187: a restored shard lost its first question to the keeper and set its alarm again.
+/// - 9400220: right. A target put back into its first copy, which an earlier change
+///   had ended long ago: old rows block the merge, and its own range is nobody's.
+const FAILED: [u64; 16] = [
     7_600_030, 7_600_377, 7_900_014, 7_600_012, 7_800_023, 7_800_139, 8_600_230, 8_600_127,
-    7_800_318, 8_100_034, 8_100_586, 8_300_065, 8_500_310, 9_100_236,
+    7_800_318, 8_100_034, 8_100_586, 8_300_065, 8_500_310, 9_100_236, 9_300_187, 9_400_220,
 ];
 /// Those, but in a run that names its own seeds.
 fn failed() -> impl Iterator<Item = u64> {
@@ -1325,6 +1328,8 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
     let (mut unborn, mut third_back) = (false, false);
     let mut third_unborn = false;
     let mut torn = None;
+    // The target's last restore put it into the copy of an earlier change.
+    let mut first_copy = false;
     let steps = if cut {
         rng.below(40)
     } else {
@@ -1462,6 +1467,7 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
                     let none = |c: &&Snapshot| op_in(c).is_none();
                     let to = all.iter().rposition(|c| none(&c)).unwrap_or(0);
                     w.put_back(&target, &all[to].clone());
+                    first_copy = false;
                     what += &format!(", target to {to}");
                 }
                 what
@@ -1470,7 +1476,10 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
                 t_left -= 1;
                 restored = true;
                 let to = drawn(&mut rng, &past[&target], w.change_row(&source));
-                w.put_back(&target, &past[&target][to].clone());
+                let copy = past[&target][to].clone();
+                let now = w.change_row(&source).and_then(|c| c.op);
+                first_copy = in_first_copy(&copy) && now.is_some() && op_in(&copy) != now;
+                w.put_back(&target, &copy);
                 format!("target put back to {to}")
             }
             7 if o_left > 0 && past[&third].len() > 1 => {
@@ -1773,7 +1782,8 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
             let put_back =
                 w.actors[&target].borrow().restores > frames[base].incarnations[&target].1;
             target_stopped =
-                stopped_at_target(report, story.source, story.target, third_unborn && put_back);
+                stopped_at_target(report, story.source, story.target, third_unborn && put_back)
+                    || first_copy && stopped_in_first_copy(report, story.source, story.target);
             torn_left = report.lines.iter().filter(|l| l.blocks()).eq(&torn);
         });
         trace.push(format!("{repaired} {}", show(&w)));
@@ -2317,6 +2327,38 @@ fn stopped_at_target(report: &Report, source: u64, target: u64, both_back: bool)
         })
 }
 
+/// A shard that was still receiving the first range it ever got.
+fn in_first_copy(copy: &Snapshot) -> bool {
+    let ranges = bucket_ranges(copy);
+    op_in(copy).is_some() && ranges.iter().all(|r| r.state == State::Incoming)
+}
+
+/// A target put back into that copy: its rows from then are aside and block the
+/// change, and the range that the copy was for, beside the change's, is nobody's.
+fn stopped_in_first_copy(report: &Report, source: u64, target: u64) -> bool {
+    let blocks: Vec<_> = report.lines.iter().filter(|l| l.blocks()).collect();
+    let change = report.shards[source as usize]
+        .as_ref()
+        .and_then(|v| v.change.as_ref());
+    let (Some(c), Some(map)) = (change, report.map.as_ref()) else {
+        return false;
+    };
+    let blocked = |l: &&Line| {
+        matches!(l, Line::Blocked { shard, op }
+        if *shard == target && Some(*op) == c.op)
+    };
+    let own = |l: &&Line| {
+        matches!(l, Line::Unserved { lo, hi }
+        if (*hi == Some(c.lo) || c.hi == Some(*lo))
+            && map.lookup(*lo).is_some_and(|e| e.target == shard(target)))
+    };
+    c.source
+        && c.peer == shard(target)
+        && blocks.len() == 2
+        && blocks.iter().any(blocked)
+        && blocks.iter().any(own)
+}
+
 /// Split twice, then merge 2 back into 1. The directory has committed
 /// the merge but the answer has not reached 2.
 fn merge_without_answer() -> (World, Frame, Frame) {
@@ -2355,6 +2397,51 @@ fn merge_without_answer() -> (World, Frame, Frame) {
     r.w.f.borrow_mut().script = None;
     assert_eq!(r.w.change_row(&source).unwrap().step, Step::Sealed);
     (r.w, before, middle)
+}
+
+/// 9400220: the target of a merge goes back into the copy of its first range.
+#[test]
+fn a_target_put_back_into_its_first_copy_blocks_and_leaves_its_range_unserved() {
+    let Copying { mut r, target, .. } = copying();
+    let first_copy = r.w.bucket_of(&target);
+    assert!(r.go(5000, 0));
+    let at = HALF + HALF / 4;
+    r.start(HALF, Kind::Split { at }).unwrap();
+    assert!(r.go(5000, 0));
+    assert!(in_first_copy(&first_copy));
+    assert!(!in_first_copy(&r.w.bucket_of(&target)));
+    let keep = directory::Keep::Left;
+    let source = r.start(at, Kind::Merge { keep }).unwrap();
+    faults_off_but(
+        &r.w,
+        Box::new(|_, _, op, _| {
+            if op == "open" {
+                Fate::LostAfter
+            } else {
+                Fate::Deliver
+            }
+        }),
+    );
+    until(&r.w, &source, "open", &|| {
+        r.w.change_row(&target)
+            .is_some_and(|c| c.step == Step::Open)
+    });
+    r.w.faults(false);
+    r.w.f.borrow_mut().script = None;
+    r.w.put_back(&target, &first_copy);
+    runs(&r.w, &target);
+    runs(&r.w, &source);
+    let report = super::repairs::repair_once(&r.w).unwrap();
+    let (lo, hi) = (HALF, Some(at));
+    assert!(report.lines.contains(&Line::Blocked { shard: 1, op: 3 }));
+    assert!(report.lines.contains(&Line::Unserved { lo, hi }));
+    assert!(stopped_in_first_copy(&report, 2, 1), "{:?}", report.lines);
+    let mut wrong = report;
+    wrong.lines.retain(|l| !matches!(l, Line::Unserved { .. }));
+    assert!(!stopped_in_first_copy(&wrong, 2, 1));
+    let (lo, hi) = (0, Some(HALF));
+    wrong.lines.push(Line::Unserved { lo, hi });
+    assert!(!stopped_in_first_copy(&wrong, 2, 1), "another shard's");
 }
 
 #[test]
@@ -2435,7 +2522,8 @@ fn a_merge_can_shorten_the_list_accepted_before_confirmation() {
 ///   knows. `docs/protocols/sharded-maps.md` has the case;
 /// - with the target put back, a range can be `lost`, or both copies aside;
 ///   `stale` too if it served the range before the change, and `blocked` if it
-///   keeps rows of it aside from there.
+///   keeps rows of it aside from there. Put back into the copy of its first range,
+///   in an earlier change, it is `blocked` and that range is nobody's too.
 ///
 /// `WASMKEEP_SHARD_SEEDS` runs more of each kind.
 ///
