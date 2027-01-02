@@ -453,7 +453,16 @@ async fn an_owner_that_lives_needs_no_witness_for_its_own_writes() {
     let page = metrics_page().await;
     assert_eq!(owner_tails(&page, "kept"), 1, "{page}");
     assert!(value(&page, "wasmkeep_witness_tails_total{outcome=\"kept\"}") >= 1);
-    assert_eq!(value(&page, "wasmkeep_owner_tails_bytes"), 0, "still kept");
+    nothing_kept().await;
+}
+
+/// What this process kept goes once no record asks for it: at the next look.
+async fn nothing_kept() {
+    let started = std::time::Instant::now();
+    while value(&metrics_page().await, "wasmkeep_owner_tails_bytes") > 0 {
+        assert!(started.elapsed() < OWED * 10, "still kept");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// The uploads fall behind, so a write that the witness holds waits for the bucket
@@ -579,6 +588,40 @@ async fn a_refused_write_on_the_witness_stays_out_once_the_owner_ran_without_it(
         !pointed,
         "the actor ran while its record pointed at the witness: {rec:?}"
     );
+}
+
+/// The same, and the bucket refuses the write of the record that comes before the
+/// actor runs, and the one that gives the actor up again. So the record still points at
+/// the dead witness. What the owner kept stands in for that witness at the next try too.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_whose_record_was_refused_still_needs_no_witness() {
+    if !over_tls() {
+        return;
+    }
+    let (t, _, _) = one_refused_write_left_on_the_witness(behind_after_a_second).await;
+    *t.flaky[0].anchors.lock().unwrap() = Some(Anchors::Refused);
+    t.flaky[0].fail_owner_releases.store(true, Ordering::SeqCst);
+    let addr = t.at("a").addr;
+    let tails = "wasmkeep_witness_tails_total{outcome=\"kept\"}";
+    let started = std::time::Instant::now();
+    loop {
+        let r = poll_get(addr, PATH).await;
+        assert_ne!(r.status, 200, "it ran before its record was written");
+        if value(&metrics_page().await, tails) > 0 {
+            break;
+        }
+        assert!(started.elapsed() < HOME, "never taken again: {}", r.body);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let rec = record(&t.shared).await.unwrap();
+    assert!(rec.carries(), "{rec:?}");
+    *t.flaky[0].anchors.lock().unwrap() = None;
+    t.flaky[0]
+        .fail_owner_releases
+        .store(false, Ordering::SeqCst);
+    let r = served_by(&t, "a", HOME).await;
+    assert_eq!(r.body.trim(), "2", "what was acknowledged, and no more");
+    assert!(!record(&t.shared).await.unwrap().carries());
 }
 
 /// The operator accepts the loss while the owner still has the writes: they are

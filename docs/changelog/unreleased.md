@@ -24,7 +24,8 @@
   caller is not in it, as in every class. A request now takes its room before it runs, and
   waits for it when the node is full. Before, these sizes only stopped the next event,
   so many actors with large answers could go far above them. Alarms and socket
-  messages no longer wait for that room.
+  messages take none of that room. They only wait if a request before them, to the same
+  actor, does.
 - **`wasmkeep_event_start_rule_wait_seconds` no longer counts the wait for that room.**
   Use `wasmkeep_gated_room_wait_seconds`.
 - The CPU and time limits of SQL now also stop a statement in the middle of one long
@@ -37,6 +38,9 @@
 
 ### Fixed
 
+- **Sharded maps (Rust SDK): a repair sends no copy to a shard that never opens it.** After
+  a restore had put the map's directory back to before a split or a merge, the rows could
+  be listed a second time, on a shard that the map does not name. No row was lost.
 - **An outbound HTTP call keeps an answer that comes with the end of the connection.** A
   server may answer before it has read the whole request and hang up. Now and then the
   guest was then told `HttpProtocolError`, although the answer had arrived.

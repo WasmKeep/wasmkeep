@@ -315,7 +315,8 @@ Your code does not need a rebuild, but check these:
 Behind a slow bucket, answers queue. A node holds at most 64 MiB of them, and for
 one actor at most 4 MiB and 1,024 answers. When that is full, the next request
 waits before it runs, and large headers wait where you set the answer. Alarms and
-socket messages do not wait for this room.
+socket messages take none of this room. They only wait if a request before them, to
+the same actor, does.
 [Metrics](../reference/metrics.md#gated-writes) show the queue.
 
 ## Peer-held writes

@@ -159,6 +159,13 @@ impl Looks {
         }
     }
 
+    /// Has `tenure`, which was looked at, looked at again after `wait`.
+    fn once_more(&mut self, tenure: &Quiet, wait: Duration) {
+        if let Some(look) = self.0.get_mut(&tenure.key()) {
+            look.at = Some(Instant::now() + wait);
+        }
+    }
+
     /// How long the tenure is owed whose tries have failed for longest.
     fn oldest(&self) -> Option<Duration> {
         self.0
@@ -358,6 +365,12 @@ fn own_found(
     after: Duration,
 ) {
     looks.note(tenure, &found, after);
+    // If its witness may hold a refused write too, the copy is kept until the record
+    // lets go of that witness (`Replica::restore_activation`): looked at once more, to
+    // forget it then. One that is forgotten already is not looked at again.
+    if matches!(found, Found::Home) {
+        looks.once_more(tenure, after);
+    }
     // At an even pace while somebody may be asking: a try can lose to a node that
     // has no copy more than once.
     if entry.since.elapsed() < LATE {

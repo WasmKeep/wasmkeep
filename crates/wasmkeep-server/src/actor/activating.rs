@@ -105,6 +105,9 @@ impl tenure::Activating for Starting<'_> {
         crate::metrics::anchored(&actor.app_labels, outcome);
         match &anchored {
             Ok(()) => {
+                // The record asks for no tail any more, so nothing of an earlier hold
+                // is owed from here (`Replica::restore_activation` left it for this).
+                cluster.owner_tails.forget(&actor.address);
                 tracing::info!(app = %crate::logging::named(&actor.app_name), actor = %crate::logging::actor(&actor.address), "wrote the actor's ownership record again before it runs: a hold before this one was lost, and an upload of it may still land, or its witness may hold a write that was never acknowledged");
             }
             Err(why) => {

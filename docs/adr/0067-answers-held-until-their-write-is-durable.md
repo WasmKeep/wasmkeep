@@ -834,7 +834,8 @@ answers `429` after 1,024 events. The other three differ in what a busy node pay
    is counted in the actor's gate (4 MiB, 1,024 answers) and in the process (64 MiB), in both or in neither.
 2. **A place.** An event that can answer (a request, a call) takes 4 KiB before it starts: enough for a small
    answer, or for the host's words if it fails. Without room it waits there, in its actor's queue, before any of
-   its code ran. Events that answer nobody (an alarm, a socket's message) take nothing and do not wait.
+   its code ran. Events that answer nobody (an alarm, a socket's message) take nothing. They wait only behind a request of the
+   same actor that waits, since an actor runs its events in order.
 3. **A head larger than its place** takes the difference if it is free. If not, the event gives its place back and
    waits for the whole head, in `response-outparam.set`.
 4. **A frame of the body** is read only into room that the answer has, or that is free at that moment: 32 KiB at a
@@ -928,7 +929,7 @@ No new status. Lack of room never makes an answer "unknown", and never runs an e
 ### What changes for an app
 
 - Nothing to set, and no stored form changes. The limits of the guide are now true.
-- An alarm and a socket's message no longer wait behind held answers.
+- An alarm and a socket's message no longer wait for room themselves, only behind a request of the same actor that does.
 - A head of more than 4 KiB can wait in `response-outparam.set` while the room is full. That counts against the
   event's time.
 - A body written after `delete-self` must fit at once, and in 1 MiB. Today it stands until the time limit.

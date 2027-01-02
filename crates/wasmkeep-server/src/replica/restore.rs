@@ -1138,7 +1138,10 @@ impl Replica {
             ReplicaError::from(e)
         })?;
         let mut replica = restored.actor;
-        if restored.tail_resolved {
+        // Kept while the record is still to let go of the tail (below): if that write
+        // fails, the next hold meets the same silent witness. Once it is written, the
+        // activation forgets it.
+        if restored.tail_resolved && !on.record_first {
             cluster.owner_tails.forget(address);
         }
         // Nor where its witness may hold a write that it did not restore (ADR 0046): the
