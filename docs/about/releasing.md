@@ -91,7 +91,7 @@ patch.
    and opens a **draft**;
 5. checks the signature of `SHA256SUMS` with cosign, and that the draft has
    every file with its digest and nothing else;
-6. publishes the draft as a pre-release. That starts `publish.yml`. It prints
+6. publishes the draft, as "Latest" if no higher version is out. That starts `publish.yml`. It prints
    that run and stops.
 
 **Never move or delete a tag.** The Go proxy and the registries keep what they
