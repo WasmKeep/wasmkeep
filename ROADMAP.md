@@ -6,10 +6,10 @@ production**. This page gives priorities, not dates.
 
 ## Now
 
-**[0.33.0](CHANGELOG.md)** is the latest release, one of more than 60 since
-November 2026. Many callers can write to one actor quickly with
-[`writes = "gated"`](docs/build/what-saved-means.md#gated-writes), now ready for
-daily use. And no single step of SQL holds the other apps of a server up.
+**[0.34.0](CHANGELOG.md)** is the latest release, one of more than 60 since
+November 2026. It costs less for each request: 7 to 21 % less CPU for actors in
+Rust, and TypeScript actors that read lists need about half. TypeScript actors
+also take about 40 % less memory.
 
 ## The way to 1.0
 
