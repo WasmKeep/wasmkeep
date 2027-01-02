@@ -124,6 +124,23 @@ loss](../operate/cluster-operations.md#an-actor-that-waits-for-its-witness).
 back a version. The [criteria](../../bench/results/2027-01-01-v0.32.0-kill-test/gates.md) were
 written before the tests ran.
 
+## Why these three
+
+workerd, Rivet and celld do the same job as WasmKeep: small stateful objects with
+a database each, on your own servers. So one counter and one chat room can be
+written the same way in all of them.
+
+We have not measured these:
+
+- **Cloudflare's own network.** It is far from our machine: we would measure the
+  distance.
+- **Orleans and Dapr** keep their state in a database that you choose. The result
+  would depend on that database.
+- **Temporal, Restate and Golem** are built for long tasks in many steps first.
+  Restate's keyed objects come close to an actor, and would be a fair addition.
+
+The [website](https://wasmkeep.dev/compare/) says when to pick which.
+
 ## Measure it yourself
 
 [bench/README.md](../../bench/README.md#release-comparison) has the commands,

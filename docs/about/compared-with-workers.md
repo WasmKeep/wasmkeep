@@ -27,7 +27,11 @@ which you can run yourself. Much of what makes Workers strong is the platform.
 - **More languages.** Actors are WebAssembly components: Rust, TypeScript,
   Python, C, Zig and Go. What each SDK can do [varies](../build/languages.md).
   On Workers, languages other than JavaScript run inside a JavaScript isolate.
-- **Many actors that write at once.** See the numbers below.
+- **Many actors on one server.** Eight clients wrote to 1,000 actors: WasmKeep
+  took 54,831 writes per second in Rust and 24,803 in TypeScript, workerd
+  11,604. It spread over the cores, where one workerd process kept to about one.
+  With every write safe in a bucket, it was ahead for 100 actors too. See [the
+  numbers](#the-numbers).
 - **Your data and your bill.** SQLite files in a [documented
   format](../adr/0007-replication-protocol.md), in a bucket that you own. No
   WasmKeep fee: you pay your provider for servers, storage, requests and
@@ -44,13 +48,9 @@ between nodes by default, and moves actors by hand or by load.
 
 ## Where Workers is the better choice
 
-- **JavaScript-heavy code.** V8 compiles JavaScript. WasmKeep runs
-  TypeScript on QuickJS, an interpreter, by default. In the [counter test](../../bench/results/2027-01-01-c683dd6d0.csv)
-  (WasmKeep 0.32.0 (`c683dd6d0`), 2027-01-01), eight clients wrote to
-  1,000 actors. workerd 1.20261227.1 used 84.66 µs of server CPU per
-  write. WasmKeep used 315.93 µs with TypeScript (3.73 times as much)
-  and 137.49 µs with Rust (1.62 times as much). With Rust it still answered
-  sooner: a write took 85 µs in the median, and 124 µs on workerd.
+- **Heavy JavaScript, and CPU per write.** V8 compiles JavaScript. WasmKeep runs
+  TypeScript on QuickJS, an interpreter, by default. For one write, workerd used
+  85 µs of CPU, WasmKeep 137 µs in Rust and 316 µs in TypeScript.
 - **Maturity.** Years in production, a hardened sandbox, web-standard APIs, npm
   and good tools.
 - **Several things at once in one request.** A WasmKeep handler waits for each
@@ -61,9 +61,12 @@ between nodes by default, and moves actors by hand or by load.
   each customer yet ([security](../reference/security.md)).
 - **The platform around it.** A global network, and managed key-value, queues,
   SQL and object storage.
-- **One very busy actor, with the defaults.** workerd's cluster confirmed four
-  times as many writes of a single actor. With [`gated`
-  writes](../build/what-saved-means.md#gated-writes), a setting of each class, the two are equal.
+- **Waking an actor that keeps its data in a bucket.** workerd's cluster took
+  1.5 ms, WasmKeep 14 ms.
+
+One very busy actor is a draw, with [`gated`
+writes](../build/what-saved-means.md#gated-writes), a setting of each class.
+Without it, workerd's cluster confirmed four times as many.
 
 ## The numbers
 
@@ -75,16 +78,28 @@ row in which one is killed.
 
 | | WasmKeep | workerd |
 | --- | --- | --- |
-| **Each write safe in a bucket** | | experimental cluster |
-| Writes per second, 100 actors | **1,107** | 1,005 |
-| Writes per second, one actor | 205 | **818** |
-| The same, with `gated` writes | **841** | 818 |
-| First read of an actor that slept, median | 14.5 ms | **1.5 ms** |
+| **Each write safe in a bucket** | `gated` writes | experimental cluster |
+| Writes per second, 100 actors | **1,115** | 1,005 |
+| Writes per second, one actor | **841** | 818 |
+| The same, without `gated` | 205 | **818** |
+| First read of an actor that slept, median | 14.2 ms | **1.5 ms** |
 | Server killed, until its last actor takes writes again | **15.5 s** | 22.6 s |
-| **On its own disk, no bucket** | | |
+| **On its own disk, each write flushed** | | |
 | Writes per second, 100 actors | **1,005** | 272 |
 | Writes per second, one actor | 232 | **257** |
 | First read of an actor that slept, median | **0.8 ms** | 2.1 ms |
+| **On its own disk, no flush for each write** | Rust | JavaScript |
+| Writes per second, 1,000 actors | **54,831** | 11,604 |
+| One write, median | **85 µs** | 124 µs |
+| One read, median | **77 µs** | 107 µs |
+| CPU for one write | 137 µs | **85 µs** |
+| Memory for each actor | 261 KB | 250 KB |
+
+The one-actor rows are draws: the rounds of the two overlap, but for the row
+without `gated`. The last five rows are one run of [another
+test](measurements.md#the-same-counter-in-every-language), [the same counter in
+both](../../bench/results/2027-01-01-c683dd6d0.csv), where TypeScript on
+WasmKeep is as well: 24,803 writes per second, 191 µs, 190 µs, 316 µs and 1.2 MB.
 
 These are numbers of workerd on our machine, not of Cloudflare's network.
 
