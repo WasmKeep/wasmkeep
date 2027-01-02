@@ -273,9 +273,9 @@ measures times. It never runs in CI.
 
 ```bash
 # Before the version bump
-MIXED_VERSION_NEW_VERSION=0.33.0 ./scripts/mixed-version.sh v0.32.1
-# Once the checkout reports 0.33.0
-./scripts/mixed-version.sh v0.32.1
+MIXED_VERSION_NEW_VERSION=0.34.0 ./scripts/mixed-version.sh v0.33.0
+# Once the checkout reports 0.34.0
+./scripts/mixed-version.sh v0.33.0
 ```
 
 It exits 1 if any check failed, and writes `target/mixed-version/report.txt`,
@@ -285,7 +285,7 @@ with a table of passes, failures and times.
   `OLD_SHA256`. It must be the last of its minor version, and one minor version
   behind at most.
 - `MIXED_VERSION_NEW_VERSION` makes a test build that reports
-  `0.33.0+test.<commit>`. It is never released: `release.yml` stops if a binary
+  `0.34.0+test.<commit>`. It is never released: `release.yml` stops if a binary
   or image says `+test`.
 - For the old release's guest sources, `MIXED_VERSION_OLD_SRC` names a new
   directory outside the checkout, or one that the script completed earlier.
@@ -320,18 +320,18 @@ the release**: correct it on `main` first.
 ### An upgrade with every node stopped
 
 A stopped cluster may skip minor versions. **All four runs must pass before a
-minor release.** The first, 0.32 to 0.33, starts with a gated class and runs
-0.32 again before finalizing.
+minor release.** The first, 0.33 to 0.34, starts with a gated class and runs
+0.33 again before finalizing.
 
 ```bash
-MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.33.0 ./scripts/mixed-version.sh v0.32.1
-MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.33.0 ./scripts/mixed-version.sh v0.31.1
-MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.33.0 ./scripts/mixed-version.sh v0.19.1
-MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.33.0 MIXED_VERSION_THROUGH=v0.32.1 \
-  ./scripts/mixed-version.sh v0.31.1
+MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.34.0 ./scripts/mixed-version.sh v0.33.0
+MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.34.0 ./scripts/mixed-version.sh v0.32.1
+MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.34.0 ./scripts/mixed-version.sh v0.19.1
+MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.34.0 MIXED_VERSION_THROUGH=v0.33.0 \
+  ./scripts/mixed-version.sh v0.32.1
 ```
 
-Once the checkout reports 0.33.0, leave out `MIXED_VERSION_NEW_VERSION`.
+Once the checkout reports 0.34.0, leave out `MIXED_VERSION_NEW_VERSION`.
 `MIXED_VERSION_THROUGH` is a pinned release between the two.
 
 Each run writes every kind of state with the old release, stops the nodes,

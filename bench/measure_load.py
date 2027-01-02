@@ -23,7 +23,30 @@ class Gateway:
     token: str = field(repr=False)
 
 
+@dataclass(frozen=True)
+class Ingress:
+    port: int
+
+
+def post(port, path, data):
+    conn = HTTPConnection("127.0.0.1", port, timeout=30)
+    try:
+        conn.request("POST", "/" + path, json.dumps(data), {"content-type": "application/json"})
+        response = conn.getresponse()
+        body = response.read()
+        return response.status, json.loads(body) if 200 <= response.status < 300 else None
+    finally:
+        conn.close()
+
+
 def request(port, path, method="GET"):
+    if isinstance(port, Ingress):
+        _, actor, action = path.split("/")
+        write = method == "POST"
+        handler = "increment" if write else "read"
+        status, answer = post(port.port, f"ledger/{actor}/{handler}",
+                              action.split("=")[1] if write else None)
+        return status, str(answer).strip()
     if not isinstance(port, Gateway):
         return ask(port, method, "actor/" + path)
     _, actor, action = path.split("/")
@@ -79,12 +102,16 @@ def audit(acks, bodies):
         require(rows == sorted(rows), "invalid ledger")
 
 
-def drive(binary, cfg, port=None, rivet=False):
+def drive(binary, cfg, port=None, rivet=False, restate=False):
     """No port starts an empty server in ledgerload. Nothing goes to disk."""
     args = [binary, "measure", "--clients", str(cfg["clients"]), "--actors", str(cfg["actors"])]
     if "seconds" in cfg:
         args += ["--seconds", str(cfg["seconds"])]
     env = {}
+    if isinstance(port, Ingress):
+        restate, port = True, port.port
+    if restate:
+        args.append("--restate")
     if isinstance(port, Gateway):
         rivet, env["RIVET_TOKEN"], port = True, port.token, port.port
     if rivet:
@@ -112,8 +139,10 @@ def drive(binary, cfg, port=None, rivet=False):
 
 
 def capacity(binary, cfg):
-    # Require headroom for both the plain and JSON request formats.
-    return min(drive(binary, cfg, rivet=rivet)[0]["rps"] for rivet in (False, True))
+    formats = [{}, {"rivet": True}]
+    if "seconds" in cfg:
+        formats.append({"restate": True})
+    return min(drive(binary, cfg, **fmt)[0]["rps"] for fmt in formats)
 
 
 def counter(pool, port, cfg, binary, refused):
@@ -177,12 +206,17 @@ def wake(pool, port, cfg, binary, refused):
 
 
 def failover(pool, nodes, peers, acks):
-    # Only the victim could run actors during seeding. Prove both survivors see its
-    # in-memory marks. A separate cluster or a new actor must fail here.
+    # Restate has no in-memory actor mark. Check the victim's invocation
+    # count instead, including the last writes through the peers.
+    restate = isinstance(peers[0], Ingress)
+    action = "export" if restate else "probe"
+    prefix = "" if restate else "warm\n"
+    if restate:
+        completed = nodes.completed()
     names = [a for a, _, _ in acks]
     for port in peers:
         for a in names:
-            require(get(port, f"ledger/{a}/probe") == f"warm\n1 {a}", "wrong owner")
+            require(get(port, f"ledger/{a}/{action}") == f"{prefix}1 {a}", "wrong owner")
 
     # The seed gave the victim sole ownership. These are the writes that
     # exercise the three-node acknowledgement policy, right up to the kill.
@@ -192,6 +226,8 @@ def failover(pool, nodes, peers, acks):
         return a, token, write(peers[i % len(peers)], a, token)
 
     acks.extend(pool.map(before, range(len(names))))
+    if restate:
+        require(nodes.completed() == completed + (len(peers) + 1) * len(names), "wrong owner")
     start = nodes.kill_owner()
 
     def recover(i):
@@ -199,11 +235,11 @@ def failover(pool, nodes, peers, acks):
         while time.monotonic_ns() - start < 120_000_000_000:
             port = peers[i % len(peers)]
             try:
-                status, body = request(port, f"ledger/{a}/probe")
+                status, body = request(port, f"ledger/{a}/{action}")
             except (OSError, HTTPException):
                 status = 0
             if status == 200:
-                return a, cold(body), time.monotonic_ns() - start
+                return a, body if restate else cold(body), time.monotonic_ns() - start
             i += 1
             time.sleep(.1)
         raise ValueError("takeover timed out")
@@ -276,6 +312,10 @@ def run(case, cfg, nodes, refused):
         if case == "wake":
             return wake(pool, port, cfg, nodes.bin / "ledgerload", refused)
         require(case == "failover")
-        acks = seed(pool, port, cfg["actors"], refused)
+        if isinstance(port, Ingress):
+            names = nodes.owned_names(port, cfg["actors"])
+            acks = list(pool.map(lambda a: first_write(port, a, refused), names))
+        else:
+            acks = seed(pool, port, cfg["actors"], refused)
         peers = nodes.join_pair()
         return dict(ns=failover(pool, nodes, peers, acks))

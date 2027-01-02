@@ -145,7 +145,7 @@ def main():
     parser.add_argument("files", nargs="*", type=Path)
     parser.add_argument("--machine", choices=MACHINES)
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--product", choices=["wasmkeep", "workerd", "celld", "rivet"])
+    selection.add_argument("--product", choices=["wasmkeep", "workerd", "celld", "rivet", "restate"])
     selection.add_argument("--system", action="append", choices=SETTINGS["modes"],
                            help="run only this system (repeatable)")
     parser.add_argument("--case", action="append", choices=SETTINGS["smoke"],

@@ -148,3 +148,62 @@ fn row_limit_keeps_the_next_position() {
     assert_eq!(history.steps[&1024].name, "approved");
     assert!(READS.get() <= 4);
 }
+
+#[test]
+fn finished_positions_replay_without_reading_the_clock() {
+    init().unwrap();
+    create(vec![], 1_000).unwrap();
+    let attempts = Cell::new(0);
+    let workflow = |wf: &mut Run, _: &[u8]| {
+        let start = db::NOW.get();
+        db::CLOCK_READS.set(0);
+        for n in 0..32u64 {
+            assert_eq!(
+                wf.step("x", || {
+                    db::NOW.set(db::NOW.get() + 1);
+                    Ok(n)
+                })?,
+                n
+            );
+        }
+        assert_eq!(db::CLOCK_READS.get(), if start == 1_000 { 32 } else { 0 });
+        wf.sleep("pause", 100)?;
+        assert_eq!(wf.wait_for_event("answer", 50)?, None);
+        if start > 1_182 {
+            assert_eq!(db::CLOCK_READS.get(), 0);
+        }
+        wf.step("retry", || {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 {
+                assert_eq!(db::get_alarm(), Some(2_182));
+                db::NOW.set(1_200);
+                return Err("again".into());
+            }
+            Ok(())
+        })?;
+        Ok(vec![])
+    };
+    for (now, wake) in [
+        (1_000, 1_132),
+        (1_131, 1_132),
+        (1_132, 1_182),
+        (1_182, 2_200),
+        (2_199, 2_200),
+    ] {
+        db::NOW.set(now);
+        run(&Config::new(), workflow).unwrap();
+        assert_eq!(db::get_alarm(), Some(wake));
+    }
+    db::NOW.set(2_200);
+    run(&Config::new(), workflow).unwrap();
+    let rows = db::query(
+        "SELECT next_attempt_at FROM wasmkeep_wf_step ORDER BY pos",
+        &[],
+    )
+    .unwrap();
+    for (n, row) in rows.values[..32].iter().enumerate() {
+        assert_eq!(int(&row[0]), 2_000 + n as i64);
+    }
+    assert_eq!(attempts.get(), 2);
+    assert_eq!(load().unwrap().unwrap().status, State::Completed);
+}

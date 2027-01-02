@@ -20,15 +20,16 @@ use wasmkeep_sdk::{
     Actor, Message, SqlError, Value, actors, env, now_ms, params, storage, websockets,
 };
 
-const HISTORY: i64 = 20;
 const KEEP: i64 = 100;
 
 struct ChatRoom;
 
-fn recent(limit: i64) -> Vec<String> {
+/// The last 20 messages. The number is in the text: SQLite plans a query
+/// again each time for a bound `LIMIT`.
+fn recent() -> Vec<String> {
     storage::query(
-        "SELECT text FROM (SELECT id, text FROM messages ORDER BY id DESC LIMIT ?1) ORDER BY id",
-        &params![limit],
+        "SELECT text FROM (SELECT id, text FROM messages ORDER BY id DESC LIMIT 20) ORDER BY id",
+        &[],
     )
     .map(|rows| {
         rows.values
@@ -87,7 +88,7 @@ impl Actor for ChatRoom {
         if let Some(motd) = env::get("MOTD") {
             let _ = websockets::send(conn, &Message::Text(format!("* {motd}")));
         }
-        for text in recent(HISTORY) {
+        for text in recent() {
             let _ = websockets::send(conn, &Message::Text(text));
         }
         announce("joined");
@@ -123,7 +124,7 @@ impl http::Guest for ChatRoom {
                 }
             }
             Method::Get => {
-                let mut body = recent(HISTORY).join("\n");
+                let mut body = recent().join("\n");
                 body.push('\n');
                 http::respond(out, 200, "text/plain", body.as_bytes());
             }

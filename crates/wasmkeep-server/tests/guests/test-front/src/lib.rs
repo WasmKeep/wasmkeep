@@ -35,6 +35,7 @@
 //!
 //! Every answer whose headers or trailers the guest could not set ends
 //! with a line `refused:NAMES` (comma-separated).
+//! - `/trap-in-answer`: answers 200, sends 16 KiB, then traps
 //! - `/stream-spin`: answers 200, sends `started`, then never returns
 //! - `/handoff?class=C&name=N&path=P[&delay=MS][&dup][&partial][&raw]`:
 //!   waits MS, then answers 426 with the three hand-off headers (ADR 0027):
@@ -574,6 +575,17 @@ impl wasip2::exports::http::incoming_handler::Guest for Front {
                 let _ = stream.flush();
                 drop(stream);
                 let _ = OutgoingBody::finish(outgoing, Some(trailers));
+            }
+            "/trap-in-answer" => {
+                let response = OutgoingResponse::new(Fields::new());
+                let outgoing = response.body().unwrap();
+                ResponseOutparam::set(out, Ok(response));
+                let mut stream = outgoing.write().unwrap();
+                for _ in 0..4 {
+                    let _ = stream.write_all(&[b'p'; 4096]);
+                    let _ = stream.flush();
+                }
+                panic!("trap requested in an answer");
             }
             "/stream-spin" => {
                 let response = OutgoingResponse::new(Fields::new());

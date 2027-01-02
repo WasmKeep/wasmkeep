@@ -271,7 +271,7 @@ impl ServiceInner {
         {
             return Cold::Owner(owner);
         }
-        self.read_route(cluster, address).await
+        Box::pin(self.read_route(cluster, address)).await
     }
 
     /// [`Self::cold_route`] past its local checks: the owner learned, or

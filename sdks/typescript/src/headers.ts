@@ -64,7 +64,9 @@ export class HeaderList implements Iterable<[string, string]> {
 
   /** Every pair, in order (a copy). */
   entries(): [string, string][] {
-    return this.list.map(([n, v]) => [n, v]);
+    const out: [string, string][] = [];
+    copyPairs(out, this.list);
+    return out;
   }
 
   get length(): number {
@@ -76,37 +78,82 @@ export class HeaderList implements Iterable<[string, string]> {
   }
 }
 
-/** `init` as pairs, in order (a copy); a record's list value is one pair per
- * value. Names are kept as given. */
-export function pairsOf(init?: HeadersInit): [string, string][] {
-  if (init === undefined || init === null) return [];
-  if (init instanceof HeaderList) return init.entries();
-  if (Array.isArray(init)) return (init as ReadonlyArray<readonly [string, string]>).map(([n, v]) => [n, v]);
-  const out: [string, string][] = [];
-  for (const [name, value] of Object.entries(init as Record<string, string | readonly string[]>)) {
+/** Adds a copy of each pair of `list` to `out`, in order. */
+function copyPairs(out: [string, string][], list: ReadonlyArray<readonly [string, string]>): void {
+  for (let i = 0; i < list.length; i++) out.push([list[i][0], list[i][1]]);
+}
+
+/** Adds the pairs of `init` to `out`, in order (copies); a record's list
+ * value is one pair per value. Names are kept as given. Plain loops over
+ * indexes: an interpreter pays for each iterator and each closure. */
+function addPairs(out: [string, string][], init: HeadersInit | undefined): void {
+  if (init === undefined || init === null) return;
+  if (init instanceof HeaderList) {
+    // A subclass may have its own say of what is in it.
+    copyPairs(out, init.entries());
+    return;
+  }
+  if (Array.isArray(init)) {
+    copyPairs(out, init as ReadonlyArray<readonly [string, string]>);
+    return;
+  }
+  const record = init as Record<string, string | readonly string[]>;
+  const names = Object.keys(record);
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    const value = record[name];
     if (typeof value === "string") out.push([name, value]);
     else for (const v of value) out.push([name, v]);
   }
+}
+
+/** `init` as pairs, in order (a copy); a record's list value is one pair per
+ * value. Names are kept as given. */
+export function pairsOf(init?: HeadersInit): [string, string][] {
+  const out: [string, string][] = [];
+  addPairs(out, init);
   return out;
 }
 
 /** The headers of a response (`headers`, then `more`): names in lower case, repeats kept in order,
  * and `content-type: text/plain; charset=utf-8` unless one is given. */
 export function responsePairs(headers?: HeadersInit, more?: HeadersInit): [string, string][] {
-  const given = [...pairsOf(headers), ...pairsOf(more)].map(([n, v]) => [n.toLowerCase(), v] as [string, string]);
-  return given.some(([n]) => n === "content-type") ? given : [["content-type", "text/plain; charset=utf-8"], ...given];
+  const given: [string, string][] = [];
+  addPairs(given, headers);
+  addPairs(given, more);
+  let typed = false;
+  for (let i = 0; i < given.length; i++) {
+    const pair = given[i];
+    if ((pair[0] = pair[0].toLowerCase()) === "content-type") typed = true;
+  }
+  if (!typed) given.unshift(["content-type", "text/plain; charset=utf-8"]);
+  return given;
 }
+
+let decoder: TextDecoder | undefined;
 
 /** Pairs of bytes from the host (`fields.entries()`) as pairs of text. */
 export function fieldsToPairs(entries: ReadonlyArray<readonly [string, Uint8Array]>): [string, string][] {
-  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
-  return entries.map(([n, v]) => [n, decoder.decode(v)]);
+  // One decoder for all, made at the first use: the engines' own is installed by then.
+  const d = (decoder ??= new TextDecoder("utf-8", { ignoreBOM: true }));
+  const out = new Array<[string, string]>(entries.length);
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    out[i] = [entry[0], d.decode(entry[1])];
+  }
+  return out;
 }
 
 /** The record of `pairs` for the older `headers` properties: of a repeated
  * header, the first value, as {@link HeaderList.get} gives it. */
 export function firstValues(pairs: ReadonlyArray<readonly [string, string]>): Record<string, string> {
-  const first = new Map<string, string>();
-  for (const [name, value] of pairs) if (!first.has(name)) first.set(name, value);
-  return Object.fromEntries(first);
+  const first: Record<string, string> = {};
+  for (let i = 0; i < pairs.length; i++) {
+    const name = pairs[i][0];
+    if (Object.hasOwn(first, name)) continue;
+    // An own field whatever the name: `__proto__` would reach the prototype's setter.
+    if (name === "__proto__") Object.defineProperty(first, name, { value: pairs[i][1], writable: true, enumerable: true, configurable: true });
+    else first[name] = pairs[i][1];
+  }
+  return first;
 }

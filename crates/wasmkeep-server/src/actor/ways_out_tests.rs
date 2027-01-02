@@ -598,7 +598,7 @@ async fn a_start_function_that_calls_out_waits_for_what_the_hold_committed() {
 
 /// Gives `s` a gated class whose component is one start function, which does
 /// what `out` does.
-fn starts_with(
+pub(super) fn starts_with(
     s: &mut ActorState,
     out: impl for<'a> Fn(&'a mut ActorHost) -> futures_util::future::BoxFuture<'a, wasmtime::Result<()>>
     + Clone

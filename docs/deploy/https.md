@@ -119,8 +119,7 @@ Browsers do not trust the certificate that you get. When `cluster status` shows
 it, remove the line and restart each node. The real one replaces it at once. The
 other way does nothing: a node set to staging never replaces a real certificate.
 
-We ran these steps with Let's Encrypt itself on 2027-01-01, with WasmKeep 0.32.0
-on three servers: the staging certificate, then the real one. Then we stopped the
+We ran these steps with Let's Encrypt itself on 2027-01-01, on three servers: the staging certificate, then the real one. Then we stopped the
 server that had ordered it, and another one ordered the next. Every server used
 each certificate within a minute or so, without a restart.
 

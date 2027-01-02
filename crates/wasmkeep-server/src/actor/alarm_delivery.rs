@@ -336,6 +336,7 @@ impl ActorState {
         live.record_event(
             &self.app_labels,
             self.address.class(),
+            None,
             !matches!(run, Ok(Ok(Ok(())))),
         );
         match run {

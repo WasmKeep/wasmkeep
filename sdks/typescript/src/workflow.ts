@@ -249,8 +249,6 @@ export class Run {
   private attempt<T>(name: string, f: (key: string) => T): { ok: T } | { error: string; attempts: number } {
     const key = this.stepKey();
     const pos = this.next(name, "step");
-    const t = now();
-    let attempts = 0;
     const r = this.recorded.get(pos);
     if (r) {
       if (r.state === "done") {
@@ -262,9 +260,10 @@ export class Run {
         }
       }
       if (r.state === "failed") return { error: r.error ?? "", attempts: r.attempts };
-      if (r.nextAttemptAt !== null && r.nextAttemptAt > t) throw this.waitUntil(r.nextAttemptAt);
-      attempts = r.attempts;
     }
+    const t = now();
+    if (r && r.nextAttemptAt !== null && r.nextAttemptAt > t) throw this.waitUntil(r.nextAttemptAt);
+    const attempts = r?.attempts ?? 0;
     if (attempts >= this.config.maxAttempts) {
       const error = "the last attempt did not finish (trapped or cut)";
       db(() => storage.execDurable("UPDATE wasmkeep_wf_step SET state = 'failed', error = ? WHERE pos = ?", error, pos));
@@ -318,8 +317,9 @@ export class Run {
 
   private sleepAt(name: string, at: (t: number) => number): void {
     const pos = this.next(name, "sleep");
-    const t = now();
     const r = this.recorded.get(pos);
+    if (r?.state === "done") return;
+    const t = now();
     let wake: number;
     if (r) {
       wake = r.wakeAt ?? 0;
@@ -345,9 +345,7 @@ export class Run {
 
   private waitInner(name: string, timeoutMs: number): Uint8Array | undefined {
     const pos = this.next(name, "event");
-    const t = now();
     const r = this.recorded.get(pos);
-    let deadline: number;
     // A wait that timed out says so in `error`, so an empty payload and a
     // timeout never read the same; otherwise its result is the payload.
     // (A delivered payload is never NULL: the column is NOT NULL and an
@@ -355,6 +353,8 @@ export class Run {
     // timeout without the marker.)
     if (r && r.state === "done") return r.error === "timed out" || r.result === null ? undefined : r.result;
     if (!validEventName(name)) throw fail(`event name ${JSON.stringify(name)}: ${INVALID_EVENT_NAME}`);
+    const t = now();
+    let deadline: number;
     if (r) {
       deadline = r.wakeAt ?? 0;
     } else {

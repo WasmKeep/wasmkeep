@@ -40,8 +40,8 @@ Keep the same disk, CPU allowance and loopback bucket for every product.
 The [settings](measure/settings.json) give the load, order and write policy.
 
 WasmKeep, workerd, celld and Rivet each run **one server** for `hot`,
-`many`, `room` and `wake`, including modes that use a bucket. Only
-`failover` uses **three servers** per product.
+`many`, `room` and `wake`, including modes that use a bucket. Restate runs
+`hot` and `many` on one server. Only `failover` uses **three servers** per product.
 
 Fetch these dependencies before going offline. Keep the npm lock files.
 The celld fetch needs a signed-in GitHub CLI. It verifies the release attestation.
@@ -49,6 +49,7 @@ The celld fetch needs a signed-in GitHub CLI. It verifies the release attestatio
 ```bash
 npm ci --prefix bench/workerd
 npm ci --prefix bench/rivet
+npm ci --prefix bench/restate
 bash bench/celld/fetch.sh v0.6.3
 uvx --from 'moto[server]==5.2.5' moto_server --help
 ```
@@ -57,13 +58,16 @@ The pins are [workerd](workerd/package.json) 1.20261227.1, celld 0.6.3,
 [RivetKit](rivet/package.json) and its engine 3.1.7, and ws 8.23.4.
 The native engine comes with the RivetKit install. Keep optional packages.
 One of them, `@rivet-dev/services`, has no open licence. Nothing here uses it.
+[Restate](restate/package.json) uses server 1.8.2 and JS SDK 1.19.1.
+The server uses the Business Source License 1.1. It is not open source.
+
 Use the cached Moto server for smoke only. The driver also accepts
 `moto_server` on PATH. Smoke builds debug binaries and release guests.
 It reports checks and saves no timings. Run the products in sequence.
 On a machine with CPUs 0 to 3 available, use this loop.
 
 ```bash
-for product in wasmkeep workerd celld rivet; do
+for product in wasmkeep workerd celld rivet restate; do
   taskset -c 0-3 env CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=4 UV_OFFLINE=1 \
     python3 -I bench/measure.py smoke --product "$product"
 done
@@ -112,10 +116,10 @@ checks and five rounds apply. Give the table command one CSV per workload,
 all recorded with the same selection. It prints Markdown.
 Each raw row records a run, including failures. The table checks all five
 rounds and their order. It rejects mixed inputs and repeated suites.
-The seven modes for counters, room and wake rotate one place each round,
-as do the six for failover. Each occupies five different positions in a
-full run. Running first or last can still affect the comparison.
-The table checks older CSVs against the original rotation without `wasmkeep-gated`.
+Counters have eight modes. Room, wake and failover each have seven.
+Rotate one place each round. Each mode occupies five positions in a full
+run. Running first or last can still affect the comparison.
+The table also checks older rotations from before Restate and before `wasmkeep-gated`.
 One failed run replaces that row's median and range with a failure.
 An interrupted run leaves a partial file. Never use it as evidence.
 
@@ -131,11 +135,12 @@ An interrupted run leaves a partial file. Never use it as evidence.
   After the idle wait, the first read must find the saved ID and a cold
   mark on every actor. Never retry a warm result. Keep the wait outside
   the timer. The settings list the idle options for this case only.
-- **Failover.** Give the first node sole ownership of the seed actors.
-  Require both peers to see their warm marks. Write through the peers.
-  Kill the owner after the replies. Poll through the survivors until every
-  actor answers cold. Time ends at the last such read. Audit all IDs,
-  write again and check both peers. This tests process loss between writes.
+- **Failover.** Use actors owned by the first node.
+  Require both peers to see their warm marks (for Restate see below).
+  Write through the peers. Kill the owner after the replies. Poll through
+  the survivors until every actor answers cold. Time ends at the last
+  such read. Audit all IDs, write again and check both peers. This tests
+  process loss between writes.
 
 The first write to an actor is setup, not part of a time. A refused one is
 sent again with the same ID, up to five times in all. The table counts the
@@ -148,11 +153,11 @@ individual request times. The client keeps replies in memory for the
 [Python audit](measure_load.py). Python also handles setup and recovery polls.
 
 For each of these HTTP cases in each release round, run the same client
-against an empty loopback server. Use the slower of the plain and Rivet
-JSON checks. It must reach three times the fastest audited rate in that
-case and round. Otherwise mark every successful run in that group
-“limited by the client”. The table checks this again. It shows no summary
-for a row with a failed or limited round.
+against an empty loopback server. Check plain requests and Rivet JSON.
+For counters also check Restate JSON. The slowest must reach three times
+the fastest audited rate in that case and round. Otherwise mark every
+successful run in that group “limited by the client”. The table checks
+this again. It shows no summary for a row with a failed or limited round.
 
 ### Storage and deployment
 
@@ -186,6 +191,17 @@ Run that check once before each suite that includes it, in separate storage.
   application alone to seed its actors. Start one application beside each
   remaining engine before the kill. Kill the first application and engine
   together.
+- [Restate](restate/server.mjs) runs one Virtual Object per key. Clients
+  wait for ingress replies. The server calls a shared HTTP/2 handler.
+  There are no WebSockets or resident objects to wake after idle.
+  A write preloads the counter's value alone. By default it would carry all
+  of the object's state, which grows with each write here.
+  The default log flushes before reply on one server. With
+  `default-replication = 2`, at least two of three servers flush before
+  reply. The config dump shows WAL fsync enabled. The bucket holds snapshots.
+  For failover, use the first server's completed invocation count to pick
+  keys and check ownership through the last write. Kill that server.
+  The handler stays up. Check recovered state without a cold mark.
 
 “Not measured by us” marks a configuration we have not validated. It says
 nothing about what a product supports. A missing binary or a failed audit

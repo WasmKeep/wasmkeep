@@ -725,8 +725,7 @@ wasmkeep map repair acme/shop --bucket s3://live/prod --yes
   is gone, run the `wasmkeep cluster fence NODE` that it prints.
 - It does not lift a hold that you set yourself. But it does open a map that an
   earlier run of it held, if that map has been held ever since. If it cannot
-  tell, for example after a rollback or if that run was of a `wasmkeep` before
-  0.32, the map stays held: lift that with
+  tell, for example after a rollback, the map stays held: lift that with
   `wasmkeep deploy --lift-hold CLASS/MAP`.
 
 **It can stop with a list of rows** that the map would leave behind: newer ones,

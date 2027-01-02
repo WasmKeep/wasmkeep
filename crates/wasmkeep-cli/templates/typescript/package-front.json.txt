@@ -6,6 +6,11 @@
     "build:counter": "wasmkeep-ts build src/counter.ts -o counter.wasm",
     "build:front": "wasmkeep-ts build src/front.ts --world front -o front.wasm"
   },
+  "overrides": {
+    "@bytecodealliance/jco-std": {
+      "minimatch": "11.0.25"
+    }
+  },
   "dependencies": {
     "@wasmkeep/sdk": "{{version}}"
   }

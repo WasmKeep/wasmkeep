@@ -365,13 +365,12 @@ impl Run {
         f: impl FnOnce() -> Result<T, String>,
     ) -> Result<Result<T, String>, Stop> {
         let pos = self.next(name, "step")?;
-        let now = now_ms();
-        let mut attempts = 0;
-        if let Some(r) = self.recorded.steps.get(&pos).cloned() {
+        let recorded = self.recorded.steps.get(&pos);
+        if let Some(r) = recorded {
             match r.state.as_str() {
                 "done" => {
-                    let bytes = r.result.unwrap_or_default();
-                    return T::decode(&bytes).map(Ok).ok_or_else(|| {
+                    let bytes = r.result.as_deref().unwrap_or_default();
+                    return T::decode(bytes).map(Ok).ok_or_else(|| {
                         Stop::Failed(format!(
                             "step {name:?}: its recorded result does not decode as this type \
                              (did a deploy change it?)"
@@ -380,17 +379,18 @@ impl Run {
                 }
                 "failed" => {
                     self.last_attempts = r.attempts;
-                    return Ok(Err(r.error.unwrap_or_default()));
+                    return Ok(Err(r.error.clone().unwrap_or_default()));
                 }
                 _ => {}
             }
-            if let Some(at) = r.next_attempt_at
-                && at > now
-            {
-                return Err(self.wait_until(at));
-            }
-            attempts = r.attempts;
         }
+        let now = now_ms();
+        if let Some(at) = recorded.and_then(|r| r.next_attempt_at)
+            && at > now
+        {
+            return Err(self.wait_until(at));
+        }
+        let attempts = recorded.map_or(0, |r| r.attempts);
         if attempts >= self.config.max_attempts {
             self.last_attempts = attempts;
             // Attempts used up, the last one cut before it said how it ended.
@@ -467,8 +467,12 @@ impl Run {
 
     fn sleep_inner(&mut self, name: &str, at: impl FnOnce(u64) -> u64) -> Result<(), Stop> {
         let pos = self.next(name, "sleep")?;
+        let recorded = self.recorded.steps.get(&pos);
+        if recorded.is_some_and(|r| r.state == "done") {
+            return Ok(());
+        }
         let now = now_ms();
-        let wake = match self.recorded.steps.get(&pos) {
+        let wake = match recorded {
             Some(r) => {
                 let wake = r.wake_at.unwrap_or(0);
                 // Elapsed: done, so the status no longer reports it. Its
@@ -513,23 +517,24 @@ impl Run {
 
     fn wait_inner(&mut self, name: &str, timeout_ms: u64) -> Result<Option<Vec<u8>>, Stop> {
         let pos = self.next(name, "event")?;
+        let recorded = self.recorded.steps.get(&pos);
+        // Older timeouts have a NULL result. An empty payload is still a blob.
+        if let Some(r) = recorded
+            && r.state == "done"
+        {
+            return Ok(if r.error.as_deref() == Some("timed out") {
+                None
+            } else {
+                r.result.clone()
+            });
+        }
+        if !valid_event_name(name) {
+            return Err(Stop::Failed(format!(
+                "event name {name:?}: {INVALID_EVENT_NAME}"
+            )));
+        }
         let now = now_ms();
-        let deadline = match self.recorded.steps.get(&pos) {
-            // A wait that timed out says so in `error` (or, from the first
-            // runner, left a NULL result; a delivered payload never is:
-            // the column is NOT NULL). Otherwise the result is the payload.
-            Some(r) if r.state == "done" => {
-                return Ok(if r.error.as_deref() == Some("timed out") {
-                    None
-                } else {
-                    r.result.clone()
-                });
-            }
-            _ if !valid_event_name(name) => {
-                return Err(Stop::Failed(format!(
-                    "event name {name:?}: {INVALID_EVENT_NAME}"
-                )));
-            }
+        let deadline = match recorded {
             Some(r) => r.wake_at.unwrap_or(0),
             None => {
                 let deadline = now.saturating_add(timeout_ms);

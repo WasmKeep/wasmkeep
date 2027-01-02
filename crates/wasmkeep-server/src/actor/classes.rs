@@ -7,6 +7,8 @@ use super::*;
 #[derive(Clone)]
 pub(super) struct ActorClass {
     pub(super) pre: InstancePre<ActorHost>,
+    // The codeless placeholder serves many class names and cannot cache labels.
+    pub(super) metrics: Option<crate::metrics::ClassMetrics>,
     /// SHA-256 of the component bytes; `on-init` reruns when it changes.
     pub(super) version: String,
     /// The deploy sequence this class was swapped in under (0: not from
@@ -94,6 +96,7 @@ impl Codeless {
                     env: Arc::default(),
                     requires: Arc::default(),
                     warned: Arc::default(),
+                    metrics: None,
                     writes: crate::apps::Writes::Strict,
                     apart: None,
                     spread: false,
@@ -283,6 +286,11 @@ fn own_http(linker: &mut Linker<ActorHost>) -> wasmtime::Result<()> {
     types.func_wrap_async(
         ANSWER_SET,
         |mut store: StoreContextMut<'_, ActorHost>, (out, response): Set| {
+            // An instance can survive a mode change. Start functions and
+            // each event get the current hold's gate, even after a move.
+            if store.data().gate().is_none() {
+                return Box::new(async move { store.data_mut().http().set(out, response) });
+            }
             Box::new(async move {
                 let host = store.data_mut();
                 host.answer_set().await;
@@ -402,6 +410,7 @@ pub(super) fn link_class(
         env: Arc::default(),
         requires: Arc::default(),
         warned: Arc::default(),
+        metrics: Some(Default::default()),
         writes: crate::apps::Writes::Strict,
         apart: None,
         spread: false,

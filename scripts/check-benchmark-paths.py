@@ -111,8 +111,9 @@ REVIEWED_PATHS = {
     "bench/ledgerload/src/measure.rs": {
         "/gateway/ledger/action/{action}?rvt-namespace=default&rvt-method=get&rvt-key={actor}",
         "/actor/ledger/actor/op?id={id}", "/actor/ledger/actor/probe",
-        "/actor/ledger/a{}/op?id=w{i}",
+        "/actor/ledger/a{}/op?id=w{i}", "/ledger/actor/increment",
     },
+    "bench/test_measure.py": {"/ledger/a0/increment", "/ledger/a0/read"},
     "bench/measure/worker.capnp": {"/workerd/workerd.capnp"},
     "bench/measure_load.py": {
         "/gateway/ledger/action/{endpoint}?rvt-namespace=default&rvt-method=getOrCreate",

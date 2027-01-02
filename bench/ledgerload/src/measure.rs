@@ -31,6 +31,9 @@ pub(super) struct Options {
     /// Call the Rivet gateway using RIVET_TOKEN from the environment.
     #[arg(long)]
     rivet: bool,
+    /// Invoke the Virtual Object through Restate ingress.
+    #[arg(long, requires = "seconds", conflicts_with = "rivet")]
+    restate: bool,
 }
 
 async fn empty_server(body: &'static str) -> u16 {
@@ -61,8 +64,17 @@ fn request(
     id: &str,
     write: bool,
     token: Option<&str>,
+    restate: bool,
 ) -> Request<Full<Bytes>> {
     let builder = Request::builder().header("host", host);
+    if restate {
+        return builder
+            .method("POST")
+            .uri(format!("/ledger/{actor}/increment"))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(format!(r#""{id}""#))))
+            .unwrap();
+    }
     if let Some(token) = token {
         let (action, args) = if write {
             ("increment", format!(r#"{{"args":["{id}"]}}"#))
@@ -132,7 +144,7 @@ pub(super) async fn run(opts: Options) {
                 } else {
                     actor.clone()
                 };
-                let req = request(&host, &actor, &id, write, token.as_deref());
+                let req = request(&host, &actor, &id, write, token.as_deref(), opts.restate);
                 let sent = Instant::now();
                 let body = tokio::time::timeout(Duration::from_secs(30), async {
                     let response = sender.send_request(req).await.unwrap();
@@ -200,6 +212,7 @@ mod tests {
             actors: 2,
             seconds: Some(0.05),
             rivet: false,
+            restate: false,
         })
         .await;
         server.await.unwrap();

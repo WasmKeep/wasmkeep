@@ -779,6 +779,40 @@ async fn a_cut_while_streaming_is_not_counted_ok() {
     );
 }
 
+/// A guest that traps before the end of its answer leaves a part of it. No
+/// reader may take that for the whole: not a client, and not a caller of an
+/// actor, which would get half a list with a `200`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trap_in_an_answer_does_not_pass_for_its_end() {
+    let node = start(Setup::default()).await;
+    for path in ["/trap-in-answer", "/actor/t/a/trap-in-answer"] {
+        let mut stream = TcpStream::connect(node.addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: shop.example\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        // The connection closes: nothing else tells the client.
+        tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut raw))
+            .await
+            .unwrap_or_else(|_| panic!("{path}: the answer passed for a whole one"))
+            .unwrap();
+        let raw = String::from_utf8_lossy(&raw);
+        assert!(raw.starts_with("HTTP/1.1 200 "), "{path}: {raw}");
+        assert!(raw.contains("pppp"), "{path}: {raw}");
+        assert!(!raw.ends_with("\r\n0\r\n\r\n"), "{path}: ended as whole");
+    }
+    on_page(&[
+        "wasmkeep_front_requests_total{tenant=\"default\",app=\"default\",outcome=\"trap\"} 1\n",
+    ])
+    .await;
+    // And for a caller inside: the front, and another actor.
+    let front = call("t/a", "GET", "/trap-in-answer");
+    let r = get(node.addr, &front, "").await;
+    assert!(!r.body.contains("pppp"), "to the front: {}", r.body);
+    let req = "POST /actor/t/b/call?to=t/a&path=/trap-in-answer HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let r = exchange(node.addr, req).await;
+    assert!(r.body.starts_with("failed:"), "to an actor: {}", r.body);
+}
+
 /// The log lines this test process wrote, for the `wasmkeep::guest` target.
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);

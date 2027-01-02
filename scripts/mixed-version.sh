@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The mixed-version check (a gate before tagging a release, docs/about/releasing.md):
 # three nodes on this machine, against moto as the tutorials and the S3
-# suites run it, start on a published release (OLD_VERSION, v0.32.1 by
+# suites run it, start on a published release (OLD_VERSION, v0.33.0 by
 # default), then move one node at a time to the binary built from this
 # checkout (drain, stop, swap, start, wait for ready and `cluster status`).
 # After each step it checks, through every node: the durable counter keeps
@@ -116,7 +116,7 @@
 # or older than 0.17, or not the minor version before the new side).
 #
 # Usage: scripts/mixed-version.sh [OLD_VERSION]
-#   OLD_VERSION (argument or variable, default v0.32.1): the release the
+#   OLD_VERSION (argument or variable, default v0.33.0): the release the
 #   nodes start on. A version without a SHA-256 pinned below is refused
 #   unless OLD_SHA256 gives the hash of its Linux x86_64 archive (from the
 #   release's SHA256SUMS).
@@ -189,8 +189,9 @@ declare -A PINNED_SHA256=(
   [v0.31.1]=d6e5eba76be875a2eddf3ec9b0bc70be81334dc44f2c7298e1a9076224556bea
   [v0.32.0]=b96add45b489af65f346a1a7a71ea097c90a37eef13f8ac6067510b6f480cbac
   [v0.32.1]=ff37b32197a6b1fde7946ed642114cf425948e25bfe5feb572f559d0c4fba7cc
+  [v0.33.0]=1dc1d985012a7d5dfa2c693df834087b39e29f0227325963e26763f499b5dace
 )
-OLD_VERSION=${1:-${OLD_VERSION:-v0.32.1}}
+OLD_VERSION=${1:-${OLD_VERSION:-v0.33.0}}
 [[ $OLD_VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "OLD_VERSION '$OLD_VERSION' is not vX.Y.Z" >&2; exit 2; }
 old_short=${OLD_VERSION#v}
 OLD_ASSET=wasmkeep-$old_short-x86_64-unknown-linux-gnu.tar.gz

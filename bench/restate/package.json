@@ -1,0 +1,9 @@
+{
+  "name": "wasmkeep-bench-restate",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@restatedev/restate-sdk": "1.19.1",
+    "@restatedev/restate-server": "1.8.2"
+  }
+}

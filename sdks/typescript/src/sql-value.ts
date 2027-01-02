@@ -25,20 +25,35 @@ export function sqlValue(v: SqlValue | undefined): Value {
   throw new TypeError(`not a SQL value: ${typeof v}`);
 }
 
+const MAX_SAFE = Number.MAX_SAFE_INTEGER;
+
 /** A SQL value as a `SqlValue`: integers past 2^53 stay `bigint`. */
 export function fromSql(v: Value): SqlValue {
   switch (v.tag) {
+    case "integer": {
+      // As a number when that is exact. Compared as numbers, which costs the
+      // interpreter no `bigint` per value: an integer past the safe range
+      // rounds to 2^53 or beyond, never back into it.
+      const n = Number(v.val);
+      return n >= -MAX_SAFE && n <= MAX_SAFE ? n : v.val;
+    }
+    case "text":
+    case "real":
+      return v.val;
     case "null":
       return null;
-    case "integer":
-      return v.val >= BigInt(Number.MIN_SAFE_INTEGER) && v.val <= BigInt(Number.MAX_SAFE_INTEGER)
-        ? Number(v.val)
-        : v.val;
     case "blob":
       return own(v.val);
-    case "real":
-    case "text":
-      return v.val;
+  }
+}
+
+/** Sets `row[name]` as an own field, `__proto__` too, rather than reaching
+ * the prototype's setter. */
+function setField<T>(row: Record<string, T>, name: string, value: T): void {
+  if (name === "__proto__") {
+    Object.defineProperty(row, name, { value, writable: true, enumerable: true, configurable: true });
+  } else {
+    row[name] = value;
   }
 }
 
@@ -47,12 +62,22 @@ export function fromSql(v: Value): SqlValue {
  * too, rather than reaching the prototype's setter. */
 export function rowObject<T>(columns: readonly string[], values: readonly T[]): Record<string, T> {
   const row: Record<string, T> = {};
-  columns.forEach((c, i) => {
-    if (c === "__proto__") {
-      Object.defineProperty(row, c, { value: values[i], writable: true, enumerable: true, configurable: true });
-    } else {
-      row[c] = values[i];
-    }
-  });
+  for (let i = 0; i < columns.length; i++) setField(row, columns[i], values[i]);
   return row;
+}
+
+/** The rows of a result as {@link rowObject} makes them, each value through
+ * {@link fromSql}: one pass, with no array or closure per row. */
+export function sqlRows(columns: readonly string[], rows: readonly (readonly Value[])[]): Record<string, SqlValue>[] {
+  const width = columns.length;
+  const plain = !columns.includes("__proto__");
+  const out = new Array<Record<string, SqlValue>>(rows.length);
+  for (let r = 0; r < rows.length; r++) {
+    const values = rows[r];
+    const row: Record<string, SqlValue> = {};
+    if (plain) for (let i = 0; i < width; i++) row[columns[i]] = fromSql(values[i]);
+    else for (let i = 0; i < width; i++) setField(row, columns[i], fromSql(values[i]));
+    out[r] = row;
+  }
+  return out;
 }

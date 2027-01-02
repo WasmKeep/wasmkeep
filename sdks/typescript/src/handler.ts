@@ -61,7 +61,7 @@ export function toRequest(request: IncomingRequest): ActorRequest {
   const fields = request.headers();
   const headerList = fieldsToPairs(fields.entries());
   dispose(fields);
-  const req: ActorRequest = {
+  return {
     method: methodName(request.method()),
     path: request.pathWithQuery() ?? "/",
     headers: firstValues(headerList),
@@ -71,9 +71,10 @@ export function toRequest(request: IncomingRequest): ActorRequest {
     authority: request.authority() ?? undefined,
     bytes,
     text,
-    json: <T>() => JSON.parse(req.text()) as T,
+    // By `text`, not by the request: a request that is held by its own
+    // method is a circle, which an engine frees only when its collector runs.
+    json: <T>() => JSON.parse(text()) as T,
   };
-  return req;
 }
 
 /** Drops `request` once its response is written, for the same reason as
@@ -86,7 +87,8 @@ export function release(request: IncomingRequest): void {
 /** The headers of a response. One the host refuses (its name or its value
  * is not a header's) is left out, and logged without its value. */
 function fieldsOf(pairs: [string, string][]): Fields {
-  const list = pairs.map(([k, v]) => [k, encoder.encode(v)] as [string, Uint8Array]);
+  const list = new Array<[string, Uint8Array]>(pairs.length);
+  for (let i = 0; i < pairs.length; i++) list[i] = [pairs[i][0], encoder.encode(pairs[i][1])];
   try {
     return Fields.fromList(list);
   } catch {
@@ -103,14 +105,25 @@ function fieldsOf(pairs: [string, string][]): Fields {
   }
 }
 
+const NO_BODY = new Uint8Array();
+
 /** Writes `response` to `out`. */
 export function respond(out: ResponseOutparam, response: ActorResponse): void {
+  let status = 200;
+  let content: string | Uint8Array | undefined;
+  let pairs: [string, string][];
   // Any typed-array view is a body.
-  const r = typeof response === "string" || ArrayBuffer.isView(response) ? { body: response as string | Uint8Array } : response;
-  const body = typeof r.body === "string" ? encoder.encode(r.body) : (r.body ?? new Uint8Array());
-  const fields = fieldsOf(responsePairs(r.headers, "headerList" in r ? r.headerList : undefined));
-  const outgoing = new OutgoingResponse(fields);
-  outgoing.setStatusCode(r.status ?? 200);
+  if (typeof response === "string" || ArrayBuffer.isView(response)) {
+    content = response as string | Uint8Array;
+    pairs = responsePairs();
+  } else {
+    content = response.body;
+    pairs = responsePairs(response.headers, "headerList" in response ? response.headerList : undefined);
+    status = response.status ?? 200;
+  }
+  const body = typeof content === "string" ? encoder.encode(content) : (content ?? NO_BODY);
+  const outgoing = new OutgoingResponse(fieldsOf(pairs));
+  outgoing.setStatusCode(status);
   const outBody = outgoing.body();
   ResponseOutparam.set(out, { tag: "ok", val: outgoing });
   writeBody(outBody.write(), body, () => OutgoingBody.finish(outBody, undefined));

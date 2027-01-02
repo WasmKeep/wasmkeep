@@ -634,6 +634,18 @@ impl http::Guest for TestActor {
             }
             return;
         }
+        // Begins an answer without a length, and traps before its end.
+        if path == "/trap-in-answer" {
+            use wasmkeep_sdk::http::{Fields, OutgoingBody, OutgoingResponse, ResponseOutparam};
+            let response = OutgoingResponse::new(Fields::new());
+            let body: OutgoingBody = response.body().unwrap();
+            ResponseOutparam::set(out, Ok(response));
+            let stream = body.write().unwrap();
+            for _ in 0..4 {
+                let _ = stream.blocking_write_and_flush(&[b'p'; 4096]);
+            }
+            panic!("trap requested in an answer");
+        }
         // Answers, then works on: a write, the answer that shows it, a wait,
         // and a second write after the answer.
         if path == "/answer-then-work" {

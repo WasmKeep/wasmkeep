@@ -20,9 +20,9 @@ import core.stdc.string : memcpy;
 
 import wasmkeep;
 
-enum history = 20;
 enum keep = 100;
-enum recent = "SELECT text FROM (SELECT id, text FROM messages ORDER BY id DESC LIMIT ?) ORDER BY id";
+// The number is in the text: SQLite plans a query again each time for a bound LIMIT.
+enum recent = "SELECT text FROM (SELECT id, text FROM messages ORDER BY id DESC LIMIT 20) ORDER BY id";
 
 /// Stores a message, then shows it to the room: nobody sees one that could
 /// not be stored (false; see lastError).
@@ -78,7 +78,7 @@ struct Room {
             auto r = reply(200, "* %.*s", cast(int) motd.length, motd.ptr);
             send(conn, cast(const(char)[]) r.body);
         }
-        auto rows = query(recent, history);
+        auto rows = query(recent);
         foreach (i; 0 .. rows.count) send(conn, rows.getText(i, 0));
         announce("joined");
         return true;
@@ -104,7 +104,7 @@ struct Room {
             return replyText(200, "sent\n");
         }
         if (req.method == "GET") {
-            auto rows = query(recent, history);
+            auto rows = query(recent);
             if (!rows.ok) return reply(500, "%.*s\n", cast(int) lastError().length, lastError().ptr);
             size_t total = 1;
             foreach (i; 0 .. rows.count) total += rows.getText(i, 0).length + 1;

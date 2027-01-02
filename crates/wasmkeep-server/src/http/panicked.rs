@@ -51,21 +51,23 @@ pub(crate) fn report(panic: &(dyn Any + Send), doing: &'static str) {
 
 /// What `answering` gives, or the answer for a request that a panic cut:
 /// `500`, its outcome unknown.
-pub(super) async fn answered(
+pub(super) fn answered(
     answering: impl Future<Output = Response<HyperOutgoingBody>>,
-) -> Response<HyperOutgoingBody> {
+) -> impl Future<Output = Response<HyperOutgoingBody>> {
     // What a panic leaves half done is this request's alone, and dropped with
     // it; what requests share is behind locks that outlive a panic.
-    match AssertUnwindSafe(answering).catch_unwind().await {
-        Ok(response) => response,
-        Err(panic) => {
-            report(&*panic, "answering a request");
-            crate::cluster::mark_unknown(text_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal error; the request may have run\n",
-            ))
-        }
-    }
+    AssertUnwindSafe(answering)
+        .catch_unwind()
+        .map(|result| match result {
+            Ok(response) => response,
+            Err(panic) => {
+                report(&*panic, "answering a request");
+                crate::cluster::mark_unknown(text_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal error; the request may have run\n",
+                ))
+            }
+        })
 }
 
 /// Tests: the path of a request that panics as it is answered.

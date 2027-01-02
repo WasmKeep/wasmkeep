@@ -110,13 +110,14 @@ export { actorClient, actorTransport } from "./transport";
 export type ConnId = bigint;
 
 import { trySend } from "./sockets";
+import { hostText } from "./text";
 export const sockets = {
   trySend,
   /** Sends a text or binary message. Returns false if the connection is
    * gone or its buffer is full. */
   send(conn: ConnId, data: string | Uint8Array): boolean {
     try {
-      wkSockets.send(conn, typeof data === "string" ? { tag: "text", val: data } : { tag: "binary", val: data });
+      wkSockets.send(conn, typeof data === "string" ? { tag: "text", val: hostText(data) } : { tag: "binary", val: data });
       return true;
     } catch {
       return false;

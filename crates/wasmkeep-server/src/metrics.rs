@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 use std::time::Duration;
 
 #[derive(Default)]
@@ -1653,6 +1653,61 @@ pub(crate) fn front_request_work(app: &str, cpu: std::time::Duration, fuel: Opti
 /// ([`FRONT_CALL_OUTCOMES`]).
 pub(crate) fn front_call(app: &str, outcome: &str) {
     inc(&METRICS.front_calls.get_in(app, &[("outcome", outcome)]));
+}
+
+/// One deployed class of one app. Resolve each series at its first
+/// observation, so unused outcomes and disabled fuel stay absent.
+#[derive(Clone, Default)]
+pub(crate) struct ClassMetrics {
+    wait: OnceLock<Arc<Histogram>>,
+    ok: OnceLock<Arc<AtomicU64>>,
+    failed: OnceLock<Arc<AtomicU64>>,
+    duration: OnceLock<Arc<Histogram>>,
+    fuel: OnceLock<Arc<EventFuel>>,
+}
+
+impl ClassMetrics {
+    pub(crate) fn mailbox_wait(&self, app: &str, class: &str, waited: Duration) {
+        self.wait
+            .get_or_init(|| {
+                METRICS
+                    .mailbox_wait_seconds
+                    .get_in(app, &[("class", class)])
+            })
+            .observe(waited);
+    }
+
+    pub(crate) fn request(&self, app: &str, class: &str, failed: bool, elapsed: Duration) {
+        let (counter, outcome) = if failed {
+            (&self.failed, "failed")
+        } else {
+            (&self.ok, "ok")
+        };
+        inc(counter.get_or_init(|| {
+            METRICS.events.get_in(
+                app,
+                &[("class", class), ("kind", "request"), ("outcome", outcome)],
+            )
+        }));
+        self.duration
+            .get_or_init(|| {
+                METRICS
+                    .event_seconds
+                    .get_in(app, &[("class", class), ("kind", event_kind("request"))])
+            })
+            .observe(elapsed);
+    }
+
+    pub(crate) fn request_fuel(&self, app: &str, class: &str, fuel: u64) {
+        self.fuel
+            .get_or_init(|| {
+                METRICS
+                    .event_fuel
+                    .get_in(app, &[("class", class), ("kind", event_kind("request"))])
+            })
+            .0
+            .observe(fuel);
+    }
 }
 
 /// One event of `class` in the app `app` names ([`app_labels`]), of
