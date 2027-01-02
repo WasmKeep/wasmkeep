@@ -23,7 +23,7 @@ daily use. And no single step of SQL holds the other apps of a server up.
 
 | Work | What you get |
 | --- | --- |
-| New benchmarks | WasmKeep beside `workerd`, celld and Rivet, with all you need to repeat them |
+| Restate in the [benchmarks](docs/about/benchmarks.md) | WasmKeep beside Restate, `workerd` and Rivet, with all you need to repeat them |
 | Lower bucket costs | Fewer requests and objects ([ADR 0056](docs/adr/0056-storage-efficiency.md)) |
 | Busy actors that move to a lighter node | On by default, once its tests pass on two releases ([ADR 0057](docs/adr/0057-moving-running-actors-by-load.md)) |
 | Sharded maps and counting trees out of preview | Data and counters that grow past one actor, measured against their targets ([ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md), [ADR 0049](docs/adr/0049-sharding-on-the-directory.md)) |

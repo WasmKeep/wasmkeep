@@ -137,7 +137,7 @@ We have not measured these:
 - **Orleans and Dapr** keep their state in a database that you choose. The result
   would depend on that database.
 - **Temporal, Restate and Golem** are built for long tasks in many steps first.
-  Restate's keyed objects come close to an actor, and would be a fair addition.
+  Restate's keyed objects come close to an actor: it joins the next comparison.
 
 The [website](https://wasmkeep.dev/compare/) says when to pick which.
 
