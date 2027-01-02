@@ -11,6 +11,9 @@
 - **TypeScript actors on QuickJS need about half the CPU when they read lists.** A to-do
   list of 50 items took 639 µs in place of 1,321, and a text of 200 KB 2.9 ms in place of
   30. Build your component again with this SDK to get it.
+- **A TypeScript actor on QuickJS takes about 40 % less memory once it is in use:** a
+  counter 549 KB in place of 952, and it no longer grows with each request. A request
+  held itself, so the engine could not free it at once.
 - **Each request costs less CPU, in every language:** 18 to 21 % less for a counter in
   Rust, 7 to 19 % for a chat. A node remembers an actor's alarm in place of reading it
   after each event, and keeps a statement that comes again prepared.

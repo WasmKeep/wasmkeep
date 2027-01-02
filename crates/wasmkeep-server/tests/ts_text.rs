@@ -366,3 +366,26 @@ async fn headers_and_sql_values_on_quickjs() {
 async fn headers_and_sql_values_on_starlingmonkey() {
     headers_and_sql_values("starlingmonkey").await;
 }
+
+/// QuickJS frees what nothing holds at once, and what holds itself only when
+/// its collector runs, some hundreds of KB later: that is memory of every
+/// resident actor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_is_freed_when_its_event_ends() {
+    let (addr, _stop, _data) = serve("quickjs", None).await;
+    for (path, body) in [
+        ("/nothing", ""),
+        ("/echo", "text"),
+        ("/echo-json", "[1]"),
+        ("/bytes", "bytes"),
+        ("/headers", ""),
+        ("/sql", ""),
+        ("/half-an-emoji", ""),
+        ("/unknown", "not read"),
+    ] {
+        let r = ask(addr, "POST", path, &[("X-A", "1")], body.as_bytes()).await;
+        assert!(r.status < 500, "{path}: {}", r.status);
+    }
+    let held = get(addr, "/held").await;
+    assert_eq!(String::from_utf8_lossy(&held.body), "[]");
+}

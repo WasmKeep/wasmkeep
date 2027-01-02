@@ -61,7 +61,7 @@ export function toRequest(request: IncomingRequest): ActorRequest {
   const fields = request.headers();
   const headerList = fieldsToPairs(fields.entries());
   dispose(fields);
-  const req: ActorRequest = {
+  return {
     method: methodName(request.method()),
     path: request.pathWithQuery() ?? "/",
     headers: firstValues(headerList),
@@ -71,9 +71,10 @@ export function toRequest(request: IncomingRequest): ActorRequest {
     authority: request.authority() ?? undefined,
     bytes,
     text,
-    json: <T>() => JSON.parse(req.text()) as T,
+    // By `text`, not by the request: a request that is held by its own
+    // method is a circle, which an engine frees only when its collector runs.
+    json: <T>() => JSON.parse(text()) as T,
   };
-  return req;
 }
 
 /** Drops `request` once its response is written, for the same reason as

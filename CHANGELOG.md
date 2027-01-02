@@ -7,6 +7,12 @@ the command line.
 
 ## Unreleased
 
+Less CPU for each request, in every language, and less memory for TypeScript.
+
+- **TypeScript actors need about half the CPU when they read lists,** and about 40 % less memory. Build your component again with this SDK to get it.
+- **Rust actors need 7 to 21 % less CPU for each request,** and every other language gains on the node's side too.
+- **Repaired:** half an emoji, as cutting a text leaves it, stopped a TypeScript actor.
+
 [Full notes](docs/changelog/unreleased.md)
 
 ## 0.33

@@ -127,8 +127,13 @@ const show = (v: unknown): unknown =>
   typeof v === "bigint" ? `${v}n` : v instanceof Uint8Array ? `blob:${Array.from(v).join(".")}` : v;
 const shown = (rows: Record<string, unknown>[]) => rows.map((row) => Object.keys(row).map((k) => [k, show(row[k])]));
 
+/** The requests of before, by their path, without keeping them. */
+const earlier: [string, WeakRef<object>][] = [];
+
 export default defineActor({
   fetch(req) {
+    if (req.path === "/held") return json(earlier.splice(0).flatMap(([path, r]) => (r.deref() === undefined ? [] : [path])));
+    earlier.push([req.path, new WeakRef(req)]);
     const [path, query = ""] = req.path.split("?");
     switch (path) {
       case "/self": {
