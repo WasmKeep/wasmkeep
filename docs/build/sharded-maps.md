@@ -12,7 +12,7 @@ Otherwise acknowledged writes can be lost.
 ## Deploy a sharded map
 
 ```bash
-v=0.32.1   # the version your nodes run
+v=0.33.0   # the version your nodes run
 c=wasmkeep-components-$v
 curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
   tar xz --strip-components=1 "$c/sharded-kv.wasm" "$c/directory.wasm" "$c/map-operator.wasm"

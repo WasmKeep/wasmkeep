@@ -69,7 +69,7 @@ goes from an empty directory to an actor whose state survives a restart.
 - `actors`: calls to other actors of the same app.
 - `calls`: several of those calls at once (`calls::call_many`, at most 16,
   one result per call in input order), from actors and fronts
-  ([ADR 0025](https://github.com/WasmKeep/wasmkeep/blob/v0.32.1/docs/adr/0025-calling-several-actors-at-once.md)).
+  ([ADR 0025](https://github.com/WasmKeep/wasmkeep/blob/v0.33.0/docs/adr/0025-calling-several-actors-at-once.md)).
 - `websockets`: connections to this actor, with the `Actor::on_websocket_*` hooks.
 - `env`: configuration and secrets the operator gives the class (or the front).
 - `caller`, `Caller`: who sent a request (the app's front, another actor,
@@ -101,7 +101,7 @@ goes from an empty directory to an actor whose state survives a restart.
   [MySQL](#mysql), [NATS](#nats)).
 - `wasi`: the WASI 0.2 bindings (the `wasip2` crate).
 
-The [API reference](https://github.com/WasmKeep/wasmkeep/blob/v0.32.1/docs/reference/api.md)
+The [API reference](https://github.com/WasmKeep/wasmkeep/blob/v0.33.0/docs/reference/api.md)
 lists every host function with its name in each SDK.
 
 ## Typed clients
@@ -376,7 +376,7 @@ deployed only once every node carries it.
 ## Writing a front
 
 A front is an app's stateless `wasi:http` component
-([ADR 0023](https://github.com/WasmKeep/wasmkeep/blob/v0.32.1/docs/adr/0023-the-front.md)):
+([ADR 0023](https://github.com/WasmKeep/wasmkeep/blob/v0.33.0/docs/adr/0023-the-front.md)):
 it receives every request outside `/actor/` and `/_wasmkeep/`, routes,
 signs users in, and calls the app's actors with `actors::call` as an
 inside caller, so it reaches `internal` classes. It targets the
@@ -469,7 +469,7 @@ What serves them needs `actor`. The `front` module has:
 
 Validate any name you take from a request before using it in an address:
 each new name is a new actor with its own database.
-[`examples/todo-front`](https://github.com/WasmKeep/wasmkeep/tree/v0.32.1/examples/todo-front)
+[`examples/todo-front`](https://github.com/WasmKeep/wasmkeep/tree/v0.33.0/examples/todo-front)
 is a front with a page, a JSON API, sign-in by token, and an `internal`
 class that checks `caller()`.
 
@@ -482,7 +482,7 @@ Without the `actor` feature the crate has `front`, `actors`, `env`,
 With the feature `test-kit`, `test_kit` runs your project on a real node, in `cargo test`, and
 kills the node before or after a save of an actor that you name: `TestApp::start`, `node_dies`,
 `send_until_answered`, and `every_death`, which tries each. See
-[test what a death leaves](https://github.com/WasmKeep/wasmkeep/blob/v0.32.1/docs/build/testing.md).
+[test what a death leaves](https://github.com/WasmKeep/wasmkeep/blob/v0.33.0/docs/build/testing.md).
 
 ## Versions
 

@@ -12,7 +12,7 @@ curl -fsSL https://wasmkeep.dev/install.sh | sh
 For one fixed version:
 
 ```bash
-v=0.32.1
+v=0.33.0
 curl -fsSL "https://raw.githubusercontent.com/WasmKeep/wasmkeep/v$v/scripts/install.sh" | sh -s -- --version "$v"
 ```
 
@@ -23,7 +23,7 @@ a user and a service.
 
 <!-- test: download -->
 ```bash
-v=0.32.1
+v=0.33.0
 f=wasmkeep-$v-$(uname -m)-unknown-linux-gnu.tar.gz
 for file in "$f" SHA256SUMS; do
   curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$file"
@@ -45,7 +45,7 @@ signature](../deploy/single-node.md#1-install-the-binary).
 ## In a container
 
 - The [server image](../../deploy/compose/README.md#the-image-on-its-own)
-  `ghcr.io/wasmkeep/wasmkeep:0.32.1` (linux/amd64 and linux/arm64) serves apps.
+  `ghcr.io/wasmkeep/wasmkeep:0.33.0` (linux/amd64 and linux/arm64) serves apps.
 - The [toolchain image](../deploy/toolchain.md) builds them.
 
 ## macOS and Windows
@@ -60,7 +60,7 @@ it.
 Each release has the counter already built:
 
 ```bash
-v=0.32.1
+v=0.33.0
 c=wasmkeep-components-$v
 curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
   tar xz --strip-components=1 "$c/counter.wasm"

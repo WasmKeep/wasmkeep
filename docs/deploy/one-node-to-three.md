@@ -21,7 +21,7 @@ that you installed:
 <!-- test: clone -->
 ```bash
 wasmkeep --version
-git clone --depth 1 --branch v0.32.1 https://github.com/wasmkeep/wasmkeep && cd wasmkeep
+git clone --depth 1 --branch v0.33.0 https://github.com/wasmkeep/wasmkeep && cd wasmkeep
 ```
 
 ## 2. Build the counter
