@@ -158,6 +158,13 @@ REVIEWED_PATHS = {
         "/actor/app/", "/actor/app/w0/kv/k1", "/admin/status",
         "/actor/app/status/admin/status", "/metrics",
     },
+    # The routes of the guests that two versions are compared with.
+    "bench/speed.py": {
+        "/actor/counter/one", "/actor/counter/new-{self.made}",
+        "/actor/t/driver/call?to=counter/one&path=/",
+        "/actor/t/driver/call?to=wf/n-{STEPS}&path=/bench/replay",
+        "/actor/t/driver/call?to=wf/n-{STEPS}&path=/wasmkeep-workflow/v1/start",
+    },
     # The page-views front's routes, in aggload and its checker's test.
     "bench/aggload/src/main.rs": {"/paid", "/count/{page}", "/hit/", "/hit/{page}", "/metrics"},
     "bench/aggload/README.md": {"/count/{page}", "/counts", "/counts?after={page}", "/hit/{page}", "/paid", "/stats"},

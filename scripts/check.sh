@@ -130,7 +130,7 @@ PYTHON
 rust=false; everything=false; simulation=false; scripts=false; preflight=false
 measure=false; nodes=false; clock=false
 workflows=false; room_harness=false; ledger_check=false; channels_check=false
-channels_room=false; shard_check=false; agg_check=false; metrics_delta=false
+channels_room=false; shard_check=false; agg_check=false; metrics_delta=false; speed=false
 packages=(); sdk_ts=false; sdk_py=false; sdk_go=false; sdk_c=false; sdk_zig=false; sdk_d=false; sdk_moonbit=false
 for path in "${changed[@]}"; do
   case "$path" in
@@ -176,6 +176,7 @@ for path in "${changed[@]}"; do
   case "$path" in bench/shardcheck.py|bench/test_shardcheck.py|bench/shardwindow.py|bench/test_shardwindow.py) shard_check=true ;; esac
   case "$path" in bench/metrics_delta.py|bench/test_metrics_delta.py) metrics_delta=true ;; esac
   case "$path" in bench/aggcheck.py|bench/test_aggcheck.py) agg_check=true ;; esac
+  case "$path" in bench/speed.py|bench/test_speed.py) speed=true ;; esac
   case "$path" in bench/*.mjs|bench/test/*|bench/channelsload/*|sdks/typescript/src/room-*|sdks/typescript/src/channels-client.ts) room_harness=true ;; esac
   case "$path" in bench/channels-room/*) channels_room=true ;; esac
   if [[ "$path" == *.sh && -f "$path" ]]; then bash -n "$path"; fi
@@ -233,6 +234,7 @@ if $full || $metrics_delta; then
   python3 -I bench/test_metrics_delta.py
 fi
 # The aggregation tree's checker test, on synthetic logs and a fake front.
+if $full || $speed; then python3 -I bench/test_speed.py; fi
 if $full || $agg_check; then
   step 'aggregation checker test'
   python3 -I bench/test_aggcheck.py
