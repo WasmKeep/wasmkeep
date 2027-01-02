@@ -20,7 +20,7 @@ A complete app: [`examples/jobs`](../../examples/jobs) in Rust, and in
 ## Deploy the classes
 
 ```bash
-v=0.32.0   # the version your nodes run
+v=0.32.1   # the version your nodes run
 c=wasmkeep-components-$v
 curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
   tar xz --strip-components=1 "$c/kv.wasm" "$c/queue.wasm"

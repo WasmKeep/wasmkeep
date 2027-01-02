@@ -19,7 +19,7 @@ These tests are for the app in [`examples/orders`](../../examples/orders).
 
 ```toml
 [dev-dependencies]
-wasmkeep-sdk = { version = "0.32.0", features = ["test-kit"] }
+wasmkeep-sdk = { version = "0.32.1", features = ["test-kit"] }
 ```
 
 ```rust
