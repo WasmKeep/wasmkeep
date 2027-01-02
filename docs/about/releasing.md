@@ -273,9 +273,9 @@ measures times. It never runs in CI.
 
 ```bash
 # Before the version bump
-MIXED_VERSION_NEW_VERSION=0.33.0 ./scripts/mixed-version.sh v0.32.0
+MIXED_VERSION_NEW_VERSION=0.33.0 ./scripts/mixed-version.sh v0.32.1
 # Once the checkout reports 0.33.0
-./scripts/mixed-version.sh v0.32.0
+./scripts/mixed-version.sh v0.32.1
 ```
 
 It exits 1 if any check failed, and writes `target/mixed-version/report.txt`,
@@ -298,7 +298,7 @@ with a table of passes, failures and times.
 | --- | --- | --- |
 | Durable writes, calls between nodes, alarms, secrets, rooms and both CLIs, after each step | Yes | Yes |
 | Writes held by a peer, with nodes killed. `MIXED_VERSION_ONLY=peer-held` runs it alone, in five minutes; **that is no pass** | Yes | Yes |
-| Gated writes from 0.31 on. Kill an old and a new owner with answers held. `MIXED_VERSION_ONLY=gated` alone is **no pass** | Yes | Yes |
+| Gated writes. Kill an old and a new owner with answers held. `MIXED_VERSION_ONLY=gated` alone is **no pass** | Yes | Yes |
 | One node goes back to the old release, and up again | Yes | Yes |
 | A node's start, a room's stored position, a pusher kept apart, a drain with a room | Yes | Yes |
 | New formats are refused before `cluster upgrade finalize`, and accepted after | Yes | No |
@@ -324,10 +324,10 @@ minor release.** The first, 0.32 to 0.33, starts with a gated class and runs
 0.32 again before finalizing.
 
 ```bash
-MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.33.0 ./scripts/mixed-version.sh v0.32.0
+MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.33.0 ./scripts/mixed-version.sh v0.32.1
 MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.33.0 ./scripts/mixed-version.sh v0.31.1
 MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.33.0 ./scripts/mixed-version.sh v0.19.1
-MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.33.0 MIXED_VERSION_THROUGH=v0.32.0 \
+MIXED_VERSION_ONLY=stopped MIXED_VERSION_NEW_VERSION=0.33.0 MIXED_VERSION_THROUGH=v0.32.1 \
   ./scripts/mixed-version.sh v0.31.1
 ```
 

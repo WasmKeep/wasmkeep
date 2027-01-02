@@ -1138,10 +1138,19 @@ impl Replica {
             ReplicaError::from(e)
         })?;
         let mut replica = restored.actor;
+        // While the record is still to let go of the tail (below), this node remembers
+        // that it needs no witness: if that write fails, the next hold meets the same
+        // silent one. Once it is written, the activation forgets it.
         if restored.tail_resolved {
-            cluster.owner_tails.forget(address);
+            if on.record_first {
+                cluster.owner_tails.landed(address);
+            } else {
+                cluster.owner_tails.forget(address);
+            }
         }
-        replica.must_anchor = restored.must_anchor;
+        // Nor where its witness may hold a write that it did not restore (ADR 0046): the
+        // same write of the record, which lets go of the tail.
+        replica.must_anchor = restored.must_anchor || on.record_first;
         log_left_out(cluster, address, restored.left_out, replica.head);
         if let Some(key) = &key {
             cluster.pending.clear_cooldown(key);

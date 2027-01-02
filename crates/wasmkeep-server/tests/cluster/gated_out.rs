@@ -305,7 +305,7 @@ async fn a_socket_refused_by_a_failed_on_init_waits_for_what_it_wrote() {
 }
 
 /// A request sent as it is, and all that came back, a broken reply too.
-async fn raw_reply(addr: SocketAddr, path: &'static str) -> String {
+pub(super) async fn raw_reply(addr: SocketAddr, path: &str) -> String {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"

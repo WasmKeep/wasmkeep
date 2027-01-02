@@ -359,6 +359,14 @@ impl std::ops::Deref for SegmentBytes {
 /// `reason` of `wasmkeep_batched_waits_total`.
 pub(crate) const BATCHED_WAIT_REASONS: [&str; 3] = ["age", "bytes", "budget"];
 
+/// Where a gated event or its answer waited for room: the `at` of
+/// `wasmkeep_gated_room_waits_total` (ADR 0067, amendment of 2027-01-01).
+pub(crate) const GATED_ROOM_WAITS_AT: [&str; 3] = ["start", "head", "words"];
+
+/// Why a gated answer's body was cut: the `reason` of
+/// `wasmkeep_gated_bodies_cut_total` (rules 9 and 10 of that amendment).
+pub(crate) const GATED_BODY_CUTS: [&str; 3] = ["reader", "delete", "transaction"];
+
 /// Values keyed by their label set (rendered `k="v",...`, sorted).
 #[derive(Debug)]
 pub(crate) struct Family<T> {
@@ -879,6 +887,13 @@ pub(crate) struct Metrics {
     /// Answers of gated actors told "unknown" in place of what the guest
     /// answered, by `reason` ([`crate::replica::SHUT_REASONS`]).
     pub(crate) gated_answers_unknown: Family<AtomicU64>,
+    /// Waits for room in the gates, by `at` ([`GATED_ROOM_WAITS_AT`]).
+    pub(crate) gated_room_waits: Family<AtomicU64>,
+    /// How long those waits took, however they ended.
+    pub(crate) gated_room_wait_seconds: Histogram,
+    /// Bodies of gated answers that broke off or were refused, by `reason`
+    /// ([`GATED_BODY_CUTS`]).
+    pub(crate) gated_bodies_cut: Family<AtomicU64>,
     /// Front requests (ADR 0023), by outcome (`ok`, `busy`,
     /// `unconfigured`, `cpu_budget`, `wall`, `trap`, `no_response`); rendered with
     /// the node's tenant and app.
@@ -1500,6 +1515,25 @@ pub(crate) fn gated_answer_waited(d: Duration) {
 /// An answer of a gated actor was told "unknown", for `reason`.
 pub(crate) fn gated_answer_unknown(reason: &str) {
     inc(&METRICS.gated_answers_unknown.get(&[("reason", reason)]));
+}
+
+/// Somebody waits for room in the gates, `at` one of
+/// [`GATED_ROOM_WAITS_AT`].
+pub(crate) fn gated_room_waits(at: &'static str) {
+    debug_assert!(GATED_ROOM_WAITS_AT.contains(&at));
+    inc(&METRICS.gated_room_waits.get(&[("at", at)]));
+}
+
+/// A wait for room in the gates ended after `d`.
+pub(crate) fn gated_room_waited(d: Duration) {
+    METRICS.gated_room_wait_seconds.observe(d);
+}
+
+/// The body of a gated answer was cut, for `reason`, one of
+/// [`GATED_BODY_CUTS`].
+pub(crate) fn gated_body_cut(reason: &'static str) {
+    debug_assert!(GATED_BODY_CUTS.contains(&reason));
+    inc(&METRICS.gated_bodies_cut.get(&[("reason", reason)]));
 }
 
 /// The answers `wasmkeep_gated_answers_unknown_total` counted for `reason`
@@ -2196,6 +2230,8 @@ impl Metrics {
             "reason",
             &crate::replica::SHUT_REASONS,
         );
+        one(&m.gated_room_waits, "at", &GATED_ROOM_WAITS_AT);
+        one(&m.gated_bodies_cut, "reason", &GATED_BODY_CUTS);
         m
     }
 }

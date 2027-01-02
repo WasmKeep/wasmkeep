@@ -6,7 +6,8 @@
 //!   something from the guest ([`Gate::position`]). While the guest's
 //!   database may hold what no boundary covers yet (a statement ran since the
 //!   last one, a transaction is open), it is the next boundary
-//!   ([`Position::Next`]).
+//!   ([`Position::Next`]): the first one settled from then on, however late
+//!   a wait looks.
 //! - The gate **opens** to a boundary where its upload ends
 //!   ([`Cell::opened`], called by the upload task with the outcome it
 //!   records), or when the mailbox acknowledged it (a snapshot, a flush):
@@ -18,8 +19,9 @@
 //!   ran out.
 
 use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::watch;
 use wasmkeep_storage::wal::WalBoundary;
@@ -27,31 +29,20 @@ use wasmkeep_storage::wal::WalBoundary;
 use super::batched::{Acked, Shared};
 use crate::cluster::LeaseView;
 
-/// Answers one actor's gate holds at most (ADR 0067, section 5).
-pub(crate) const ACTOR_ANSWERS: usize = 1_024;
-/// Bytes one actor's gate holds at most.
-pub(crate) const ACTOR_BYTES: u64 = 4 << 20;
-/// Bytes the gates of one process hold at most.
-pub(crate) const PROCESS_BYTES: u64 = 64 << 20;
+mod room;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use room::Limits;
+pub(crate) use room::{Place, PlaceAsked, Room};
+
+/// What an event has before it starts, and while it runs: room for a small
+/// answer, or for the host's words if it fails (ADR 0067, amendment of
+/// 2027-01-01, rule 2).
+pub(crate) const PLACE_BYTES: u64 = 4 << 10;
+/// Room that one frame of a body is read into: the most that a guest writes
+/// at once.
+pub(crate) const FRAME_BYTES: u64 = 32 << 10;
 /// Bytes of one body in the gate; past it the guest waits in its write.
 pub(crate) const BODY_BYTES: u64 = 1 << 20;
-
-/// What every gate of the process holds, and a count of the times some of
-/// it was freed.
-struct Process {
-    answers: AtomicUsize,
-    bytes: AtomicU64,
-    freed: watch::Sender<u64>,
-}
-
-fn process() -> &'static Process {
-    static PROCESS: std::sync::OnceLock<Process> = std::sync::OnceLock::new();
-    PROCESS.get_or_init(|| Process {
-        answers: AtomicUsize::new(0),
-        bytes: AtomicU64::new(0),
-        freed: watch::Sender::new(0),
-    })
-}
 
 /// A boundary by its capture session and its number in it.
 type At = (u64, u64);
@@ -74,12 +65,41 @@ struct Marks {
     last: Option<At>,
     /// How many times a boundary was settled ([`Cell::settled`]).
     settled: u64,
+    /// The boundaries settled, oldest first, each with the count of the
+    /// last time it was: for a wait that looks late. Those that the bucket
+    /// has are left out, but for the newest.
+    passed: VecDeque<(u64, Option<At>)>,
     /// The guest's database may hold what `last` does not cover.
     dirty: bool,
     /// The event asked for the actor's delete: what is taken from now on
     /// speaks of it, and waits until the reset is in the bucket
     /// ([`Gate::reset_recorded`]), past the boundaries settled meanwhile.
     deleting: bool,
+}
+
+/// The most boundaries a gate remembers: as many as an actor may have
+/// answers. A wait older than all of them takes the oldest, which covers it.
+const PASSED: usize = 1024;
+
+impl Marks {
+    /// `last` is settled once more.
+    fn settle(&mut self) {
+        self.settled += 1;
+        self.dirty = false;
+        match self.passed.back_mut() {
+            Some((count, at)) if *at == self.last => *count = self.settled,
+            _ => self.passed.push_back((self.settled, self.last)),
+        }
+        if self.passed.len() > PASSED {
+            self.passed.pop_front();
+        }
+    }
+
+    /// The first boundary settled after `n` times, if there is one yet.
+    fn first_after(&self, n: u64) -> Option<Option<At>> {
+        let first = self.passed.partition_point(|(count, _)| *count <= n);
+        self.passed.get(first).map(|(_, at)| *at)
+    }
 }
 
 /// Why a wait at the gate failed: for a log and a metric, never for the
@@ -119,16 +139,6 @@ impl std::fmt::Display for Shut {
     }
 }
 
-/// Answers and bytes every gate of this process holds now: the gauges
-/// `wasmkeep_gated_answers` and `wasmkeep_gated_answer_bytes`.
-pub(crate) fn held_by_process() -> (usize, u64) {
-    let p = process();
-    (
-        p.answers.load(Ordering::Acquire),
-        p.bytes.load(Ordering::Acquire),
-    )
-}
-
 /// The gate's state, in what a replica shares with its upload tasks.
 #[derive(Debug)]
 pub(super) struct Cell {
@@ -140,9 +150,8 @@ pub(super) struct Cell {
     /// can change it any more.
     settled_base: watch::Sender<bool>,
     shut: watch::Sender<Option<Shut>>,
-    answers: AtomicUsize,
-    bytes: AtomicU64,
-    freed: watch::Sender<u64>,
+    /// The actor's part of the process's room.
+    own: Arc<room::Own>,
     /// Whether the guest's connection is inside an open transaction, as
     /// the host found it after the last statement.
     transaction: AtomicBool,
@@ -155,9 +164,7 @@ impl Cell {
             open: watch::Sender::new(BTreeMap::new()),
             settled_base: watch::Sender::new(false),
             shut: watch::Sender::new(None),
-            answers: AtomicUsize::new(0),
-            bytes: AtomicU64::new(0),
-            freed: watch::Sender::new(0),
+            own: Arc::default(),
             transaction: AtomicBool::new(false),
         }
     }
@@ -178,6 +185,7 @@ impl Cell {
     /// nothing was committed since the last one (`None`): the database
     /// holds nothing above the last boundary now.
     pub(super) fn settled(&self, marked: Option<WalBoundary>) {
+        let open = self.open.borrow();
         self.marks.send_modify(|m| {
             if let Some(b) = marked {
                 m.last = Some((b.session, b.sequence));
@@ -185,8 +193,13 @@ impl Cell {
             if m.deleting {
                 return;
             }
-            m.settled += 1;
-            m.dirty = false;
+            m.settle();
+            let has = |at: &Option<At>| {
+                at.is_some_and(|(session, n)| open.get(&session).is_some_and(|o| *o >= n))
+            };
+            while m.passed.get(1).is_some_and(|(_, at)| has(at)) {
+                m.passed.pop_front();
+            }
         });
     }
 
@@ -268,6 +281,17 @@ impl Gate {
         cell.marks.borrow().settled <= n && cell.transaction.load(Ordering::Acquire)
     }
 
+    /// Whether what stands at `position` waits for a reset that only the
+    /// end of the running event can bring: it was taken after the event
+    /// asked for the actor's delete.
+    pub(crate) fn behind_delete(&self, position: Position) -> bool {
+        let Position::Next(n) = position else {
+            return false;
+        };
+        let marks = self.cell().marks.borrow();
+        marks.deleting && marks.settled <= n
+    }
+
     /// The running event asked for the actor's delete (`delete-self`):
     /// what is taken from now on waits for the reset, which is recorded
     /// after the event's last boundary.
@@ -276,11 +300,6 @@ impl Gate {
             m.dirty = true;
             m.deleting = true;
         });
-    }
-
-    /// Whether what is taken now waits for a reset ([`Self::deleting`]).
-    pub(crate) fn is_deleting(&self) -> bool {
-        self.cell().marks.borrow().deleting
     }
 
     /// The delete that [`Self::deleting`] waits for does not come: the start
@@ -297,8 +316,7 @@ impl Gate {
         self.base_settled();
         self.cell().marks.send_modify(|m| {
             m.last = None;
-            m.settled += 1;
-            m.dirty = false;
+            m.settle();
             m.deleting = false;
         });
     }
@@ -335,6 +353,7 @@ impl Gate {
 
     /// Whether nothing more opens: the hold ended, an upload failed, or
     /// the lease ran out.
+    #[cfg(test)]
     pub(crate) fn is_stopped(&self) -> bool {
         self.stopped().is_some()
     }
@@ -374,10 +393,7 @@ impl Gate {
             if at.is_none()
                 && let Position::Next(n) = position
             {
-                let m = marks.borrow_and_update();
-                if m.settled > n {
-                    at = Some(m.last);
-                }
+                at = marks.borrow_and_update().first_after(n);
             }
             let covered = match at {
                 None => false,
@@ -419,93 +435,122 @@ impl Gate {
         }
     }
 
-    /// Counts one answer of `bytes` in the gate, until what is returned is
-    /// dropped.
-    pub(crate) fn hold(&self, bytes: u64) -> HeldBytes {
-        self.cell().answers.fetch_add(1, Ordering::AcqRel);
-        process().answers.fetch_add(1, Ordering::AcqRel);
-        let mut held = HeldBytes {
-            shared: Arc::clone(&self.shared),
-            bytes: 0,
-        };
-        held.add(bytes);
-        held
-    }
-
-    /// Whether another event of the actor may end with an answer to hold
-    /// (ADR 0067, section 5).
-    pub(crate) fn has_room(&self) -> bool {
-        let cell = self.cell();
-        cell.answers.load(Ordering::Acquire) < ACTOR_ANSWERS
-            && cell.bytes.load(Ordering::Acquire) < ACTOR_BYTES
-            && process().bytes.load(Ordering::Acquire) < PROCESS_BYTES
-    }
-
-    /// Answers and bytes this gate holds.
-    #[cfg(test)]
-    pub(crate) fn held(&self) -> (usize, u64) {
-        let cell = self.cell();
-        (
-            cell.answers.load(Ordering::Acquire),
-            cell.bytes.load(Ordering::Acquire),
-        )
-    }
-
-    /// Ends when some room was freed in this gate or in the process, or
-    /// nothing more opens. Made before the look it follows
-    /// ([`Self::has_room`]), so nothing freed in between is missed.
-    pub(crate) fn freed(&self) -> impl Future<Output = ()> + Send + 'static {
-        let mut own = self.cell().freed.subscribe();
-        let mut all = process().freed.subscribe();
-        let mut shut = self.cell().shut.subscribe();
-        let mut failure = self.shared.failure.subscribe();
+    /// Ends once nothing more opens ([`Self::stopped`]), with why.
+    pub(crate) fn stops(&self) -> impl Future<Output = Shut> + Send + 'static {
+        let gate = self.clone();
         async move {
-            tokio::select! {
-                _ = own.changed() => {}
-                _ = all.changed() => {}
-                _ = shut.changed() => {}
-                _ = failure.changed() => {}
-                () = tokio::time::sleep(LEASE_LOOK) => {}
+            let mut shut = gate.cell().shut.subscribe();
+            let mut failure = gate.shared.failure.subscribe();
+            loop {
+                shut.borrow_and_update();
+                failure.borrow_and_update();
+                if let Some(why) = gate.stopped() {
+                    return why;
+                }
+                tokio::select! {
+                    _ = shut.changed() => {}
+                    _ = failure.changed() => {}
+                    () = tokio::time::sleep(LEASE_LOOK) => {}
+                }
             }
         }
     }
-}
 
-/// One answer's place in its gate, and the bytes of it that wait there.
-#[derive(Debug)]
-pub(crate) struct HeldBytes {
-    shared: Arc<Shared>,
-    bytes: u64,
-}
-
-impl HeldBytes {
-    /// `bytes` more wait in the gate.
-    pub(crate) fn add(&mut self, bytes: u64) {
-        self.bytes += bytes;
-        self.shared.gate.bytes.fetch_add(bytes, Ordering::AcqRel);
-        process().bytes.fetch_add(bytes, Ordering::AcqRel);
+    /// A place of `bytes` for one answer, if there is room now and nobody
+    /// waits for it. With room free this is all that an event of a gated
+    /// hold does for its place.
+    pub(crate) fn try_place(&self, bytes: u64) -> Option<Place> {
+        Room::process().try_place(&self.cell().own, bytes)
     }
 
-    /// `bytes` left the gate.
-    pub(crate) fn sub(&mut self, bytes: u64) {
-        let bytes = bytes.min(self.bytes);
-        if bytes == 0 {
-            return;
+    /// A place of `bytes` for one answer, in the order asked.
+    pub(crate) fn ask_place(&self, bytes: u64, at: &'static str) -> PlaceAsked {
+        Room::process().ask(&self.cell().own, bytes, at)
+    }
+
+    /// Answers and bytes that this gate has given room to.
+    #[cfg(test)]
+    pub(crate) fn taken(&self) -> (usize, u64) {
+        self.cell().own.taken()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn boundary(session: u64, sequence: u64) -> WalBoundary {
+        WalBoundary {
+            session,
+            sequence,
+            offset: 0,
+            commit: 0,
+            distinct_pages: 0,
+            estimated_bytes: 0,
         }
-        self.bytes -= bytes;
-        self.shared.gate.bytes.fetch_sub(bytes, Ordering::AcqRel);
-        process().bytes.fetch_sub(bytes, Ordering::AcqRel);
-        self.shared.gate.freed.send_modify(|n| *n += 1);
-        process().freed.send_modify(|n| *n += 1);
     }
-}
 
-impl Drop for HeldBytes {
-    fn drop(&mut self) {
-        self.sub(self.bytes);
-        self.shared.gate.answers.fetch_sub(1, Ordering::AcqRel);
-        process().answers.fetch_sub(1, Ordering::AcqRel);
-        self.shared.gate.freed.send_modify(|n| *n += 1);
-        process().freed.send_modify(|n| *n += 1);
+    fn after(cell: &Cell, n: u64) -> Option<Option<At>> {
+        cell.marks.borrow().first_after(n)
+    }
+
+    #[test]
+    fn the_next_boundary_is_the_first_settled_after_it() {
+        let cell = Cell::new();
+        assert_eq!(after(&cell, 0), None);
+        cell.settled(None);
+        cell.settled(Some(boundary(1, 1)));
+        // Nothing committed since: the same boundary, settled once more.
+        cell.settled(None);
+        cell.settled(Some(boundary(1, 2)));
+        let found: Vec<_> = (0..5).map(|n| after(&cell, n)).collect();
+        let (one, two) = (Some(Some((1, 1))), Some(Some((1, 2))));
+        assert_eq!(found, [Some(None), one, one, two, None]);
+    }
+
+    #[test]
+    fn what_the_bucket_has_is_forgotten_but_for_the_newest() {
+        let cell = Cell::new();
+        for n in 1..=5 {
+            cell.settled(Some(boundary(1, n)));
+        }
+        cell.opened(boundary(1, 3));
+        cell.settled(Some(boundary(1, 6)));
+        let kept: Vec<_> = cell
+            .marks
+            .borrow()
+            .passed
+            .iter()
+            .map(|(_, at)| *at)
+            .collect();
+        assert_eq!(kept, [3, 4, 5, 6].map(|n| Some((1, n))));
+        // One that was forgotten finds the newest that the bucket has; one
+        // that is not in the bucket finds itself.
+        assert_eq!(after(&cell, 0), Some(Some((1, 3))));
+        assert_eq!(after(&cell, 3), Some(Some((1, 4))));
+    }
+
+    #[test]
+    fn a_gate_that_forgets_gives_a_later_boundary_never_an_earlier_one() {
+        let cell = Cell::new();
+        let all = PASSED as u64 + 10;
+        for n in 1..=all {
+            cell.settled(Some(boundary(1, n)));
+        }
+        assert_eq!(cell.marks.borrow().passed.len(), PASSED);
+        for n in 0..all {
+            let found = after(&cell, n).flatten().expect("one was settled after it");
+            assert!(found.1 > n, "{n} found {found:?}");
+        }
+        assert_eq!(after(&cell, all), None);
+    }
+
+    #[test]
+    fn a_delete_is_waited_for_past_the_boundaries_before_it() {
+        let cell = Cell::new();
+        cell.settled(Some(boundary(1, 1)));
+        cell.marks.send_modify(|m| m.deleting = true);
+        cell.settled(Some(boundary(1, 2)));
+        assert_eq!(after(&cell, 1), None, "the boundary before the reset");
     }
 }

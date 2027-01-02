@@ -1,0 +1,126 @@
+394fd0ba14997b9f a sort
+7721b414c48fce53 count(*)
+de6eaa4762806a23 json_patch
+e36efb393b9d64ff highlight
+eb22f539fee25ead snippet
+1c35ada4abb1e2ac max
+ed4bc116245528dc json_extract
+02c5683f463e2ae2 json_set
+6a4a3ba086c32107 json_remove
+c7e8c04e2c253433 json: an array read
+c7e8c04e2c253433 json: an object read
+c7e8c04e2c253433 json: a JSONB array checked
+d08b6f4e31076c8c json: a JSONB object checked
+e9b93b33136220f7 json: an array written
+3b7a33e828899075 json: an object written
+bba071f538405d81 json: indented
+2a679b3d0e87e8df json: escapes written
+13d7261e106dfd9c json: elements counted
+13d7261e106dfd9c json: an element looked up
+7e29df81098da67f json: from the end
+ea77d400a357010c json: a label looked up
+c7e8c04e2c253433 json: each
+706d35976651d335 json: an element set
+a72ee76612880402 json: an element removed
+ce0bedc69f633e0a json: a large object patched
+07a18d9a5c73eb95 json: a change far down
+07b83007b4837e29 json: the path of a root
+6149cbfe3e2fb997 json_array of large values
+2835fb57fe74e383 json_object of large values
+3e39d2fdc8277587 json_extract of a large document
+e9b93b33136220f7 json_set of a large document
+e9b93b33136220f7 json_remove of a large document
+a5386f0c98a5241f max of large values
+3338cb9e70efccdf concat of large values
+12fd96a5ad760aef printf of large values
+c4f1a00b7ef04a9f printf
+4693c073bad0940f strftime
+7b46bbfd09ff127d a sort of long records
+7b46bbfd09ff127d a sort of long records, in a file
+f3255aba4c315c32 large values: keys searched
+4b832295bb23812d large values: functions
+a7a086395e0ef8a1 large values: a function's result
+a7a086395e0ef8a1 large values: concatenation
+fb0c9ebb26eecced large values: comparison
+2f824add02f1d725 large values: a cast
+a7a086395e0ef8a1 large values: arithmetic
+dae49bad7dca6e25 large values: bits
+25d71ebf40228b21 large values: two and two bits
+fb0c9ebb26eecced large values: a truth
+a7a086395e0ef8a1 large values: another
+a7a086395e0ef8a1 large values: two truths
+a54c7c121b272712 large values: a step of an aggregate
+cbf312baa9723a45 large values: a column
+c7e8c04e2c253433 fts5: the words of a query
+c7e8c04e2c253433 fts5: the words of an OR
+c7e8c04e2c253433 fts5: a phrase in a long row
+c7e8c04e2c253433 fts5: words near each other
+7721b414c48fce53 fts5: many words in many rows
+7721b414c48fce53 fts5: any of many words in many rows
+d08b6f4e31076c8c fts5: a phrase in many rows
+b7168873293f615f fts5: matches in order
+d664b6ea435ca47f fts5: highlight of a long row
+e36efb393b9d64ff fts5: words found again
+9076816c8449ed07 fts5: the sentences of a snippet
+d08b6f4e31076c8c fts4: the words of a phrase
+d08b6f4e31076c8c fts4: the words of a query
+c7e8c04e2c253433 fts4: a phrase in a long row
+c7e8c04e2c253433 fts4: words near each other
+d08b6f4e31076c8c fts4: two words in many rows
+c7e8c04e2c253433 fts4: two words in no row together
+d08b6f4e31076c8c fts4: a phrase in many rows
+7721b414c48fce53 fts4: many words in many rows
+d08b6f4e31076c8c fts4: the words that begin so
+c7e8c04e2c253433 fts4: phrases of words that begin so
+c7e8c04e2c253433 fts4: a rare word with common ones
+f26fd1340ea28e05 fts4: snippet
+e52dab0553c4c15d fts4: offsets
+2957aad79602d055 fts4: offsets of an OR
+340c4a8983ff17bc fts4: offsets of an OR, backwards
+bbba0dedb6970b24 fts4: matchinfo, a long format
+3b09e6cc1f2ab7f8 fts4: matchinfo, all rows
+895cf1a18867f96c fts4: matchinfo, hits
+6190e9e9de1df6d0 fts4: matchinfo, all hits
+f3255aba4c315c32 fts4: matchinfo, runs of words
+c7e8c04e2c253433 the words of a statement
+c7e8c04e2c253433 the values of an IN
+6114a086fc684ca1 rtreecheck of large nodes
+88d8d9f409db825b SELECT highlight(f5, 0, '<', '>') FROM f5('a b OR (b OR a OR "a b") OR (a AND b AND (a AND b)) a')
+31ef93db787b472d SELECT rowid, rank FROM rows5('(1 OR 2 OR 3) OR (4 OR 5 OR 77) OR 78 NOT 5 OR (b AND 9 AND a)') ORDER BY rank, rowid
+beda179ea8551266 SELECT rowid FROM rows5('a AND (b AND 1 AND a) AND b OR (1 AND 2) OR (a b AND 4)')
+1f0ac30ce6fd54c4 SELECT count(*) FROM rows5 WHERE rows5 MATCH replace(printf('%.*c', 255, '~'), '~', 'a AND (b OR ') || 'a' || printf('%.*c', 255, ')')
+1f0ac30ce6fd54c4 SELECT count(*) FROM rows5 WHERE rows5 MATCH replace(printf('%.*c', 256, '~'), '~', 'a AND (b OR ') || 'a' || printf('%.*c', 256, ')')
+c7f1c6f5f7c82d8e SELECT count(*) FROM rows5 WHERE rows5 MATCH 'a OR b OR (a AND'
+4e7b9c181d5e2f4e SELECT json_valid(a || ']') || json_error_position(a || ']') FROM d
+8c2bc810765fb87c SELECT json(a || ']') FROM d
+69f41332ac3b881a SELECT json_error_position(substr(o, 1, 1200000)) FROM d
+d08b6f4e31076c8c SELECT json_valid(substr(ab, 1, 500000), 8) FROM d
+8b9f6ca76d111bf0 SELECT json_set(o, '$.k149999', 1, '$.new', json('[1]')) FROM d
+fed403550667507b SELECT json_insert(a, '$[#]', jsonb(o)) FROM d
+d14367126ef5298e SELECT json_object('a', jsonb(a), 'b', json(o)) FROM d
+b7eaaa51653e4f5c SELECT json_object('a', v, x'00', v) FROM big
+cf331c98af66697b SELECT json_group_array(json(v)) FROM (SELECT a v FROM d UNION ALL SELECT o FROM d)
+1042c66c5ef212f6 SELECT json_extract(a, '$[1]', '$[149999]', 'wrong') FROM d
+d1ec180a94885de5 SELECT count(*), sum(octet_length(fullkey)) FROM d, json_tree(d.o)
+0c3f4d00bab42e23 SELECT v || i FROM long ORDER BY v COLLATE NOCASE DESC, i
+4cb588fa7aa30a71 SELECT group_concat(i) FROM (SELECT i FROM long GROUP BY v)
+ffc626eefc44a579 SELECT concat_ws('-', a, NULL, o, '') FROM d
+db959d0fe6b19f20 json_array of 2
+db959d0fe6b19f20 jsonb_array of 2
+db959d0fe6b19f20 concat of 2
+db959d0fe6b19f20 json_array of 20
+db959d0fe6b19f20 jsonb_array of 20
+db959d0fe6b19f20 concat of 20
+09c881c2e5363f45 DELETE FROM wide
+8b9b7345937585ab DROP TABLE wide
+6eed9493b22a011c DROP INDEX wv
+5daab1b3acc45db0 DELETE FROM wide WHERE id > 1400
+2af99b41fb794285 UPDATE wide SET v = 'short' WHERE id > 1400
+9381a2777ea83475 REPLACE INTO wide (id, v) VALUES (1501, 'short')
+1c217653179ee741 UPDATE wide SET x = 9 WHERE id = 1501
+19281f478f19cfb7 INSERT INTO f SELECT words FROM text
+b3abd6ca9ec08dda INSERT INTO f VALUES ('last'), ((SELECT words FROM text)), ('first')
+54e94ff7587f4cd4 INSERT INTO g SELECT words FROM text
+1ec1a20d8485a464 DELETE FROM f WHERE f MATCH replace(printf('%.*c', 5000, '~'), '~', 'common ')
+caec45d971b2e663 UPDATE g SET a = 'other' WHERE g MATCH replace(printf('%.*c', 1000, '~'), '~', 'common ')
+e2a96f0d5cf72c2d INSERT INTO log SELECT (SELECT count(*) FROM (SELECT DISTINCT v, p.id FROM wide)), 1 FROM p WHERE id < 4

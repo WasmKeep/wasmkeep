@@ -300,6 +300,30 @@ results under `target/bench-ab/`):
 python3 -I scripts/bench-ab.py main
 ```
 
+## Speed check before a release
+
+[`bench/speed.py`](speed.py) compares two versions in a little more than a
+minute, on Linux. Both servers run side by side and get the same requests by
+turns: a page without an actor, a read, a write, a call from actor to actor,
+a new actor, and the replay of a workflow of 2,000 steps. It judges the
+server's CPU time per request, because other programs on the machine disturb
+it less than they disturb the time of an answer. A case that costs more than
+10% extra is measured again, and if it does so twice the check fails.
+
+```bash
+python3 -I bench/speed.py BEFORE AFTER
+```
+
+Each folder holds the `wasmkeep` of one version and the guests built from that
+version's source: `test_actor.wasm` and `wf_bench.wasm` from
+`scripts/build-test-guests.sh FOLDER test_actor wf_bench`, `hello.wasm` and
+`counter.wasm` from `examples/`. Take both programs from the same place, two
+releases for example: two builds with other settings differ by themselves.
+
+A version against itself stays within 5% on a small virtual machine. Numbers
+of two runs are not comparable with each other, and none of them belongs in
+the docs.
+
 ## Bucket requests at rest
 
 [`idle-requests.py`](idle-requests.py) starts three nodes and a loopback proxy for

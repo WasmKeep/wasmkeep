@@ -33,6 +33,9 @@ pub(super) struct OnThisNode<'a> {
     head: SegmentId,
     /// The replay began then.
     reading: Instant,
+    /// The tail was resolved from what this node kept, and its witness may hold a write
+    /// after that: the record lets go of the tail before the actor runs.
+    pub(super) record_first: bool,
 }
 
 impl From<ReplicaError> for NotRestored<ReplicaError> {
@@ -87,6 +90,7 @@ impl<'a> OnThisNode<'a> {
             sizes: HashMap::new(),
             head: EMPTY,
             reading: Instant::now(),
+            record_first: false,
         }
     }
 
@@ -170,7 +174,9 @@ impl Restoring for OnThisNode<'_> {
             self.cluster.pending.witness_wait(key);
         }
         self.began = Instant::now();
-        Ok(resolved?)
+        let (reach, more) = resolved?;
+        self.record_first = more;
+        Ok(reach)
     }
 
     async fn list(&mut self) -> Result<Listing, Fail> {

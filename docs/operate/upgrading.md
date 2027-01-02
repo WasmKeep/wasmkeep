@@ -5,9 +5,9 @@ version of your own app, see [Deploying](../deploy/deploying.md).
 
 | You run | Do | Downtime |
 | --- | --- | --- |
-| The last patch of 0.31, and can go one node at a time | [From 0.31 to 0.32](#from-031-to-032) | None. Some requests are sent again, sockets reconnect. |
+| The last patch of 0.32, and can go one node at a time | [From 0.32 to 0.33](#from-032-to-033) | None. Some requests are sent again, sockets reconnect. |
 | Something older, or you prefer one short stop | [With every node stopped](#with-every-node-stopped) | From the last stop to the first start |
-| Another patch of the same minor version | The same steps as from 0.31 to 0.32, without finalize | None |
+| Another patch of the same minor version | The same steps as from 0.32 to 0.33, without finalize | None |
 
 **The rules:**
 
@@ -21,13 +21,13 @@ version of your own app, see [Deploying](../deploy/deploying.md).
 
 If `finalize` refuses, [this table](#cluster-upgrade-finalize) says what to do.
 
-## From 0.31 to 0.32
+## From 0.32 to 0.33
 
-Start from the last patch of 0.31. Keep the cluster mixed only for as long as
+Start from the last patch of 0.32. Keep the cluster mixed only for as long as
 the upgrade takes. From an older version, stop every node, or go up one minor
 version at a time with the guide in the Git tag of each release.
 
-1. **Finalize every app at 0.31**, with the 0.31 program. Stop scheduled backups
+1. **Finalize every app at 0.32**, with the 0.32 program. Stop scheduled backups
    and wait for a running one to end. Read the plan before you pass `--yes`.
 
    ```sh
@@ -35,7 +35,7 @@ version at a time with the guide in the Git tag of each release.
    wasmkeep cluster upgrade finalize --bucket s3://BUCKET/PREFIX --yes
    ```
 
-2. **Check with the 0.32 program.** Every app must show `floor: 0.31`. Resolve
+2. **Check with the 0.33 program.** Every app must show `floor: 0.32`. Resolve
    any refusal first. Then [make a backup](backup-and-restore.md) and let it
    end.
 
@@ -45,7 +45,7 @@ version at a time with the guide in the Git tag of each release.
 
 3. **Move one node at a time.** A node that is already stopped needs no drain:
    install the new binary before you start it. Before you take the next one,
-   wait for `serving` on 0.32 and for a `200` from `/_wasmkeep/ready`, for
+   wait for `serving` on 0.33 and for a `200` from `/_wasmkeep/ready`, for
    [every app](../deploy/several-apps.md).
 
    ```sh
@@ -59,7 +59,7 @@ version at a time with the guide in the Git tag of each release.
 
 4. **Upgrade every machine that runs commands**, such as CI and backup hosts.
    End commands that still run the old program.
-5. **When you will no longer go back, finalize with 0.32**: the commands of step 1.
+5. **When you will no longer go back, finalize with 0.33**: the commands of step 1.
    Check `cluster upgrade status` for every app. Backups stay stopped.
 6. **Switch each app that still has version 1 records.** The first command shows
    it. Wait for exit code 0, and repeat `--enable` on exit code 3. Then start
@@ -72,13 +72,11 @@ version at a time with the guide in the Git tag of each release.
 
    This works from step 1 on, also before you finalize.
 
-Nothing in 0.32 waits for the finalize. Deploy a class with a new
-[`writes` mode](../build/what-saved-means.md) after step 5: a node that still
-runs 0.31 changes its busy actors late.
+Nothing in 0.33 waits for the finalize.
 
-**To go back to 0.31 before step 5**, use the same steps, one node at a time. **If
-you may go back, do not create an app once the last 0.31 node is gone:** it can
-start with a floor of 0.32, and 0.31 can never serve it. A backup from before
+**To go back to 0.32 before step 5**, use the same steps, one node at a time. **If
+you may go back, do not create an app once the last 0.32 node is gone:** it can
+start with a floor of 0.33, and 0.32 can never serve it. A backup from before
 the finalize can always be restored into another prefix.
 
 **Tested before each release:** three nodes replaced one at a time under a small
@@ -95,17 +93,17 @@ Your app is down from the last stop to the first start. You can skip versions.
 **Each app with actors or nodes needs a floor of at least 0.19.**
 If a node runs 0.19.1 with floor 0.18, first
 [finalize at 0.19](cluster-operations.md#generation-floor-and-upgrade-refusals).
-From floor 0.19 on you can go straight to 0.32, even if the last upgrade was
+From floor 0.19 on you can go straight to 0.33, even if the last upgrade was
 never finalized: an app at floor 0.19 or higher can skip the finalizations in
 between.
 
-1. **Check with the 0.32 program:**
+1. **Check with the 0.33 program:**
    `wasmkeep cluster upgrade status --bucket s3://BUCKET/PREFIX`. Resolve an
    unreadable or unsupported floor. A live node can block the jump until you
    stop it.
 2. **[Make a backup](backup-and-restore.md) with the version that runs now.**
    Wait until it ends, then stop backup jobs. **After step 6 this backup is the
-   only way back** to a version older than 0.31.
+   only way back** to a version older than 0.32.
 3. **Stop every node cleanly** (`systemctl stop wasmkeep`, or `SIGTERM`). This
    takes about 31 s, more with `peer-held` classes
    ([stop timeouts](../deploy/three-nodes.md#give-a-node-35-seconds-to-stop)).
@@ -123,10 +121,10 @@ between.
    deploys, `actor history`, backup jobs, CI. Replace the program everywhere. A
    process that was started from the old file goes on running, and can still
    publish a deploy.
-5. Install 0.32 on every node.
-6. **Start the nodes.** The first one raises the floor to 0.31. Check with
-   `cluster status` that every node is live, `serving` and on 0.32.
-7. **When you will no longer go back, finalize with 0.32.** Read the plan first.
+5. Install 0.33 on every node.
+6. **Start the nodes.** The first one raises the floor to 0.32. Check with
+   `cluster status` that every node is live, `serving` and on 0.33.
+7. **When you will no longer go back, finalize with 0.33.** Read the plan first.
    Backups stay stopped.
 
    ```sh
@@ -135,7 +133,7 @@ between.
    ```
 
 8. **Switch each app that still has version 1 records**, as in
-   [step 6 above](#from-031-to-032). Then start backups again.
+   [step 6 above](#from-032-to-033). Then start backups again.
 
 **Do not start an old node and a new one together.** The new one may already
 have raised the floor when it finds the old one, and then stops. If its log says
@@ -143,7 +141,7 @@ so, stop both and start the new version. Versions that are not next to each
 other refuse each other's calls, and may not read each other's records: actors
 are refused, and alarms come late or never.
 
-**To go back before the finalize**, use the same steps to go to 0.31, whatever
+**To go back before the finalize**, use the same steps to go to 0.32, whatever
 ran before. Older nodes do not start. To return to one of those versions,
 [restore the backup](backup-and-restore.md) into another prefix. What was
 written since is not in it.
@@ -153,12 +151,12 @@ written since is not in it.
 | The app's floor | Nodes of another version | A new node |
 | --- | --- | --- |
 | This minor version, or one below | Live, at most one minor version away | Starts |
-| This minor version, or one below | One older than 0.31 that was not stopped cleanly | Refuses. Fence that node, or start it again under its own id if the live versions allow it. |
+| This minor version, or one below | One older than 0.32 that was not stopped cleanly | Refuses. Fence that node, or start it again under its own id if the live versions allow it. |
 | Two or more below, but 0.19 or higher | All stopped cleanly, or fenced for 15 s | Raises the floor to the version before its own, then serves |
 | Two or more below, but 0.19 or higher | One is live, or was not stopped cleanly | Refuses, and names it. Stop or fence that node. |
 | Below 0.19 or missing, and the app has actors or nodes | Any | Refuses |
 
-A build from a git checkout shows its commit too (`0.31.0+4f1c2a9e7b3d`). A
+A build from a git checkout shows its commit too (`0.32.0+4f1c2a9e7b3d`). A
 build without git, such as a container image built locally, shows the release
 alone: two such builds look the same in `cluster status`.
 
@@ -208,15 +206,15 @@ Before you fence a node, **make sure that its process has ended**.
 
 | It says | Do |
 | --- | --- |
-| `live nodes are older than 0.32: ...` | Upgrade or stop each node it names, then finalize |
-| `nodes older than 0.32 are not live, but their lease was never released, nor fenced ...` | The node vanished without a clean stop. Run `wasmkeep cluster fence <id>`, wait 15 s, finalize. |
-| `no node of this app is live, and stopped nodes name a version older than 0.32: ...` | Start the app once on 0.32, then finalize. For a node that will not come back: if it stopped cleanly, `wasmkeep cluster forget <id>`; if it was fenced, finalize while a 0.32 node is live. |
+| `live nodes are older than 0.33: ...` | Upgrade or stop each node it names, then finalize |
+| `nodes older than 0.33 are not live, but their lease was never released, nor fenced ...` | The node vanished without a clean stop. Run `wasmkeep cluster fence <id>`, wait 15 s, finalize. |
+| `no node of this app is live, and stopped nodes name a version older than 0.33: ...` | Start the app once on 0.33, then finalize. For a node that will not come back: if it stopped cleanly, `wasmkeep cluster forget <id>`; if it was fenced, finalize while a 0.33 node is live. |
 | `no node of this app is live, and leases were never released, nor fenced ...` | Run `wasmkeep cluster fence <id>`, wait 15 s, finalize |
 | `no node of this app is live, and objects under nodes/ do not decode: ...` | Start a node of the app and finalize. Or remove the object, once no running node writes it: `wasmkeep cluster forget <id>`, or by hand if its name is no node id. |
 | `no node of this app is live or registered under this prefix ...` | Start a node of the app, then finalize |
 | `live nodes run a newer version than this ...` | Finalize with that version's `wasmkeep` |
 | After the wait, with exit code 1: `objects under nodes/ do not decode at the listing after the write ...` | Find what writes each object and stop it, then remove the object as above. The floor stays. |
-| After the wait, with exit code 1: `nodes older than the floor 0.32 are live ...` | A 0.31 node started meanwhile. Stop it, or fence it if it is gone. The floor stays. |
+| After the wait, with exit code 1: `nodes older than the floor 0.33 are live ...` | A 0.32 node started meanwhile. Stop it, or fence it if it is gone. The floor stays. |
 
 ### Commands and the floor
 

@@ -320,6 +320,9 @@ impl Node {
                 if s.db.is_some() {
                     seen.push("keeps its database".into());
                 }
+                if s.activation_interrupted {
+                    seen.push("told to come back".into());
+                }
                 s.db = None;
                 s.drop_hold(Dropped::Failure);
                 seen.join(", ")
@@ -371,7 +374,7 @@ async fn an_actor_runs_once_its_history_is_there_known_and_anchored() {
             true,
             Nothing,
             Some(1),
-            "PUT snapshot, PUT snapshot, PUT snapshot, fails",
+            "PUT snapshot, PUT snapshot, PUT snapshot, fails, told to come back",
         ),
         (
             new,

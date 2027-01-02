@@ -1,0 +1,80 @@
+gate initial app: PASS: {'floor': '0.32', 'gated': ['big', 'ledger'], 'versions': {'a': '0.32.1', 'b': '0.32.1', 'c': '0.32.1'}}
+gate final app: PASS: {'floor': '0.32', 'gated': ['big', 'ledger'], 'versions': {'a': '0.32.1', 'b': '0.32.1', 'c': '0.32.1'}}
+valid rounds: yes: [('hang', 60.0), ('fail', 60.0), ('hang', 60.0), ('hang', 60.0), ('kill', 60.0)]
+gate no restart but of the killed node: PASS: 1 killed
+gate clean stops: PASS: ['stop 2808296, exit 0', 'stop 3524600, exit 0', 'stop 2519743, exit 0']
+gate deep verification: PASS: exit 0
+valid actors in memory: yes: [360, 363, 363, 363, 363] before the rounds, at least 300 wanted
+valid trouble met held answers: yes: on every node in every round
+valid leases held: yes: no answer given up for one
+valid samples: yes: 1602, no gap above 5 s in a trouble
+round 0 hang a: at most 64.0 MiB in 437 answers held, 274 MiB resident; 750 writes stopped; unknown {'hold_ended': 562, 'upload_failed': 116}
+round 0 hang b: at most 64.0 MiB in 436 answers held, 263 MiB resident; 710 writes stopped; unknown {'hold_ended': 524, 'upload_failed': 127}
+round 0 hang c: at most 64.0 MiB in 451 answers held, 264 MiB resident; 737 writes stopped; unknown {'hold_ended': 535, 'upload_failed': 135}
+round 1 fail a: at most 64.0 MiB in 434 answers held, 277 MiB resident; 17894 writes stopped; unknown {'hold_ended': 1357, 'upload_failed': 478}
+round 1 fail b: at most 64.0 MiB in 445 answers held, 268 MiB resident; 17665 writes stopped; unknown {'hold_ended': 1285, 'upload_failed': 545}
+round 1 fail c: at most 64.0 MiB in 436 answers held, 272 MiB resident; 18321 writes stopped; unknown {'hold_ended': 1336, 'upload_failed': 542}
+round 2 hang a: at most 64.0 MiB in 436 answers held, 287 MiB resident; 864 writes stopped; unknown {'hold_ended': 624, 'upload_failed': 221}
+round 2 hang b: at most 64.0 MiB in 437 answers held, 271 MiB resident; 845 writes stopped; unknown {'hold_ended': 623, 'upload_failed': 193}
+round 2 hang c: at most 64.0 MiB in 438 answers held, 274 MiB resident; 862 writes stopped; unknown {'hold_ended': 654, 'upload_failed': 206}
+round 3 hang a: at most 64.0 MiB in 443 answers held, 287 MiB resident; 775 writes stopped; unknown {'hold_ended': 548, 'upload_failed': 154}
+round 3 hang b: at most 64.0 MiB in 437 answers held, 271 MiB resident; 754 writes stopped; unknown {'hold_ended': 535, 'upload_failed': 160}
+round 3 hang c: at most 64.0 MiB in 446 answers held, 274 MiB resident; 795 writes stopped; unknown {'hold_ended': 529, 'upload_failed': 170}
+round 4 kill a: at most 64.0 MiB in 442 answers held, 288 MiB resident; 737 writes stopped; unknown {'hold_ended': 522, 'upload_failed': 150}
+round 4 kill b: at most 64.0 MiB in 421 answers held, 271 MiB resident; 393 writes stopped; unknown {'hold_ended': 331, 'upload_failed': 124}
+round 4 kill c: at most 64.0 MiB in 787 answers held, 382 MiB resident; 933 writes stopped; unknown {'hold_ended': 510, 'upload_failed': 167}
+soak_metric trouble_held_bytes_peak_a 67108422 bytes
+soak_metric trouble_held_answers_peak_a 447 count
+soak_metric trouble_resident_bytes_before_a 285773824 bytes
+soak_metric trouble_resident_bytes_sampled_a 368459776 bytes
+soak_metric trouble_resident_bytes_peak_a 368459776 bytes
+soak_metric trouble_room_bytes_a 0..67108826 bytes
+soak_metric trouble_held_bytes_peak_b 67108736 bytes
+soak_metric trouble_held_answers_peak_b 446 count
+soak_metric trouble_resident_bytes_before_b 265580544 bytes
+soak_metric trouble_resident_bytes_sampled_b 284360704 bytes
+soak_metric trouble_resident_bytes_peak_b 284360704 bytes
+soak_metric trouble_room_bytes_b 0..67108736 bytes
+soak_metric trouble_held_bytes_peak_c 67108093 bytes
+soak_metric trouble_held_answers_peak_c 787 count
+soak_metric trouble_resident_bytes_before_c 265195520 bytes
+soak_metric trouble_resident_bytes_sampled_c 405303296 bytes
+soak_metric trouble_resident_bytes_peak_c 405303296 bytes
+soak_metric trouble_room_bytes_c 0..67108786 bytes
+gate bound: PASS: {'a': 67108422, 'b': 67108736, 'c': 67108093} bytes, 67108864 allowed
+round 0 hang: first answer after {'a': 0.3, 'b': 0.22, 'c': 0.27} s, first to a new write after {'a': 1.98, 'b': 0.99, 'c': 1.92} s, every actor after 11.0 s; requests that met it: {'answered': 2046, 'unknown': 2003, 'not-run': 85, 'http-500': 60}
+soak_metric trouble_serve_again_0 1.98 s
+round 1 fail: first answer after {'a': 0.07, 'b': 0.07, 'c': 0.1} s, first to a new write after {'a': 0.85, 'b': 1.0, 'c': 1.13} s, every actor after 10.3 s; requests that met it: {'unknown': 5550, 'answered': 2115, 'http-500': 133, 'not-run': 2}
+soak_metric trouble_serve_again_1 1.13 s
+round 2 hang: first answer after {'a': 0.26, 'b': 0.98, 'c': 0.98} s, first to a new write after {'a': 3.93, 'b': 3.3, 'c': 3.9} s, every actor after 14.7 s; requests that met it: {'unknown': 2634, 'answered': 2074, 'not-run': 76, 'http-500': 60}
+soak_metric trouble_serve_again_2 3.93 s
+round 3 hang: first answer after {'a': 0.47, 'b': 0.23, 'c': 0.17} s, first to a new write after {'a': 1.34, 'b': 1.83, 'c': 1.15} s, every actor after 10.4 s; requests that met it: {'answered': 2136, 'unknown': 2114, 'not-run': 82, 'http-500': 61}
+soak_metric trouble_serve_again_3 1.83 s
+round 4 kill: first answer after {'a': 0.97, 'b': 13.34, 'c': 0.88} s, first to a new write after {'a': 3.33, 'b': 13.34, 'c': 3.45} s, every actor after 13.7 s; requests that met it: {'not-run': 6611, 'answered': 2069, 'unknown': 1849, 'broken': 531, 'http-500': 50}
+soak_metric trouble_serve_again_4 13.34 s
+gate every node serves again: PASS: within 60 s
+gate every actor takes a write again: PASS: within 120 s
+gate acknowledged write missing: PASS: ok
+gate answer before its write: PASS: ok
+gate told row missing: PASS: ok
+gate stale read: PASS: ok
+gate ran though refused: PASS: ok
+gate ledger: PASS: ok
+gate readable: PASS: ok
+gate outcome: FAIL: 1, e.g. [('ledger/g169', 'g169-3-80736', 'IncompleteReadError', 'node b was not killed')]
+gate answer: PASS: ok
+gate held answer ended otherwise: PASS: ok
+gate last write: PASS: ok
+valid load: yes: 84144 acknowledged writes, 190 readings
+364 times strict http-500: SqlError { kind: SqlErrorKind::Internal, message: "committed locally but not durable: bucket: RUN/state/kill/main/actors/strict/xN/wal/N-N-N.ltx: 
+soak_metric trouble_ledger_quiet 401.8 writes/s
+soak_metric trouble_big_quiet 168.2 writes/s
+soak_metric trouble_strict_quiet 24.3 writes/s
+soak_metric trouble_ledger_trouble 7.0 writes/s
+soak_metric trouble_big_trouble 1.9 writes/s
+soak_metric trouble_strict_trouble 0.5 writes/s
+soak_metric trouble_ledger_after 288.0 writes/s
+soak_metric trouble_big_after 170.2 writes/s
+soak_metric trouble_strict_after 18.8 writes/s
+soak_metric trouble_longest_request 66.9 s
+FAIL outcome

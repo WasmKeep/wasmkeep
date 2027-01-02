@@ -43,6 +43,10 @@ An event is one request, message or alarm that an actor handles.
 | Host objects held at once | 4,096, then the event fails | Fixed |
 | Actors and front requests in memory, for the node | 1,000 | `--max-instances` |
 | Time before an idle actor leaves memory | 30 s | `--idle-timeout-secs` |
+| Answers that a node holds in [gated classes](../build/what-saved-means.md#gated-writes) | 64 MiB, and for one actor 4 MiB and 1,024 answers. Then the next requests wait | Fixed |
+| Body of one such answer | 1 MiB while it waits, then the write waits | Fixed |
+| Time for a caller to take the next piece that is ready | 30 s, then the body breaks off | Fixed |
+| Text of an error in a gated class | 3,840 bytes, the rest is cut | Fixed |
 | Wait before a failed alarm runs again | 1 s, doubled each time, 5 min at most | Fixed |
 | Log lines per second | 50 for an actor, 1,000 for an app, 5,000 for the node, 4,096 bytes each | `--guest-log-rate`, for an actor |
 
@@ -53,6 +57,13 @@ other long ones of its app: 20 ms each while others wait. So it takes longer whe
 many run at once, and the wait counts in its 30 s, not in its 2 s of SQL. Short
 events do not wait for these turns, and each app of a node has its own. All of them
 still share the processors.
+
+A statement over its limit is stopped within about 50 ms, also in the middle of a long
+step: a large JSON document, a sort, a table that is cleared or dropped, a full text
+query of many words. What it wrote is undone. Memory that it holds is freed first, which
+can take longer: up to a tenth of a second after a sort of millions of rows, half a
+second after a 16 MiB text with millions of different words for a full text index, and
+about a second after a full text query with millions of words.
 
 SQL also needs a thread of the node. An event known to be long leaves half of its
 app's threads to the others. That is known once it has used 5 ms, or if the actor's

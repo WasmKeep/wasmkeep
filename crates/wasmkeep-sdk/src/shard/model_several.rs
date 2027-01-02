@@ -446,13 +446,43 @@ fn walked(film: &Film, now: usize, w: &World, context: &str) {
 /// keeper, or with the directory put back instead. A repair never fails but
 /// to say that a range is lost, and the advice never says to repair where a
 /// repair does nothing: it ends.
+///
+/// A source whose `open` found no answer ends its event at the commit, and
+/// that is what its bucket has, in any class. The film has no such moment by
+/// itself, but with a gate, where the call is flushed for: it is made here.
 #[test]
 fn a_change_past_its_commit_ends_whatever_is_put_back_beside_it() {
     let names = Names::new("kv", "m");
     let film = film(900, Second::Third);
     let mut met = BTreeSet::new();
-    for now in 0..film.frames.len() {
+    let unopened = |now: usize| {
         let w = live(&film.frames[now]);
+        let sealed =
+            |c: change::ChangeRow| c.step == Step::Sealed && c.peer.as_deref() == Some("kv/m.2");
+        if !w.change_row("kv/m.1").is_some_and(sealed) {
+            return None;
+        }
+        let lost = |op: &str| {
+            if op == "open" {
+                Fate::LostBefore
+            } else {
+                Fate::Deliver
+            }
+        };
+        faults_off_but(&w, Box::new(move |_, _, op, _| lost(op)));
+        w.fire("kv/m.1");
+        w.faults(false);
+        let committed = |c: change::ChangeRow| c.step == Step::Committed;
+        w.change_row("kv/m.1")
+            .is_some_and(committed)
+            .then(|| now_of(&w))
+    };
+    let moments = (0..film.frames.len()).flat_map(|now| {
+        let both = [Some(film.frames[now].clone()), unopened(now)];
+        both.into_iter().flatten().map(move |f| (now, f))
+    });
+    for (now, frame) in moments {
+        let w = live(&frame);
         let step = w.change_row("kv/m.1").map(|c| c.step);
         let past = [Step::Committed, Step::Cleaning, Step::Finishing];
         let Some(step) = step.filter(|s| past.contains(s)) else {
@@ -471,7 +501,7 @@ fn a_change_past_its_commit_ends_whatever_is_put_back_beside_it() {
             vec![("kv/m.0", old), ("kv/m.2", split)],
         ] {
             let context = format!("live {now} {step:?} {back:?}");
-            let (w, r, lost) = film.repaired(&film.frames[now], &back);
+            let (w, r, lost) = film.repaired(&frame, &back);
             assert!(!lost, "{context}");
             left_to_the_operator(&r);
             let report = w.report(Some(SHARDS - 1));
@@ -499,9 +529,10 @@ fn a_change_past_its_commit_ends_whatever_is_put_back_beside_it() {
             walked(&film, now, &w, &context);
         }
     }
-    // One alarm goes from the commit to the cleaning, most often.
     assert!(
-        met.contains("cleaning") && met.contains("finishing"),
+        ["committed", "cleaning", "finishing"]
+            .iter()
+            .all(|s| met.contains(s)),
         "{met:?}"
     );
 }
@@ -962,7 +993,13 @@ fn several_actors_put_back_under_one_hold_lose_nothing() {
     let first = seeds(1).start;
     let films = films(first..first + more);
     let mut ends = BTreeMap::<_, u64>::new();
-    for seed in seeds(120) {
+    // With a gate, history 71 is the one that found a copy made for nobody: kept
+    // beside whatever part of them a run of its size takes.
+    let found = gated::enabled()
+        .then_some(71)
+        .filter(|_| first == 0 && more == 1);
+    for seed in seeds(120).chain(found) {
+        let _seed = Seed(seed);
         let film = &films[(seed % films.len() as u64) as usize];
         let mut rng = Rng::new(seed ^ 0x7365_7665);
         for _ in 0..4 {
@@ -996,3 +1033,18 @@ fn several_actors_put_back_under_one_hold_lose_nothing() {
 
 #[path = "model_serve.rs"]
 mod serving;
+
+also_gated!(
+    a_repair_deletes_no_copy_that_its_target_does_not_hold,
+    a_range_lost_behind_an_old_copy_is_told_and_both_ways_out_end,
+    a_change_past_its_commit_ends_whatever_is_put_back_beside_it,
+    a_source_named_for_a_part_of_its_old_range_serves_that_part,
+    a_change_committed_in_a_map_put_back_since_is_made_there_again,
+    a_source_whose_commit_fails_asks_the_map_before_it_serves_again,
+    a_change_that_the_map_cannot_make_again_ends,
+    a_copy_of_a_change_long_over_opens_only_where_the_map_names_its_shard,
+    a_repair_cancels_a_change_towards_a_shard_that_waits_for_the_hold,
+    an_open_is_answered_only_for_the_very_copy_it_names,
+    three_restores_over_a_range_that_came_back_cost_no_row,
+    several_actors_put_back_under_one_hold_lose_nothing,
+);

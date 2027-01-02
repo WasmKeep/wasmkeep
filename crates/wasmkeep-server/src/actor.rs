@@ -2159,6 +2159,9 @@ struct BatchedEvent {
     /// The guest set its answer in this event: each commit after it is a
     /// boundary (ADR 0067, section 1).
     answer_set: bool,
+    /// The room of the event's answer, if the hold is gated and the event
+    /// can answer (ADR 0067, amendment of 2027-01-01).
+    room: Option<gated::answer::AnswerRoom>,
 }
 
 type ServiceSlot = Arc<std::sync::OnceLock<std::sync::Weak<ServiceInner>>>;
@@ -2250,6 +2253,8 @@ mod admission_tests;
 mod batched_state_tests;
 #[cfg(test)]
 mod gate_tests;
+#[cfg(test)]
+mod gated_room_tests;
 #[cfg(test)]
 mod idle_state_tests;
 #[cfg(test)]

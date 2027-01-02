@@ -274,6 +274,12 @@ enum DbWork {
     Guest(SqlRight),
 }
 
+/// What the guest gives `response-outparam.set`.
+type GuestAnswer = Result<
+    wasmtime::component::Resource<wasmtime_wasi_http::p2::types::HostOutgoingResponse>,
+    wasmtime_wasi_http::p2::bindings::http::types::ErrorCode,
+>;
+
 type ResponseResult =
     Result<Response<HyperOutgoingBody>, wasmtime_wasi_http::p2::bindings::http::types::ErrorCode>;
 
@@ -739,7 +745,14 @@ impl ActorHost {
         }
         let call = format!("`{}`", ways_out::spoken(interface, function));
         self.flush_in_place(&call, "Commit or roll back before you call out.")
-            .await
+            .await?;
+        // What is asked for can be another actor that waits for room, so
+        // the event waits for it without any (the amendment of 2027-01-01,
+        // rule 6).
+        if let Some(room) = self.batched.as_ref().and_then(|b| b.room.as_ref()) {
+            room.leaves();
+        }
+        Ok(())
     }
 
     /// The body of a request of the guest's own was taken: it can be
@@ -790,6 +803,40 @@ impl ActorHost {
             batched.answer_set = true;
         }
         self.gate_boundary().await;
+    }
+
+    /// Room for what the guest answers (ADR 0067, amendment of 2027-01-01,
+    /// rules 3, 6 and 11), before the host takes it: waits for it if it is
+    /// not free, without any meanwhile. Nothing under a hold that is not
+    /// gated. The words of an error are cut before that wait.
+    pub(super) async fn room_to_answer(&mut self, response: GuestAnswer) -> GuestAnswer {
+        let Some(room) = self.batched.as_ref().and_then(|b| b.room.clone()) else {
+            return response;
+        };
+        let (head, response) = match response {
+            Ok(response) => {
+                // Without it the library's function says what is wrong.
+                let Ok(found) = self.table.get(&response) else {
+                    return Ok(response);
+                };
+                let head = super::gated::answer::head_bytes(found.headers.iter());
+                (Some(head), Ok(response))
+            }
+            Err(code) => (None, Err(super::gated::answer::cut_code(code))),
+        };
+        let left = match (&self.batched, &self.replica) {
+            (Some(batched), Some(slot)) => {
+                Some(uploads::Left::new(batched.completion.clone(), slot))
+            }
+            _ => None,
+        };
+        room.room_to_answer(head, || {
+            if let Some(left) = &left {
+                left.capture();
+            }
+        })
+        .await;
+        response
     }
 
     /// The batched hold's replica, if the running event's hold is batched.

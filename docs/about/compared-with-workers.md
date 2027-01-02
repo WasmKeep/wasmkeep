@@ -63,7 +63,7 @@ between nodes by default, and moves actors by hand or by load.
   SQL and object storage.
 - **One very busy actor, with the defaults.** workerd's cluster confirmed four
   times as many writes of a single actor. With [`gated`
-  writes](../build/what-saved-means.md#gated-writes), a preview, the two are equal.
+  writes](../build/what-saved-means.md#gated-writes), a setting of each class, the two are equal.
 
 ## The numbers
 
@@ -78,7 +78,7 @@ row in which one is killed.
 | **Each write safe in a bucket** | | experimental cluster |
 | Writes per second, 100 actors | **1,107** | 1,005 |
 | Writes per second, one actor | 205 | **818** |
-| The same, with `gated` writes (preview) | **841** | 818 |
+| The same, with `gated` writes | **841** | 818 |
 | First read of an actor that slept, median | 14.5 ms | **1.5 ms** |
 | Server killed, until its last actor takes writes again | **15.5 s** | 22.6 s |
 | **On its own disk, no bucket** | | |

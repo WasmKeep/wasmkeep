@@ -43,6 +43,8 @@ and [results for 0.32.0 on 2027-01-01](../results/2027-01-01-v0.32.0-kill-test/R
   and `deletes.py` at how long the bucket takes to delete. Neither has gates.
 - `end.sh` is the end that every cell has: every actor read from the bucket and
   through each node, one more write through each, and `cluster verify --deep`.
+- `trouble.py` stops the bucket for a minute, again and again, while gated answers wait for it, and records each
+  node's memory. `trouble_check.py` judges ([gates](PLAN.md#the-bucket-stops-under-gated-answers-the-gates)).
 - `getprobe` (small GETs through the node's own bucket client), `sample.py` (its CPU
   limit and connections) and `reads.py` look for why a restore's reads get slower
   ([plan](../results/2026-12-24-v0.18.3-restore-reads/gates.md)).
@@ -223,3 +225,41 @@ an upload. Neither measurement is a gate. The test sees numbers received,
 including those in the other ledger that survive until a read. It cannot
 see messages lost in transit, calls leaving no record or a premature answer
 whose upload beats the kill.
+
+## The bucket stops under gated answers
+
+Run [the cell](PLAN.md#the-bucket-stops-under-gated-answers-the-gates) alone on its three servers, with a fresh
+bucket prefix. It takes 15 minutes at most. It needs version 0.31 or later, the ledger guest built with
+`--features gated` as above, and the server's test actor. The driver can be a fourth machine or one of the three.
+Allow only the driver to reach the controls, the relays' controls and the metrics. Set the usual bucket variables.
+
+```sh
+"$BIN" app format --enable --app kill/main --bucket "$BUCKET"
+"$BIN" deploy --no-project --app kill/main --bucket "$BUCKET" --actor ledger="$LEDGER" --actor strict="$LEDGER" \
+  --actor big="$TEST_ACTOR" --writes ledger=gated --writes big=gated
+```
+
+On each server, the relay first. It takes the bucket's own `AWS_ENDPOINT`, path style:
+
+```sh
+python3 -IB bench/kill/uploads.py --listen "$IP:$S3" --control "$IP:$RELAY" --allow "$DRIVER" \
+  --events "$DIR/uploads-$ID.jsonl"
+```
+
+Then `node.py`, as for [gated answers](#gated-answers) but without `--allow-outbound`, and with
+`AWS_ENDPOINT=http://$IP:$S3 AWS_ALLOW_HTTP=true`. Leave the node down. The driver starts it. On the driver,
+which talks to the bucket itself:
+
+```sh
+python3 -IB bench/kill/trouble.py --out "$RUN" --binary "$BIN" --bucket "$BUCKET" \
+  --node "a=$A" --node "b=$B" --node "c=$C" --http "$HTTP" --ctl "$CTL" --metrics "$METRICS" --relay "$RELAY"
+python3 -IB bench/kill/trouble_check.py "$RUN"
+python3 -IB bench/kill/trouble_check.py "$RUN" --bound 67108864
+```
+
+The first command runs and judges, the others judge again. `--bound` is the most bytes of answers that a node
+may hold. Without it the most is only reported. Exit 1 means a failure, 3 a void trial.
+
+For one machine, add `--short`: about 3 minutes. Give each node its own loopback address with the same ports,
+put a local S3 server behind the relays, and leave at least 8 cores to all of it. Its figures show that the
+test works. They measure nothing: nodes, relays, bucket and callers share the cores.

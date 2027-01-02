@@ -40,10 +40,11 @@ pub(crate) use batched::{
 };
 #[cfg(test)]
 pub(crate) use batched::{Applied, UploadFailure};
-#[cfg(test)]
-pub(crate) use gate::{ACTOR_ANSWERS, ACTOR_BYTES};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use gate::Limits as GatedRoomLimits;
 pub(crate) use gate::{
-    BODY_BYTES, Gate, HeldBytes, Position as GatePosition, SHUT_REASONS, Shut, held_by_process,
+    BODY_BYTES, FRAME_BYTES, Gate, PLACE_BYTES, Place, PlaceAsked, Position as GatePosition, Room,
+    SHUT_REASONS, Shut,
 };
 mod collect;
 mod early;
@@ -160,7 +161,8 @@ pub(crate) struct Replica {
     /// snapshot of the local database.
     needs_snapshot: bool,
     /// What it restored may be told only once the hold is anchored (ADR 0068): decided
-    /// once, by what the restore found and the gate then.
+    /// once, by what the restore found and the gate then. So too where it took what this
+    /// node kept in the place of a witness that may hold more (ADR 0046).
     must_anchor: bool,
     /// The restore of the whole app that put this actor back, by its mark, until
     /// the database counts it: no segment is sent before. The head shows it only

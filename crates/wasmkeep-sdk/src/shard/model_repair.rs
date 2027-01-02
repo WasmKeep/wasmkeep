@@ -27,6 +27,10 @@ impl World {
     /// The versions that clients were told, but for those of a write that has not
     /// reached the bucket: a restore from it can lose the two together.
     fn given_in_buckets(&self) -> Given {
+        if gated::enabled() {
+            // Even a plain write enters given only when its upload lands.
+            return self.given.borrow().clone();
+        }
         let counted: BTreeMap<_, _> = self
             .actors
             .iter()
@@ -2112,6 +2116,7 @@ fn restores_of_each_actor_to_each_earlier_step() {
         .filter(|n| *n > 0)
         .map_or(1, |n| n / 60 + 1);
     let mut outcomes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut some = Cases::new();
     // Three kinds of history: a split, a merge, and a split with one
     // reopening (#835).
     for (h, kind) in (0..histories).flat_map(|h| [(h, "split"), (h, "merge"), (h, "reopen")]) {
@@ -2143,7 +2148,7 @@ fn restores_of_each_actor_to_each_earlier_step() {
                 cases.push((end, vec![(shard(0), a), (shard(1), b)]));
             }
         }
-        for (last, case) in cases {
+        for (last, case) in cases.into_iter().filter(|_| some.take()) {
             {
                 let context = format!("seed={seed} {kind} last={last} {case:?}");
                 let back: Vec<(&str, &Frame)> =
@@ -2305,7 +2310,7 @@ fn a_keeper_made_again_under_a_living_map_loses_no_write() {
     let seeds: u64 = std::env::var("WASMKEEP_SHARD_SEEDS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(60);
+        .unwrap_or(sized(60) as u64);
     let (mut without, mut made, mut again) = (0, 0, 0);
     for seed in 0..seeds {
         let mut r = Run::new(20_000 + seed, small());
@@ -2758,3 +2763,24 @@ fn several_actors_put_back_are_repaired() {
     }
     assert!(!any);
 }
+
+also_gated!(
+    both_serving_leaves_one_serving_and_one_aside,
+    an_aside_range_is_dropped_only_up_to_the_count_the_operator_saw,
+    a_sealed_incoming_range_the_map_names_is_opened,
+    a_source_behind_a_target_of_a_later_round_is_cancelled_not_committed,
+    a_repair_leaves_no_range_held_after_a_reopening,
+    a_directory_that_does_not_answer_the_keeper_leaves_no_check_clean,
+    clear_aside_never_reopens_a_never_opened_copy_while_another_shard_holds_the_range,
+    a_cancelled_changes_target_copy_is_set_aside_not_dropped,
+    an_unsealed_incoming_range_is_kept_aside,
+    a_range_the_map_gives_another_moves_there,
+    a_grant_with_no_source_is_ended,
+    an_abandoned_grant_the_map_took_is_told_from_a_cancelled_one_by_the_maps_version,
+    a_target_put_back_behind_the_copy_is_copied_again,
+    a_key_deleted_during_the_copy_stays_deleted_when_the_target_is_put_back,
+    restores_of_each_actor_to_each_earlier_step,
+    a_target_put_back_beside_a_source_at_its_last_step_is_told,
+    a_keeper_made_again_under_a_living_map_loses_no_write,
+    several_actors_put_back_are_repaired,
+);

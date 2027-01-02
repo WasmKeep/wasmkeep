@@ -20,7 +20,7 @@ for name, x in PANELS.items():
     tint, hue = (TEAL, "teal") if shared else (GOLD, "gold")
     glass(x, 84, PW, 452, fill="#fff\" fill-opacity=\".03")
     text(x + 24, 118, name, 18, tint, 650, mono=True)
-    text(x + PW - 24, 118, "preview" if shared else "the default", 13.5, DIM, 500, "end")
+    text(x + PW - 24, 118, "opt in" if shared else "the default", 13.5, DIM, 500, "end")
     cx, user, actor, tub = x + PW / 2, 166, 290, 448
     bx, bw = x + 24, PW - 48
     glass(bx, 236, bw, 108)

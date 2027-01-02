@@ -1,0 +1,53 @@
+gate initial gated app: PASS: {'floor': '0.32', 'gated': ['ledger'], 'versions': {'a': '0.32.1', 'b': '0.32.1', 'c': '0.32.1'}, 'heads': True}
+gate final gated app: PASS: {'floor': '0.32', 'gated': ['ledger'], 'versions': {'a': '0.32.1', 'b': '0.32.1', 'c': '0.32.1'}, 'heads': True}
+gate kills and restarts: PASS: 29 of 29
+valid answers held on the victim: yes: 29 of 29, gauges [64, 96, 129, 131, 99, 116, 128, 130, 128, 111, 130, 128, 130, 129, 128, 117, 128, 128, 128, 128, 128, 130, 128, 128, 128, 128, 119, 132, 128]
+valid whole load: yes: 7200 s wanted
+gate clean stops: PASS: ['stop 2879792, exit 0', 'stop 3565537, exit 0', 'stop 2565057, exit 0']
+gate deep verification: PASS: exit 0
+valid socket observed: yes: 33692 pairs, {'s0': 6734, 's4': 6752, 's8': 6721, 's12': 6733, 's16': 6752}
+valid call observed: yes: 33720 pairs, {'s1': 6755, 's5': 6739, 's9': 6740, 's13': 6750, 's17': 6736}
+valid fetch observed: yes: 33791 pairs, {'s2': 6746, 's6': 6762, 's10': 6774, 's14': 6747, 's18': 6762}
+gate load: PASS: ok
+gate readable: PASS: ok
+gate recovery read: PASS: ok
+gate recovery write: PASS: ok
+gate last write: PASS: ok
+gate request deadline: PASS: ok
+gate duplicate id: PASS: ok
+gate sequence: PASS: ok
+gate write order: PASS: ok
+gate unsent id: PASS: ok
+gate changed prefix: PASS: ok
+gate HTTP missing or renumbered: PASS: ok
+gate socket missing or renumbered: PASS: ok
+gate call missing or renumbered: PASS: ok
+gate fetch missing or renumbered: PASS: ok
+valid upload samples: yes: 218336
+load: 1012736 acknowledged, 126726 errors overall, longest 9.567 s
+soak_metric gated_h0 30.28 writes/s
+soak_metric gated_h1 30.94 writes/s
+soak_metric gated_h2 30.72 writes/s
+soak_metric gated_h3 29.92 writes/s
+soak_metric gated_s0 0.94 writes/s
+soak_metric gated_s1 0.94 writes/s
+soak_metric gated_s2 0.94 writes/s
+soak_metric gated_s3 0.94 writes/s
+soak_metric gated_s4 0.94 writes/s
+soak_metric gated_s5 0.94 writes/s
+soak_metric gated_s6 0.94 writes/s
+soak_metric gated_s7 0.94 writes/s
+soak_metric gated_s8 0.94 writes/s
+soak_metric gated_s9 0.94 writes/s
+soak_metric gated_s10 0.94 writes/s
+soak_metric gated_s11 0.94 writes/s
+soak_metric gated_s12 0.94 writes/s
+soak_metric gated_s13 0.94 writes/s
+soak_metric gated_s14 0.94 writes/s
+soak_metric gated_s15 0.94 writes/s
+soak_metric gated_s16 0.94 writes/s
+soak_metric gated_s17 0.94 writes/s
+soak_metric gated_s18 0.94 writes/s
+soak_metric gated_s19 0.94 writes/s
+1013461 write answers, 218336 uploads, 4.642 answers/upload
+PASS

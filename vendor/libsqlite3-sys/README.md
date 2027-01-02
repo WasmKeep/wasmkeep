@@ -31,13 +31,45 @@ end. The changes add a look:
 - before an opcode, once every so many of them, whichever they are. A step on a
   large value counts for more, by its bytes. This also replaces the look at the
   end of a statement, which could answer "interrupted" for one that had committed;
-- in a sort in memory, and for each page of a `count(*)`;
+- in a sort, in memory or through a file, where a long record counts for more, and
+  for each page of a `count(*)`;
+- every 64 pages that a table gives back as it is cleared or dropped, or a long
+  value as its row is. The transaction is rolled back then, as after an I/O error at
+  that place;
+- in JSON, every 64 KiB that is read, checked, counted, looked through, changed or
+  written. A document below that is never asked about;
+- in full text indexes, as the words of a long text are read, put in a hash table and
+  sorted, and in `printf` and `strftime`, every 1,024 conversions;
+- in full text queries, for the words of the query, and for the places where they
+  are in a row: as the lists of these are merged and compared, and as `snippet`,
+  `highlight`, `offsets`, `matchinfo` and `rank` go through them. Steps are counted
+  for the table, each of a few nanoseconds, with a look every 65,536;
 - in the calls whose time grows with the square of their input: `json_patch`,
   fts5's `highlight` and `snippet`;
-- in those that read a large value once for each argument: `max`, `min`,
-  `json_extract`, `json_set` and its like, `json_remove`;
-- while a query is prepared, where views are copied into it. (Where one is folded
+- in those that read a large value once for each argument: `max`, `min`, `concat`,
+  `printf`, `json_extract`, `json_set` and its like, `json_remove`;
+- while a statement is prepared: for its words, its names and the values of an `IN`,
+  once every so many, and where views are copied into it. (Where one is folded
   into the query, SQLite asks the host's authorizer, which looks.)
+  Not while the schema is read, or read again by `ALTER TABLE`: SQLite takes any
+  failure there for a damaged schema;
+- in `rtreecheck`, for each node of 64 KiB or more.
+
+fts5 writes the words of new rows also in statements that SQLite takes for reads: a
+`SAVEPOINT`, a `RELEASE`, a query of `fts5vocab`. Stopped there, such a statement has
+its transaction rolled back, as a write has. Otherwise the table would answer the
+next write with that stop.
+
+One change is there for its speed: fts5 made the tree of a query again for each of its
+words, so that 80,000 words took seconds. It now grows in place. The tree is the same.
+
+Two calls also refuse early what SQLite would refuse once it had made it, as the
+memory takes long to free: `concat` a result over the limit of a value, and JSON a
+text over eight times that.
+
+Freeing memory has no look: the records of a sort, and the words of a text that a full
+text index has not written yet, or of a query. It is a tenth or so of the time that
+filled it, a third with fts4.
 
 ## Update SQLite
 
@@ -68,7 +100,8 @@ for the rest, see [In a hurry](#in-a-hurry).
    is still there can be wrong all the same: ask the questions below.
 5. **Set `SOURCE_ID`** to the new one. The build now fails at the first entry whose
    text is no longer found once; correct them one by one.
-6. **Run the tests** in the next section, then `scripts/check.sh`.
+6. **Run the tests** in the next section, give the changes a new mark
+   (`scripts/vendored.py mark NEW`), then `scripts/check.sh`.
 
 ### Is a stop still right?
 
@@ -91,14 +124,20 @@ with no look in it? The release notes name new functions; start there.
 
 | Command | What it shows |
 | --- | --- |
-| `cargo nextest run -p wasmkeep-storage --test sqlite_stops` | each place still looks (`each_place_looks`: one line for each, which fails without its change), and some 40 statements stopped at many looks leave what an interrupt leaves |
-| the same with `WASMKEEP_EVERY_STOP=1` | the same, stopped at every look: about 90,000 stops, two minutes |
-| the same with `WASMKEEP_UPSTREAM_SQLITE=1` | the build without the changes: `each_place_looks` then checks that the looks are not there |
+| `cargo nextest run -p wasmkeep-storage --test sqlite_stops` | each place still looks (`each_place_looks`: one line for each, which fails without its change), and some 40 statements stopped at many looks leave what an interrupt leaves. What is not stopped gives what SQLite as published gives (`tests/sqlite_results.txt`) |
+| the same with `WASMKEEP_EVERY_STOP=1` | the same, stopped at every look: about 140,000 stops, two minutes |
+| the same with `WASMKEEP_UPSTREAM_SQLITE=1` | the build without the changes: `each_place_looks` then checks that the looks are not there, and the results are compared with the same file |
 | `cargo nextest run -p wasmkeep-storage` | the limits hold for the statements that needed the changes |
 | SQLite's own tests, with `SQLITE_DEBUG`, on the changed source | that nothing else changed. They are not in this crate: they need SQLite's source tree, of the same version. `target/*/build/libsqlite3-sys-*/out/sqlite3.c` is the changed source |
 
-A new place needs a line in `each_place_looks`, a statement in `STATEMENTS`, and
-its reason in `stops.rs`. Take the change out once and see its line fail.
+A new place needs a line in `places` (a write, in `LONG_WRITES`), a statement in
+`STATEMENTS` if it is of a new kind, and its reason in `stops.rs`. The results file is
+what the test prints in a build without the changes. Take the change out once and see its line fail.
+
+Choose a text to find that names its function or opcode, with enough lines around it:
+one that is there once only by chance can be found elsewhere in the next SQLite. Then
+give the changes a new mark, which a binary shows at the end of `sqlite_source_id()`:
+`scripts/vendored.py mark NEW`.
 
 ### In a hurry
 
@@ -126,7 +165,8 @@ its reason in `stops.rs`. Take the change out once and see its line fail.
 ## What CI checks
 
 - `scripts/vendored.py check`: the digests, and that the build, the advisories and
-  `stops.rs` are all about one version.
+  `stops.rs` are all about one version. Also that the changes in `stops.rs` are those
+  that its mark was given to.
 - `scripts/vendored.py compare`: every file, and `build.rs` outside our marks,
   against the crate as Cargo fetched it.
 - `cargo deny` on `../upstream/`: the security advisories. A crate at a path is

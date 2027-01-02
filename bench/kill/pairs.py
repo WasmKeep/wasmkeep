@@ -53,9 +53,11 @@ class Client:
 
     def __init__(self, target):
         self.target, self.reader, self.writer = target, None, None
+        self.fields = {}  # the headers of the last answer
 
     async def ask(self, method, class_, path, timeout):
         """(status, node, body), or (None, None, reason)."""
+        self.fields = {}
         try:
             async with asyncio.timeout(timeout):
                 if self.writer is None:
@@ -65,7 +67,7 @@ class Client:
                                    "Content-Length: 0\r\n\r\n").encode())
                 head = (await self.reader.readuntil(b"\r\n\r\n")).decode().split("\r\n")
                 status = int(head[0].split()[1])
-                fields = {k.lower(): v.strip() for k, _, v in (line.partition(":") for line in head[1:])}
+                self.fields = fields = {k.lower(): v.strip() for k, _, v in (line.partition(":") for line in head[1:])}
                 if "chunked" in fields.get("transfer-encoding", ""):
                     body = b""
                     while size := int((await self.reader.readuntil(b"\r\n")).split(b";")[0], 16):

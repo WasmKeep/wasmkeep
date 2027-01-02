@@ -6,6 +6,7 @@ import http.client
 import http.server
 import json
 import pathlib
+import ssl
 import sys
 import tempfile
 import threading
@@ -98,7 +99,26 @@ class UploadsTest(unittest.TestCase):
             self.ask("PUT", SEGMENT, b"x", timeout=0.2)
         self.assertEqual(self.asked, [])
         seen = json.loads(self.ask("GET", "/", server=self.control)[1])
-        self.assertEqual(seen, {"how": "lost", "held": 1, "total": 1, "late": [], "answered": []})
+        self.assertEqual(seen, {"how": "lost", "held": 1, "total": 1, "refused": 0, "late": [], "answered": []})
+
+    def test_it_refuses_at_once(self):
+        self.assertEqual(self.ask("POST", "/hold?how=refuse", server=self.control)[0], 200)
+        status, body, _ = self.ask("PUT", SEGMENT, b"x")
+        self.assertEqual((status, b"ServiceUnavailable" in body), (503, True))
+        self.assertEqual(self.ask("PUT", "/b/run/nodes/held-a")[0], 200)
+        self.assertEqual([a[1] for a in self.asked], ["/b/run/nodes/held-a"])
+        seen = json.loads(self.ask("GET", "/", server=self.control)[1])
+        self.assertEqual((seen["how"], seen["held"], seen["refused"]), ("refuse", 0, 1))
+
+    def test_it_holds_all_that_is_of_an_actor(self):
+        snapshot = "/b/run/state/kill/held/actors/ledgerh/r0-0/snapshot/0001-0001.ltx"
+        self.assertEqual(self.ask("POST", "/hold?how=refuse&of=actors", server=self.control)[0], 200)
+        for method, path, status in (("PUT", SEGMENT, 503), ("PUT", snapshot, 503), ("POST", snapshot, 503), ("GET", snapshot, 200),
+                                     ("PUT", "/b/run/state/kill/held/owners/ledgerh/r0-0", 200)):
+            self.assertEqual(self.ask(method, path)[0], status, path)
+        # The next hold is of segments again, unless it says otherwise.
+        self.assertEqual(self.ask("POST", "/hold?how=refuse", server=self.control)[0], 200)
+        self.assertEqual(self.ask("PUT", snapshot)[0], 200)
 
     def test_one_whose_sender_waits_goes_on(self):
         for how in ("lost", "late"):
@@ -133,8 +153,16 @@ class UploadsTest(unittest.TestCase):
             self.assertEqual([(late["path"], late["status"]) for late in seen], [(SEGMENT, 200)] * lands, how)
 
     def test_the_control_takes_only_what_it_knows(self):
-        for path in ("/hold", "/hold?how=pass", "/hold?how=x", "/x?how=late"):
+        for path in ("/hold", "/hold?how=pass", "/hold?how=x", "/hold?how=late&of=x", "/x?how=late"):
             self.assertEqual(self.ask("POST", path, server=self.control)[0], 400, path)
+
+    def test_its_connections_share_the_certificates(self):
+        # Each list of them is almost 1 MiB: 900 uploads let go at once took the relay's memory.
+        here = uploads.Uploads({"AWS_ENDPOINT": "https://bucket.test"}, f"{self.folder.name}/shared")
+        one, two = here.connect(), here.connect()
+        self.assertIs(one._context, two._context)
+        self.assertEqual(one._context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(one._context.check_hostname)
 
     def test_the_signature_is_the_one_of_the_documentation(self):
         """Two examples of the S3 API reference for Signature Version 4."""

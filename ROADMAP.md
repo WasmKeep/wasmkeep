@@ -6,18 +6,17 @@ production**. This page gives priorities, not dates.
 
 ## Now
 
-**[0.32.0](CHANGELOG.md)** is the latest release, one of more than 60 since
-November 2026. It is for busy apps: long SQL of one app leaves room for the
-others, and a class can change how it writes while its actors are busy. Many
-callers can write to one actor quickly with
-[`writes = "gated"`](docs/build/what-saved-means.md), a preview.
+**[0.33.0](CHANGELOG.md)** is the latest release, one of more than 60 since
+November 2026. Many callers can write to one actor quickly with
+[`writes = "gated"`](docs/build/what-saved-means.md#gated-writes), now ready for
+daily use. And no single step of SQL holds the other apps of a server up.
 
 ## The way to 1.0
 
 | Step | Good for | What it takes |
 | --- | --- | --- |
 | **Alpha** (now) | Side projects, internal tools, staging | Done: published [kill tests](docs/about/benchmarks.md#when-a-server-dies), where servers die under load and no confirmed durable write is lost |
-| **Beta** (next) | Real applications, with backups | Safe partial restores of sharded maps. SQL limits inside a row and a sort. A kill test for each minor release that changes how data is saved, copied or moved, and one on AWS S3. Weeks of use by applications |
+| **Beta** (next) | Real applications, with backups | Safe partial restores of sharded maps. A kill test for each minor release that changes how data is saved, copied or moved, and one on AWS S3. Weeks of use by applications |
 | **1.0** | Production | Compatible from release to release. Upgrades one node at a time within 1.x. Months of real use. A security review by someone outside the project. A promise on how long a version gets fixes |
 
 ## Next
@@ -25,7 +24,6 @@ callers can write to one actor quickly with
 | Work | What you get |
 | --- | --- |
 | New benchmarks | WasmKeep beside `workerd`, celld and Rivet, with all you need to repeat them |
-| `writes = "gated"` for daily use | Fast writes to one busy actor, after its kill test and some weeks of use ([#816](https://github.com/WasmKeep/wasmkeep/issues/816)) |
 | Lower bucket costs | Fewer requests and objects ([ADR 0056](docs/adr/0056-storage-efficiency.md)) |
 | Busy actors that move to a lighter node | On by default, once its tests pass on two releases ([ADR 0057](docs/adr/0057-moving-running-actors-by-load.md)) |
 | Sharded maps and counting trees out of preview | Data and counters that grow past one actor, measured against their targets ([ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md), [ADR 0049](docs/adr/0049-sharding-on-the-directory.md)) |

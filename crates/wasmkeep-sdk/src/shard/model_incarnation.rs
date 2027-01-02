@@ -19,7 +19,7 @@ fn later(w: &World) {
     w.now.set(w.now.get() + 100_000);
 }
 fn histories(n: u64) -> u64 {
-    num("SEEDS", n as usize) as u64
+    num("SEEDS", sized(n as usize)) as u64
 }
 /// The seeds of that many histories, from `WASMKEEP_SHARD_FROM` on: a long
 /// run in several processes, or one that no run before it has made.
@@ -56,7 +56,10 @@ const FAILED: [u64; 13] = [
 ];
 /// Those, but in a run that names its own seeds.
 fn failed() -> impl Iterator<Item = u64> {
-    FAILED.into_iter().filter(|_| !set("FROM"))
+    // With a gate a seed makes another history: these name none there.
+    FAILED
+        .into_iter()
+        .filter(|_| !set("FROM") && !gated::enabled())
 }
 /// Names the history when any assertion in it fails: most do not know it.
 struct Seed(u64);
@@ -2578,7 +2581,29 @@ fn a_reset_on_its_way_across_a_restore_deletes_nothing_under_the_hold() {
     for (seed, src, f) in [
         (61, 0, frames_with(61, false, 3).0),
         (80, 1, frames_with(80, true, 0).0),
-        (81, 0, frames_reopened(81).0),
+        (
+            81,
+            0,
+            if gated::enabled() {
+                // The gated barrier before open and the next one before
+                // cleaning can both fall in the same alarm. Keep the sealed
+                // frame too, while the source still has all its rows.
+                FILM.with_borrow_mut(|film| *film = Some(Vec::new()));
+                let mut frames = frames_reopened(81).0;
+                let commits = FILM.with_borrow_mut(Option::take).unwrap();
+                if let Some(frame) = commits.into_iter().find(|f| {
+                    let w = restored_with(small(), 81, f, &[]);
+                    w.change_row(&shard(0))
+                        .is_some_and(|r| r.step == Step::Sealed && r.round > 1)
+                }) {
+                    let at = frames.partition_point(|f| f.now < frame.now);
+                    frames.insert(at, frame);
+                }
+                frames
+            } else {
+                frames_reopened(81).0
+            },
+        ),
     ] {
         let (source, target) = (shard(src), shard(1 - src));
         let mut done = BTreeSet::new();
@@ -2716,7 +2741,7 @@ fn a_repair_between_two_sdk_versions_says_why_it_does_not_end() {
 #[test]
 fn a_repair_over_shards_of_an_older_sdk_ends_as_it_did() {
     let (f, _) = frames_with(61, false, 3);
-    let (parts, part) = part_of(199);
+    let (parts, part) = whole_part_of(199);
     let (mut n, mut told) = (0, 0);
     let mut ends = BTreeMap::<String, u64>::new();
     for a in 0..f.len() {
@@ -3235,6 +3260,7 @@ fn histories_with_any_restores_lose_no_row() {
     let stories = stories();
     let told = WHOLE.with_borrow(Clone::clone);
     let mut bad = BTreeMap::<String, (u64, u64)>::new();
+    let mut some = Cases::new();
     for restores in [
         (0, 0, 0),
         (1, 0, 0),
@@ -3250,7 +3276,10 @@ fn histories_with_any_restores_lose_no_row() {
         (0, 1, 1),
         (1, 1, 1),
         (2, 2, 2),
-    ] {
+    ]
+    .into_iter()
+    .filter(|_| some.take())
+    {
         let (mut n, mut served, mut lost, mut earlier) = (0, 0, 0, 0);
         let mut ends = BTreeMap::<String, u64>::new();
         let mut why = BTreeMap::<String, (u64, u64)>::new();
@@ -3331,3 +3360,31 @@ fn histories_with_any_restores_lose_no_row() {
     }
     assert!(bad.is_empty(), "{bad:?}");
 }
+
+also_gated!(
+    restores_with_no_hold_cost_no_row_and_end,
+    a_page_delayed_across_a_restore_is_not_dropped_by_the_restored_source,
+    a_drop_sent_before_a_restore_is_the_drop_that_ran_before_it,
+    a_drop_on_its_way_across_a_restore_deletes_nothing_under_the_hold,
+    a_drop_sent_before_a_restore_never_empties_a_copy_about_to_open,
+    a_source_put_back_to_before_half_a_drop_opens_no_copy_with_rows_missing,
+    half_a_drop_of_the_typescript_class_is_still_one,
+    a_copy_of_one_page_belongs_to_the_source_that_sent_it,
+    a_drop_of_an_older_incarnation_never_takes_the_copy_of_the_next,
+    a_source_put_back_into_its_cleaning_deletes_nothing_on_an_end,
+    a_page_is_never_put_on_another_copy_of_the_same_length,
+    a_late_reset_and_its_pages_take_nothing_from_a_target_put_back,
+    a_token_names_one_copy_only,
+    the_advice_followed_to_the_letter_ends,
+    a_blocked_merge_can_leave_the_first_shards_range_unserved,
+    a_merge_can_shorten_the_list_accepted_before_confirmation,
+    a_page_confirmed_by_progress_counts_for_the_guard,
+    a_reset_on_its_way_across_a_restore_deletes_nothing_under_the_hold,
+    a_repair_between_two_sdk_versions_says_why_it_does_not_end,
+    a_repair_over_shards_of_an_older_sdk_ends_as_it_did,
+    a_repair_in_several_calls_ends_as_one_in_a_single_call,
+    a_repair_cut_off_after_any_step_loses_no_row_once_the_hold_is_lifted,
+    two_copies_of_which_none_is_complete_are_served_again_by_the_calls_advised,
+    a_backup_restored_whole_loses_nothing_and_ends,
+    histories_with_any_restores_lose_no_row,
+);

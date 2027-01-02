@@ -32,6 +32,10 @@
 //! - **Only acknowledged writes come back.** The queue is cut after the last
 //!   segment acknowledged on the witness. What follows was answered with an
 //!   error, and must not appear long after.
+//! - **Nor from the witness, once the actor ran without them.** If the witness
+//!   was asked to hold one of those ([`Kept::more`]), the hold that takes the
+//!   queue in its place writes its record anew, without the tail, before its
+//!   actor runs. So what its reads show is what every later hold finds.
 //!
 //! [ADR 0046]: ../../../docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md
 
@@ -47,6 +51,7 @@ pub struct Kept {
     life: String,
     landed: Option<u64>,
     entries: Vec<Append>,
+    more: bool,
 }
 
 impl Kept {
@@ -61,7 +66,26 @@ impl Kept {
             life,
             landed,
             entries,
+            more: false,
         }
+    }
+
+    /// The same, of a hold whose witness may hold `more`: a write after these
+    /// that was never acknowledged ([`crate::backlog::Queue::leaves_more`]).
+    #[must_use]
+    pub fn with_more(mut self, more: bool) -> Self {
+        self.more = more;
+        self
+    }
+
+    /// Whether the witness may hold a write of the tenure that is not here,
+    /// and that nobody was promised. A hold that takes this in the witness's
+    /// place restores without that write, and the record goes on pointing at
+    /// the witness: it lets go of the tail before its actor runs
+    /// ([`crate::takeover::Resolved::Uploaded`]), or a later hold would bring
+    /// back what this one's reads did not show.
+    pub fn more(&self) -> bool {
+        self.more
     }
 
     /// The tail its hold's release wrote.
@@ -72,6 +96,19 @@ impl Kept {
     /// Whether this is what `tail` points at, in the app's life `life`.
     pub fn is_of(&self, tail: &Tail, life: &str) -> bool {
         self.tail == *tail && self.life == life
+    }
+
+    /// The same once the bucket has every segment of it: nothing of them is kept,
+    /// and it still says that nobody has to ask the witness.
+    #[must_use]
+    pub fn all_landed(&self) -> Self {
+        Self {
+            tail: self.tail,
+            life: self.life.clone(),
+            landed: self.entries.last().map(|a| a.segment.txid).or(self.landed),
+            entries: Vec::new(),
+            more: self.more,
+        }
     }
 
     /// Its size in memory, but for a few words.
@@ -158,6 +195,16 @@ mod tests {
         // Nothing of the tenure landed: its base is of an earlier one.
         assert_eq!(txids(kept(None, 6..=8).above(at(3, 5))), [6, 7, 8]);
         assert_eq!((some.bytes(), some.len()), (30, 3));
+        // Once all of it landed: nothing above, and no listing that lacks it.
+        let none = some.with_more(true).all_landed();
+        assert!(none.is_empty() && none.more());
+        assert!(txids(none.above(at(4, 8))).is_empty());
+        assert_eq!(none.above(at(4, 7)), Sealed::Behind);
+        assert_eq!(none.above(at(3, 9)), Sealed::Behind);
+        let nothing_owed =
+            Kept::new(*none.tail(), "first".into(), Some(5), Vec::new()).all_landed();
+        assert!(txids(nothing_owed.above(at(4, 5))).is_empty());
+        assert_eq!(nothing_owed.above(at(4, 4)), Sealed::Behind);
     }
 
     /// Of another tenure, store or life of the app, it is not taken.

@@ -57,6 +57,8 @@
 //!   `ok` or `err`
 //! - `POST /durable-commit`: BEGIN, adds 1 to `durable` with `exec`, then
 //!   `exec-durable("COMMIT")`; answers the new value (503 with the error)
+//! - `POST /durable-unanswered`: adds 1 to `durable` with `exec-durable`, then
+//!   returns without an answer
 //! - `GET /cookies`: answers `cookies` with two `Set-Cookie` headers (the
 //!   first with a comma in its `Expires`) and an `x-one: 1`, through
 //!   `http::respond_headers`
@@ -593,8 +595,20 @@ impl http::Guest for TestActor {
                 .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(0)
         };
+        // A durable write, and a return without an answer.
+        if path == "/durable-unanswered" {
+            let _ = storage::exec_durable(
+                "INSERT INTO config (key, value) VALUES ('durable', 1)
+                 ON CONFLICT (key) DO UPDATE SET value = value + 1",
+                &[],
+            );
+            drop(out);
+            return;
+        }
         // A write, then an answer of `kb` KiB in one body (inside an open
-        // transaction with `tx`), and what ends the transaction after it.
+        // transaction with `tx`; with `head` KiB of a header; after
+        // `delete-self` with `delete`), and what ends the transaction after
+        // it.
         if path == "/big-answer" {
             let tx = query_param(&full, "tx").is_some();
             if tx {
@@ -605,8 +619,16 @@ impl http::Guest for TestActor {
                  ON CONFLICT (key) DO UPDATE SET value = value + 1",
                 &[],
             );
+            if query_param(&full, "delete").is_some() {
+                storage::delete_self();
+            }
             let body = vec![b'Z'; usize::try_from(num("kb")).unwrap_or(0) * 1024];
-            http::respond(out, 200, "text/plain", &body);
+            let mut headers = wasmkeep_sdk::headers::Headers::new();
+            let large = usize::try_from(num("head")).unwrap_or(0) * 1024;
+            if large > 0 {
+                headers.append("x-large", "h".repeat(large));
+            }
+            http::respond_headers(out, 200, &headers, &body);
             if tx {
                 let _ = storage::exec("COMMIT", &[]);
             }
@@ -668,6 +690,23 @@ impl http::Guest for TestActor {
             let said = match what.as_str() {
                 "call" | "tx-call" => call("/fired"),
                 "count" => call("/plain"),
+                // `to`: one actor after the other, each called by the one
+                // before it.
+                "chain" => {
+                    let (first, rest) = to.split_once(',').unwrap_or((&to, ""));
+                    let path = if rest.is_empty() {
+                        "/plain".to_owned()
+                    } else {
+                        format!("/out?do=chain&to={rest}")
+                    };
+                    let request = actors::Request {
+                        method: "POST".into(),
+                        path,
+                        headers: vec![],
+                        body: vec![],
+                    };
+                    answer(actors::call(first, &request))
+                }
                 "put" => {
                     blobs::put("note", b"hello", &blobs::PutOptions::new()).unwrap();
                     "put".into()

@@ -465,7 +465,10 @@ of a change. So a repair asks first, then only takes away, then confirms, and on
    of a change that no shard is in goes.
 5. The restored shards come back by themselves, since the keeper answers now, and the changes that stayed go on.
    One is taken on from its commit only if its target has no newer row at that moment, nor another of the same version.
-   A target that only lacks rows gets them.
+   A target that only lacks rows gets them, if the map names it. If the map gives none of the range to the
+   source or to its target, and the target has no copy that it could open, nothing is sent: the source's rows go
+   aside, where the list had them. A copy sent then would be for a shard that never opens it, and the list would
+   show the same rows a second time, on that shard, after the keeper is confirmed.
 
 Before finishing, a repair waits for a restored target of a fenced change to resolve
 its closed range. Its old rows may go aside and block the incoming copy; the final
@@ -735,6 +738,7 @@ What these tests show, and what not:
 | The keeper is deleted and set up again | It trusts only shard 0's word | `a_new_keeper_over_a_map_that_lived_gives_no_old_number`, `a_keeper_that_dies_while_it_is_set_up_is_not_trusted` |
 | `repair` is cut off after any step, and the hold is lifted | No row lost | `a_repair_cut_off_after_any_step_loses_no_row_once_the_hold_is_lifted` |
 | The rows of the map's shard are older, by their version | Listed before anything is done | `the_list_says_which_keys` |
+| A source at its commit, its target and the directory put back to before the change | Its rows go aside, and no copy is sent to a shard that the map does not name | `a_change_past_its_commit_ends_whatever_is_put_back_beside_it`, `several_actors_put_back_under_one_hold_lose_nothing` |
 | The last write was at a shard that the map no longer names | It is kept, and `check` names its shard with `aside`. | `a_last_write_on_a_shard_that_was_put_back_is_told` |
 | A client holds a version from before a restore | Nobody gives it again to another value | `a_shard_that_was_put_back_gives_no_version_again`, `a_shard_that_is_named_again_gives_no_version_that_another_gave`, and every write of the model |
 | An operator follows the advice to the letter | It ends | `the_advice_followed_to_the_letter_ends` |

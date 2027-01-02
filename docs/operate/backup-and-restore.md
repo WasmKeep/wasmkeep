@@ -420,8 +420,6 @@ wasmkeep backup restore --abort --from s3://archive/shop \
 - **Abort of a restore into an empty place** deletes what was copied, with the
   app's code and secrets there unless you gave `--deploy keep`. In `prepare`
   nothing was copied, and it deletes nothing. It needs no access to the archive.
-  **If a `wasmkeep` older than 0.31.1 began the restore**, and the app had code
-  or secrets there before, an abort in `copy` deletes those too.
 - **Abort in place** works only in `prepare`, and keeps the app as it was, files
   included. If it refuses because it cannot keep the files, finish the restore,
   then restore the undo run.

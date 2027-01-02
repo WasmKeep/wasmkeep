@@ -1,0 +1,76 @@
+gate initial app: PASS: {'floor': '0.32', 'gated': ['big', 'ledger'], 'versions': {'a': '0.32.1', 'b': '0.32.1', 'c': '0.32.1'}}
+gate final app: PASS: {'floor': '0.32', 'gated': ['big', 'ledger'], 'versions': {'a': '0.32.1', 'b': '0.32.1', 'c': '0.32.1'}}
+valid rounds: yes: [('hang', 60.0), ('fail', 60.0), ('hang', 60.0), ('hang', 60.0), ('kill', 60.0)]
+gate no restart but of the killed node: PASS: 1 killed
+gate clean stops: PASS: ['stop 2789335, exit 0', 'stop 3517090, exit 0', 'stop 2510805, exit 0']
+gate deep verification: PASS: exit 0
+valid actors in memory: yes: [360, 363, 363, 363, 363] before the rounds, at least 300 wanted
+valid trouble met held answers: yes: on every node in every round
+valid leases held: yes: no answer given up for one
+valid samples: yes: 1653, no gap above 5 s in a trouble
+round 0 hang a: at most 73.9 MiB in 431 answers held, 269 MiB resident; 958 writes stopped; unknown {'hold_ended': 718, 'upload_failed': 257}
+round 0 hang b: at most 75.3 MiB in 430 answers held, 271 MiB resident; 957 writes stopped; unknown {'hold_ended': 723, 'upload_failed': 235}
+round 0 hang c: at most 77.1 MiB in 437 answers held, 265 MiB resident; 958 writes stopped; unknown {'hold_ended': 717, 'upload_failed': 247}
+round 1 fail a: at most 71.8 MiB in 441 answers held, 283 MiB resident; 14794 writes stopped; unknown {'hold_ended': 1077, 'upload_failed': 450}
+round 1 fail b: at most 74.1 MiB in 438 answers held, 283 MiB resident; 15461 writes stopped; unknown {'hold_ended': 1102, 'upload_failed': 469}
+round 1 fail c: at most 74.9 MiB in 436 answers held, 285 MiB resident; 15123 writes stopped; unknown {'hold_ended': 1104, 'upload_failed': 466}
+round 2 hang a: at most 77.1 MiB in 454 answers held, 287 MiB resident; 941 writes stopped; unknown {'hold_ended': 663, 'upload_failed': 246}
+round 2 hang b: at most 76.1 MiB in 449 answers held, 283 MiB resident; 937 writes stopped; unknown {'hold_ended': 635, 'upload_failed': 259}
+round 2 hang c: at most 80.0 MiB in 451 answers held, 286 MiB resident; 917 writes stopped; unknown {'hold_ended': 731, 'upload_failed': 214}
+round 3 hang a: at most 72.0 MiB in 448 answers held, 288 MiB resident; 898 writes stopped; unknown {'hold_ended': 579, 'upload_failed': 289}
+round 3 hang b: at most 71.4 MiB in 432 answers held, 283 MiB resident; 908 writes stopped; unknown {'hold_ended': 625, 'upload_failed': 244}
+round 3 hang c: at most 76.9 MiB in 443 answers held, 288 MiB resident; 910 writes stopped; unknown {'hold_ended': 626, 'upload_failed': 254}
+round 4 kill a: at most 75.9 MiB in 450 answers held, 295 MiB resident; 911 writes stopped; unknown {'hold_ended': 740, 'upload_failed': 202}
+round 4 kill b: at most 79.4 MiB in 451 answers held, 281 MiB resident; 391 writes stopped; unknown {'hold_ended': 327, 'upload_failed': 138}
+round 4 kill c: at most 86.5 MiB in 573 answers held, 417 MiB resident; 1076 writes stopped; unknown {'hold_ended': 691, 'upload_failed': 241}
+soak_metric trouble_held_bytes_peak_a 80818916 bytes
+soak_metric trouble_held_answers_peak_a 454 count
+soak_metric trouble_resident_bytes_before_a 279187456 bytes
+soak_metric trouble_resident_bytes_sampled_a 376127488 bytes
+soak_metric trouble_resident_bytes_peak_a 376127488 bytes
+soak_metric trouble_held_bytes_peak_b 83275666 bytes
+soak_metric trouble_held_answers_peak_b 451 count
+soak_metric trouble_resident_bytes_before_b 274227200 bytes
+soak_metric trouble_resident_bytes_sampled_b 297050112 bytes
+soak_metric trouble_resident_bytes_peak_b 297050112 bytes
+soak_metric trouble_held_bytes_peak_c 97000844 bytes
+soak_metric trouble_held_answers_peak_c 573 count
+soak_metric trouble_resident_bytes_before_c 275804160 bytes
+soak_metric trouble_resident_bytes_sampled_c 450850816 bytes
+soak_metric trouble_resident_bytes_peak_c 451198976 bytes
+round 0 hang: first answer after {'a': 0.02, 'b': 0.07, 'c': 0.22} s, first to a new write after {'a': 1.87, 'b': 1.68, 'c': 1.43} s, every actor after 9.6 s; requests that met it: {'unknown': 2890, 'answered': 2015, 'http-500': 60, 'not-run': 50}
+soak_metric trouble_serve_again_0 1.87 s
+round 1 fail: first answer after {'a': 0.08, 'b': 0.04, 'c': 0.03} s, first to a new write after {'a': 0.43, 'b': 0.3, 'c': 0.46} s, every actor after 11.9 s; requests that met it: {'unknown': 4684, 'answered': 2041, 'http-500': 107}
+soak_metric trouble_serve_again_1 0.46 s
+round 2 hang: first answer after {'a': 0.06, 'b': 0.36, 'c': 0.48} s, first to a new write after {'a': 2.59, 'b': 2.66, 'c': 3.03} s, every actor after 10.1 s; requests that met it: {'unknown': 2742, 'answered': 2166, 'http-500': 60, 'not-run': 54}
+soak_metric trouble_serve_again_2 3.03 s
+round 3 hang: first answer after {'a': 0.15, 'b': 0.18, 'c': 0.06} s, first to a new write after {'a': 2.38, 'b': 1.03, 'c': 1.45} s, every actor after 9.8 s; requests that met it: {'unknown': 2618, 'answered': 2134, 'not-run': 70, 'http-500': 60}
+soak_metric trouble_serve_again_3 2.38 s
+round 4 kill: first answer after {'a': 1.84, 'b': 18.72, 'c': 1.69} s, first to a new write after {'a': 4.56, 'b': 18.72, 'c': 4.62} s, every actor after 14.0 s; requests that met it: {'not-run': 5965, 'unknown': 2337, 'answered': 2136, 'broken': 526, 'http-500': 50}
+soak_metric trouble_serve_again_4 18.72 s
+gate every node serves again: PASS: within 60 s
+gate every actor takes a write again: PASS: within 120 s
+gate acknowledged write missing: PASS: ok
+gate answer before its write: PASS: ok
+gate told row missing: PASS: ok
+gate stale read: PASS: ok
+gate ran though refused: PASS: ok
+gate ledger: PASS: ok
+gate readable: PASS: ok
+gate outcome: PASS: ok
+gate answer: PASS: ok
+gate held answer ended otherwise: PASS: ok
+gate last write: PASS: ok
+valid load: yes: 94222 acknowledged writes, 202 readings
+337 times strict http-500: SqlError { kind: SqlErrorKind::Internal, message: "committed locally but not durable: bucket: trouble-N-troublN/state/kill/main/actors/strict/xN/wal/N-N-N.ltx: 
+soak_metric trouble_ledger_quiet 465.8 writes/s
+soak_metric trouble_big_quiet 172.6 writes/s
+soak_metric trouble_strict_quiet 25.8 writes/s
+soak_metric trouble_ledger_trouble 6.4 writes/s
+soak_metric trouble_big_trouble 1.8 writes/s
+soak_metric trouble_strict_trouble 0.4 writes/s
+soak_metric trouble_ledger_after 275.5 writes/s
+soak_metric trouble_big_after 170.4 writes/s
+soak_metric trouble_strict_after 16.7 writes/s
+soak_metric trouble_longest_request 55.2 s
+PASS

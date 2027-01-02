@@ -21,7 +21,7 @@ One small JSON document, by HTTP POST, a minute after the node starts and then
 once a day:
 
 ```json
-{"schema":1,"version":"0.31.0","os":"linux","arch":"x86_64","cluster":true,"classes":"1-9","resident_actors":"10-99"}
+{"schema":1,"version":"0.33.0","os":"linux","arch":"x86_64","cluster":true,"classes":"1-9","resident_actors":"10-99"}
 ```
 
 | Field | Meaning |
