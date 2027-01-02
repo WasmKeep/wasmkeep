@@ -16,14 +16,13 @@ import time
 
 from wasmkeep import Actor, Response, actors, env, sockets, storage
 
-HISTORY = 20
 KEEP = 100
 
 
-def recent(limit):
+def recent():
+    # The number is in the text: SQLite plans a query again each time for a bound LIMIT.
     rows = storage.query(
-        "SELECT text FROM (SELECT id, text FROM messages ORDER BY id DESC LIMIT ?) ORDER BY id",
-        limit,
+        "SELECT text FROM (SELECT id, text FROM messages ORDER BY id DESC LIMIT 20) ORDER BY id"
     )
     return [row["text"] for row in rows]
 
@@ -52,7 +51,7 @@ class ChatRoom(Actor):
         motd = env.get("MOTD")
         if motd is not None:
             sockets.send(conn, f"* {motd}")
-        for text in recent(HISTORY):
+        for text in recent():
             sockets.send(conn, text)
         announce("joined")
 
@@ -75,7 +74,7 @@ class ChatRoom(Actor):
             say(text)
             return "sent\n"
         if req.method == "GET":
-            return "\n".join(recent(HISTORY)) + "\n"
+            return "\n".join(recent()) + "\n"
         return Response("use GET or POST\n", 405)
 
 

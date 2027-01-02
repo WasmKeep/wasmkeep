@@ -18,11 +18,12 @@
 
 #include "wasmkeep.h"
 
-#define HISTORY 20
 #define KEEP 100
 
+/* The number is in the text: SQLite plans a query again each time for a
+ * bound LIMIT. */
 static const char RECENT[] =
-    "SELECT text FROM (SELECT id, text FROM messages ORDER BY id DESC LIMIT ?) ORDER BY id";
+    "SELECT text FROM (SELECT id, text FROM messages ORDER BY id DESC LIMIT 20) ORDER BY id";
 
 /* Stores a message, then shows it to the room: nobody sees one that could not
  * be stored (false). */
@@ -80,7 +81,7 @@ bool wk_ws_open(uint64_t conn, const char *path) {
     wk_send(conn, line);
   }
   wk_rows rows;
-  if (wk_query(&rows, RECENT, wk_int(HISTORY))) {
+  if (wk_query(&rows, RECENT)) {
     for (size_t i = 0; i < rows.count; i++) {
       wk_bytes t = wk_get_text(&rows, i, 0);
       wk_send_n(conn, t.ptr, t.len);
@@ -116,7 +117,7 @@ wk_response wk_fetch(wk_request *req) {
   }
   if (strcmp(req->method, "GET") == 0) {
     wk_rows rows;
-    if (!wk_query(&rows, RECENT, wk_int(HISTORY))) return wk_reply(500, "%s\n", wk_error());
+    if (!wk_query(&rows, RECENT)) return wk_reply(500, "%s\n", wk_error());
     size_t total = 1;
     for (size_t i = 0; i < rows.count; i++) total += wk_get_text(&rows, i, 0).len + 1;
     char *out = malloc(total);

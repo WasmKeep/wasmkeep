@@ -24,9 +24,9 @@ import (
 )
 
 const (
-	history = 20
-	keep    = 100
-	recent  = "SELECT text FROM (SELECT id, text FROM messages ORDER BY id DESC LIMIT ?) ORDER BY id"
+	keep = 100
+	// The number is in the text: SQLite plans a query again each time for a bound LIMIT.
+	recent = "SELECT text FROM (SELECT id, text FROM messages ORDER BY id DESC LIMIT 20) ORDER BY id"
 )
 
 func init() {
@@ -67,7 +67,7 @@ func open(conn uint64, _ string) error {
 	if motd, ok := wasmkeep.Env("MOTD"); ok {
 		wasmkeep.Send(conn, "* "+motd)
 	}
-	rows, err := wasmkeep.Query(recent, history)
+	rows, err := wasmkeep.Query(recent)
 	if err != nil {
 		return err
 	}
@@ -103,7 +103,7 @@ func fetch(req *wasmkeep.Request) wasmkeep.Response {
 		}
 		return wasmkeep.Text(200, "sent\n")
 	case "GET":
-		rows, err := wasmkeep.Query(recent, history)
+		rows, err := wasmkeep.Query(recent)
 		if err != nil {
 			return wasmkeep.Text(500, err.Error()+"\n")
 		}

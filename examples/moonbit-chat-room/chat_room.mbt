@@ -23,7 +23,8 @@ pub let actor : @wasmkeep.Actor = @wasmkeep.Actor::new(
 )
 
 ///|
-let recent = "SELECT text FROM (SELECT id, text FROM messages ORDER BY id DESC LIMIT ?) ORDER BY id"
+/// The number is in the text: SQLite plans a query again each time for a bound LIMIT.
+let recent = "SELECT text FROM (SELECT id, text FROM messages ORDER BY id DESC LIMIT 20) ORDER BY id"
 
 ///|
 fn migrate() -> Unit raise {
@@ -56,7 +57,7 @@ fn announce(what : String) -> Unit {
 
 ///|
 fn history() -> Array[String] raise {
-  let rows = @wasmkeep.query(recent, params=[@wasmkeep.int(20)])
+  let rows = @wasmkeep.query(recent)
   Array::makei(rows.count(), fn(i) { rows.get_text(i, 0) })
 }
 

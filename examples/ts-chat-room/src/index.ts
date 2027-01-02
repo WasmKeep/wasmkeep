@@ -13,12 +13,12 @@
 // the next message wakes it.
 import { actors, defineActor, env, sockets, storage } from "@wasmkeep/sdk";
 
-const HISTORY = 20;
 const KEEP = 100;
 
-function recent(limit: number): string[] {
+// The number is in the text: SQLite plans a query again each time for a bound LIMIT.
+function recent(): string[] {
   return storage
-    .query("SELECT text FROM (SELECT id, text FROM messages ORDER BY id DESC LIMIT ?) ORDER BY id", limit)
+    .query("SELECT text FROM (SELECT id, text FROM messages ORDER BY id DESC LIMIT 20) ORDER BY id")
     .map((row) => String(row.text));
 }
 
@@ -44,7 +44,7 @@ export default defineActor({
     open(conn) {
       const motd = env.get("MOTD");
       if (motd !== undefined) sockets.send(conn, `* ${motd}`);
-      for (const text of recent(HISTORY)) sockets.send(conn, text);
+      for (const text of recent()) sockets.send(conn, text);
       announce("joined");
     },
     message(_conn, data) {
@@ -68,7 +68,7 @@ export default defineActor({
       say(text);
       return "sent\n";
     }
-    if (req.method === "GET") return `${recent(HISTORY).join("\n")}\n`;
+    if (req.method === "GET") return `${recent().join("\n")}\n`;
     return { status: 405, body: "use GET or POST\n" };
   },
 });

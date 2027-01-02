@@ -14,9 +14,9 @@
 const std = @import("std");
 const wk = @import("wasmkeep");
 
-const history = 20;
 const keep = 100;
-const recent_sql = "SELECT text FROM (SELECT id, text FROM messages ORDER BY id DESC LIMIT ?) ORDER BY id";
+// The number is in the text: SQLite plans a query again each time for a bound LIMIT.
+const recent_sql = "SELECT text FROM (SELECT id, text FROM messages ORDER BY id DESC LIMIT 20) ORDER BY id";
 
 fn say(text: []const u8) !void {
     _ = try wk.exec("INSERT INTO messages (at, text) VALUES (?, ?)", .{ wk.nowMs(), text });
@@ -46,7 +46,7 @@ pub fn wsOpen(conn: u64, path: []const u8) bool {
         const line = std.fmt.bufPrint(&buf, "* {s}", .{motd[0..@min(motd.len, buf.len - 2)]}) catch unreachable;
         _ = wk.send(conn, line);
     }
-    if (wk.query(recent_sql, .{history})) |rows_| {
+    if (wk.query(recent_sql, .{})) |rows_| {
         var rows = rows_;
         defer rows.deinit();
         for (0..rows.len()) |i| _ = wk.send(conn, rows.text(i, 0));
@@ -77,7 +77,7 @@ pub fn fetch(req: *wk.Request) !wk.Response {
         return wk.reply(200, "sent\n", .{});
     }
     if (std.mem.eql(u8, req.method, "GET")) {
-        var rows = try wk.query(recent_sql, .{history});
+        var rows = try wk.query(recent_sql, .{});
         defer rows.deinit();
         var total: usize = 1;
         for (0..rows.len()) |i| total += rows.text(i, 0).len + 1;
