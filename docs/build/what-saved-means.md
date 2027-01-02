@@ -288,7 +288,8 @@ Your code does not need a rebuild, but check these:
    in place of your answer. An actor that called with `call` gets this `503` as
    a normal response, so look at the status and the header. A typed client
    returns an error. The write may or may not be kept, so [make retries
-   safe](#make-retries-safe).
+   safe](#make-retries-safe). If you write again after a part of your answer
+   has left, and that write fails, the rest of the answer breaks off.
 5. **Calls wait for the bucket** when something was written since the last
    upload. An event that always calls out is no faster than in `strict`.
 6. **Use `delete-self-durable` before you tell anyone "deleted".** With
@@ -306,7 +307,6 @@ Your code does not need a rebuild, but check these:
    ended.
 10. **`inspect`, `actor sql`, `actor export`, the change feed and backups** read
     the bucket. They do not show a write that is not uploaded yet.
-
 11. **A caller that takes nothing for 30 seconds loses the rest.** An answer's
     body that is ready breaks off then. One that reads slowly, but reads, does not.
 12. **Keep error texts short.** What an event that failed says is cut after
