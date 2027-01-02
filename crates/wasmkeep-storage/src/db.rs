@@ -489,6 +489,10 @@ pub struct ActorDb {
     /// the transaction back: every later statement of the event is refused,
     /// rather than each committing alone, until `end_event`.
     transaction_aborted: bool,
+    /// The committed alarm row, once read: [`Self::alarm`] asks SQLite again
+    /// only after a change. Only [`Self::set_alarm`] and [`Self::clear_alarm`]
+    /// change the row (the guest's SQL cannot), and both forget it first.
+    committed_alarm: Option<Option<u64>>,
     /// When the running guest statement must stop (`clock_ms`; 0: none).
     deadline: Arc<AtomicU64>,
     max_statement_time: Duration,
@@ -1288,6 +1292,7 @@ impl ActorDb {
             wal_stopped,
             sync_full: false,
             transaction_aborted: false,
+            committed_alarm: None,
             deadline,
             max_statement_time: config.max_statement_time,
             max_call_bytes: config.max_call_bytes,
@@ -2541,6 +2546,10 @@ impl ActorDb {
     /// statements, so inside a guest transaction they commit or roll back
     /// with it.
     pub fn alarm(&mut self) -> Result<Option<u64>, SqlError> {
+        if let Some(at) = self.committed_alarm {
+            self.ready()?;
+            return Ok(at);
+        }
         let at: Option<i64> = self.internal(|conn| {
             conn.query_row(
                 "SELECT at FROM main._wasmkeep_alarm WHERE id = 1",
@@ -2549,11 +2558,17 @@ impl ActorDb {
             )
             .optional()
         })?;
-        Ok(at.map(|v| u64::try_from(v).unwrap_or(0)))
+        let at = at.map(|v| u64::try_from(v).unwrap_or(0));
+        // Inside a transaction the row may still be rolled back.
+        if self.conn.is_autocommit() {
+            self.committed_alarm = Some(at);
+        }
+        Ok(at)
     }
 
     /// Replaces the pending alarm.
     pub fn set_alarm(&mut self, at: u64) -> Result<(), SqlError> {
+        self.committed_alarm = None;
         let at = i64::try_from(at).unwrap_or(i64::MAX);
         self.internal(|conn| {
             conn.execute(
@@ -2567,6 +2582,7 @@ impl ActorDb {
 
     /// Cancels the pending alarm.
     pub fn clear_alarm(&mut self) -> Result<(), SqlError> {
+        self.committed_alarm = None;
         self.internal(|conn| {
             conn.execute("DELETE FROM main._wasmkeep_alarm", [])
                 .map(drop)
@@ -3372,6 +3388,53 @@ mod tests {
         assert!(db.exec_durable("BEGIN", &[]).is_err());
         assert!(!db.in_transaction());
         assert_eq!(level(&mut db), 1, "left at FULL");
+    }
+
+    /// The remembered alarm is the row's, whatever became of the transaction
+    /// that changed it or read it.
+    #[test]
+    fn the_remembered_alarm_is_the_row() {
+        fn check(db: &mut ActorDb, expect: Option<u64>, what: &str) {
+            let row = db
+                .internal(|conn| {
+                    conn.query_row("SELECT at FROM main._wasmkeep_alarm", [], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .optional()
+                })
+                .unwrap()
+                .map(|at| at as u64);
+            assert_eq!(row, expect, "the row, {what}");
+            // Twice: read, and remembered.
+            assert_eq!(db.alarm().unwrap(), expect, "{what}");
+            assert_eq!(db.alarm().unwrap(), expect, "{what}, again");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(crate::StorageConfig::new(dir.path()));
+        check(&mut db, None, "new");
+        db.set_alarm(1).unwrap();
+        check(&mut db, Some(1), "set");
+        for (end, left) in [("ROLLBACK", Some(1)), ("COMMIT", Some(2))] {
+            db.exec("BEGIN", &[]).unwrap();
+            check(&mut db, Some(1), "in a transaction");
+            db.set_alarm(2).unwrap();
+            check(&mut db, Some(2), "set in a transaction");
+            db.exec(end, &[]).unwrap();
+            check(&mut db, left, end);
+        }
+        db.exec("BEGIN", &[]).unwrap();
+        db.exec("SAVEPOINT s", &[]).unwrap();
+        db.clear_alarm().unwrap();
+        check(&mut db, None, "cleared after a savepoint");
+        db.exec("ROLLBACK TO s", &[]).unwrap();
+        check(&mut db, Some(2), "back to the savepoint");
+        db.clear_alarm().unwrap();
+        check(&mut db, None, "cleared in a transaction");
+        // The event ends with its transaction open.
+        db.end_event().unwrap();
+        check(&mut db, Some(2), "a transaction left open");
+        db.clear_alarm().unwrap();
+        check(&mut db, None, "cleared");
     }
 
     fn open(config: crate::StorageConfig) -> ActorDb {
