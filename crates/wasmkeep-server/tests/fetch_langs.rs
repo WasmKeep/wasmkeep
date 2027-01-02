@@ -135,7 +135,9 @@ async fn server_counting() -> (SocketAddr, Arc<InFlight>) {
                             .await;
                         for piece in stream_vectors::PIECES {
                             let _ = tcp.write_all(piece).await;
-                            tokio::time::sleep(Duration::from_millis(215)).await;
+                            // The guests give up after 350 ms without a byte: all of it
+                            // takes longer, no gap comes near that on a busy machine.
+                            tokio::time::sleep(Duration::from_millis(100)).await;
                         }
                         Vec::new()
                     }

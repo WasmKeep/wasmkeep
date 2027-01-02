@@ -20,8 +20,8 @@ which you can run yourself. Much of what makes Workers strong is the platform.
 ## Where WasmKeep is the better choice
 
 - **Failover on your own servers.** Each actor's SQLite database is copied to
-  your bucket. When a node dies, another takes over. In the [2027-01-01 test on
-  0.32.0](benchmarks.md#when-a-server-dies), 39 process kills in
+  your bucket. When a node dies, another takes over. In the [2027-01-02 test of
+  0.33.0](benchmarks.md#when-a-server-dies), 39 process kills in
   two hours lost no confirmed durable write. A separate test lost writes held by
   a peer when both holders failed.
 - **More languages.** Actors are WebAssembly components: Rust, TypeScript,

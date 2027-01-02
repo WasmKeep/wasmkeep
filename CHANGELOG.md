@@ -7,14 +7,20 @@ the command line.
 
 ## Unreleased
 
+[Full notes](docs/changelog/unreleased.md)
+
+## 0.33
+
 Gated writes are ready for daily use, and no single step of SQL holds the other apps up.
+
+[Full notes](docs/changelog/0.33.md)
+
+### 0.33.0 (2027-01-02)
 
 - **`writes = "gated"` is no longer a preview.** Many callers can write to one actor quickly, and nobody is told "saved" before the bucket has it. In our tests a node was killed 29 times and the bucket stopped for a minute five times: no confirmed write was lost.
 - **Held answers have a firm limit:** 64 MiB for a node, whatever the bucket does.
 - **SQL limits also stop one long step,** such as a `DELETE` of hundreds of megabytes or a function on a large JSON document. Full text queries of thousands of words are many times faster.
 - **Before you upgrade, look at your `gated` classes:** a caller that takes nothing of its answer for 30 seconds now loses the rest of it, and long error texts are cut.
-
-[Full notes](docs/changelog/unreleased.md)
 
 ## 0.32
 
@@ -55,23 +61,11 @@ A new way for a class to write, as a preview: with `writes = "gated"`, an actor 
 - **An outcome that nobody knows is said so:** `503` with `x-wasmkeep-outcome: unknown`. Four metrics show the answers that wait, and the operator's pages say that they show what the bucket has.
 - **Repaired in a `batched` class:** `exec-durable` called while a component starts could make the node give the actor up, and an event queued behind a failed upload could be lost, such as the end of a WebSocket.
 
-## 0.30
-
-Nodes get and renew their own HTTPS certificates, so you need no proxy. You can drain a node or go back one deploy from the local page, and try a change on a copy of an app.
-
-[Full notes](docs/changelog/0.30.md)
-
-### 0.30.0 (2026-12-31)
-
-- **HTTPS without a proxy, certificates included:** nodes order and renew them by themselves, from Let's Encrypt or another authority. Turn it on once every node runs this version.
-- **Change things from the local page:** drain a node or go back one deploy, each shown before it happens and confirmed in your terminal. Sites of files get their own headers and redirects.
-- **Try a change on a copy** of an app that reaches nobody, and ask **whether a person's data is gone** everywhere it could be.
-- **Repaired:** a write that failed on a full disk could be backed up in place of the next good one. And a slow disk for the log no longer stops a node.
-
 ## Older versions
 
 | Version | Released | What it brought |
 | --- | --- | --- |
+| [0.30](docs/changelog/0.30.md) | 2026-12-31 | Nodes get and renew their own HTTPS certificates, so you need no proxy. You can drain a node or go back one deploy from the local page, and try a change on a copy of an app. |
 | [0.29](docs/changelog/0.29.md) | 2026-12-30 | Stability and speed: harder tests, shorter waits, and an upgrade in one step from 0.19 or later when every node is stopped. |
 | [0.28](docs/changelog/0.28.md) | 2026-12-30 | What a read answered stays true after a crash, because each actor's record now says which history is its own. You can deploy from GitHub Actions. |
 | [0.27](docs/changelog/0.27.md) | 2026-12-29 | Files of an app that is already running can be encrypted, and dead letters of a queue can be read and deleted page by page. |

@@ -72,7 +72,7 @@ choose.
   the last seat.
 - **It survives a dead server.** Every database is copied to your S3 bucket. In
   our [latest test](docs/about/benchmarks.md#when-a-server-dies)
-  we killed servers 39 times in two hours: all 931,127 confirmed durable writes
+  we killed servers 39 times in two hours: all 819,497 confirmed durable writes
   were still there.
 - **Idle actors sleep.** After 30 seconds without an event, an actor leaves
   memory. The next event wakes it. Its WebSockets stay open meanwhile.

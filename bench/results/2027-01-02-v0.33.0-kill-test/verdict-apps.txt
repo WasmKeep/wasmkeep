@@ -1,0 +1,95 @@
+gate no node stopped by itself: PASS: none
+valid kills: yes: 12 sent, 12 ended by SIGKILL, 12 wanted
+valid run not cut short: yes: whole
+valid o-strict, all written to: yes: 4 of 4
+gate o-strict (open, strict), nodes a: PASS: 4347 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate o-strict (open, strict), nodes b: PASS: 4347 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate o-strict (open, strict), nodes c: PASS: 4347 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate o-strict (open, strict), bucket after the stop: PASS: 4347 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate o-strict, every actor acknowledges again within 120 s: PASS: the longest was 17 s
+soak_metric apps/o-strict/acked 4347 count
+valid o-batched, all written to: yes: 4 of 4
+gate o-batched (open, batched), nodes a: PASS: 4333 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate o-batched (open, batched), nodes b: PASS: 4333 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate o-batched (open, batched), nodes c: PASS: 4333 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate o-batched (open, batched), bucket after the stop: PASS: 4333 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate o-batched, every actor acknowledges again within 120 s: PASS: the longest was 18 s
+soak_metric apps/o-batched/acked 4333 count
+valid o-held, all written to: yes: 4 of 4
+gate o-held (open, peer-held), nodes a: PASS: 4359 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate o-held (open, peer-held), nodes b: PASS: 4359 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate o-held (open, peer-held), nodes c: PASS: 4359 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate o-held (open, peer-held), bucket after the stop: PASS: 4359 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate o-held, every actor acknowledges again within 120 s: PASS: the longest was 18 s
+soak_metric apps/o-held/acked 4359 count
+valid s-strict, all written to: yes: 4 of 4
+gate s-strict (sealed, strict), nodes a: PASS: 4343 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate s-strict (sealed, strict), nodes b: PASS: 4343 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate s-strict (sealed, strict), nodes c: PASS: 4343 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate s-strict (sealed, strict), bucket after the stop: PASS: 4343 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate s-strict, every actor acknowledges again within 120 s: PASS: the longest was 17 s
+gate s-strict, no request refused for the other app's flood: PASS: 0 answers 429
+soak_metric apps/s-strict/acked 4343 count
+valid s-batched, all written to: yes: 4 of 4
+gate s-batched (sealed, batched), nodes a: PASS: 4358 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate s-batched (sealed, batched), nodes b: PASS: 4358 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate s-batched (sealed, batched), nodes c: PASS: 4358 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate s-batched (sealed, batched), bucket after the stop: PASS: 4358 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate s-batched, every actor acknowledges again within 120 s: PASS: the longest was 17 s
+gate s-batched, no request refused for the other app's flood: PASS: 0 answers 429
+soak_metric apps/s-batched/acked 4358 count
+valid s-held, all written to: yes: 4 of 4
+gate s-held (sealed, peer-held), nodes a: PASS: 4361 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate s-held (sealed, peer-held), nodes b: PASS: 4361 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate s-held (sealed, peer-held), nodes c: PASS: 4361 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate s-held (sealed, peer-held), bucket after the stop: PASS: 4361 acknowledged, 0 missing, 0 duplicates, 0 with another number, 0 never sent, 0 holes
+gate s-held, every actor acknowledges again within 120 s: PASS: the longest was 18 s
+gate s-held, no request refused for the other app's flood: PASS: 0 answers 429
+soak_metric apps/s-held/acked 4361 count
+gate open, every file whole through a node: PASS: 818 files of an acknowledged write, not whole: []
+soak_metric apps/open/files 818 count
+soak_metric apps/open/file_bytes 436720452 bytes
+gate sealed, every file whole through a node: PASS: 818 files of an acknowledged write, not whole: []
+soak_metric apps/sealed/files 818 count
+soak_metric apps/sealed/file_bytes 435111524 bytes
+gate nothing of the encrypted app in the clear: PASS: 39467 objects read, none has its text
+gate all state and files of the encrypted app begin as sealed: PASS: 16969 objects
+valid the scan finds what is in the clear: yes: of the open app: 13251 objects of written state, 765 of runs, 818 files for 818 files
+valid the scan ended with every object read: yes: 121 rounds, 0 broken off
+gate open, files that begin as sealed: PASS: 0 of 818
+gate sealed, files that begin as sealed: PASS: 818 of 818
+gate no state of the encrypted app without its key: PASS: exit [1]: Error: kill/sealed is encrypted in the bucket: its data key 0 opens with secrets key 2ce4bb7cb697efc3, none was given; give that key's file with --secrets-key
+gate open, a run asked for by hand runs once: PASS: 37 asked for, 37 accepted, 37 recorded, 37 said to be there already when asked for again
+valid open, runs by hand: yes: 37 of 37 accepted
+gate open, every job readable: PASS: 13 jobs and their records
+gate open, each planned date has one run at most: PASS: 386 runs of 12 jobs, each with a date and an id of its own
+gate open, every run that began is recorded, of its own job: PASS: 430 deliveries, 7 of them again after a cut one
+gate open, a date without a run is one that a kill cost, and is counted: PASS: 70 dates
+gate open, no job failed or still runs: PASS: none
+valid open, jobs ran: yes: 386 runs
+soak_metric apps/open/job_runs 386 count
+soak_metric apps/open/job_deliveries 430 count
+soak_metric apps/open/job_dates_missed 70 count
+gate sealed, a run asked for by hand runs once: PASS: 37 asked for, 37 accepted, 37 recorded, 37 said to be there already when asked for again
+valid sealed, runs by hand: yes: 37 of 37 accepted
+gate sealed, every job readable: PASS: 13 jobs and their records
+gate sealed, each planned date has one run at most: PASS: 369 runs of 12 jobs, each with a date and an id of its own
+gate sealed, every run that began is recorded, of its own job: PASS: 412 deliveries, 6 of them again after a cut one
+gate sealed, a date without a run is one that a kill cost, and is counted: PASS: 87 dates
+gate sealed, no job failed or still runs: PASS: none
+valid sealed, jobs ran: yes: 369 runs
+soak_metric apps/sealed/job_runs 369 count
+soak_metric apps/sealed/job_deliveries 412 count
+soak_metric apps/sealed/job_dates_missed 87 count
+valid runs that a kill cut: yes: 13 delivered more than once, 2 wanted
+gate no node lets more through than the app's limit: PASS: 11 floods: 9653 let through, 89871 refused with 429
+valid floods over the limit: yes: 11
+soak_metric apps/flood_let_through 9653 count
+soak_metric apps/flood_refused 89871 count
+gate kill/open goes by its ownership records: PASS: from 0 s on, 41 looks, 0 later ones with a node that did not say so
+gate kill/sealed goes by its ownership records: PASS: from 0 s on, 41 looks, 0 later ones with a node that did not say so
+gate no sleeping actor whose restore failed: PASS: not tried: no node went through them in this cell
+gate records written before an actor ran: PASS: nothing counted
+gate open, cluster verify --deep: PASS: verify-exit=0
+gate sealed, cluster verify --deep: PASS: verify-exit=0
+RESULT PASS
