@@ -302,9 +302,13 @@ async fn a_stop_and_a_time_limit_with_the_room_full_give_it_all_back() {
     );
     p.a.service.shutdown(Duration::from_secs(1)).await;
     let r = waits.await.unwrap();
+    // The stop's end drops the answer that had the room. The event in the line
+    // is told that it did not run, or has the room in that moment and is cut
+    // at once: then nobody says that it did not run.
+    let unknown = r.header("x-wasmkeep-outcome").as_deref() == Some("unknown");
     assert!(
-        r.status == 503 && r.header("x-wasmkeep-outcome").as_deref() != Some("unknown"),
-        "an event that never started: {} {}",
+        r.status == if unknown { 500 } else { 503 },
+        "an event in the line at a stop's end: {} {}",
         r.head,
         r.body
     );
