@@ -50,9 +50,11 @@ fn seeds_from(from: u64, n: u64) -> std::ops::Range<u64> {
 ///   which made it once the source served again.
 /// - 8500310: a restored target has not learnt the map's word when repair ends;
 ///   once it does, its old rows block the source with no line in the report.
-const FAILED: [u64; 13] = [
+/// - 9100236: right. A source put back after its commit, while the copy of its target
+///   was being emptied to be made again: no copy of the range is known to be whole.
+const FAILED: [u64; 14] = [
     7_600_030, 7_600_377, 7_900_014, 7_600_012, 7_800_023, 7_800_139, 8_600_230, 8_600_127,
-    7_800_318, 8_100_034, 8_100_586, 8_300_065, 8_500_310,
+    7_800_318, 8_100_034, 8_100_586, 8_300_065, 8_500_310, 9_100_236,
 ];
 /// Those, but in a run that names its own seeds.
 fn failed() -> impl Iterator<Item = u64> {
@@ -1100,6 +1102,9 @@ struct End {
     half: bool,
     /// A source was put back to before it ever served.
     unborn: bool,
+    /// A source was put back after its commit, beside a copy that was not whole,
+    /// and that range alone is served by nobody.
+    torn: bool,
     target_stopped: bool,
     /// The third shard was put back on a map with a policy.
     third: bool,
@@ -1319,6 +1324,7 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
     let (mut between, mut half) = (0, false);
     let (mut unborn, mut third_back) = (false, false);
     let mut third_unborn = false;
+    let mut torn = None;
     let steps = if cut {
         rng.below(40)
     } else {
@@ -1431,6 +1437,14 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
                     }
                 }
                 held_then.push(w.held_by(&source));
+                // The map gives the range to a target that cannot open it, and the
+                // source, in no change from here on, sends nothing more.
+                let copy = w.change_row(&target).filter(|c| {
+                    c.step == Step::Incoming
+                        && c.sealed != c.round
+                        && w.map().lookup(c.lo).unwrap().target == target
+                });
+                torn = torn.or(copy.map(|c| Line::Unserved { lo: c.lo, hi: c.hi }));
                 w.put_back(&source, &past[&source][to].clone());
                 unborn = story.source == 0 && before_first_service(&past[&source][to]);
                 let scope = rng.chance(0.3);
@@ -1728,6 +1742,7 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
     let mut repaired = String::from("lost");
     let mut advised = None;
     let mut target_stopped = false;
+    let mut torn_left = false;
     if cut {
         // What is still on its way arrives, or never does.
         w.faults(false);
@@ -1759,6 +1774,7 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
                 w.actors[&target].borrow().restores > frames[base].incarnations[&target].1;
             target_stopped =
                 stopped_at_target(report, story.source, story.target, third_unborn && put_back);
+            torn_left = report.lines.iter().filter(|l| l.blocks()).eq(&torn);
         });
         trace.push(format!("{repaired} {}", show(&w)));
         for (key, value) in ledger.gone(&before, &w) {
@@ -1801,6 +1817,7 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64, u64), cut: bool) -> End
         between,
         half,
         unborn,
+        torn: torn_left,
         target_stopped,
         third: third_back,
         trace,
@@ -2410,6 +2427,12 @@ fn a_merge_can_shorten_the_list_accepted_before_confirmation() {
 ///
 /// - with the first shard put back to before it ever served, on a map that has
 ///   changed since, nobody serves: none of its rows are there to be served;
+/// - with the source put back after the map gave its range away, while the copy of
+///   its target is not whole, nobody serves that range. The target emptied that
+///   copy to get it again, as it does when the source died before it noted the
+///   answer to its last page, and the source, which would send it, is in no change
+///   any more. Its own rows are whole, but as of a moment that only the operator
+///   knows. `docs/protocols/sharded-maps.md` has the case;
 /// - with the target put back, a range can be `lost`, or both copies aside;
 ///   `stale` too if it served the range before the change, and `blocked` if it
 ///   keeps rows of it aside from there.
@@ -2469,7 +2492,7 @@ fn restores_with_no_hold_cost_no_row_and_end() {
             // Or a shard or the keeper put back in the middle of a repair.
             let left = ["operator", "Refused(\"lost", "Refused(\"stale"];
             let between = e.between > 0 && left.iter().any(|l| e.repaired.starts_with(l));
-            let unborn = e.unborn && e.repaired == "operator {\"none\"}";
+            let unborn = (e.unborn || e.torn) && e.repaired == "operator {\"none\"}";
             // With a policy the third shard takes part in changes too: put back,
             // it is the target of one, or its source, as the two are above.
             let third = e.third && left.iter().any(|l| e.repaired.starts_with(l));
