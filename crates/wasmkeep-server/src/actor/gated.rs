@@ -182,7 +182,7 @@ async fn carried<B>(
             return tells(room, Outcome::Ended(ended), words, to).await;
         }
     };
-    let position = gate.position();
+    let position = room.position();
     let (head, body) = response.into_parts();
     // The body is read on while the head waits, as far as it has room: each
     // frame gets the position it had when the guest wrote it.
@@ -201,7 +201,7 @@ async fn carried<B>(
                 // and is logged with the event's failure.
                 refused.noted(left.as_ref());
                 pieces.drop_all(room);
-                let position = gate.position();
+                let position = room.position();
                 let outcome = tokio::select! {
                     opened = gate.wait(position) => match opened {
                         Ok(()) => Outcome::Failed(refused.says().into()),
@@ -237,7 +237,7 @@ async fn tells<B>(
     mut to: oneshot::Sender<Outcome<B>>,
 ) {
     let gate = room.gate();
-    let position = gate.position();
+    let position = room.position();
     let waited = Waited::start();
     let told = async {
         tokio::select! {
@@ -338,7 +338,7 @@ impl Pieces {
     /// first.
     fn behind(room: &AnswerRoom, front: Option<Position>) -> Option<Behind> {
         let gate = room.gate();
-        let front = front.unwrap_or_else(|| gate.position());
+        let front = front.unwrap_or_else(|| room.position());
         let behind = if gate.behind_transaction(front) {
             Behind::Transaction
         } else if gate.behind_delete(front) {
@@ -386,8 +386,7 @@ impl Pieces {
             // An error ends the body: nothing is read after it.
             self.body = None;
         }
-        self.waiting
-            .push_back((frame, room.gate().position(), bytes));
+        self.waiting.push_back((frame, room.position(), bytes));
         Poll::Ready(Look::Read)
     }
 

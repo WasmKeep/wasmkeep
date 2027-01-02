@@ -40,6 +40,11 @@
 - **An outbound HTTP call keeps an answer that comes with the end of the connection.** A
   server may answer before it has read the whole request and hang up. Now and then the
   guest was then told `HttpProtocolError`, although the answer had arrived.
+- **In `gated` classes, an answer could break off though its write was saved.** When the
+  bucket stopped for longer than an upload waits, a caller could get the status and
+  headers and then a broken connection: the end of its answer waited for the writes of
+  later requests. Each answer now waits for its own request alone. Since 0.31.0; found by
+  a test that stops the bucket for a minute.
 - **A write that was answered with an error could appear after a read had not shown it,**
   in `peer-held` classes. When an actor's second node was dead, its own node took the
   actor up again without a write that had failed, and served reads. If that node died

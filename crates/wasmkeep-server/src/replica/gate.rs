@@ -18,6 +18,7 @@
 //!   ran out.
 
 use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -63,12 +64,41 @@ struct Marks {
     last: Option<At>,
     /// How many times a boundary was settled ([`Cell::settled`]).
     settled: u64,
+    /// The boundaries settled, oldest first, each with the count of the
+    /// last time it was: for a wait that looks late. Those that the bucket
+    /// has are left out, but for the newest.
+    passed: VecDeque<(u64, Option<At>)>,
     /// The guest's database may hold what `last` does not cover.
     dirty: bool,
     /// The event asked for the actor's delete: what is taken from now on
     /// speaks of it, and waits until the reset is in the bucket
     /// ([`Gate::reset_recorded`]), past the boundaries settled meanwhile.
     deleting: bool,
+}
+
+/// The most boundaries a gate remembers: as many as an actor may have
+/// answers. A wait older than all of them takes the oldest, which covers it.
+const PASSED: usize = 1024;
+
+impl Marks {
+    /// `last` is settled once more.
+    fn settle(&mut self) {
+        self.settled += 1;
+        self.dirty = false;
+        match self.passed.back_mut() {
+            Some((count, at)) if *at == self.last => *count = self.settled,
+            _ => self.passed.push_back((self.settled, self.last)),
+        }
+        if self.passed.len() > PASSED {
+            self.passed.pop_front();
+        }
+    }
+
+    /// The first boundary settled after `n` times, if there is one yet.
+    fn first_after(&self, n: u64) -> Option<Option<At>> {
+        let first = self.passed.partition_point(|(count, _)| *count <= n);
+        self.passed.get(first).map(|(_, at)| *at)
+    }
 }
 
 /// Why a wait at the gate failed: for a log and a metric, never for the
@@ -154,6 +184,7 @@ impl Cell {
     /// nothing was committed since the last one (`None`): the database
     /// holds nothing above the last boundary now.
     pub(super) fn settled(&self, marked: Option<WalBoundary>) {
+        let open = self.open.borrow();
         self.marks.send_modify(|m| {
             if let Some(b) = marked {
                 m.last = Some((b.session, b.sequence));
@@ -161,8 +192,13 @@ impl Cell {
             if m.deleting {
                 return;
             }
-            m.settled += 1;
-            m.dirty = false;
+            m.settle();
+            let has = |at: &Option<At>| {
+                at.is_some_and(|(session, n)| open.get(&session).is_some_and(|o| *o >= n))
+            };
+            while m.passed.get(1).is_some_and(|(_, at)| has(at)) {
+                m.passed.pop_front();
+            }
         });
     }
 
@@ -279,8 +315,7 @@ impl Gate {
         self.base_settled();
         self.cell().marks.send_modify(|m| {
             m.last = None;
-            m.settled += 1;
-            m.dirty = false;
+            m.settle();
             m.deleting = false;
         });
     }
@@ -357,10 +392,7 @@ impl Gate {
             if at.is_none()
                 && let Position::Next(n) = position
             {
-                let m = marks.borrow_and_update();
-                if m.settled > n {
-                    at = Some(m.last);
-                }
+                at = marks.borrow_and_update().first_after(n);
             }
             let covered = match at {
                 None => false,

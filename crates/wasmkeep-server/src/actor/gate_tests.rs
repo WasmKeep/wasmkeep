@@ -744,6 +744,88 @@ async fn an_answer_is_carried_head_first_and_each_frame_at_its_position() {
     .await;
 }
 
+/// A wait that looks late finds the first boundary settled after its
+/// position, not the last one there is by then: that one may never come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_look_finds_the_first_boundary_after_its_position() {
+    let f = fixture().await;
+    let gated = Arc::clone(&f.gated);
+    on_gated(&f, "late-look", move |s, gate| {
+        Box::pin(async move {
+            gated.open.send_replace(false);
+            gate.touched();
+            let taken = gate.position();
+            assert!(matches!(taken, Position::Next(_)), "{taken:?}");
+            write_settled(s).await;
+            capture(s).await;
+            gated.upload_at_the_gate().await;
+            // Nothing committed, and then two more commits: none of them is
+            // in the segment under way.
+            s.batched_replica().unwrap().lock().await.settle_gate(None);
+            let second = write_settled(s).await;
+            let third = write_settled(s).await;
+            gated.passes.send_replace(1);
+            tokio::time::timeout(Duration::from_secs(5), gate.wait(taken))
+                .await
+                .expect("it waits for a later boundary than its own")
+                .unwrap();
+            let mut later = Box::pin(gate.wait(second));
+            assert!(
+                waits(&mut later).await,
+                "the second is in the bucket: this shows nothing"
+            );
+            drop(later);
+            gated.open.send_replace(true);
+            gate.wait(third).await.unwrap();
+            assert_eq!(s.flush_to_barrier(None).await, Some(Barrier::Flushed));
+        })
+    })
+    .await;
+}
+
+/// What an answer's carrier reads once the event ended is as old as the
+/// event's end, however late it reads. Else a head went, and its body waited
+/// for the writes of events after it: when those never reached the bucket,
+/// the body broke off (found under a bucket in trouble).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_read_late_waits_for_its_own_event_alone() {
+    let f = fixture().await;
+    let gated = Arc::clone(&f.gated);
+    on_gated(&f, "late-body", move |s, gate| {
+        Box::pin(async move {
+            gated.open.send_replace(false);
+            let (to, answer) = oneshot::channel::<Outcome<NoBody>>();
+            let carried = carry(&gate, None, to);
+            let (frames, response) = answer_of_frames();
+            gate.touched();
+            let (event, _ended) = carried.serves(response).await;
+            // The event ends here, and its boundary is marked after it.
+            drop(event);
+            write_settled(s).await;
+            capture(s).await;
+            gated.upload_at_the_gate().await;
+            // The actor's next event. Only now the carrier finds the body.
+            write_settled(s).await;
+            frames.send(data("whole")).await.unwrap();
+            drop(frames);
+            gated.passes.send_replace(1);
+            let Ok(Ok(Outcome::Served(response))) =
+                tokio::time::timeout(Duration::from_secs(5), answer).await
+            else {
+                panic!("the head was not sent")
+            };
+            let body = tokio::time::timeout(Duration::from_secs(5), response.into_body().collect())
+                .await
+                .expect("the body waits for the writes of a later event")
+                .unwrap();
+            assert_eq!(&body.to_bytes()[..], b"whole");
+            gated.open.send_replace(true);
+            assert_eq!(s.flush_to_barrier(None).await, Some(Barrier::Flushed));
+        })
+    })
+    .await;
+}
+
 /// Two answers of two events, the second behind a later commit: each is
 /// told when its own segment is in the bucket, not the second with the
 /// first.

@@ -15,7 +15,9 @@ use http_body::Frame;
 use wasmtime_wasi_http::p2::bindings::http::types::ErrorCode;
 
 use super::ASK_CAPTURE;
-use crate::replica::{BODY_BYTES, FRAME_BYTES, Gate, PLACE_BYTES, Place, PlaceAsked, Room};
+use crate::replica::{
+    BODY_BYTES, FRAME_BYTES, Gate, GatePosition as Position, PLACE_BYTES, Place, PlaceAsked, Room,
+};
 
 /// What an answer counts for beside its header bytes, or its words.
 pub(in crate::actor) const HEAD_BYTES: u64 = 256;
@@ -107,8 +109,9 @@ struct Answer {
     answered: bool,
     /// Its event runs, and did not leave for another actor.
     runs: bool,
-    /// Its event ended.
-    ended: bool,
+    /// Its event ended, where its writes stood then: nothing that the event
+    /// answered can speak of a later one.
+    ended: Option<Position>,
     /// Its carrier ended: nobody takes anything more.
     over: bool,
 }
@@ -197,7 +200,7 @@ impl AnswerRoom {
                 told: 0,
                 answered: false,
                 runs: true,
-                ended: false,
+                ended: None,
                 over: false,
             })),
         }
@@ -287,7 +290,7 @@ impl AnswerRoom {
 
     fn ended(&self) {
         let mut answer = self.answer();
-        answer.ended = true;
+        answer.ended = Some(self.gate.position());
         answer.runs = false;
         answer.settle();
     }
@@ -374,7 +377,16 @@ impl AnswerRoom {
 
     /// Whether the event ended.
     pub(super) fn event_ended(&self) -> bool {
-        self.answer().ended
+        self.answer().ended.is_some()
+    }
+
+    /// The position of what the carrier takes of the answer now: that of the
+    /// event's end at most. The carrier may look late, when later events of
+    /// the actor have written. Asked under the lock that the event's end
+    /// takes, so an event that did not end is still the actor's last.
+    pub(super) fn position(&self) -> Position {
+        let answer = self.answer();
+        answer.ended.unwrap_or_else(|| self.gate.position())
     }
 }
 
