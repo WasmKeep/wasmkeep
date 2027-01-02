@@ -59,6 +59,9 @@
   in. The actor's node now says in the ownership record, before the actor runs, that
   nothing more is to be taken from the second node. No confirmed write was lost. Since
   0.20.0; found in review.
+- **In `peer-held` classes, an actor could wait for a dead second node that it did not
+  need.** That happened if the bucket refused two writes in a row just as its own node took
+  it up again. It answered `503` until the second node was back. No write was lost.
 - **Two requests got a plain `500` that said nothing of what had happened.** One whose actor
   wrote and returned without an answer now says `x-wasmkeep-outcome: unknown`: the write may
   be saved. One whose new actor could not send its first snapshot to the bucket now gets

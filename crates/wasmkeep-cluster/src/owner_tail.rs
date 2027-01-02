@@ -98,6 +98,19 @@ impl Kept {
         self.tail == *tail && self.life == life
     }
 
+    /// The same once the bucket has every segment of it: nothing of them is kept,
+    /// and it still says that nobody has to ask the witness.
+    #[must_use]
+    pub fn all_landed(&self) -> Self {
+        Self {
+            tail: self.tail.clone(),
+            life: self.life.clone(),
+            landed: self.entries.last().map(|a| a.segment.txid).or(self.landed),
+            entries: Vec::new(),
+            more: self.more,
+        }
+    }
+
     /// Its size in memory, but for a few words.
     pub fn bytes(&self) -> usize {
         self.entries.iter().map(|a| a.bytes.len()).sum()
@@ -182,6 +195,15 @@ mod tests {
         // Nothing of the tenure landed: its base is of an earlier one.
         assert_eq!(txids(kept(None, 6..=8).above(at(3, 5))), [6, 7, 8]);
         assert_eq!((some.bytes(), some.len()), (30, 3));
+        // Once all of it landed: nothing above, and no listing that lacks it.
+        let none = some.with_more(true).all_landed();
+        assert!(none.is_empty() && none.more());
+        assert!(txids(none.above(at(4, 8))).is_empty());
+        assert_eq!(none.above(at(4, 7)), Sealed::Behind);
+        assert_eq!(none.above(at(3, 9)), Sealed::Behind);
+        let nothing_owed = kept(Some(5), 6..=5).all_landed();
+        assert!(txids(nothing_owed.above(at(4, 5))).is_empty());
+        assert_eq!(nothing_owed.above(at(4, 4)), Sealed::Behind);
     }
 
     /// Of another tenure, store or life of the app, it is not taken.

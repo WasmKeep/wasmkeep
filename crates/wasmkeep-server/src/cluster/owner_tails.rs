@@ -115,6 +115,19 @@ impl OwnerTails {
         (entry.since.elapsed() < KEPT_FOR && entry.kept.is_of(tail, life)).then_some(entry)
     }
 
+    /// The bucket has all that is kept for `address`, and its record still names the
+    /// witness: the bytes go, and that this node needs no answer of it stays.
+    pub(crate) fn landed(&self, address: &ActorAddress) {
+        if let Some(entry) = self.map().get_mut(address) {
+            *entry = Arc::new(Entry {
+                address: entry.address.clone(),
+                kept: entry.kept.all_landed(),
+                since: entry.since,
+                bytes: 0,
+            });
+        }
+    }
+
     /// Nothing is owed for `address` any more.
     pub(crate) fn forget(&self, address: &ActorAddress) {
         self.map().remove(address);
