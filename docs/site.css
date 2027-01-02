@@ -10,6 +10,11 @@ html { font-family: "IBM Plex Sans", system-ui, sans-serif; }
   --table-header-bg: #e3edff; }
 .navy, .coal, .ayu { --brand: #4da3ff; --links: #4da3ff; --sidebar-active: #4da3ff; }
 
+/* The logo before the name, at the top of each page. */
+.menu-title::before { content: ""; display: inline-block; width: 1.25em; height: 1.25em; margin-inline-end: 0.35em; vertical-align: -0.22em;
+  background: url("../images/mark-day.svg") center / contain no-repeat; }
+.navy .menu-title::before, .coal .menu-title::before, .ayu .menu-title::before { background-image: url("../images/mark-night.svg"); }
+
 /* A group in the table of contents that has no page of its own is not disabled. */
 #mdbook-sidebar .chapter li .chapter-link-wrapper > span,
 #sidebar .chapter li > span,

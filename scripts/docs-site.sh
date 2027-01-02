@@ -21,9 +21,9 @@ rm -rf "$STAGE" target/book
 mkdir -p "$STAGE/docs"
 cp -r docs/. "$STAGE/docs/"
 mv "$STAGE/docs/book.toml" "$STAGE/book.toml"
-# The icon of the tab is the logo.
+# The icon of the tab is the logo in its form for small sizes.
 mkdir "$STAGE/theme"
-cp docs/images/logo.svg "$STAGE/theme/favicon.svg"
+cp docs/images/icon.svg "$STAGE/theme/favicon.svg"
 python3 - "$STAGE/docs" "$REPO_URL" "$DOCS_REF" <<'PY'
 import os, re, sys
 stage, repo, ref = sys.argv[1], sys.argv[2], sys.argv[3]
