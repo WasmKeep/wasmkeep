@@ -162,6 +162,10 @@ a class can change it.
   statements, then `exec-durable("COMMIT")`. If it is still open when the event
   ends, it is undone. Inside it, only the commit can be durable; anything else
   gives `not-allowed`.
+- **Keep the text of a statement the same, and pass values with `?`.** A
+  statement that comes again is then kept ready, which saves work in each
+  request. But write a fixed limit in the text, such as `LIMIT 20`: for
+  `LIMIT ?`, SQLite prepares the statement again each time.
 - **A statement that returns rows must use `query`.** With `exec` it gives an
   error and writes nothing.
 - **Not available:** `ATTACH`, extensions, `TEMP` tables, and pragmas that
