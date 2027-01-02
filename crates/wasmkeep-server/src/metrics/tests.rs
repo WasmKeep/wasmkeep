@@ -151,6 +151,41 @@ fn an_apps_page_has_its_front_series_at_zero() {
     );
 }
 
+#[test]
+fn request_handles_are_lazy_and_reuse_the_same_series_after_a_deploy() {
+    let app = app_labels("tenant", "shop");
+    let class = "room";
+    let metrics = ClassMetrics::default();
+    let labels = format!("{app},class=\"{class}\"");
+    let ms = Duration::from_millis(1);
+    metrics.mailbox_wait(&app, class, ms);
+    let page = render(Gauges::default());
+    assert!(!page.contains(&format!("wasmkeep_events_total{{{labels},")));
+    metrics.request(&app, class, false, ms);
+    let page = render(Gauges::default());
+    assert!(!page.contains(&format!("wasmkeep_event_fuel_count{{{labels},")));
+    assert!(!page.contains(&format!(
+        "wasmkeep_events_total{{{labels},kind=\"request\",outcome=\"failed\"}}"
+    )));
+
+    let deployed = ClassMetrics::default();
+    for handles in [&metrics, &deployed] {
+        handles.mailbox_wait(&app, class, ms);
+        handles.request(&app, class, true, ms);
+        handles.request_fuel(&app, class, 7);
+    }
+    let page = render(Gauges::default());
+    for line in [
+        format!("wasmkeep_mailbox_wait_seconds_count{{{labels}}} 3"),
+        format!("wasmkeep_events_total{{{labels},kind=\"request\",outcome=\"ok\"}} 1"),
+        format!("wasmkeep_events_total{{{labels},kind=\"request\",outcome=\"failed\"}} 2"),
+        format!("wasmkeep_event_duration_seconds_count{{{labels},kind=\"fetch\"}} 3"),
+        format!("wasmkeep_event_fuel_sum{{{labels},kind=\"fetch\"}} 14"),
+    ] {
+        assert_eq!(page.lines().filter(|l| *l == line).count(), 1, "{line}");
+    }
+}
+
 /// Two apps of one process: each event is counted once, under its own
 /// app, whatever identity the page is rendered for; the sum over apps
 /// is the work done, and the process's series appear once.

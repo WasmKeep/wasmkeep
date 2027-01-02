@@ -140,7 +140,9 @@ pub(super) async fn limit<F: std::future::Future>(
         }
     };
     let guest = crate::sql_queue::DEADLINE.scope(Some(ends.at), f);
-    limit_with_failure(ends, may_act, lease_gone, flag, guest).await?
+    // Pin the scoped guest once. The lease view outlives its cancellation.
+    let guest = std::pin::pin!(guest);
+    limit_with_failure(ends, &may_act, lease_gone, flag, guest).await?
 }
 
 /// What ends the guest is looked at before the guest, each time the event is
@@ -706,9 +708,16 @@ impl ActorHost {
     /// is in the bucket before the guest runs on; else, once the guest has
     /// set its answer, each commit is a boundary.
     pub(super) async fn gate_after_statement(&mut self) -> wasmtime::Result<()> {
+        if self.gate().is_none() {
+            return Ok(());
+        }
+        Box::pin(self.after_gated_statement()).await
+    }
+
+    async fn after_gated_statement(&mut self) -> wasmtime::Result<()> {
         self.gate_touched();
         self.gate_transaction().await;
-        if self.gate().is_some() && !self.open_bodies.is_empty() {
+        if !self.open_bodies.is_empty() {
             return self
                 .flush_in_place(
                     "a statement while the body of a request is still open",

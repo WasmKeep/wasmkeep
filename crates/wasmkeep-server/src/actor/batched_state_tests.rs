@@ -55,6 +55,7 @@ pub(super) fn state(
         env: Arc::default(),
         requires: Arc::default(),
         warned: Arc::default(),
+        metrics: Some(Default::default()),
         writes: crate::apps::Writes::Batched,
         apart: None,
         spread: false,

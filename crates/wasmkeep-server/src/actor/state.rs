@@ -303,7 +303,13 @@ impl Live {
     /// Records the running event once: its outcome (`failed` for a trap, a
     /// cut or a guest error) and how long it ran.
     /// Counted under its app, `app` ([`crate::metrics::app_labels`]).
-    pub(super) fn record_event(&mut self, app: &str, class: &str, failed: bool) {
+    pub(super) fn record_event(
+        &mut self,
+        app: &str,
+        class: &str,
+        metrics: Option<&crate::metrics::ClassMetrics>,
+        failed: bool,
+    ) {
         let Some((started, kind)) = self.event.take() else {
             return;
         };
@@ -314,6 +320,15 @@ impl Live {
         }
         let elapsed = started.elapsed();
         self.timing.guest(elapsed);
+        if kind == "request"
+            && let Some(metrics) = metrics
+        {
+            metrics.request(app, class, failed, elapsed);
+            if let Some(fuel) = self.meter.fuel_used(&self.store) {
+                metrics.request_fuel(app, class, fuel);
+            }
+            return;
+        }
         crate::metrics::record_event(app, class, kind, outcome, elapsed);
         if let Some(fuel) = self.meter.fuel_used(&self.store) {
             crate::metrics::record_event_fuel(app, class, kind, fuel);
@@ -450,10 +465,14 @@ impl ActorState {
             u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         );
-        crate::metrics::METRICS
-            .mailbox_wait_seconds
-            .get_in(&self.app_labels, &[("class", self.address.class())])
-            .observe(waited);
+        if let Some(metrics) = &self.class.metrics {
+            metrics.mailbox_wait(&self.app_labels, self.address.class(), waited);
+        } else {
+            crate::metrics::METRICS
+                .mailbox_wait_seconds
+                .get_in(&self.app_labels, &[("class", self.address.class())])
+                .observe(waited);
+        }
     }
 
     /// The mailbox's step before this state is dropped (ADR 0034, section
@@ -1144,6 +1163,16 @@ impl ActorState {
                 until_ms: *until,
             });
         }
+        Box::pin(self.acquire_owner(cluster, listed, apart, blocked)).await
+    }
+
+    async fn acquire_owner(
+        &mut self,
+        cluster: Arc<Cluster>,
+        listed: Option<(&str, u64)>,
+        apart: bool,
+        blocked: bool,
+    ) -> Result<(), OwnershipError> {
         self.acquired = false;
         let _timed = self.timing.work(super::timing::Work::Restore);
         // Whatever ran before may be stale now: close it all. The database
@@ -2748,229 +2777,7 @@ impl ActorState {
         );
         self.switch_writes().await?;
         if self.live.is_none() {
-            // A batched hold whose database closed while its capture token
-            // lived (it ends only at a barrier, before any close there):
-            // the connection was lost under the hold, with commits that may
-            // be in no segment. Never opened again under it (#812).
-            self.refuse_lost_database()?;
-            let mut db = match self.db.take() {
-                Some(db) => db,
-                None => {
-                    // A host panic can retire the old mailbox while its
-                    // blocking worker still owns this actor's connection.
-                    // A fresh reservation must not overlap that SQL work.
-                    let path = self
-                        .storage
-                        .db_path(self.address.class(), self.address.name());
-                    let deadline = tokio::time::Instant::now() + self.limits.wall;
-                    while self.storage.is_open(&path) {
-                        if tokio::time::Instant::now() >= deadline {
-                            return Err(
-                                "the actor's previous database connection is still open".into()
-                            );
-                        }
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                    let storage = self.storage.clone();
-                    let a = self.address.clone();
-                    let residency = self.residency.clone();
-                    tokio::task::spawn_blocking(move || {
-                        storage
-                            .open(a.class(), a.name())
-                            .map(|db| residency.retain(db))
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map_err(|e| format!("{e:#}"))?
-                }
-            };
-            // The head as restored, before replication starts, decides
-            // whether this hold woke a deleted actor.
-            // Every exit below keeps the connection (back in `self.db`) or
-            // gives the hold up: a batched hold's database never closes
-            // under it with commits no segment holds (#812).
-            if let Err(e) = self.note_woke_ended(&mut db).await {
-                self.db = Some(db);
-                return Err(e);
-            }
-            let mut starting = super::activating::Starting::new(self, db);
-            let (db, blobs, incarnation) = match tenure::activate(&mut starting).await {
-                // From here on what was restored is told (ADR 0068, section 3).
-                Ok(activated) => starting
-                    .started(activated)
-                    .ok_or("the actor's database is not here")?,
-                Err(tenure::NotActivated::Failed(e)) => return Err(e),
-                Err(tenure::NotActivated::NotAnchored(why)) => {
-                    // Nothing ran: the event is not run, and another node may take the actor.
-                    let db = starting.not_started();
-                    self.drop_hold(Dropped::Failure);
-                    drop(db);
-                    self.activation_interrupted = true;
-                    if let Some(service) = self.service.get().and_then(std::sync::Weak::upgrade) {
-                        service.mailboxes.hibernate(&self.address);
-                    }
-                    return Err(format!("activation not anchored: {why}; retry"));
-                }
-            };
-            // The start functions of a hold that shares uploads run as its
-            // events do: the database captures as the hold's does, and the
-            // flush deadline, the completion and the gate of a gated hold
-            // are in place before the instance is made. The hold can have
-            // commits that are not uploaded then, when the instance before
-            // this one trapped or a deploy replaced it. So `exec-durable`
-            // and `flush` in a start function are the hold's flush (ADR
-            // 0034, section 4): taken for a strict hold's, they found a
-            // database that captures in batches, failed, and stopped the
-            // hold's replication. And under a gated hold what a start
-            // function sends waits for the bucket (ADR 0067), with what an
-            // earlier event committed and what it wrote itself.
-            let shared = self.batched_replica().is_some();
-            let mut db = if shared {
-                self.db = Some(db);
-                if let Err(e) = self.ensure_batched_capture().await {
-                    self.abandon(&e);
-                    return Err(e);
-                }
-                self.db.take().ok_or("the actor's database is not here")?
-            } else {
-                db
-            };
-            // Before its start functions, which can write too; what runs is recorded once
-            // they have ended ([`Self::check_deploy_seq`]).
-            if self.class.seq != 0 {
-                let recorded = db.meta(DEPLOY_SEQ_KEY).map_err(|e| e.to_string());
-                let recorded = recorded.map(|v| v.and_then(|v| v.parse::<u64>().ok()));
-                let refused = match recorded {
-                    Ok(Some(recorded)) if recorded > self.class.seq => Some(self.behind(recorded)),
-                    Ok(_) => None,
-                    Err(e) => Some(e),
-                };
-                if let Some(refused) = refused {
-                    self.db = Some(db);
-                    return Err(refused);
-                }
-            }
-            let mut host = ActorHost::new(
-                db,
-                Arc::clone(&self.sockets),
-                crate::egress::EgressHooks::new(Arc::clone(&self.egress)).with_usage(&self.usage),
-            );
-            host.sql_queue = self.sql_queue.clone();
-            host.replica = self.replica().cloned();
-            host.sql_threads = self.sql_threads.clone();
-            host.deleter = Some((self.storage.clone(), self.address.clone()));
-            host.wasi = self.guest_log.wasi(
-                crate::logging::named(&self.app_name).to_string(),
-                crate::logging::actor(&self.address).to_string(),
-            );
-            host.env = Arc::clone(&self.class.env);
-            if shared {
-                let (stop, batched) = self.batched_event().await;
-                host.replica_stop = stop.clone();
-                host.egress.replica_stop = stop;
-                host.batched = batched;
-            }
-            // Its own namespace, at its incarnation (ADR 0030, slice B4);
-            // writes wait for the event's hold.
-            host.blob = crate::blobs::host::Caller::new(
-                blobs,
-                crate::blobs::Namespace::actor(
-                    self.address.class(),
-                    self.address.name(),
-                    &incarnation,
-                ),
-                crate::blobs::host::Gate::Unheld,
-            );
-            host.alarm_index = self
-                .cluster
-                .as_ref()
-                .map(|c| (Arc::clone(c), self.address.clone()));
-            let (mut store, meter) = self.runtime.new_counted_async_store(
-                host,
-                self.limits.cpu,
-                Arc::clone(&self.usage.actor_ns),
-            );
-            let started = std::time::Instant::now();
-            self.guest_runs();
-            let ends = super::host::Ends::after(self.limits.wall);
-            store.data_mut().begins(ends);
-            let waits = super::host::Waits::new(&meter, store.data());
-            // Instantiation executes guest start functions, which can wait on
-            // host I/O just like an event. Keep both the wall and ownership
-            // guard active until all those functions return.
-            let instance = match limit(
-                ends,
-                waits,
-                self.held.as_ref(),
-                self.class.pre.instantiate_async(&mut store),
-            )
-            .await
-            {
-                Ok(Ok(i)) => {
-                    crate::metrics::METRICS
-                        .instantiate_seconds
-                        .observe(started.elapsed());
-                    i
-                }
-                Ok(Err(e)) => {
-                    log_table_full(&self.app_name, &self.address, "instantiate", &e);
-                    if let Some(ran) = &mut self.guest_ran {
-                        ran.ended = Some(Ended::trapped(&e));
-                    }
-                    self.start_failed(store).await;
-                    return Err(format!("instantiate: {e:#}"));
-                }
-                Err(cut) => {
-                    // Cancelling instantiation does not stop its blocking SQL
-                    // worker. Keep ownership until it can no longer commit.
-                    if let Err(e) = store.data_mut().drain_db().await {
-                        crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "activation database worker failed");
-                    }
-                    // End the capture/hold before the unfinished store closes.
-                    // Start functions may have written, so give up rather than
-                    // treating an incomplete activation as a flushed event.
-                    self.drop_hold(match cut {
-                        Cut::Lease => self.invalid_hold_reason(),
-                        Cut::Stop => self.lost_lease_or(Dropped::Stop),
-                        Cut::Wall(_) | Cut::Replica => Dropped::Failure,
-                    });
-                    self.activation_interrupted = true;
-                    if let Some(ran) = &mut self.guest_ran {
-                        ran.ended = Some(Ended::Cut(cut));
-                    }
-                    if let Some(service) = self.service.get().and_then(std::sync::Weak::upgrade) {
-                        service.mailboxes.hibernate(&self.address);
-                    }
-                    return Err(format!("activation {cut}; retry"));
-                }
-            };
-            let core = match ActorCore::new(&mut store, &instance) {
-                Ok(core) => core,
-                Err(e) => {
-                    self.start_failed(store).await;
-                    return Err(format!("{e:#}"));
-                }
-            };
-            let wasi3 = super::wasi3::targets(self.runtime.engine(), self.class.pre.component());
-            let proxy = match super::wasi3::Handler::new(&mut store, &instance, wasi3) {
-                Ok(proxy) => proxy,
-                Err(e) => {
-                    self.start_failed(store).await;
-                    return Err(format!("{e:#}"));
-                }
-            };
-            self.start_ended(&mut store).await?;
-            self.live = Some(Live {
-                ends,
-                timing: Arc::clone(&self.timing),
-                store,
-                meter,
-                core,
-                proxy,
-                event: None,
-            });
-            self.guest_ran = None;
-            crate::metrics::inc(&crate::metrics::METRICS.activations);
+            Box::pin(self.instantiate()).await?;
         }
         // Before every event whose class's sequence this instance has not
         // recorded yet: a new instance, or the same code redeployed.
@@ -2995,6 +2802,232 @@ impl ActorState {
         if live.store.data().init_version.as_deref() == Some(self.class.version.as_str()) {
             return Ok(Ok(()));
         }
+        Box::pin(self.initialize()).await
+    }
+
+    async fn instantiate(&mut self) -> Result<(), String> {
+        // A batched hold whose database closed while its capture token
+        // lived (it ends only at a barrier, before any close there):
+        // the connection was lost under the hold, with commits that may
+        // be in no segment. Never opened again under it (#812).
+        self.refuse_lost_database()?;
+        let mut db = match self.db.take() {
+            Some(db) => db,
+            None => {
+                // A host panic can retire the old mailbox while its
+                // blocking worker still owns this actor's connection.
+                // A fresh reservation must not overlap that SQL work.
+                let path = self
+                    .storage
+                    .db_path(self.address.class(), self.address.name());
+                let deadline = tokio::time::Instant::now() + self.limits.wall;
+                while self.storage.is_open(&path) {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err("the actor's previous database connection is still open".into());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let storage = self.storage.clone();
+                let a = self.address.clone();
+                let residency = self.residency.clone();
+                tokio::task::spawn_blocking(move || {
+                    storage
+                        .open(a.class(), a.name())
+                        .map(|db| residency.retain(db))
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("{e:#}"))?
+            }
+        };
+        // The head as restored, before replication starts, decides
+        // whether this hold woke a deleted actor.
+        // Every exit below keeps the connection (back in `self.db`) or
+        // gives the hold up: a batched hold's database never closes
+        // under it with commits no segment holds (#812).
+        if let Err(e) = self.note_woke_ended(&mut db).await {
+            self.db = Some(db);
+            return Err(e);
+        }
+        let mut starting = super::activating::Starting::new(self, db);
+        let (db, blobs, incarnation) = match tenure::activate(&mut starting).await {
+            // From here on what was restored is told (ADR 0068, section 3).
+            Ok(activated) => starting
+                .started(activated)
+                .ok_or("the actor's database is not here")?,
+            Err(tenure::NotActivated::Failed(e)) => return Err(e),
+            Err(tenure::NotActivated::NotAnchored(why)) => {
+                // Nothing ran: the event is not run, and another node may take the actor.
+                let db = starting.not_started();
+                self.drop_hold(Dropped::Failure);
+                drop(db);
+                self.activation_interrupted = true;
+                if let Some(service) = self.service.get().and_then(std::sync::Weak::upgrade) {
+                    service.mailboxes.hibernate(&self.address);
+                }
+                return Err(format!("activation not anchored: {why}; retry"));
+            }
+        };
+        // The start functions of a hold that shares uploads run as its
+        // events do: the database captures as the hold's does, and the
+        // flush deadline, the completion and the gate of a gated hold
+        // are in place before the instance is made. The hold can have
+        // commits that are not uploaded then, when the instance before
+        // this one trapped or a deploy replaced it. So `exec-durable`
+        // and `flush` in a start function are the hold's flush (ADR
+        // 0034, section 4): taken for a strict hold's, they found a
+        // database that captures in batches, failed, and stopped the
+        // hold's replication. And under a gated hold what a start
+        // function sends waits for the bucket (ADR 0067), with what an
+        // earlier event committed and what it wrote itself.
+        let shared = self.batched_replica().is_some();
+        let mut db = if shared {
+            self.db = Some(db);
+            if let Err(e) = self.ensure_batched_capture().await {
+                self.abandon(&e);
+                return Err(e);
+            }
+            self.db.take().ok_or("the actor's database is not here")?
+        } else {
+            db
+        };
+        // Before its start functions, which can write too; what runs is recorded once
+        // they have ended ([`Self::check_deploy_seq`]).
+        if self.class.seq != 0 {
+            let recorded = db.meta(DEPLOY_SEQ_KEY).map_err(|e| e.to_string());
+            let recorded = recorded.map(|v| v.and_then(|v| v.parse::<u64>().ok()));
+            let refused = match recorded {
+                Ok(Some(recorded)) if recorded > self.class.seq => Some(self.behind(recorded)),
+                Ok(_) => None,
+                Err(e) => Some(e),
+            };
+            if let Some(refused) = refused {
+                self.db = Some(db);
+                return Err(refused);
+            }
+        }
+        let mut host = ActorHost::new(
+            db,
+            Arc::clone(&self.sockets),
+            crate::egress::EgressHooks::new(Arc::clone(&self.egress)).with_usage(&self.usage),
+        );
+        host.sql_queue = self.sql_queue.clone();
+        host.replica = self.replica().cloned();
+        host.sql_threads = self.sql_threads.clone();
+        host.deleter = Some((self.storage.clone(), self.address.clone()));
+        host.wasi = self.guest_log.wasi(
+            crate::logging::named(&self.app_name).to_string(),
+            crate::logging::actor(&self.address).to_string(),
+        );
+        host.env = Arc::clone(&self.class.env);
+        if shared {
+            let (stop, batched) = self.batched_event().await;
+            host.replica_stop = stop.clone();
+            host.egress.replica_stop = stop;
+            host.batched = batched;
+        }
+        // Its own namespace, at its incarnation (ADR 0030, slice B4);
+        // writes wait for the event's hold.
+        host.blob = crate::blobs::host::Caller::new(
+            blobs,
+            crate::blobs::Namespace::actor(self.address.class(), self.address.name(), &incarnation),
+            crate::blobs::host::Gate::Unheld,
+        );
+        host.alarm_index = self
+            .cluster
+            .as_ref()
+            .map(|c| (Arc::clone(c), self.address.clone()));
+        let (mut store, meter) = self.runtime.new_counted_async_store(
+            host,
+            self.limits.cpu,
+            Arc::clone(&self.usage.actor_ns),
+        );
+        let started = std::time::Instant::now();
+        self.guest_runs();
+        let ends = super::host::Ends::after(self.limits.wall);
+        store.data_mut().begins(ends);
+        let waits = super::host::Waits::new(&meter, store.data());
+        // Instantiation executes guest start functions, which can wait on
+        // host I/O just like an event. Keep both the wall and ownership
+        // guard active until all those functions return.
+        let instance = match limit(
+            ends,
+            waits,
+            self.held.as_ref(),
+            self.class.pre.instantiate_async(&mut store),
+        )
+        .await
+        {
+            Ok(Ok(i)) => {
+                crate::metrics::METRICS
+                    .instantiate_seconds
+                    .observe(started.elapsed());
+                i
+            }
+            Ok(Err(e)) => {
+                log_table_full(&self.app_name, &self.address, "instantiate", &e);
+                if let Some(ran) = &mut self.guest_ran {
+                    ran.ended = Some(Ended::trapped(&e));
+                }
+                self.start_failed(store).await;
+                return Err(format!("instantiate: {e:#}"));
+            }
+            Err(cut) => {
+                // Cancelling instantiation does not stop its blocking SQL
+                // worker. Keep ownership until it can no longer commit.
+                if let Err(e) = store.data_mut().drain_db().await {
+                    crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "activation database worker failed");
+                }
+                // End the capture/hold before the unfinished store closes.
+                // Start functions may have written, so give up rather than
+                // treating an incomplete activation as a flushed event.
+                self.drop_hold(match cut {
+                    Cut::Lease => self.invalid_hold_reason(),
+                    Cut::Stop => self.lost_lease_or(Dropped::Stop),
+                    Cut::Wall(_) | Cut::Replica => Dropped::Failure,
+                });
+                self.activation_interrupted = true;
+                if let Some(ran) = &mut self.guest_ran {
+                    ran.ended = Some(Ended::Cut(cut));
+                }
+                if let Some(service) = self.service.get().and_then(std::sync::Weak::upgrade) {
+                    service.mailboxes.hibernate(&self.address);
+                }
+                return Err(format!("activation {cut}; retry"));
+            }
+        };
+        let core = match ActorCore::new(&mut store, &instance) {
+            Ok(core) => core,
+            Err(e) => {
+                self.start_failed(store).await;
+                return Err(format!("{e:#}"));
+            }
+        };
+        let wasi3 = super::wasi3::targets(self.runtime.engine(), self.class.pre.component());
+        let proxy = match super::wasi3::Handler::new(&mut store, &instance, wasi3) {
+            Ok(proxy) => proxy,
+            Err(e) => {
+                self.start_failed(store).await;
+                return Err(format!("{e:#}"));
+            }
+        };
+        self.start_ended(&mut store).await?;
+        self.live = Some(Live {
+            ends,
+            timing: Arc::clone(&self.timing),
+            store,
+            meter,
+            core,
+            proxy,
+            event: None,
+        });
+        self.guest_ran = None;
+        crate::metrics::inc(&crate::metrics::METRICS.activations);
+        Ok(())
+    }
+
+    async fn initialize(&mut self) -> Result<Result<(), String>, String> {
+        let live = self.live.as_mut().ok_or("actor not ready")?;
         let current = with_db_inline(&mut live.store, |db| db.meta(INIT_VERSION_KEY))
             .map_err(|e| format!("{e:#}"))?
             .map_err(|e| e.to_string())?;
@@ -3018,6 +3051,7 @@ impl ActorState {
         live.record_event(
             &self.app_labels,
             self.address.class(),
+            None,
             !matches!(init, Ok(Ok(Ok(())))),
         );
         let outcome = match init {
@@ -3056,7 +3090,7 @@ impl ActorState {
                 if !self.drop_instance().await {
                     return Err("database worker failed after on-init".into());
                 }
-                return Box::pin(self.prepare()).await;
+                return self.prepare().await;
             }
         } else {
             self.finish_event(trapped).await;
@@ -3082,7 +3116,12 @@ impl ActorState {
     ) -> Option<Option<Entry>> {
         self.event_hold = self.hold_generation().or(self.event_hold);
         let live = self.live.as_mut()?;
-        live.record_event(&self.app_labels, self.address.class(), trapped);
+        live.record_event(
+            &self.app_labels,
+            self.address.class(),
+            self.class.metrics.as_ref(),
+            trapped,
+        );
         // A WASI 0.3 instance never outlives its event (ADR 0048, section 4).
         let fresh_each_event = live.proxy.wasi3();
         // A wall-clock cut cancels the guest future, not spawn_blocking.

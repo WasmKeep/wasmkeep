@@ -122,8 +122,7 @@ impl App {
                             if let Some(refused) = actors.admit_link(&req) {
                                 return refused;
                             }
-                            actors
-                                .blob_link(req.map(|b| CountBody::new(b, received)))
+                            Box::pin(actors.blob_link(req.map(|b| CountBody::new(b, received))))
                                 .await
                         }
                         None => text_response(StatusCode::NOT_FOUND, "not found\n"),
@@ -196,7 +195,7 @@ impl App {
                 Err(_) => return text_response(StatusCode::BAD_REQUEST, "bad actor path\n"),
             }
             if req.headers().contains_key(hyper::header::UPGRADE) {
-                return actors.upgrade(&target.class, &target.name, req).await;
+                return Box::pin(actors.upgrade(&target.class, &target.name, req)).await;
             }
             crate::traces::attribute("route", "actor");
             return actors
@@ -235,12 +234,11 @@ impl App {
         let mut response = match &self.front {
             Some(front) => {
                 crate::traces::attribute("route", "front");
-                front
-                    .serve(
-                        req.map(|b| CountBody::new(b, received)),
-                        self.actors.as_ref(),
-                    )
-                    .await
+                Box::pin(front.serve(
+                    req.map(|b| CountBody::new(b, received)),
+                    self.actors.as_ref(),
+                ))
+                .await
             }
             None => text_response(StatusCode::NOT_FOUND, "not found\n"),
         };

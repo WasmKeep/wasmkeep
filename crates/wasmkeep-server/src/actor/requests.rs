@@ -325,8 +325,7 @@ impl ActorService {
             let mut ticket: Option<crate::cluster::Ticket<'_>> = None;
             let mut req = req;
             if let (Some(mark), Some(cluster)) = (&placed, &self.inner.cluster) {
-                return self
-                    .run_placed(cluster, address, req, chain, outside, mark)
+                return Box::pin(self.run_placed(cluster, address, req, chain, outside, mark))
                     .await;
             }
             // An outside request for an actor nobody holds may be placed on
@@ -339,8 +338,7 @@ impl ActorService {
             {
                 let route = self.inner.event_route(&address).await;
                 if route == Cold::Nobody && !self.inner.goes_home(cluster, &address) {
-                    match self
-                        .place_request(cluster, &address, req, &chain, outside)
+                    match Box::pin(self.place_request(cluster, &address, req, &chain, outside))
                         .await
                     {
                         Ok(response) => return response,
@@ -355,7 +353,8 @@ impl ActorService {
                 // given up with the wait however long that takes. Handed over
                 // to the actor here, it goes on as any other request.
                 if let Some(kept) = ticket.as_mut() {
-                    let Some(route) = kept.route(self.inner.cold_route(&address)).await else {
+                    let Some(route) = Box::pin(kept.route(self.inner.cold_route(&address))).await
+                    else {
                         return waited_in_vain();
                     };
                     routed = Some(route);
@@ -416,7 +415,7 @@ impl ActorService {
                         // once more (ADR 0040, amendment of 2026-11-22).
                         if !sent && !elsewhere && !reread {
                             reread = true;
-                            routed = Some(self.inner.reread_route(&address).await);
+                            routed = Some(Box::pin(self.inner.reread_route(&address)).await);
                             req = back;
                             continue;
                         }
@@ -436,25 +435,24 @@ impl ActorService {
                         let response = if !sent && !elsewhere {
                             crate::cluster::owner_changing(Some(&node))
                         } else {
-                            cluster.forward(&node, req).await
+                            Box::pin(cluster.forward(&node, req)).await
                         };
                         if let Some(parts) = copy
                             && super::routing::owned_elsewhere(&response)
                         {
                             // By the record itself, past what this node or
                             // the actor's state here remembers.
-                            let route = self.inner.reread_route(&address).await;
+                            let route = Box::pin(self.inner.reread_route(&address)).await;
                             let body = bytes::Bytes::new();
-                            return self
-                                .run_buffered_routed(
-                                    cluster,
-                                    &address,
-                                    (parts, body),
-                                    &chain,
-                                    outside,
-                                    Some((route, true)),
-                                )
-                                .await;
+                            return Box::pin(self.run_buffered_routed(
+                                cluster,
+                                &address,
+                                (parts, body),
+                                &chain,
+                                outside,
+                                Some((route, true)),
+                            ))
+                            .await;
                         }
                         if response.status().is_server_error()
                             && !super::routing::waits_there(&response)
@@ -528,9 +526,7 @@ impl ActorService {
             req.extensions_mut().insert(cluster.start_by(&signed));
         }
         if let (Some(mark), Some(cluster)) = (&placed, &self.inner.cluster) {
-            return self
-                .run_placed(cluster, address, req, chain, outside, mark)
-                .await;
+            return Box::pin(self.run_placed(cluster, address, req, chain, outside, mark)).await;
         }
         // A call is never forwarded twice (the calling node sent it to the
         // owner it saw); the calling actor gets the 503.
@@ -552,7 +548,7 @@ impl ActorService {
         // the record once more. Still another owner: marked, so the sender
         // takes the ordinary path to it and suspects nobody (ADR 0040,
         // amendment of 2026-11-22).
-        let routed = Some(self.inner.reread_route(&address).await);
+        let routed = Some(Box::pin(self.inner.reread_route(&address)).await);
         match self
             .dispatch_routed(address.clone(), handback.req, chain, outside, routed, false)
             .await
