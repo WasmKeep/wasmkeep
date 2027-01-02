@@ -20,8 +20,8 @@ which you can run yourself. Much of what makes Workers strong is the platform.
 ## Where WasmKeep is the better choice
 
 - **Failover on your own servers.** Each actor's SQLite database is copied to
-  your bucket. When a node dies, another takes over. In the [2026-12-31 test on
-  0.31.0](benchmarks.md#when-a-server-dies), 39 process kills in
+  your bucket. When a node dies, another takes over. In the [2027-01-01 test on
+  0.32.0](benchmarks.md#when-a-server-dies), 39 process kills in
   two hours lost no confirmed durable write. A separate test lost writes held by
   a peer when both holders failed.
 - **More languages.** Actors are WebAssembly components: Rust, TypeScript,
@@ -44,10 +44,13 @@ between nodes by default, and moves actors by hand or by load.
 
 ## Where Workers is the better choice
 
-- **JavaScript-heavy code.** V8 compiles JavaScript. WasmKeep's TypeScript runs
-  on QuickJS, an interpreter, and used about 1.9 times workerd's CPU per
-  request ([2026-11-10](../../bench/results/2026-11-10-e3856a5.csv)). Rust used
-  less than workerd in the same test.
+- **JavaScript-heavy code.** V8 compiles JavaScript. WasmKeep runs
+  TypeScript on QuickJS, an interpreter, by default. In the [counter test](../../bench/results/2027-01-01-c683dd6d0.csv)
+  (WasmKeep 0.32.0 (`c683dd6d0`), 2027-01-01), eight clients wrote to
+  1,000 actors. workerd 1.20261227.1 used 84.66 µs of server CPU per
+  write. WasmKeep used 315.93 µs with TypeScript (3.73 times as much)
+  and 137.49 µs with Rust (1.62 times as much). With Rust it still answered
+  sooner: a write took 85 µs in the median, and 124 µs on workerd.
 - **Maturity.** Years in production, a hardened sandbox, web-standard APIs, npm
   and good tools.
 - **Several things at once in one request.** A WasmKeep handler waits for each
@@ -58,25 +61,29 @@ between nodes by default, and moves actors by hand or by load.
   each customer yet ([security](../reference/security.md)).
 - **The platform around it.** A global network, and managed key-value, queues,
   SQL and object storage.
-- **One very busy actor.** workerd's cluster confirmed four times as many writes
-  of a single actor.
+- **One very busy actor, with the defaults.** workerd's cluster confirmed four
+  times as many writes of a single actor. With [`gated`
+  writes](../build/what-saved-means.md#gated-writes), a preview, the two are equal.
 
 ## The numbers
 
-WasmKeep 0.31.0 against workerd 1.20261227.1 on one machine. Medians of five
-rounds, 2026-12-31 ([all products, and how it was measured](benchmarks.md)). Each
-ran as one server; three ran for the row in which one is killed.
+WasmKeep 0.32.0 against workerd 1.20261227.1 on one machine. Medians of five
+rounds, 2027-01-01 ([all products, and how it was measured](benchmarks.md)).
+Waking without a bucket (WasmKeep 0.31.0), and workerd's waking and killed
+server, are from the evening before. Each ran as one server; three ran for the
+row in which one is killed.
 
 | | WasmKeep | workerd |
 | --- | --- | --- |
 | **Each write safe in a bucket** | | experimental cluster |
-| Writes per second, 100 actors | **1,043** | 868 |
-| Writes per second, one actor | 198 | **835** |
-| First read of an actor that slept, median | 14.3 ms | **1.5 ms** |
-| Server killed, until its last actor takes writes again | **14.6 s** | 22.6 s |
+| Writes per second, 100 actors | **1,107** | 1,005 |
+| Writes per second, one actor | 205 | **818** |
+| The same, with `gated` writes (preview) | **841** | 818 |
+| First read of an actor that slept, median | 14.5 ms | **1.5 ms** |
+| Server killed, until its last actor takes writes again | **15.5 s** | 22.6 s |
 | **On its own disk, no bucket** | | |
-| Writes per second, 100 actors | **1,122** | 269 |
-| Writes per second, one actor | 250 | **261** |
+| Writes per second, 100 actors | **1,005** | 272 |
+| Writes per second, one actor | 232 | **257** |
 | First read of an actor that slept, median | **0.8 ms** | 2.1 ms |
 
 These are numbers of workerd on our machine, not of Cloudflare's network.

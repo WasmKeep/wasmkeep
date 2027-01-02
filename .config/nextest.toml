@@ -66,6 +66,12 @@ filter = 'binary(=cluster) & test(/^room_versions::/)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.default.overrides]]
+# Against a real S3 API. moto answers one request at a time, and one GitHub runner was six
+# times slower than the one before it: 115 s where 18 s are usual.
+filter = 'binary(=cluster) & test(/::s3_/)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[[profile.default.overrides]]
 # Several leases run out in each, one after the other.
 filter = '(binary(=cluster) | binary(=cluster_over_tls)) & test(/::by_record::/)'
 slow-timeout = { period = "60s", terminate-after = 4 }

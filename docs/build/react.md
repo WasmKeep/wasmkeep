@@ -51,7 +51,7 @@ Install the dependencies. The SDK must have the version that
 
 <!-- test: install -->
 ```bash
-npm install --save-exact @wasmkeep/sdk@0.32.0 react@19.3.1 react-dom@19.3.1
+npm install --save-exact @wasmkeep/sdk@0.32.1 react@19.3.1 react-dom@19.3.1
 npm install --save-dev --save-exact typescript@7.0.2 vite@8.4.1 \
   @vitejs/plugin-react@6.3.1 @types/react@19.3.3 @types/react-dom@19.3.0
 ```

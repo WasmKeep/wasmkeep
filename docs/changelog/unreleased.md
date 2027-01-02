@@ -54,9 +54,3 @@
 - **In `gated` classes, a large body written after `delete-self` could stand until the
   event's time limit.** It is refused at once when it has no room, as a body inside an
   open transaction is.
-- **An actor could stay down though its own node lived,** in `peer-held` classes. If
-  the bucket stopped answering and the actor's second node died in the same moment,
-  the actor answered `503` until that node was back, although the bucket had every
-  write that was confirmed. The actor's node now takes it up again by itself once the
-  bucket answers. No write was lost. Since 0.20.0; found by the
-  [kill test of 0.32.0](../../bench/results/2027-01-01-v0.32.0-kill-test/gates.md).

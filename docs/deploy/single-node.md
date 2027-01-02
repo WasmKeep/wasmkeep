@@ -24,7 +24,7 @@ that matters.
 On the server, as yourself:
 
 ```bash
-v=0.32.0
+v=0.32.1
 curl -fsSL "https://raw.githubusercontent.com/WasmKeep/wasmkeep/v$v/scripts/install.sh" |
   sh -s -- --server --version "$v"
 ```
@@ -438,12 +438,12 @@ x86_64 and aarch64 Linux. Its `SHA256SUMS` file is signed by the release
 workflow. To check who built your download, you need cosign 3:
 
 ```bash
-f=wasmkeep-0.32.0-x86_64-unknown-linux-gnu.tar.gz
+f=wasmkeep-0.32.1-x86_64-unknown-linux-gnu.tar.gz
 for file in "$f" SHA256SUMS SHA256SUMS.sigstore.json; do
-  curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v0.32.0/$file"
+  curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v0.32.1/$file"
 done
 cosign verify-blob --bundle SHA256SUMS.sigstore.json \
-  --certificate-identity https://github.com/WasmKeep/wasmkeep/.github/workflows/release.yml@refs/tags/v0.32.0 \
+  --certificate-identity https://github.com/WasmKeep/wasmkeep/.github/workflows/release.yml@refs/tags/v0.32.1 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS &&
   grep "  $f\$" SHA256SUMS | sha256sum -c - &&
   tar xzf "$f" && cd "${f%.tar.gz}" && sudo install -m 755 wasmkeep /usr/local/bin/wasmkeep

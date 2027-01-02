@@ -1,0 +1,4 @@
+60 actors, 300 acknowledged ids, 5 readings, 0 not as acknowledged
+of the 60, copies removed for want of use: 60 (a 21, b 21, c 18)
+copies removed for want of use, of any actor: a 23, b 24, c 21
+RESULT PASS

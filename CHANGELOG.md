@@ -15,6 +15,12 @@ Busy apps leave room for the others on their server, and a class can change how 
 
 [Full notes](docs/changelog/0.32.md)
 
+### 0.32.1 (2027-01-02)
+
+- **Repaired in `peer-held` classes:** after a break of the bucket, an actor could stay down until a dead node was back, although nothing was lost. Its own node now takes it up again.
+- **Automatic HTTPS is tested with Let's Encrypt itself,** on three servers.
+- **New figures in the docs:** the kill test of 0.32.0 (no write lost that may not be lost), WasmKeep's speed, and the comparison with workerd, celld and Rivet.
+
 ### 0.32.0 (2027-01-01)
 
 - **Long SQL of one app slows the other apps of its node less.** Long queries of an app take turns, and no app takes all the threads for SQL.
