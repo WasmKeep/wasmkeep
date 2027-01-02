@@ -705,6 +705,57 @@ fn keepable(sql: &str) -> bool {
             .any(|plain| plain.eq_ignore_ascii_case(word))
 }
 
+/// How many of the guest's last texts are known.
+const KNOWN_TEXTS: usize = 32;
+
+/// The guest's last [`keepable`] texts, to keep prepared only what comes
+/// again and can be used again. What is to be kept takes SQLite twice as long
+/// to prepare, since it may take none of its memory from the connection's
+/// own: lost on a text that comes once, as where an app writes its values
+/// into it, and each time on one that SQLite prepares again for the values
+/// bound to it, as it does for `LIMIT ?1`.
+///
+/// Each is a hash, its lowest bit set for one that is not worth keeping. Two
+/// texts with the same are only kept, or not, for each other's sake.
+#[derive(Debug, Default)]
+pub(crate) struct Texts {
+    known: [AtomicU64; KNOWN_TEXTS],
+    /// How many came so far: the next takes the place of the oldest.
+    came: AtomicU64,
+}
+
+impl Texts {
+    fn hash(sql: &str) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::hash::DefaultHasher::new();
+        sql.hash(&mut hasher);
+        // Never 0, which is the place of none.
+        hasher.finish() & !1 | 2
+    }
+
+    /// Whether `hash` came before and is worth keeping. It has come now.
+    fn again(&self, hash: u64) -> bool {
+        for known in &self.known {
+            let known = known.load(Ordering::Relaxed);
+            if known & !1 == hash {
+                return known == hash;
+            }
+        }
+        let at = self.came.fetch_add(1, Ordering::Relaxed) as usize % KNOWN_TEXTS;
+        self.known[at].store(hash, Ordering::Relaxed);
+        false
+    }
+
+    /// `hash` is not worth keeping.
+    fn not_worth_it(&self, hash: u64) {
+        for known in &self.known {
+            if known.load(Ordering::Relaxed) == hash {
+                known.store(hash | 1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 /// One of [`HOST_KEPT`], kept prepared. Preparing it undoes nothing: what is
 /// kept of the guest's stays.
 fn host_kept<'c>(
@@ -720,7 +771,8 @@ fn host_kept<'c>(
 
 /// A guest statement, prepared for one call.
 ///
-/// A [`keepable`] one is kept for the next call if it ran to its end
+/// A [`keepable`] one that came before ([`Texts`]) is kept for the next call
+/// if it ran to its end
 /// ([`Self::ran`]), the authorizer noted nothing of it, nothing was prepared
 /// or undone meanwhile that can change the schema
 /// ([`GuestStops::kept_stale`]), SQLite did not prepare it again by itself,
@@ -731,6 +783,8 @@ struct GuestStatement<'c> {
     stops: &'c GuestStops,
     plain: bool,
     ran: bool,
+    /// Its text's, if it may be kept.
+    hash: u64,
 }
 
 enum Prepared<'c> {
@@ -751,11 +805,15 @@ impl<'c> GuestStatement<'c> {
         self.ran = true;
     }
 
+    /// Whether it was prepared for this call.
+    fn first_run(&self) -> bool {
+        self.get_status(rusqlite::StatementStatus::Run) <= 1
+    }
+
     /// Whether it may be kept for its size. Asked after its first run alone:
     /// SQLite adds it up each time, and only preparing it changes it.
     fn small(&self) -> bool {
-        self.get_status(rusqlite::StatementStatus::Run) > 1
-            || self.get_status(rusqlite::StatementStatus::MemUsed) <= KEPT_BYTES
+        !self.first_run() || self.get_status(rusqlite::StatementStatus::MemUsed) <= KEPT_BYTES
     }
 }
 
@@ -783,11 +841,19 @@ impl std::ops::DerefMut for GuestStatement<'_> {
 
 impl Drop for GuestStatement<'_> {
     fn drop(&mut self) {
-        let keep = self.ran
+        let mut keep = false;
+        if matches!(self.stmt, Prepared::Kept(_))
+            && self.ran
             && self.plain
             && !self.stops.kept_stale.load(Ordering::Relaxed)
-            && !prepared_again(self)
-            && self.small();
+        {
+            keep = !prepared_again(self) && self.small();
+            // So it will be the next time. Not so for one that was kept: the
+            // schema changed under it.
+            if !keep && self.first_run() {
+                self.stops.texts.not_worth_it(self.hash);
+            }
+        }
         if let Prepared::Kept(stmt) = &mut self.stmt
             && let Some(stmt) = stmt.take()
             && !keep
@@ -824,7 +890,8 @@ fn prepare_guest<'c>(
     stops: &'c GuestStops,
 ) -> Result<GuestStatement<'c>, SqlError> {
     seen.ddl.store(false, Ordering::Relaxed);
-    let stmt = if keepable(sql) {
+    let hash = if keepable(sql) { Texts::hash(sql) } else { 0 };
+    let stmt = if hash != 0 && stops.texts.again(hash) {
         // A kept one is not prepared: all that the authorizer would note of
         // it is as if it had been, and noted nothing.
         seen.commit.store(false, Ordering::Relaxed);
@@ -850,6 +917,7 @@ fn prepare_guest<'c>(
         // Noted as it was prepared, just now: it is for this call alone.
         plain: !seen.any(),
         ran: false,
+        hash,
     };
     if seen.ddl.load(Ordering::Relaxed) && (names_reserved(sql) || renames_onto_bare(sql)) {
         return Err(SqlError::new(
@@ -4485,7 +4553,9 @@ mod tests {
             ("SELECT a FROM t LIMIT 1", true),
             ("SELECT a FROM w LIMIT 1", false),
         ] {
-            db.query(sql, &[]).unwrap();
+            for _ in 0..2 {
+                db.query(sql, &[]).unwrap();
+            }
             assert_eq!(!prepared(&mut db, sql, &[]), kept, "{sql}");
         }
     }
@@ -4507,10 +4577,10 @@ mod tests {
         (dir, db)
     }
 
-    /// A plain statement that comes again is prepared the first time only,
-    /// and answers each time for the values it is given then.
+    /// A plain statement that comes again is prepared twice at most, and
+    /// answers each time for the values it is given then.
     #[test]
-    fn a_statement_that_comes_again_is_prepared_once() {
+    fn a_statement_that_comes_again_is_kept() {
         let (_dir, mut db) = with_t();
         let sql = "SELECT a FROM t WHERE a >= ?1 ORDER BY a";
         assert!(prepared(&mut db, sql, &[SqlValue::Integer(1)]), "new");
@@ -4525,11 +4595,9 @@ mod tests {
             [1, 2, 3]
         );
         // With spaces around it, it is the same statement to SQLite.
-        assert!(!prepared(
-            &mut db,
-            &format!("\n  {sql}\t\r\n"),
-            &[SqlValue::Integer(1)]
-        ));
+        let spaced = format!("\n  {sql}\t\r\n");
+        db.query(&spaced, &[SqlValue::Integer(1)]).unwrap();
+        assert!(!prepared(&mut db, &spaced, &[SqlValue::Integer(1)]));
         // Writes too, each with its own values, and counted each time.
         for n in 4..7 {
             let changed = db.exec("INSERT INTO t VALUES (?1)", &[SqlValue::Integer(n)]);
@@ -4596,7 +4664,9 @@ mod tests {
             long.as_str(),
         ] {
             assert!(prepared(&mut db, sql, &[]), "{sql}: new");
-            db.query(sql, &[]).unwrap();
+            for _ in 0..2 {
+                db.query(sql, &[]).unwrap();
+            }
             assert!(prepared(&mut db, sql, &[]), "{sql}: again");
             assert!(!keepable(sql) || sql.contains("pragma"), "{sql}");
         }
@@ -4605,7 +4675,9 @@ mod tests {
             "\n\tSELECT a FROM t;\r\n ",
             "SeLeCt(a)FROM t",
         ] {
-            db.query(sql, &[]).unwrap();
+            for _ in 0..2 {
+                db.query(sql, &[]).unwrap();
+            }
             assert!(!prepared(&mut db, sql, &[]), "{sql}");
         }
         // What Rust takes for a space and SQLite does not stays an error,
@@ -4624,16 +4696,18 @@ mod tests {
             ("\u{85}SELECT a FROM t", refused),
             ("SELECT a FROM t\u{2003}", refused),
         ] {
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let kind = db.query(sql, &[]).map(drop).map_err(|e| e.kind);
                 assert_eq!(kind, expected, "{sql:?}");
             }
         }
         // The place of an error is that in the text as it was sent.
         for sql in ["SELECT FROM t", "  SELECT FROM t", "  SELECT FROM t "] {
-            let told = db.query(sql, &[]).unwrap_err().message;
-            let sent = db.conn.prepare(sql).map(drop).unwrap_err();
-            assert_eq!(told, SqlError::from(sent).message, "{sql:?}");
+            for _ in 0..3 {
+                let told = db.query(sql, &[]).unwrap_err().message;
+                let sent = db.conn.prepare(sql).map(drop).unwrap_err();
+                assert_eq!(told, SqlError::from(sent).message, "{sql:?}");
+            }
         }
         // The host's own are none that a guest's text could be.
         for sql in HOST_KEPT {
@@ -4726,7 +4800,10 @@ mod tests {
         let (_dir, mut db) = with_t();
         let all = "SELECT * FROM t ORDER BY 1";
         let width = |db: &mut ActorDb| db.query(all, &[]).map(|r| r.columns.len());
-        assert_eq!(width(&mut db), Ok(1));
+        for _ in 0..2 {
+            assert_eq!(width(&mut db), Ok(1));
+        }
+        assert!(!prepared(&mut db, all, &[]), "kept");
         db.exec("ALTER TABLE t ADD COLUMN b", &[]).unwrap();
         assert_eq!(width(&mut db), Ok(2));
         // Undone to a savepoint, by the guest's ROLLBACK, and by SQLite's own.
@@ -4797,7 +4874,9 @@ mod tests {
         let (_dir, mut db) = with_t();
         let sql = "SELECT a FROM t ORDER BY a";
         db.exec("BEGIN", &[]).unwrap();
-        db.query(sql, &[]).unwrap();
+        for _ in 0..2 {
+            db.query(sql, &[]).unwrap();
+        }
         for _ in 0..2 {
             db.query("UPDATE t SET a = a + 10 RETURNING a", &[])
                 .unwrap();
@@ -4861,8 +4940,17 @@ mod tests {
     fn a_table_that_another_connection_changed_is_not_read_as_it_was() {
         let (_dir, mut db) = with_t();
         let sql = "SELECT * FROM t ORDER BY 1";
-        assert_eq!(db.query(sql, &[]).unwrap().columns, ["a"]);
-        assert!(!prepared(&mut db, sql, &[]), "kept");
+        let none = "SELECT * FROM t WHERE a > 100";
+        let write = "INSERT INTO t (a) VALUES (50) RETURNING *";
+        for _ in 0..2 {
+            for sql in [sql, none, write] {
+                assert_eq!(db.query(sql, &[]).unwrap().columns, ["a"]);
+            }
+        }
+        db.exec("DELETE FROM t WHERE a = 50", &[]).unwrap();
+        for sql in [sql, none] {
+            assert!(!prepared(&mut db, sql, &[]), "kept");
+        }
         let other = Connection::open(db.path()).unwrap();
         other
             .execute_batch("ALTER TABLE t ADD COLUMN b DEFAULT 7")
@@ -4872,8 +4960,6 @@ mod tests {
         assert_eq!(rows.columns, ["a", "b"]);
         assert_eq!(rows.values[0], [SqlValue::Integer(1), SqlValue::Integer(7)]);
         // So does one without a row, and a write: done once, and told so.
-        let none = "SELECT * FROM t WHERE a > 100";
-        let write = "INSERT INTO t (a) VALUES (50) RETURNING *";
         for columns in [2, 3] {
             assert_eq!(db.query(none, &[]).unwrap().columns.len(), columns);
             let rows = db.query(write, &[]).unwrap();
@@ -4917,11 +5003,63 @@ mod tests {
         let (_dir, mut db) = with_t();
         let sql = |n: usize| format!("SELECT a FROM t WHERE a > {n}");
         for n in 0..40 {
-            db.query(&sql(n), &[]).unwrap();
+            for _ in 0..2 {
+                db.query(&sql(n), &[]).unwrap();
+            }
         }
+        // The last first: one that is new makes an older one unknown.
         let kept = (0..40)
+            .rev()
             .filter(|n| !prepared(&mut db, &sql(*n), &[]))
             .count();
         assert!((1..=16).contains(&kept), "{kept}");
+    }
+
+    /// What takes SQLite twice as long to prepare is prepared so only where
+    /// it is used again: not a text that comes once, nor one that SQLite
+    /// prepares again for each value of its LIMIT.
+    #[test]
+    fn what_cannot_be_used_again_is_not_kept() {
+        let (_dir, mut db) = with_t();
+        let known = |db: &ActorDb, sql: &str| {
+            let hash = Texts::hash(sql);
+            let mut known = db.guest_stops.texts.known.iter();
+            known
+                .find(|k| k.load(Ordering::Relaxed) & !1 == hash)
+                .map(|k| k.load(Ordering::Relaxed) == hash)
+        };
+        // How often the one that is kept has run: none is, if it is new.
+        let runs = |db: &ActorDb, sql: &str| {
+            let kept = db.conn.prepare_cached(sql).unwrap();
+            let runs = kept.get_status(rusqlite::StatementStatus::Run);
+            kept.discard();
+            runs
+        };
+        let once = "SELECT a FROM t WHERE a = 2";
+        db.query(once, &[]).unwrap();
+        assert_eq!((known(&db, once), runs(&db, once)), (Some(true), 0));
+        let limited = "SELECT a FROM t ORDER BY a LIMIT ?1";
+        for n in [2, 1, 3, 1, 2] {
+            let rows = db.query(limited, &[SqlValue::Integer(n)]).unwrap();
+            assert_eq!(rows.values.len(), n as usize);
+        }
+        assert_eq!((known(&db, limited), runs(&db, limited)), (Some(false), 0));
+        // A number in its place is as good as any other text.
+        let number = "SELECT a FROM t ORDER BY a LIMIT 2";
+        for _ in 0..3 {
+            assert_eq!(db.query(number, &[]).unwrap().values.len(), 2);
+        }
+        assert_eq!((known(&db, number), runs(&db, number)), (Some(true), 2));
+        // One that was kept is worth it still once the schema changed under it.
+        for _ in 0..3 {
+            db.query(number, &[]).unwrap();
+        }
+        let other = Connection::open(db.path()).unwrap();
+        other.execute_batch("CREATE INDEX i ON t (a)").unwrap();
+        drop(other);
+        for _ in 0..3 {
+            assert_eq!(db.query(number, &[]).unwrap().values.len(), 2);
+        }
+        assert_eq!((known(&db, number), runs(&db, number)), (Some(true), 2));
     }
 }

@@ -67,6 +67,8 @@ pub(crate) struct GuestStops {
     /// them again by itself. They are dropped before the next one is looked
     /// for, and none that ran meanwhile is kept.
     pub(crate) kept_stale: AtomicBool,
+    /// Which of the guest's statements are worth keeping prepared.
+    pub(crate) texts: crate::db::Texts,
     /// For a test: how many looks are left before the one that stops; 0: none
     /// does. Every look counts then, however soon after the last.
     #[cfg(test)]
@@ -112,6 +114,7 @@ impl GuestStops {
             stopping: AtomicBool::default(),
             preparing: AtomicBool::default(),
             kept_stale: AtomicBool::default(),
+            texts: crate::db::Texts::default(),
             #[cfg(test)]
             looks_left: AtomicU64::default(),
             began: AtomicU64::default(),
