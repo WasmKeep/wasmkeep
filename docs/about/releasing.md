@@ -298,7 +298,7 @@ with a table of passes, failures and times.
 | --- | --- | --- |
 | Durable writes, calls between nodes, alarms, secrets, rooms and both CLIs, after each step | Yes | Yes |
 | Writes held by a peer, with nodes killed. `MIXED_VERSION_ONLY=peer-held` runs it alone, in five minutes; **that is no pass** | Yes | Yes |
-| Gated writes from 0.31 on. Kill an old and a new owner with answers held. `MIXED_VERSION_ONLY=gated` alone is **no pass** | Yes | Yes |
+| Gated writes. Kill an old and a new owner with answers held. `MIXED_VERSION_ONLY=gated` alone is **no pass** | Yes | Yes |
 | One node goes back to the old release, and up again | Yes | Yes |
 | A node's start, a room's stored position, a pusher kept apart, a drain with a room | Yes | Yes |
 | New formats are refused before `cluster upgrade finalize`, and accepted after | Yes | No |

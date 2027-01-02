@@ -37,6 +37,7 @@ BY_HAND = {
     'crates/wasmkeep-server/tests/support/namespace.rs': 'in CI the test fails without a namespace',
     'crates/wasmkeep-storage/tests/storage.rs': 'SQLite as published: the job "SQLite as published" counts them, and the shards run them',
     'crates/wasmkeep-storage/tests/sqlite_stops.rs': 'the same',
+    'crates/wasmkeep-storage/tests/sql_questions.rs': 'the same',
     'crates/wasmkeep-storage/src/db.rs': 'the same',
     'crates/wasmkeep-cli/tests/soak.rs': 'by hand (bench/soak.sh); it panics without its bucket',
 }

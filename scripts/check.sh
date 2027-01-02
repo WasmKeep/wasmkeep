@@ -82,6 +82,9 @@ python3 -I scripts/check-versions.py
 # Every SDK behaves the same: each reads the shared vectors, or an issue says why not.
 step 'shared vectors'
 python3 -I scripts/check-vectors.py
+# A test that leaves itself out says so, or scripts/skips.txt says who runs it.
+step 'tests left out'
+python3 -I scripts/check-skips.py
 # The toolchain image pins the tools CI builds the examples with.
 step 'toolchain image pins'
 python3 -I scripts/check-toolchain.py

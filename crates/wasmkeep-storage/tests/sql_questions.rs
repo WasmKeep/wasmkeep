@@ -691,12 +691,23 @@ fn others(dir: &TempDir, max: usize) {
     }
 }
 
+/// Whether the build has SQLite as published, on purpose: a test of what the
+/// changes do has nothing to test then, and says so. (ci.yml counts them.)
+#[track_caller]
+fn as_published() -> bool {
+    let unchanged = option_env!("WASMKEEP_UPSTREAM_SQLITE") == Some("1");
+    if unchanged {
+        let at = std::panic::Location::caller();
+        println!("SKIPPED, SQLite as published: {}:{}", at.file(), at.line());
+    }
+    unchanged
+}
+
 /// What a guest meets: a long write and a long function of its event end as
 /// any statement over its budget, the rows are all there, and the actor goes on.
 #[test]
 fn one_long_step_ends_with_the_event_budget() {
-    if option_env!("WASMKEEP_UPSTREAM_SQLITE") == Some("1") {
-        println!("SKIPPED, SQLite as published: {}:{}", file!(), line!());
+    if as_published() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
