@@ -6,6 +6,7 @@ import http.client
 import http.server
 import json
 import pathlib
+import ssl
 import sys
 import tempfile
 import threading
@@ -154,6 +155,14 @@ class UploadsTest(unittest.TestCase):
     def test_the_control_takes_only_what_it_knows(self):
         for path in ("/hold", "/hold?how=pass", "/hold?how=x", "/hold?how=late&of=x", "/x?how=late"):
             self.assertEqual(self.ask("POST", path, server=self.control)[0], 400, path)
+
+    def test_its_connections_share_the_certificates(self):
+        # Each list of them is almost 1 MiB: 900 uploads let go at once took the relay's memory.
+        here = uploads.Uploads({"AWS_ENDPOINT": "https://bucket.test"}, f"{self.folder.name}/shared")
+        one, two = here.connect(), here.connect()
+        self.assertIs(one._context, two._context)
+        self.assertEqual(one._context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(one._context.check_hostname)
 
     def test_the_signature_is_the_one_of_the_documentation(self):
         """Two examples of the S3 API reference for Signature Version 4."""

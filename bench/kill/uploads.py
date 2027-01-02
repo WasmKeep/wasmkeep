@@ -89,6 +89,8 @@ class Uploads:
     def __init__(self, env, events):
         self.env, self.events = env, events
         self.there = urllib.parse.urlsplit(env["AWS_ENDPOINT"])
+        # One for all connections: each list of certificates is almost 1 MiB.
+        self.trust = ssl.create_default_context() if self.there.scheme == "https" else None
         self.how, self.held, self.total, self.late = "pass", 0, 0, []
         self.of, self.refused = "segments", 0
         self.answered = []
@@ -106,8 +108,8 @@ class Uploads:
         self.event(rule=how, of=of, refused=refused)
 
     def connect(self):
-        if self.there.scheme == "https":
-            return http.client.HTTPSConnection(self.there.hostname, self.there.port, timeout=120, context=ssl.create_default_context())
+        if self.trust:
+            return http.client.HTTPSConnection(self.there.hostname, self.there.port, timeout=120, context=self.trust)
         return http.client.HTTPConnection(self.there.hostname, self.there.port, timeout=120)
 
     def goes_on(self, method, path, sender):
