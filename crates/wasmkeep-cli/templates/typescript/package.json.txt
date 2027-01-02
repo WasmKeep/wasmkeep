@@ -5,6 +5,11 @@
   "scripts": {
     "build:counter": "wasmkeep-ts build src/counter.ts -o counter.wasm"
   },
+  "overrides": {
+    "@bytecodealliance/jco-std": {
+      "minimatch": "11.0.25"
+    }
+  },
   "dependencies": {
     "@wasmkeep/sdk": "{{version}}"
   }

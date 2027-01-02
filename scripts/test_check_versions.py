@@ -13,6 +13,18 @@ EXAMPLES = ('ts-counter', 'ts-chat-room', 'ts-big-room', 'ts-page-views', 'ts-jo
             'booking', 'contact-form', 'live-poll', 'short-links')
 
 
+class TypeScriptTemplates(unittest.TestCase):
+    def test_minimatch_override_matches_sdk(self):
+        def minimatch(path):
+            return json.loads(path.read_text())['overrides']['@bytecodealliance/jco-std']['minimatch']
+
+        root = SCRIPTS.parent
+        expected = minimatch(root / PACKAGE)
+        for name in ('package.json.txt', 'package-front.json.txt'):
+            with self.subTest(name=name):
+                self.assertEqual(minimatch(root / 'crates/wasmkeep-cli/templates/typescript' / name), expected)
+
+
 class Versions(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
