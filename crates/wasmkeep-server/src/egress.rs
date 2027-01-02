@@ -1145,6 +1145,7 @@ async fn exchange(
     };
     let mut send = pin!(send);
     let mut conn = Some(conn);
+    let mut ended = Ok(());
     // Wait for the response while driving the connection's I/O.
     let response = poll_fn(|cx| match send.as_mut().poll(cx) {
         Poll::Ready(result) => Poll::Ready(result),
@@ -1154,19 +1155,27 @@ async fn exchange(
             };
             let result = ready!(Pin::new(fut).poll(cx));
             conn = None;
-            match result {
-                Ok(()) => send.as_mut().poll(cx),
-                Err(e) => Poll::Ready(Err(head_error(e))),
+            // A server may answer before it has the whole request, and hang
+            // up: the response came first, in this same poll.
+            let response = send.as_mut().poll(cx);
+            match (result, response) {
+                (Ok(()), response) => response,
+                (Err(e), Poll::Ready(Ok(response))) => {
+                    ended = Err(e);
+                    Poll::Ready(Ok(response))
+                }
+                (Err(e), _) => Poll::Ready(Err(head_error(e))),
             }
         }
     })
     .await
     .map_err(|e| before_head(e, wrote.load(Ordering::Relaxed)))?;
     Ok((response, async move {
-        let Some(conn) = conn.take() else {
-            return Ok(());
+        let ended = match conn.take() {
+            Some(conn) => conn.await,
+            None => ended,
         };
-        conn.await.map_err(|e| {
+        ended.map_err(|e| {
             if e.is_timeout() {
                 Error::HttpResponseTimeout
             } else {
@@ -1327,6 +1336,59 @@ mod tests {
                 assert!(matches!(err, Error::DestinationUnavailable), "{err:?}");
             } else {
                 assert!(matches!(err, Error::HttpProtocolError), "{err:?}");
+            }
+        }
+    }
+
+    /// A server may answer as soon as a request begins and hang up. With the
+    /// request's body not all sent, the answer and the end of the connection
+    /// can come at once: the answer counts.
+    #[tokio::test]
+    async fn an_answer_counts_if_the_server_hangs_up_before_the_whole_body() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        for answer in [
+            "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 413 Too Large\r\nConnection: close\r\nContent-Length: 2\r\n\r\nno",
+            // Cut short: the head counts, and its body says so.
+            "HTTP/1.1 400 Bad\r\nConnection: close\r\nContent-Length: 9\r\n\r\nno",
+        ] {
+            let (socket, mut peer) = tokio::io::duplex(4096);
+            let wrote = Arc::default();
+            let stream = Box::new(Observed {
+                socket,
+                wrote: Arc::clone(&wrote),
+            });
+            // Its guest is still writing it.
+            let body = http_body_util::StreamBody::new(futures_util::stream::pending::<
+                Result<http_body::Frame<Bytes>, Error>,
+            >())
+            .boxed_unsync();
+            let mut request = request_to("http://example.test/").map(|_| body);
+            *request.method_mut() = ::http::Method::POST;
+            let request = exchange(
+                stream,
+                wrote,
+                request,
+                EgressHooks::default().sent_in(),
+                DEFAULT_TIMEOUT,
+                DEFAULT_TIMEOUT,
+                DEFAULT_TIMEOUT,
+            );
+            let serve = async move {
+                peer.read_u8().await.unwrap();
+                peer.write_all(answer.as_bytes()).await.unwrap();
+                drop(peer);
+            };
+            let ((), result) = tokio::join!(biased; serve, request);
+            let (response, rest) = result.unwrap();
+            tokio::spawn(rest);
+            assert_eq!(response.status().as_str(), &answer[9..12]);
+            let status = response.status().as_u16();
+            let body = response.into_body().collect().await;
+            match status {
+                204 => assert!(body.unwrap().to_bytes().is_empty()),
+                413 => assert_eq!(&body.unwrap().to_bytes()[..], b"no"),
+                _ => assert!(body.is_err(), "a part of a body passed for the whole"),
             }
         }
     }

@@ -37,6 +37,9 @@
 
 ### Fixed
 
+- **An outbound HTTP call keeps an answer that comes with the end of the connection.** A
+  server may answer before it has read the whole request and hang up. Now and then the
+  guest was then told `HttpProtocolError`, although the answer had arrived.
 - **A write that was answered with an error could appear after a read had not shown it,**
   in `peer-held` classes. When an actor's second node was dead, its own node took the
   actor up again without a write that had failed, and served reads. If that node died
