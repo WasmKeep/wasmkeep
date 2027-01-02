@@ -155,8 +155,7 @@ first_steps() { # rust | typescript
   echo "  ok: 1, 2, 0"
 
   # 4. The change: the file as the page has it builds, and is formatted.
-  run "change-$lang"
-  expect_status 0
+  write "change-$lang"
   dev_says reloaded 1
   if [ "$lang" = rust ]; then
     (cd counter && cargo fmt --check) || fail "the page's Rust is not formatted"

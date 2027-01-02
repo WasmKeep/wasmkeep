@@ -1,6 +1,6 @@
 // What the actor takes from the SDK, without a host: it notes what the actor asks of its
 // database and of its room, in order. scripts/test.mjs puts it in the place of "@wasmkeep/sdk".
-export { json } from "../../../sdks/typescript/src/request";
+export const json = (value: unknown, status = 200) => ({ status, body: JSON.stringify(value) });
 
 export const asked: string[] = [];
 

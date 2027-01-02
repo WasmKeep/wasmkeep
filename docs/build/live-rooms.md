@@ -20,7 +20,7 @@ If your lists are independent, use several rooms.
 
 Take `big-room.wasm` and `directory.wasm` from
 `wasmkeep-components-<version>.tar.gz` in the release
-([command](react.md#the-front-for-live-updates)):
+([command](react.md#2-get-the-app)):
 
 ```toml
 [classes.room]

@@ -1,15 +1,15 @@
-# docs/build/react.md: the React app written from an empty directory (each
-# file the page has you write is compared with examples/react-todos), built,
-# run with `wasmkeep dev` and Vite side by side, deployed to moto with its
-# assets, and served by one node.
+# docs/build/react.md: the finished app, examples/react-todos, copied as the
+# page says, installed, tested, run with `wasmkeep dev` and Vite side by side,
+# deployed to moto with its assets, and served by one node. The code that the
+# page shows is the app's: scripts/test_readme_commands.py.
 # Sourced by scripts/test-tutorials.sh after lib.sh, from the repository's
 # root, which stands for the reader's machine.
 #
 # Differences from a reader's run: `wasmkeep` is the one built from the
-# clone, and `@wasmkeep/sdk@<version>` (the release the page names) is
-# replaced by the clone's SDK, as `npm install` of a path does (run `npm ci`
-# in sdks/typescript first). The room's classes are built from the clone, not fetched. Not run: the page in a browser (curl asks for
-# the same files and the same API).
+# clone, and what the page gets from a release comes from the clone too: the
+# app, the room's classes, and `@wasmkeep/sdk@<version>`, as `npm install` of a
+# path does (run `npm ci` in sdks/typescript first). Not run: the page in a
+# browser (curl asks for the same files and the same API).
 
 need cargo curl awk timeout sed node npm
 node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 12) ? 0 : 1)' \
@@ -21,7 +21,6 @@ fi
 root=$PWD
 sdk=$root/sdks/typescript
 [ -d "$sdk/node_modules" ] || skip "run npm ci in sdks/typescript first"
-example=$root/examples/react-todos
 
 ports_free 8080 9000 5173
 work=$root/.wasmkeep/react-tutorial
@@ -62,10 +61,18 @@ trap stop_all EXIT
 trap 'exit 143' TERM
 on_fail show_logs
 
-# The file the page wrote is the example's.
-same() {
-  cmp -s "$1" "$example/$1" || fail "$1 is not the example's"
-  echo "  ok: $1 is the example's"
+# The two archives that the page downloads, made from the clone.
+curl() {
+  local url=${!#}
+  case $url in
+    https://github.com/WasmKeep/wasmkeep/archive/refs/tags/v"$version".tar.gz)
+      (cd "$root" && git ls-files -z examples/react-todos |
+        tar cz --null --transform "s,^,wasmkeep-$version/," -T -) ;;
+    https://github.com/WasmKeep/wasmkeep/releases/download/v"$version"/wasmkeep-components-"$version".tar.gz)
+      tar cz -C "$work" "wasmkeep-components-$version" ;;
+    https://*) fail "the page asks for $url" ;;
+    *) command curl "$@" ;;
+  esac
 }
 
 # 1. The server, from the clone.
@@ -75,70 +82,28 @@ run tools
 expect_status 0
 expect '^wasmkeep [0-9]'
 
-# 2. The project.
-run mkdir
+version=$(wasmkeep --version | cut -d' ' -f2)
+
+# 2. The app, and the room's classes.
+run get
 expect_status 0
 [ "$PWD" = "$app" ] || fail "the page did not cd into react-todos"
-run package-json
-expect_status 0
+[ "$(git -C "$root" ls-files examples/react-todos | wc -l)" = "$(find . -type f | wc -l)" ] \
+  || fail "the copy is not the whole app"
 run install
 expect_status 0
-node -e '
-  const read = (f) => JSON.parse(require("fs").readFileSync(f, "utf8"));
-  const page = read("package.json"), example = read(process.argv[1]);
-  const rest = (o) => { const c = { ...o }; delete c["@wasmkeep/sdk"]; return c; };
-  const same = (a, b) => JSON.stringify(Object.entries(a).sort()) === JSON.stringify(Object.entries(b).sort());
-  // The example also has `test`, which the page does not write.
-  const { test, ...scripts } = example.scripts;
-  if (!test || !same(page.scripts, scripts)) throw new Error("scripts differ");
-  if (!same(rest(page.dependencies), rest(example.dependencies))) throw new Error("dependencies differ");
-  if (!same(page.devDependencies, example.devDependencies)) throw new Error("devDependencies differ");
-  for (const d of [page.dependencies, page.devDependencies]) {
-    for (const [name, v] of Object.entries(d)) if (name !== "@wasmkeep/sdk" && !/^[0-9]+\.[0-9]+\.[0-9]+$/.test(v)) throw new Error(name + " is not pinned: " + v);
-  }
-' "$example/package.json" || fail "package.json is not the example's (scripts, pinned dependencies)"
-echo "  ok: package.json has the example's scripts and pinned versions"
-[ -f package-lock.json ] || fail "npm wrote no package-lock.json"
-for id in gitignore:.gitignore tsconfig:tsconfig.json web-tsconfig:web/tsconfig.json; do
-  run "${id%%:*}"
-  same "${id#*:}"
-done
-
-# 3 to 5. The contract, the actor, the page.
-run contract
-same src/contract.ts
-run actor
-same src/todos.ts
-run build-actor
-expect_status 0
-[ -s todos.wasm ] || fail "no todos.wasm"
-# The room's classes, built from the clone and not fetched from the release.
+grep -q '"@wasmkeep/sdk": "file:../../sdks' package.json && fail "the app still asks for the SDK beside it"
+mkdir "$work/wasmkeep-components-$version"
 for part in examples/patterns/big-room:patterns_big_room:big-room examples/sharded-kv/directory:sharded_kv_directory:directory; do
   IFS=: read -r dir built name <<<"$part"
   (cd "$root/$dir" && cargo build --release --target wasm32-wasip2 --locked) >&2
-  cp "$root/$dir/target/wasm32-wasip2/release/$built.wasm" "$name.wasm"
+  cp "$root/$dir/target/wasm32-wasip2/release/$built.wasm" "$work/wasmkeep-components-$version/$name.wasm"
 done
-run front
-same src/front.ts
-run build-front
+run components
 expect_status 0
-[ -s front.wasm ] || fail "no front.wasm"
-for id in html:web/index.html vite-config:web/vite.config.ts api:web/src/api.ts app:web/src/App.tsx \
-  main:web/src/main.tsx styles:web/src/styles.css sdk-types:web/src/sdk-types.d.ts; do
-  run "${id%%:*}"
-  same "${id#*:}"
-done
-run typecheck
-expect_status 0
+[ -s big-room.wasm ] && [ -s directory.wasm ] || fail "no classes of the room"
 
-# 6. The project file: the example's, without its comments.
-run project-file
-expect_status 0
-[ "$(grep -v -e '^#' -e '^$' wasmkeep.toml)" = "$(grep -v -e '^#' -e '^$' "$example/wasmkeep.toml")" ] \
-  || fail "wasmkeep.toml is not the example's without its comments"
-echo "  ok: wasmkeep.toml is the example's"
-
-# 7. dev and Vite.
+# 3. dev and Vite.
 run dev
 dev_log=$(sed 's/\x1b\[[0-9;]*m//g' dev.log)
 for line in 'running the project file app=acme/react-todos file=wasmkeep.toml' \
@@ -164,12 +129,16 @@ run stop-dev
 ports_free 8080 5173
 echo "  ok: dev and Vite stopped"
 
-# 8. The bucket.
+# 5. The app's own tests, in the copy.
+run npm-test
+expect_status 0
+
+# 6. The bucket.
 run "$moto_block"
 run bucket
 expect_status 0
 
-# 9. Deploy and a node.
+# 7. Deploy and a node.
 run deploy
 expect_status 0
 expect '^acme/react-todos from wasmkeep.toml, before switching:$'
@@ -187,7 +156,7 @@ run node-page
   || fail "node-page: not the output the page shows"
 echo "  ok: the node serves the page, hashed files kept, the actor answers"
 
-# 10. Clean up.
+# 8. Clean up.
 run cleanup
 expect_status 0
 [ "$PWD" = "$work" ] || fail "the cleanup did not leave react-todos"

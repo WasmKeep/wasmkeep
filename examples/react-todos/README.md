@@ -8,7 +8,7 @@ development Vite proxies `/actor/` and `/rooms/` to `wasmkeep dev`; deployed, th
 page is served as [static assets](../../docs/build/static-assets.md)
 (`not-found = "spa"`) by the same node that runs the actor.
 
-The step-by-step tutorial, from an empty directory to a deployed app, is
+The tutorial, which copies this app, explains it and deploys it, is
 [docs/build/react.md](../../docs/build/react.md); `scripts/tutorials/react.sh`
 runs its commands.
 
@@ -21,11 +21,14 @@ runs its commands.
 | `test/`, `web/test/` | tests of the contract and of the client, against fake servers; and that a change is durable before its answer |
 | `wasmkeep.toml` | the project file: the front, the class, the room's classes and the assets |
 
-From this directory, after `npm ci` in `sdks/typescript`:
+To start an app of your own from it, copy it as [the
+tutorial](../../docs/build/react.md#2-get-the-app) says. To run it here, in a
+clone of WasmKeep, after `npm ci` in `sdks/typescript`:
 
 ```bash
 npm ci
 # The room's classes, of the version of your `wasmkeep`:
+v=$(wasmkeep --version | cut -d' ' -f2)
 c=wasmkeep-components-$v
 curl -fsSL "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$c.tar.gz" |
   tar xz --strip-components=1 "$c/big-room.wasm" "$c/directory.wasm"
