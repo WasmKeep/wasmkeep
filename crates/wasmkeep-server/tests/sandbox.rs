@@ -120,7 +120,7 @@ async fn an_event_that_computes_between_statements_keeps_its_turn() {
     })
     .await;
     let started = Instant::now();
-    let computes = post(addr, "a", "/sql-mix?rounds=1&rows=100000&spin=100000000");
+    let computes = post(addr, "a", "/sql-mix?rounds=1&rows=100000&spin=500000000");
     let in_line = turns.clone();
     let other = async {
         while turns.held() == 0 {
