@@ -1420,6 +1420,20 @@ impl ActorState {
         true
     }
 
+    /// Why no event of this hold starts any more, if a clean stop's time is
+    /// over: the stop would cut it at once, and the caller be told that it may
+    /// have run. An event in the line for room can get it in that very moment.
+    /// Only where a stop ends events (ADR 0034, section 10): a strict hold's
+    /// run on.
+    fn stopped(&self) -> Option<NotNow> {
+        let held = self.held.as_ref()?;
+        let over = held.writes().shares_uploads()
+            && self
+                .stop_deadline()
+                .is_some_and(|at| at <= tokio::time::Instant::now());
+        over.then(|| NotNow::new(crate::metrics::Unavailable::Stopping, "the node stops"))
+    }
+
     pub(super) async fn request<B>(
         &mut self,
         req: Request<B>,
@@ -1434,7 +1448,8 @@ impl ActorState {
         crate::traces::inject_current(&mut req);
         self.chain = chain;
         // Again, as `abandoned` was just now: the acquisition can be long.
-        if let Some(refused) = self.job_admission(&req).or_else(|| too_late(&req)) {
+        let late = self.job_admission(&req).or_else(|| too_late(&req));
+        if let Some(refused) = late.or_else(|| self.stopped()) {
             let _ = response_tx.send(Outcome::Refused(refused));
             return None;
         }
@@ -1485,6 +1500,7 @@ impl ActorState {
         self.stamp_incarnation(&mut req);
         // And last, just before the guest: so can an activation be.
         let late = self.job_admission(&req).or_else(|| too_late(&req));
+        let late = late.or_else(|| self.stopped());
         if late.is_some() || self.abandoned(&response_tx) {
             // `ensure_ready` may have run `on-init`: finished like any
             // event, so that its writes are replicated. Boxed: rarely taken.

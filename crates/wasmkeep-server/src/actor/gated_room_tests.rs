@@ -22,7 +22,7 @@ use super::gated::answer::{AnswerRoom, EventRoom, HEAD_BYTES, WORDS, cut_code};
 use super::routing::Ended;
 use super::state::Outcome;
 use super::upload_task_tests::{capture, fixture};
-use super::ways_out_tests::{host_of, sql};
+use super::ways_out_tests::{host_of, sql, starts_with};
 use super::*;
 use crate::replica::{BODY_BYTES, FRAME_BYTES, GatedRoomLimits, PLACE_BYTES, Place, Room};
 
@@ -793,4 +793,38 @@ async fn however_an_answer_ends_all_its_room_is_given_back_once() {
         })
         .await;
     }
+}
+
+/// A clean stop whose time is over as an event's turn comes: nothing of the
+/// guest runs any more, a start function neither, and the caller is told so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_whose_turn_comes_after_a_stops_end_is_told_as_not_run() {
+    let f = fixture().await;
+    on_gated(&f, "stops", move |s, gate| {
+        Box::pin(async move {
+            gate.base_settled();
+            let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ran = Arc::clone(&started);
+            starts_with(s, move |_| {
+                ran.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            });
+            let cluster = s.cluster.as_ref().unwrap();
+            cluster.stop_by(tokio::time::Instant::now());
+            let (to, answer) = oneshot::channel::<Outcome<NoBody>>();
+            let request = hyper::Request::new(NoBody::new());
+            let ended = Box::pin(s.request(request, to, Arc::from(Vec::new()))).await;
+            assert!(ended.is_none());
+            let told = match answer.await.unwrap() {
+                Outcome::Refused(why) => why.cause.label().to_owned(),
+                Outcome::Failed(why) => format!("failed: {why}"),
+                Outcome::Unknown => "unknown".to_owned(),
+                _ => "another answer".to_owned(),
+            };
+            assert_eq!(told, "stopping");
+            assert!(!started.load(Ordering::SeqCst), "a start function ran");
+        })
+    })
+    .await;
+    nothing_left("the event did not run").await;
 }
