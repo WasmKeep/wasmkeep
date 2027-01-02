@@ -8,7 +8,7 @@ for building: nodes run
 Set the version once. Use the one that your nodes run:
 
 ```bash
-v=0.32.0   # the version your nodes run
+v=0.32.1   # the version your nodes run
 ```
 
 ## Build and deploy
