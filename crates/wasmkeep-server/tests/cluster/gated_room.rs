@@ -222,6 +222,8 @@ async fn a_caller_that_reads_nothing_frees_the_room_after_its_time() {
         )
         .await
         .unwrap();
+    // Else the next one, on a connection of its own, can be there first.
+    eventually("its body has room", async || now_for_tests().1 > 32 << 10).await;
     let r = tokio::time::timeout(
         Duration::from_secs(30),
         send(p.a.addr, "POST", "/actor/t/x/plain", ""),
