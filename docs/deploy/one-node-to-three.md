@@ -170,8 +170,8 @@ c     yes   1.9s  serving  0       0        -       -          0.0%  0     0.30.
 APP        DEPLOYED VERSION  SEQ  ACTORS  FRONT  FORMAT  REBALANCE
 demo/shop  469fcd8d39aa32f2  1    1       no     1       balanced
 
-3 of 3 nodes live; TLS: 3 with a cluster listener, 0 plain; version: 0.32.0
-upgrade of demo/shop: floor 0.32, one version: every live node runs 0.32
+3 of 3 nodes live; TLS: 3 with a cluster listener, 0 plain; version: 0.34.0
+upgrade of demo/shop: floor 0.34, one version: every live node runs 0.34
 ```
 
 | Column | Meaning |
