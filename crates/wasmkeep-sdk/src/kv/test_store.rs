@@ -19,10 +19,12 @@ thread_local! {
     /// The statement that uses up the event's SQL time: it fails, and all after it.
     pub(crate) static SPENT_BY: Cell<Option<&'static str>> = const { Cell::new(None) };
     pub(crate) static DELETED: Cell<bool> = const { Cell::new(false) };
+    pub(crate) static CLOCK_READS: Cell<usize> = const { Cell::new(0) };
     pub(crate) static NOW: Cell<u64> = const { Cell::new(1000) };
 }
 
 pub(crate) fn now_ms() -> u64 {
+    CLOCK_READS.set(CLOCK_READS.get() + 1);
     NOW.get()
 }
 pub(crate) fn own() -> Option<String> {

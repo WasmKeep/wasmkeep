@@ -20,7 +20,11 @@ import { hex } from "../src/wire";
 import type { ActorDefinition, ActorRequest } from "../src/index";
 
 let clock = 0;
-Date.now = () => clock;
+let clockReads = 0;
+Date.now = () => {
+  clockReads++;
+  return clock;
+};
 
 const decoder = new TextDecoder();
 
@@ -90,6 +94,41 @@ test("an event received before its wait's deadline satisfies it, however late th
   assert.deepEqual(i.status().waitingFor, ["approved"]);
   i.run(2_200); // the second wait times out
   assert.equal(decoder.decode(i.status().output), "in time timeout");
+});
+
+test("finished positions replay without reading the clock", () => {
+  let attempts = 0;
+  const i = instance((wf) => {
+    const start = clock;
+    clockReads = 0;
+    for (let n = 0; n < 32; n++) {
+      assert.equal(wf.step("x", () => {
+        clock++;
+        return n;
+      }), n);
+    }
+    assert.equal(clockReads, start === 1_000 ? 32 : 0);
+    wf.sleep("pause", 100);
+    assert.equal(wf.waitForEvent("answer", 50), undefined);
+    if (start > 1_182) assert.equal(clockReads, 0);
+    wf.step("retry", () => {
+      if (++attempts === 1) {
+        assert.equal(alarms.getAlarm(), 2_182n);
+        clock = 1_200;
+        throw new Error("again");
+      }
+    });
+    return "done";
+  }, 1_000);
+  for (const [now, wake] of [[1_000, 1_132], [1_131, 1_132], [1_132, 1_182], [1_182, 2_200], [2_199, 2_200]] as const) {
+    i.run(now);
+    assert.equal(alarms.getAlarm(), BigInt(wake));
+  }
+  i.run(2_200);
+  const rows = storage.query("SELECT next_attempt_at FROM wasmkeep_wf_step ORDER BY pos");
+  for (let n = 0; n < 32; n++) assert.equal(Number(rows[n].next_attempt_at), 2_000 + n);
+  assert.equal(attempts, 2);
+  assert.equal(i.status().state, "completed");
 });
 
 test("an elapsed sleep is done and no longer reported", () => {
