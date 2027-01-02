@@ -5,6 +5,8 @@
 //!
 //! - **Pieces.** The head (status and headers), then each frame of the
 //!   body, each with the position it had when it was taken from the guest.
+//!   Once the event ended, that is where its writes stood at its end, however
+//!   late this task takes the piece.
 //!   They leave in that order, and a body breaks off after the pieces that
 //!   may still go (G9).
 //! - **One outcome** (G3). The head is sent, or the host's `503` with

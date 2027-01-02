@@ -6,7 +6,8 @@
 //!   something from the guest ([`Gate::position`]). While the guest's
 //!   database may hold what no boundary covers yet (a statement ran since the
 //!   last one, a transaction is open), it is the next boundary
-//!   ([`Position::Next`]).
+//!   ([`Position::Next`]): the first one settled from then on, however late
+//!   a wait looks.
 //! - The gate **opens** to a boundary where its upload ends
 //!   ([`Cell::opened`], called by the upload task with the outcome it
 //!   records), or when the mailbox acknowledged it (a snapshot, a flush):
@@ -471,5 +472,85 @@ impl Gate {
     #[cfg(test)]
     pub(crate) fn taken(&self) -> (usize, u64) {
         self.cell().own.taken()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn boundary(session: u64, sequence: u64) -> WalBoundary {
+        WalBoundary {
+            session,
+            sequence,
+            offset: 0,
+            commit: 0,
+            distinct_pages: 0,
+            estimated_bytes: 0,
+        }
+    }
+
+    fn after(cell: &Cell, n: u64) -> Option<Option<At>> {
+        cell.marks.borrow().first_after(n)
+    }
+
+    #[test]
+    fn the_next_boundary_is_the_first_settled_after_it() {
+        let cell = Cell::new();
+        assert_eq!(after(&cell, 0), None);
+        cell.settled(None);
+        cell.settled(Some(boundary(1, 1)));
+        // Nothing committed since: the same boundary, settled once more.
+        cell.settled(None);
+        cell.settled(Some(boundary(1, 2)));
+        let found: Vec<_> = (0..5).map(|n| after(&cell, n)).collect();
+        let (one, two) = (Some(Some((1, 1))), Some(Some((1, 2))));
+        assert_eq!(found, [Some(None), one, one, two, None]);
+    }
+
+    #[test]
+    fn what_the_bucket_has_is_forgotten_but_for_the_newest() {
+        let cell = Cell::new();
+        for n in 1..=5 {
+            cell.settled(Some(boundary(1, n)));
+        }
+        cell.opened(boundary(1, 3));
+        cell.settled(Some(boundary(1, 6)));
+        let kept: Vec<_> = cell
+            .marks
+            .borrow()
+            .passed
+            .iter()
+            .map(|(_, at)| *at)
+            .collect();
+        assert_eq!(kept, [3, 4, 5, 6].map(|n| Some((1, n))));
+        // One that was forgotten finds the newest that the bucket has; one
+        // that is not in the bucket finds itself.
+        assert_eq!(after(&cell, 0), Some(Some((1, 3))));
+        assert_eq!(after(&cell, 3), Some(Some((1, 4))));
+    }
+
+    #[test]
+    fn a_gate_that_forgets_gives_a_later_boundary_never_an_earlier_one() {
+        let cell = Cell::new();
+        let all = PASSED as u64 + 10;
+        for n in 1..=all {
+            cell.settled(Some(boundary(1, n)));
+        }
+        assert_eq!(cell.marks.borrow().passed.len(), PASSED);
+        for n in 0..all {
+            let found = after(&cell, n).flatten().expect("one was settled after it");
+            assert!(found.1 > n, "{n} found {found:?}");
+        }
+        assert_eq!(after(&cell, all), None);
+    }
+
+    #[test]
+    fn a_delete_is_waited_for_past_the_boundaries_before_it() {
+        let cell = Cell::new();
+        cell.settled(Some(boundary(1, 1)));
+        cell.marks.send_modify(|m| m.deleting = true);
+        cell.settled(Some(boundary(1, 2)));
+        assert_eq!(after(&cell, 1), None, "the boundary before the reset");
     }
 }

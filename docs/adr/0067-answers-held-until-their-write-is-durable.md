@@ -853,6 +853,11 @@ answers `429` after 1,024 events. The other three differ in what a busy node pay
     and starts again with each one that is taken. After it the body breaks off. That is an event's time limit: under `strict` the guest
     waits in its write for the same caller, and is cut then.
 11. **The words of an error** are counted by their length, and cut to what a place has left (3,840 bytes).
+12. **What is read late is not later.** Once the event ended, what its answer still has to read is at the
+    position of the event's end, and "the next boundary" is the first one settled after the position was taken.
+    Before, both were looked up when the answer's task came to it. After later events had written, a head could go
+    while its body waited for their writes, and broke off if those never reached the bucket (found by the cell
+    `trouble` of the kill test).
 
 ### The bound
 
