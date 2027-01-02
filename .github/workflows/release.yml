@@ -2,7 +2,7 @@ name: release
 
 # A tag `vX.Y.Z` (equal to the workspace version, annotated and signed, with
 # a signature GitHub verifies) builds the release
-# binaries, signs them and opens a draft pre-release with them, once CI has
+# binaries, signs them and opens a draft release with them, once CI has
 # passed on the tagged commit, on main or on a release branch for a patch
 # (the `ci` job waits for it), its text
 # taken from its minor version's page in docs/changelog; a maintainer reviews and
@@ -564,7 +564,7 @@ jobs:
           retention-days: 14
 
   release:
-    name: draft pre-release
+    name: draft release
     needs: sign
     if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
@@ -597,7 +597,7 @@ jobs:
             gh release upload "$TAG" dist/* --clobber
             gh release edit "$TAG" --notes-file notes.md
           else
-            gh release create "$TAG" dist/* --draft --prerelease --verify-tag \
+            gh release create "$TAG" dist/* --draft --verify-tag \
               --title "WasmKeep $TAG" --notes-file notes.md
           fi
 

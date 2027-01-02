@@ -12,7 +12,7 @@
 #       that is the version bump alone, its parent's full suite and its own
 #       light jobs), creates and pushes the two signed
 #       tags, waits for release.yml, checks the draft's files against
-#       SHA256SUMS, publishes the draft as a pre-release, and prints the
+#       SHA256SUMS, publishes the draft as the latest release, and prints the
 #       publish.yml run, whose registries a maintainer approves.
 #       --at SHA tags a later commit of BRANCH instead, when a fix had to
 #       land after the release commit: one that descends from it, whose
@@ -303,9 +303,14 @@ tag() {
     || die "the files of $tag do not match its SHA256SUMS (above): look at the draft before anything else"
 
   if [ "$(jq -r .draft <<<"$release")" = true ]; then
-    gh release edit "$tag" --repo "$REPO" --draft=false --prerelease >/dev/null \
-      || die "gh release edit $tag --draft=false --prerelease failed"
-    say "published $tag as a pre-release"
+    # "Latest" is the highest version, never a patch of an older line.
+    local highest latest=false
+    highest=$(gh api "repos/$REPO/releases?per_page=100" --paginate --jq '.[] | select(.draft | not) | .tag_name') \
+      || die "cannot list the releases"
+    [ "$(printf '%s\n' "$highest" "$tag" | sort -V | tail -1)" != "$tag" ] || latest=true
+    gh release edit "$tag" --repo "$REPO" --draft=false --prerelease=false --latest="$latest" >/dev/null \
+      || die "gh release edit $tag --draft=false --latest=$latest failed"
+    say "published $tag (latest: $latest)"
   else
     say "$tag is published already"
   fi
